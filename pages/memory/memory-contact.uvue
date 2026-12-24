@@ -4,7 +4,7 @@
     <!-- 右侧「编辑备注」比默认 60px 安全区更宽，titleInset 加大后长称呼在安全区内省略，不再压到按钮上 -->
     <custom-nav-bar :title="pageTitle" :subtitle="contactRemark" className="border-b" hasSafetyZone :show-back="true" :center-title="true" :title-inset="96">
       <template #right>
-        <view v-if="contactMatched" class="memory-contact__edit-btn" @click="openEditContact">
+        <view v-if="contactMatched || botContact" class="memory-contact__edit-btn" @click="openEditContact">
           <text class="memory-contact__edit-text">{{ t("Mobile.Memory.contactEditRemark") }}</text>
         </view>
       </template>
@@ -66,7 +66,7 @@
       </swiper>
     </view>
 
-    <!-- 页面底部操作：给 TA 记一条 / 删除联系人 -->
+    <!-- 页面底部操作：给 TA 记一条 / 删除联系人。自然人和 Bot 都可删。 -->
     <view class="memory-contact__bottom" :style="bottomStyle">
       <view class="memory-contact__add" hover-class="memory-contact__add--active" :hover-stay-time="80" @click="openAddMemory">
         <svg-icon name="icon-a-Pluscircle" size="18" unit="px" color="#5949df" />
@@ -81,6 +81,7 @@
       ref="memorySheetRef"
       :contact-id="contactIdValue"
       :contact-name="contactName"
+      :bot-contact="botContact"
       @saved="onMemoryChanged"
       @deleted="onMemoryChanged"
     />
@@ -102,7 +103,8 @@
       <view class="memory-contact__delete-sheet" :style="bottomStyle">
         <view class="memory-contact__delete-handle"></view>
         <text class="memory-contact__delete-title">{{ deleteTitleText }}</text>
-        <text class="memory-contact__delete-desc"><text class="memory-contact__delete-desc-strong">{{ t("Mobile.Memory.contactDeleteDescEmphasis") }}</text><text class="memory-contact__delete-desc-seg">{{ t("Mobile.Memory.contactDeleteDescSuffix") }}</text></text>
+        <text v-if="botContact" class="memory-contact__delete-desc">{{ t("Mobile.Memory.contactDeleteBotDesc") }}</text>
+        <text v-else class="memory-contact__delete-desc"><text class="memory-contact__delete-desc-strong">{{ t("Mobile.Memory.contactDeleteDescEmphasis") }}</text><text class="memory-contact__delete-desc-seg">{{ t("Mobile.Memory.contactDeleteDescSuffix") }}</text></text>
         <view class="memory-contact__delete-actions">
           <view
             class="memory-contact__delete-cancel"
@@ -147,9 +149,11 @@
   import {
     MEMORY_CATEGORY_LABEL_KEYS,
     MEMORY_CATEGORY_VALUES,
+    MEMORY_INSTRUCTION_CATEGORY,
     blockMemoryRowTap,
     memoryReadCountText,
     memoryReadText,
+    memorySummaryIsBotContact,
   } from "./memoryHelpers.uts";
 
   class ContactTabView {
@@ -178,6 +182,8 @@
   const swiperCurrent = ref<number>(0);
   const swiperDuration = ref<number>(220);
   const categoryTotals = ref<string[]>(["0", "0", "0", "0", "0"]);
+  /** Bot 联系人页只展示指令 Tab；自然人联系人展示五个分类 Tab。 */
+  const botContact = ref<boolean>(false);
   const refreshToken = ref<number>(0);
   const deletingContact = ref<boolean>(false);
   /** closeImmediately 的 afterleave 兜底时长（正常无动画，afterleave 紧随关闭触发）。 */
@@ -196,7 +202,7 @@
   let countsSeq = 0;
 
   const pageTitle = computed((): string => {
-    if (!contactMatched.value) {
+    if (!contactMatched.value && !botContact.value) {
       return "";
     }
     return contactName.value.length > 0 ? contactName.value : t("Mobile.Memory.tabContact");
@@ -204,10 +210,17 @@
 
   const tabItems = computed((): ContactTabView[] => {
     const result: ContactTabView[] = [];
+    if (botContact.value) {
+      const tab = new ContactTabView();
+      tab.label = t("Mobile.Memory.tabInstruction");
+      tab.count = categoryTotals.value.length > 0 ? categoryTotals.value[0] : "0";
+      result.push(tab);
+      return result;
+    }
     for (let i = 0; i < MEMORY_CATEGORY_LABEL_KEYS.length; i++) {
       const tab = new ContactTabView();
       tab.label = t(MEMORY_CATEGORY_LABEL_KEYS[i]);
-      tab.count = categoryTotals.value[i];
+      tab.count = i < categoryTotals.value.length ? categoryTotals.value[i] : "0";
       result.push(tab);
     }
     return result;
@@ -243,6 +256,9 @@
   });
 
   function categoryForIndex(index: number): string {
+    if (botContact.value) {
+      return index == 0 ? MEMORY_INSTRUCTION_CATEGORY : "";
+    }
     if (index < 0 || index >= MEMORY_CATEGORY_VALUES.length) {
       return "";
     }
@@ -250,6 +266,9 @@
   }
 
   function categoryDescForIndex(index: number): string {
+    if (botContact.value) {
+      return t("Mobile.Memory.instructionEmptyDesc");
+    }
     if (index < 0 || index >= CATEGORY_DESC_KEYS.length) {
       return "";
     }
@@ -482,6 +501,7 @@
           contactName.value = name;
         }
         contactRemark.value = memoryReadText(obj, "remark");
+        botContact.value = memoryReadText(obj, "type") == "agent";
         break;
       }
       if (seq != infoSeq) {
@@ -512,8 +532,9 @@
         return;
       }
       const obj = raw as UTSJSONObject;
-      const next: string[] = ["0", "0", "0", "0", "0"];
       const tabsRaw = obj["tabs"];
+      const nextBot = memorySummaryIsBotContact(tabsRaw);
+      const next: string[] = nextBot ? ["0"] : ["0", "0", "0", "0", "0"];
       if (tabsRaw != null && Array.isArray(tabsRaw)) {
         const list = tabsRaw as any[];
         for (let i = 0; i < list.length; i++) {
@@ -523,14 +544,26 @@
           }
           const tabObj = item as UTSJSONObject;
           const category = memoryReadText(tabObj, "category");
+          if (nextBot) {
+            if (category == MEMORY_INSTRUCTION_CATEGORY) {
+              next[0] = memoryReadCountText(tabObj["count"]);
+            }
+            continue;
+          }
           const index = MEMORY_CATEGORY_VALUES.indexOf(category);
           if (index >= 0) {
             next[index] = memoryReadCountText(tabObj["count"]);
           }
         }
       }
+      botContact.value = nextBot;
       categoryTotals.value = next;
+      if (activeIndex.value >= next.length) {
+        activeIndex.value = 0;
+        swiperCurrent.value = 0;
+      }
       scheduleMeasureTabRow();
+      scheduleMeasurePagerHeight();
     } catch (_e) {
       // 汇总失败保留已有计数
     }

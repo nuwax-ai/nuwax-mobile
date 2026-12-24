@@ -11,6 +11,8 @@
 /**
  * 按单个 ID 操作（MemoryIdReq）：/detail、/delete 传记忆 ID；/contact/delete 传联系人 ID。
  * id 为 int64 十进制字符串，必填；请求体里按十进制数字字面量写出。
+ * /detail 时记忆必须归属当前用户且在云助理名下，否则按不存在处理。
+ * /contact/delete 时自然人和 Bot 联系人都可删；Bot 删除后再次记指令时联系人会重新出现。
  */
 export class MemoryIdReq {
   /** 记录 ID：记忆接口传记忆 ID，联系人接口传联系人 ID（int64 十进制字符串） */
@@ -18,22 +20,32 @@ export class MemoryIdReq {
 }
 
 /**
- * 新建记忆联系人入参（MemoryContactCreateDTO）：普通联系人，归当前用户。
- * 称呼必填，最长 100 字；备注最长 500 字。字段为 null 时不提交。
+ * 新建记忆联系人入参（MemoryContactCreateDTO），归当前用户。
+ * 自然人传 name；Bot 传 agentId，二者二选一。字段为 null 时不提交。
  */
 export class MemoryContactCreateDTO {
-  /** 称呼；最长 100 字。null 表示不提交。 */
+  /**
+   * 称呼：普通联系人必填；Bot 联系人可选，传了就用传的，不传取智能体名称。
+   * 最长 100 字。null 表示不提交。
+   */
   name: string | null = null;
-  /** 备注：一句话描述，重名时靠它区分；最长 500 字。null 表示不提交。 */
+  /**
+   * 智能体 ID（int64 十进制字符串）：添加 Bot 联系人时传。
+   * 该智能体须存在；一个用户对同一个智能体只有一条，重复添加返回已有那条并按传入的称呼 / 备注更新。
+   * 云助理不是联系人，不能添加。null 表示不提交。
+   */
+  agentId: string | null = null;
+  /** 备注：一句话描述，重名时靠它区分；最长 500 字。Bot 传了就写、空串按清空。null 表示不提交。 */
   remark: string | null = null;
 }
 
 /**
  * 编辑记忆联系人入参（MemoryContactUpdateDTO）。
- * null 字段不更新；称呼最长 100 字，备注最长 500 字。
+ * 自然人和 Bot 都按 id 改称呼 / 备注。null 字段不更新；称呼最长 100 字，备注最长 500 字。
+ * Bot 联系人改的是它在联系人列表里的称呼 / 备注，不影响智能体本身。
  */
 export class MemoryContactUpdateDTO {
-  /** 联系人 ID（int64 十进制字符串），必填 */
+  /** 联系人 ID（int64 十进制字符串），必填。自然人与 Bot 都按这个 ID 改。 */
   id: string = "";
   /** 称呼；null 不更新；最长 100 字。 */
   name: string | null = null;
@@ -53,7 +65,10 @@ export interface MemoryContactDTO {
   name: string;
   /** 备注（一句话描述，重名时靠它区分） */
   remark: string | null;
-  /** 联系人类型：person 普通联系人 / agent 智能体联系人（C 端列表只返回 person） */
+  /**
+   * 联系人类型：person 自然人 / agent 智能体联系人（Bot，agentId 指向那个智能体；
+   * 名下只有指令，联系人页只展示「指令」tab）。云助理自己不是联系人。
+   */
   type: string;
   /** 绑定的智能体 ID（仅智能体联系人；int64） */
   agentId: string | null;
@@ -63,7 +78,10 @@ export interface MemoryContactDTO {
   created: string;
   /** 修改时间，date-time */
   modified: string;
-  /** 生效记忆条数（只算云助理写的；列表展示用，非持久化字段） */
+  /**
+   * 生效条数（列表展示用，非持久化字段）：
+   * 自然人 = 云助理写在它名下的记忆数；Bot = 用户给这个 Bot 下发的指令数。
+   */
   memoryCount: number;
   /** 跟踪唯一标识 */
   tid: string;
@@ -75,13 +93,15 @@ export interface MemoryContactDTO {
  * 字段为 null 时不提交。
  */
 export class MemoryListReq {
-  /** 一级分类：profile 档案 / preference 偏好 / habit 习惯 / fact 事实 / goal 目标；空=全部。/list、/recent/list 生效。null 表示不提交。 */
+  /** 一级分类：profile 档案 / preference 偏好 / habit 习惯 / fact 事实 / goal 目标 / instruction 指令；空=全部。仅 /list 生效；/recent/list 忽略。null 表示不提交。 */
   category: string | null = null;
   /** 二级分类；空=全部。仅 /list 生效。null 表示不提交。 */
   subCategory: string | null = null;
   /**
-   * 联系人 ID（int64 十进制字符串）：传则查该联系人名下的记忆（联系人详情页）；
-   * 不传则只查本人记忆。仅 /list 生效。null 表示不提交。
+   * 联系人 ID（int64 十进制字符串），仅 /list 生效。null 表示不提交。
+   * 不传 = 首页：云助理名下 contact_id 为空的生效记忆（五类本人记忆 + 它自己的指令）。
+   * 传自然人 contactId = 该联系人名下云助理写的记忆；
+   * 传 Bot 联系人（type=agent）contactId = 用户给这个 Bot 下发的指令。
    */
   contactId: string | null = null;
   /**
@@ -108,34 +128,40 @@ export interface MemoryListResultDto {
 
 /**
  * 手动记一条记忆入参（MemoryCreateReq）。
- * 记在云助理名下，来源=manual，保存后立即生效，无需确认。
- * 校验：category 必须为 profile / preference / habit / fact / goal 之一；content 必填；
+ * 五类：记在云助理名下，来源=manual，保存后立即生效。
+ * 校验：category 必须为 profile / preference / habit / fact / goal / instruction；content 必填；
  * 档案类（profile）必须填 fieldName；内容最长 2000 字、字段名最长 100 字。
- * 传 contactId 时该联系人须归属当前用户且为普通联系人。
+ * 五类传 contactId 时该联系人须归属当前用户且为普通联系人。
+ * 指令（category=instruction）只填 content：不传 contactId = 给云助理的指令；
+ * 传 Bot 联系人 contactId = 给那个 Bot 的指令；自然人联系人下不能记指令；
+ * 与已有指令内容完全相同时不重复记。
  * 字段为 null 时不提交。
  */
 export class MemoryCreateReq {
-  /** 一级分类：profile 档案 / preference 偏好 / habit 习惯 / fact 事实 / goal 目标（必填，不能自创）。null 表示不提交。 */
+  /**
+   * 一级分类：profile 档案 / preference 偏好 / habit 习惯 / fact 事实 / goal 目标 / instruction 指令。
+   * 必须从中选择，不能自创。instruction 只填 content。null 表示不提交。
+   */
   category: string | null = null;
-  /** 二级分类（可空）。null 表示不提交。 */
+  /** 二级分类（可空）。null 表示不提交。指令不传。 */
   subCategory: string | null = null;
-  /** 字段名：档案类（profile）必填，如「常住地」「宠物」；其他分类可空。最长 100 字。null 表示不提交。 */
+  /** 字段名：档案类（profile）必填，如「常住地」「宠物」；其他分类可空。最长 100 字。null 表示不提交。指令不传。 */
   fieldName: string | null = null;
   /** 记忆内容（一句话，必填，最长 2000 字）。null 表示不提交。 */
   content: string | null = null;
   /**
    * 适用范围，多选：不限 / 工作日 / 周末 / 出行 / 吃饭 / 带宠物。
-   * 不合法的值会被服务端丢弃，为空或含「不限」时按 ["不限"] 保存。null 表示不提交。
+   * 不合法的值会被服务端丢弃，为空或含「不限」时按 ["不限"] 保存。null 表示不提交。指令不传。
    */
   scopes: string[] | null = null;
-  /** 偏好强度：必须 / 最好 / 无所谓；仅 preference 类生效，其他分类忽略（不保存）。null 表示不提交。 */
+  /** 偏好强度：必须 / 最好 / 无所谓；仅 preference 类生效，其他分类忽略（不保存）。null 表示不提交。指令不传。 */
   strength: string | null = null;
-  /** 是否敏感信息。null 表示不提交。 */
+  /** 是否敏感信息。null 表示不提交。指令不传。 */
   isSensitive: boolean | null = null;
   /**
-   * 关联联系人 ID（int64 十进制字符串）：给联系人记一条时传；
-   * 联系人须归属当前用户且为普通联系人（智能体联系人下不能记记忆）。不传=记在本人名下。
-   * null 表示不提交。
+   * 关联联系人 ID（int64 十进制字符串）。null 表示不提交。
+   * 五类：给联系人记一条时传，联系人须归属当前用户且为普通联系人（智能体联系人下不能记五类记忆）。不传=记在本人名下。
+   * 指令：不传=给云助理的指令；传 Bot 联系人 contactId=给那个 Bot 的指令。
    */
   contactId: string | null = null;
 }
@@ -143,8 +169,10 @@ export class MemoryCreateReq {
 /**
  * 编辑记忆入参（MemoryUpdateReq）。
  * 只改传入的非 null 字段，null 表示不更新。
- * 校验：改分类时必须为合法一级分类；改成 / 保持档案类（profile）时 fieldName 不能为空；
+ * 校验：改分类时必须为合法一级分类（不能改成 / 改出指令）；
+ * 改成 / 保持档案类（profile）时 fieldName 不能为空；
  * content 传空字符串会报错（不改请保持 null）。
+ * 指令行只接受 content，不能改分类、不能填字段名等；Bot 的指令也可在这里改。
  * 归属不是当前用户云助理的记忆按不存在处理。
  */
 export class MemoryUpdateReq {
@@ -152,32 +180,32 @@ export class MemoryUpdateReq {
   id: string = "";
   /**
    * 一级分类：profile 档案 / preference 偏好 / habit 习惯 / fact 事实 / goal 目标。
-   * null 表示不更新。
+   * 传则改，null 不更新。不能改成或改出 instruction。
    */
   category: string | null = null;
-  /** 二级分类。null 表示不更新。 */
+  /** 二级分类。null 表示不更新。指令行不能传。 */
   subCategory: string | null = null;
-  /** 字段名（档案类）：改成 / 保持档案类时不能为空；最长 100 字。null 表示不更新。 */
+  /** 字段名（档案类）：改成 / 保持档案类时不能为空；最长 100 字。null 表示不更新。指令行不能传。 */
   fieldName: string | null = null;
-  /** 记忆内容；传空字符串会报错，不改请传 null；最长 2000 字。null 表示不更新。 */
+  /** 记忆内容；传空字符串会报错，不改请传 null；最长 2000 字。null 表示不更新。指令行只接受该字段。 */
   content: string | null = null;
   /**
    * 适用范围，多选：不限 / 工作日 / 周末 / 出行 / 吃饭 / 带宠物。
-   * 不合法的值会被服务端丢弃，为空或含「不限」时按 ["不限"] 保存。null 表示不更新。
+   * 不合法的值会被服务端丢弃，为空或含「不限」时按 ["不限"] 保存。null 表示不更新。指令行不能传。
    */
   scopes: string[] | null = null;
   /**
    * 偏好强度：必须 / 最好 / 无所谓；仅 preference 类生效，其他分类忽略（不保存）。
-   * null 表示不更新。
+   * null 表示不更新。指令行不能传。
    */
   strength: string | null = null;
-  /** 是否敏感信息。null 表示不更新。 */
+  /** 是否敏感信息。null 表示不更新。指令行不能传。 */
   isSensitive: boolean | null = null;
 }
 
 /** 记忆分类 Tab 计数（TabCount）。 */
 export interface MemoryTabCount {
-  /** 一级分类：profile / preference / habit / fact / goal */
+  /** 一级分类：profile / preference / habit / fact / goal / instruction */
   category: string;
   /** 生效记忆数 */
   count: number;
@@ -189,20 +217,26 @@ export interface MemoryTabCount {
  */
 export class MemorySummaryReq {
   /**
-   * 联系人ID：查看某个联系人的记忆页时传，tabs 只统计该联系人名下的记忆；
-   * 联系人须归属当前用户且为普通联系人。null 表示不提交（首页口径）。
+   * 联系人ID：查看某个联系人的记忆页时传，tabs 只统计该联系人名下的记忆。
+   * 联系人须归属当前用户。null 表示不提交（首页口径）。
    */
   contactId: string | null = null;
 }
 
 /**
  * 记忆汇总（MemorySummaryDto），/api/memory/summary 的 data 结构（首页 - 联系人页两用）。
- * 只统计云助理名下的生效记忆；用户还没有云助理时 tabs 各项为 0。
+ * 用户还没有云助理时，首页 tabs 各项为 0。
  */
 export interface MemorySummaryDto {
-  /** 分类 Tab 计数；首页口径只算本人名下，联系人页口径只算该联系人名下 */
+  /**
+   * 分类 Tab 计数。
+   * 首页口径：六个 Tab（档案 / 偏好 / 习惯 / 事实 / 目标 + 指令）；
+   * 五类只算用户本人名下的记忆，指令 = 用户给云助理下发的。
+   * 自然人联系人：五个 Tab，只算它名下云助理写的。
+   * Bot 联系人（type=agent）：只返回「指令」一个 Tab，计数为用户给这个 Bot 下发的指令数。
+   */
   tabs: MemoryTabCount[];
-  /** 联系人数（只算普通联系人，int64）；传 contactId 时返回 null */
+  /** 联系人数（自然人 + Bot；云助理自己不是联系人，int64）；传 contactId 时返回 null */
   contactCount: string | null;
   /**
    * 最近新增记忆数（最近 7 天内云助理新增的：对话写入 + 推断，不含手动记录；int64）；
@@ -271,11 +305,11 @@ export class MemoryGrantSaveReq {
   allowSensitive: boolean | null = null;
 }
 
-/** 记忆条目（MemoryItemDto），/api/memory/update 的 data 结构。 */
+/** 记忆条目（MemoryItemDto），/api/memory/detail、/update、/create、列表项共用。 */
 export interface MemoryItemDto {
   /** 记忆 ID（int64） */
   id: string;
-  /** 一级分类：profile / preference / habit / fact / goal */
+  /** 一级分类：profile / preference / habit / fact / goal / instruction */
   category: string;
   /** 二级分类 */
   subCategory: string | null;

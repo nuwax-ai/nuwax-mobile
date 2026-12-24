@@ -20,10 +20,10 @@
 
         <scroll-view class="contact-create__scroll" direction="vertical" :show-scrollbar="false">
           <view class="contact-create__content">
-            <view v-if="editingContactId.length == 0" class="contact-create__field">
+            <view class="contact-create__field">
               <view class="contact-create__label-row">
                 <text class="contact-create__label contact-create__label--inline">{{ t("Mobile.Memory.contactName") }}</text>
-                <view class="contact-create__pick" @click="switchToPicker">
+                <view v-if="editingContactId.length == 0" class="contact-create__pick" @click="switchToPicker">
                   <text class="contact-create__pick-text">{{ t("Mobile.Memory.pickerTitle") }} ›</text>
                 </view>
               </view>
@@ -127,10 +127,11 @@
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { apiMemoryContactCreate, apiMemoryContactUpdate } from "@/servers/memory.uts";
   import { apiImContacts } from "@/servers/im";
-  import { apiPersonalAgentList } from "@/servers/personalAgent";
+  import { apiPersonalAgentList, PA_TYPE_ASSISTANT } from "@/servers/personalAgent";
   import { MemoryContactCreateDTO, MemoryContactUpdateDTO } from "@/types/interfaces/memory";
   import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { readCloudAssistantInfo } from "@/utils/im/cloudAssistant";
   import { getSafeAreaBottom } from "@/utils/system.uts";
   import { cnPinyinFull } from "@/utils/cn-pinyin";
 
@@ -139,6 +140,20 @@
     name: string = "";
     description: string = "";
     tag: string = "";
+    /** 智联录主体 ID。Bot 的 userId 是 IM 虚拟身份，不能当作平台 agentId。 */
+    userId: string = "";
+    /** 平台昵称；Bot 时为智能体名称，用来和个人智能体列表对上。 */
+    nickName: string = "";
+    /** 是否 Bot。自然人按 name 创建。 */
+    isBot: boolean = false;
+  }
+
+  /** 个人智能体列表里用于反查平台 agentId 的条目。 */
+  class PersonalAgentRef {
+    id: string = "";
+    uid: string = "";
+    name: string = "";
+    paType: string = "";
   }
 
   const emit = defineEmits<{
@@ -151,6 +166,8 @@
   const popupRef = ref<ComponentPublicInstance | null>(null);
   const viewMode = ref<string>("form");
   const editingContactId = ref<string>("");
+  /** 从智联录选中的 Bot 智能体 ID；空表示按自然人创建。 */
+  const pendingAgentId = ref<string>("");
   let formHeightPx = 420;
   try {
     const windowHeight = uni.getWindowInfo().windowHeight;
@@ -170,9 +187,6 @@
     if (viewMode.value != "form") {
       return "80%";
     }
-    if (editingContactId.value.length > 0) {
-      return "320px";
-    }
     return `${formHeightPx}px`;
   });
   const name = ref<string>("");
@@ -183,6 +197,7 @@
   const pickerFailed = ref<boolean>(false);
   let pickerLoaded = false;
   let pickerSeq = 0;
+  let personalAgents: PersonalAgentRef[] = [];
   const footerStyle = "padding-bottom:" + Math.max(getSafeAreaBottom(), 16).toString() + "px;";
 
   function readText(obj: UTSJSONObject, key: string): string {
@@ -219,6 +234,103 @@
     return "";
   }
 
+  /** 云助理不是记忆联系人，不能从智联录添加。 */
+  function isCloudAssistantContact(tag: string, userId: string): boolean {
+    if (tag == "CloudAssistant" || tag == "LocalAssistant") {
+      return true;
+    }
+    const assistant = readCloudAssistantInfo();
+    if (assistant == null || userId.length == 0) {
+      return false;
+    }
+    if (assistant.uid.length > 0 && assistant.uid == userId) {
+      return true;
+    }
+    return assistant.id > 0 && `${assistant.id}` == userId;
+  }
+
+  /**
+   * 用个人智能体列表把智联录 Bot 反查成平台 agentId。
+   * 优先 uid 对上通讯录 userId；对不上再按智能体名称唯一匹配。
+   * 云助理不参与匹配。找不到或重名时返回空串。
+   */
+  function findPersonalAgentId(userId: string, nickName: string, displayName: string): string {
+    if (userId.length > 0) {
+      for (let i = 0; i < personalAgents.length; i++) {
+        const agent = personalAgents[i];
+        if (agent.paType == PA_TYPE_ASSISTANT) {
+          continue;
+        }
+        if (agent.uid.length > 0 && agent.uid == userId && agent.id.length > 0) {
+          return agent.id;
+        }
+      }
+    }
+    const names: string[] = [];
+    if (nickName.length > 0) {
+      names.push(nickName);
+    }
+    if (displayName.length > 0 && names.indexOf(displayName) < 0) {
+      names.push(displayName);
+    }
+    for (let n = 0; n < names.length; n++) {
+      const target = names[n];
+      let matchedId = "";
+      let matchedCount = 0;
+      for (let i = 0; i < personalAgents.length; i++) {
+        const agent = personalAgents[i];
+        if (agent.paType == PA_TYPE_ASSISTANT || agent.name != target || agent.id.length == 0) {
+          continue;
+        }
+        matchedId = agent.id;
+        matchedCount = matchedCount + 1;
+      }
+      if (matchedCount == 1) {
+        return matchedId;
+      }
+      if (matchedCount > 1) {
+        return "";
+      }
+    }
+    return "";
+  }
+
+  async function loadPersonalAgents(): Promise<void> {
+    personalAgents = [];
+    try {
+      const res = await apiPersonalAgentList(null);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      if (dataRaw == null || !Array.isArray(dataRaw)) {
+        return;
+      }
+      const agents = dataRaw as any[];
+      const next: PersonalAgentRef[] = [];
+      for (let i = 0; i < agents.length; i++) {
+        const item = agents[i];
+        if (item == null || typeof item != "object" || Array.isArray(item)) {
+          continue;
+        }
+        const obj = item as UTSJSONObject;
+        const id = readText(obj, "id").length > 0 ? readText(obj, "id") : readText(obj, "agentId");
+        if (id.length == 0) {
+          continue;
+        }
+        const agent = new PersonalAgentRef();
+        agent.id = id;
+        agent.uid = readText(obj, "uid");
+        agent.name = readText(obj, "name");
+        agent.paType = readText(obj, "paType");
+        next.push(agent);
+      }
+      personalAgents = next;
+    } catch (_e) {
+      personalAgents = [];
+    }
+  }
+
   function sortPickerRows(rows: PickerRow[]): void {
     rows.sort((a: PickerRow, b: PickerRow): number => {
       const ka = cnPinyinFull(a.name);
@@ -238,7 +350,6 @@
     pickerLoading.value = true;
     pickerFailed.value = false;
     const rows: PickerRow[] = [];
-    const seenNames: string[] = [];
     let anySuccess = false;
 
     try {
@@ -274,8 +385,11 @@
                 continue;
               }
               const row = new PickerRow();
-              row.key = "contact:" + (readText(obj, "userId").length > 0 ? readText(obj, "userId") : `${i}`);
+              const userId = readText(obj, "userId");
+              row.key = "contact:" + (userId.length > 0 ? userId : `${i}`);
               row.name = display;
+              row.userId = userId;
+              row.nickName = readText(obj, "nickName");
               let desc = firstNonEmpty(obj, ["description", "bio", "signature", "remark"]);
               if (desc == display) {
                 desc = "";
@@ -283,58 +397,25 @@
               row.description = desc;
               const subjectType = readNumber(obj, "subjectType", 1);
               const tag = readText(obj, "tag");
-              row.tag = subjectType != 1 || tag.length > 0 ? t("Mobile.Message.contactBot") : "";
+              if (isCloudAssistantContact(tag, userId)) {
+                continue;
+              }
+              const isBot = subjectType != 1 || tag.length > 0;
+              row.isBot = isBot;
+              row.tag = isBot ? t("Mobile.Message.contactBot") : "";
               rows.push(row);
-              seenNames.push(display);
             }
           }
         }
       }
     } catch (_e) {
-      // 联系人列表失败时继续尝试个人智能体
+      // 通讯录失败时列表为空，由下方失败态提示重试
     }
     if (seq != pickerSeq) {
       return;
     }
 
-    try {
-      const res = await apiPersonalAgentList(null);
-      if (seq != pickerSeq) {
-        return;
-      }
-      if (apiResCode(res) == SUCCESS_CODE) {
-        anySuccess = true;
-        const dataRaw = apiResData<any>(res);
-        if (dataRaw != null && Array.isArray(dataRaw)) {
-          const agents = dataRaw as any[];
-          for (let i = 0; i < agents.length; i++) {
-            const item = agents[i];
-            if (item == null || typeof item != "object" || Array.isArray(item)) {
-              continue;
-            }
-            const obj = item as UTSJSONObject;
-            let agentName = readText(obj, "name");
-            if (agentName.length == 0) {
-              continue;
-            }
-            if (seenNames.indexOf(agentName) >= 0) {
-              continue;
-            }
-            const row = new PickerRow();
-            const id = readText(obj, "id").length > 0 ? readText(obj, "id") : readText(obj, "agentId");
-            row.key = "agent:" + (id.length > 0 ? id : `${i}`);
-            row.name = agentName;
-            row.description = readText(obj, "description");
-            const paType = readText(obj, "paType");
-            row.tag = paType == "assistant" ? t("Mobile.Memory.grantCloudAssistant") : t("Mobile.Message.contactBot");
-            rows.push(row);
-            seenNames.push(agentName);
-          }
-        }
-      }
-    } catch (_e) {
-      // 个人智能体列表失败不阻断联系人展示
-    }
+    await loadPersonalAgents();
     if (seq != pickerSeq) {
       return;
     }
@@ -358,6 +439,16 @@
   }
 
   function selectPicker(row: PickerRow): void {
+    if (row.isBot) {
+      const agentId = findPersonalAgentId(row.userId, row.nickName, row.name);
+      if (agentId.length == 0) {
+        uni.showToast({ title: t("Mobile.Memory.contactBotAgentMissing"), icon: "none" });
+        return;
+      }
+      pendingAgentId.value = agentId;
+    } else {
+      pendingAgentId.value = "";
+    }
     name.value = row.name;
     if (row.description.length > 0) {
       remark.value = row.description;
@@ -379,6 +470,7 @@
   function open(): void {
     viewMode.value = "form";
     editingContactId.value = "";
+    pendingAgentId.value = "";
     name.value = "";
     remark.value = "";
     saving.value = false;
@@ -386,6 +478,7 @@
     pickerLoading.value = false;
     pickerFailed.value = false;
     pickerLoaded = false;
+    personalAgents = [];
     pickerSeq = pickerSeq + 1;
     const popup = popupRef.value;
     if (popup != null) {
@@ -399,6 +492,7 @@
     }
     viewMode.value = "form";
     editingContactId.value = id;
+    pendingAgentId.value = "";
     name.value = contactName;
     remark.value = contactRemark;
     saving.value = false;
@@ -414,20 +508,36 @@
     }
     saving.value = true;
     let ok = false;
+    let savedName = trimmedName;
     try {
       if (editingContactId.value.length > 0) {
         const req = new MemoryContactUpdateDTO();
         req.id = editingContactId.value;
-        req.name = trimmedName;
+        req.name = trimmedName.length > 0 ? trimmedName : null;
         req.remark = trimmedRemark;
         const res = await apiMemoryContactUpdate(req);
         ok = apiResCode(res) == SUCCESS_CODE;
       } else {
         const req = new MemoryContactCreateDTO();
-        req.name = trimmedName;
-        req.remark = trimmedRemark.length > 0 ? trimmedRemark : null;
+        if (pendingAgentId.value.length > 0) {
+          req.agentId = pendingAgentId.value;
+          req.name = trimmedName.length > 0 ? trimmedName : null;
+          req.remark = trimmedRemark;
+        } else {
+          req.name = trimmedName;
+          req.remark = trimmedRemark.length > 0 ? trimmedRemark : null;
+        }
         const res = await apiMemoryContactCreate(req);
         ok = apiResCode(res) == SUCCESS_CODE;
+        if (ok) {
+          const dataRaw = apiResData<any>(res);
+          if (dataRaw != null && typeof dataRaw == "object" && !Array.isArray(dataRaw)) {
+            const createdName = readText(dataRaw as UTSJSONObject, "name");
+            if (createdName.length > 0) {
+              savedName = createdName;
+            }
+          }
+        }
       }
     } catch (_e) {
       ok = false;
@@ -435,7 +545,7 @@
     saving.value = false;
     if (ok) {
       close();
-      emit("saved", trimmedName, trimmedRemark);
+      emit("saved", savedName, trimmedRemark);
       // 等底部弹窗退场后再提示，避免 Toast 被弹窗层级遮挡
       setTimeout((): void => {
         uni.showToast({ title: t("Mobile.Memory.saveSuccess"), icon: "none" });
@@ -451,7 +561,7 @@
     }
     const trimmedName = name.value.trim();
     const trimmedRemark = remark.value.trim();
-    if (trimmedName.length == 0) {
+    if (trimmedName.length == 0 && pendingAgentId.value.length == 0) {
       uni.showToast({ title: t("Mobile.Memory.contactNameRequired"), icon: "none" });
       return;
     }

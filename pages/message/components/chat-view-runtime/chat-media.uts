@@ -505,7 +505,24 @@ export class ChatMedia {
     nextTick((): void => {
       if (this.videoStartId.value != msgId || row.videoPlayUrl != src ||
           !this.view.session.isChatActive() || isVoipAudioOccupied()) return;
+      // #ifndef APP-IOS
+      const el = this.getChatVideoElement(msgId);
+      if (el == null) return;
+      // 微信式点按即全屏：地址回填、播放器一挂载就接全屏（requestFullScreen 与 play
+      //  同拍发出，时序与自绘控制条全屏键一致），不再等 @play——封面直接进全屏，
+      //  消除行内小窗播放的中间态。元素尚未就绪则保留 pending，交给 @play 接管。
+      //  iOS 的 AVPlayer 在 nextTick 后可能尚未绑定，整段走 @play 触发。
+      if (this.videoFullscreenPendingId == msgId) {
+        this.videoFullscreenPendingId = "";
+        this.traceVideo("fs_take_mount");
+        this.requestChatVideoFullscreen(msgId);
+        return;
+      }
+      el.play();
+      // #endif
+      // #ifdef APP-IOS
       this.getChatVideoElement(msgId)?.play();
+      // #endif
     });
   }
   // #endif
@@ -2014,6 +2031,7 @@ export class ChatMedia {
     // 微信式点按即全屏：解析期间的点击（videoFullscreenPendingId）在首次 play 后接管全屏。
     if (this.videoFullscreenPendingId == msgId) {
       this.videoFullscreenPendingId = "";
+      this.traceVideo("fs_take");
       this.requestChatVideoFullscreen(msgId);
     }
     // #endif
@@ -2153,6 +2171,7 @@ export class ChatMedia {
     const event = eventValue as UniVideoFullScreenChangeEvent;
     const fullscreen = event.detail.fullScreen;
     const playerId = this.chatVideoKeyOf(msgId);
+    this.traceVideo(fullscreen ? "fs_on" : "fs_off");
     confirmChatVideoFullscreen(fullscreen, playerId);
     // #ifdef APP-ANDROID
     confirmAndroidChatVideoControls(playerId, fullscreen);
@@ -2189,9 +2208,15 @@ export class ChatMedia {
    *  进全屏同时暂停其余行内播放；原生层拒绝全屏时 1.8s 仍未确认则暂停裸播放
    *  （行内无控制条，不能留着只响声音的画面）。 */
   private requestChatVideoFullscreen(msgId: string): void {
-    if (this.chatVideoFullscreenRequestBusy) return;
+    if (this.chatVideoFullscreenRequestBusy) {
+      this.traceVideo("fs_busy");
+      return;
+    }
     const el = this.getChatVideoElement(msgId);
-    if (el == null) return;
+    if (el == null) {
+      this.traceVideo("fs_no_el");
+      return;
+    }
     const playerId = this.chatVideoKeyOf(msgId);
     this.chatVideoFullscreenRequestBusy = true;
     // 切换观看目标：其余行内播放停在当前帧，避免双音频。
@@ -2210,6 +2235,7 @@ export class ChatMedia {
     nextTick((): void => {
       try {
         if (!this.view.session.isChatActive() || !isChatVideoFullscreen()) {
+          this.traceVideo("fs_guard");
           setChatVideoFullscreen(false);
           // #ifdef APP-ANDROID
           cancelAndroidChatVideoInlineLayout(playerId);
@@ -2219,15 +2245,24 @@ export class ChatMedia {
         // 显式类型避免原生参数转换失败。
         const fullscreenOptions: RequestFullScreenOptions = { direction: 0 };
         el.requestFullScreen(fullscreenOptions);
+        this.traceVideo("fs_req");
         if (!isChatVideoPlaying(playerId)) el.play();
         if (this.chatVideoFullscreenAbortTimer == 0) {
           this.chatVideoFullscreenAbortTimer = this.view.session.scheduleChatUiTimeout((): void => {
             this.chatVideoFullscreenAbortTimer = 0;
             // 乐观态已被看门狗撤回 = 原生层没进全屏：暂停行内裸播放，回到可再点的静止帧。
-            if (!this.videoFullscreen.value && isChatVideoPlaying(playerId)) el.pause();
+            if (!this.videoFullscreen.value && isChatVideoPlaying(playerId)) {
+              this.traceVideo("fs_abort");
+              el.pause();
+            }
           }, 1800);
         }
       } catch (_error) {
+        // requestFullScreen 抛异常：立刻停掉行内裸播放（不等 1.8s 兜底）。
+        this.traceVideo("fs_reject");
+        try {
+          el.pause();
+        } catch (_pauseError) {}
         setChatVideoFullscreen(false);
         // #ifdef APP-ANDROID
         cancelAndroidChatVideoInlineLayout(playerId);
@@ -2261,11 +2296,13 @@ export class ChatMedia {
     if (msg.videoPlayUrl.length > 0) {
       const el = this.getChatVideoElement(msg.msgId);
       if (el != null) {
+        this.traceVideo("tap_inline");
         this.requestChatVideoFullscreen(msg.msgId);
         return;
       }
     }
     // 解析中或地址已回填、原生节点尚未挂载时也保留这次点击，起播后接全屏。
+    this.traceVideo("tap_pending");
     this.videoStartId.value = msg.msgId;
     this.videoFullscreenPendingId = msg.msgId;
     if (msg.videoPlayUrl.length > 0) this.startSelectedVideo(msg);

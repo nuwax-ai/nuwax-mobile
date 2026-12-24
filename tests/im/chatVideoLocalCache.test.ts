@@ -345,6 +345,16 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     await vi.waitFor(() => expect(s.play.mock.calls.length).toBeGreaterThan(replays));
   });
 
+  it.each(["APP-ANDROID", "APP-HARMONY"])("enters fullscreen as soon as the player mounts on %s", async (platform) => {
+    const s = setup(platform);
+    s.row.videoPlayUrl = "";
+    // 播放器挂载当拍即接管全屏（requestFullScreen 与 play 同拍），不产生行内小窗播放。
+    s.media.handleVideoMsgTap(s.row);
+    await vi.waitFor(() => expect(s.requestFullScreen).toHaveBeenCalledOnce());
+    expect(s.play).toHaveBeenCalledOnce();
+    expect(s.media.videoFullscreenPendingId).toBe("");
+  });
+
   it("plays a just-sent video before its index or cover is ready and falls back on the same tap", async () => {
     const s = setup(platform);
     const path = "/tmp/sent.mp4";

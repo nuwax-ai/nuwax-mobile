@@ -254,9 +254,12 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('resumes the pending first an
   vi.useFakeTimers();
   try {
     const noop = () => {};
+    const exitVideo = vi.fn();
+    const resetVideo = vi.fn();
     const Session = loadUtsClass('pages/message/components/chat-view-runtime/chat-session.uts', 'ChatSession', {
       ...chatTimelineImports, getImSessionStamp: () => 's', unbindChatTabsContext: noop,
-      cancelAndroidChatVideoInlineLayout: noop, clearChatNewMsgTipJumpHandler: noop, setChatVideoFullscreen: noop,
+      cancelAndroidChatVideoInlineLayout: noop, clearChatNewMsgTipJumpHandler: noop,
+      exitChatVideoFullscreenOnBack: exitVideo, setChatVideoFullscreen: resetVideo,
     }, platform);
     const timeline = entryLayout(platform, () => 698, {}, () => ({ top: 600, height: 98 }));
     Object.assign(timeline, {
@@ -288,6 +291,8 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('resumes the pending first an
     timeline.scrollToAnchorWithSettle('msg-10');
     // Both writes are queued. Hide after the old value is cleared but before nextTick.
     session.onPageHide();
+    expect(exitVideo).toHaveBeenCalledOnce();
+    expect(exitVideo.mock.invocationCallOrder[0]).toBeLessThan(resetVideo.mock.invocationCallOrder[0]);
     expect(drawer).toHaveBeenCalledWith('dismiss');
     expect(gestures.pageTapSwallowed()).toBe(false);
     await vi.advanceTimersByTimeAsync(600);

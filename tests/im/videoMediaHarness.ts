@@ -23,6 +23,8 @@ export function loadVideoMedia(scope: Record<string, unknown>, platform: string)
     confirmAndroidChatVideoControls: () => {},
     prepareAndroidChatVideoInlineLayout: () => {},
     cancelAndroidChatVideoInlineLayout: () => {},
+    keepAndroidChatVideoAwake: () => {}, releaseAndroidChatVideoAwake: () => {},
+    attachChatVideoDismissGesture: () => true, detachChatVideoDismissGesture: () => {},
     // restoreVideoCover 内存 miss 时的持久索引探测（同步回填封面），默认无持久态。
     peekLocalVideoAspect: () => 0, peekLocalVideoCover: () => "", peekLocalVideoDuration: () => 0,
     ...scope, ...covers,

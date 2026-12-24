@@ -20,7 +20,11 @@ function setup(platform: string, complete = false) {
   const pause = vi.fn();
   const seek = vi.fn();
   const requestFullScreen = vi.fn();
-  const player = { play, pause, seek, requestFullScreen };
+  const player = { play, pause, seek, requestFullScreen, requestFullscreen: requestFullScreen };
+  const page: { fullscreenElement: typeof player | null } = { fullscreenElement: null };
+  const keepAwake = vi.fn();
+  const releaseAwake = vi.fn();
+  const setKeepScreenOn = vi.fn();
   const element = vi.fn((): typeof player | null => player);
   const nextTick = vi.fn((fn: () => void) => Promise.resolve().then(fn));
   const lookup = vi.fn(async () => "");
@@ -30,7 +34,8 @@ function setup(platform: string, complete = false) {
     recordDiagnosticMeasurements: trace, flushVideoBlockIndex: vi.fn(),
     ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
-    nextTick, t: (key: string) => key, uni: { downloadFile, getElementById: element, showToast },
+    nextTick, t: (key: string) => key, getCurrentPages: () => [page],
+    uni: { downloadFile, getElementById: element, showToast, setKeepScreenOn },
     hasCompleteVideoBlocks: () => complete,
     ChatVideoRangeServer: class { address = address; close() {} },
     lookupLocalMediaFile: lookup, resolveLocalMediaFile: resolve,
@@ -43,6 +48,7 @@ function setup(platform: string, complete = false) {
     setChatVideoPlaying: (key: string, value: boolean) => { value ? playing.add(key) : playing.delete(key); },
     updateChatVideoProgress: progress,
     finishAndroidVideoProgress: control.finishAndroidVideoProgress,
+    keepAndroidChatVideoAwake: keepAwake, releaseAndroidChatVideoAwake: releaseAwake,
   }, platform);
   const timer = vi.fn((_fn: () => void, _delay: number) => 1);
   const playing = new Set<string>();
@@ -56,8 +62,48 @@ function setup(platform: string, complete = false) {
   media.stopChatAudio = vi.fn();
   const row = Object.assign(new ImMsgRow(), { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024 });
   Object.assign(media.view.timeline, { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), setChatVideoPinned: vi.fn() });
-  return { media, row, control, showToast, trace, lookup, resolve, sign, downloadFile, address, play, pause, seek, requestFullScreen, element, timer, progress, switchAccount: () => { stamp = "account-b"; } };
+  return { media, row, control, showToast, trace, lookup, resolve, sign, downloadFile, address, play, pause, seek, requestFullScreen, element, timer, progress, keepAwake, releaseAwake, setKeepScreenOn, player, page, switchAccount: () => { stamp = "account-b"; } };
 }
+
+it("holds the active Android video view awake only while playing", () => {
+  const s = setup("APP-ANDROID");
+  s.media.handleVideoPlaying(s.row.msgId);
+  expect(s.keepAwake).toHaveBeenCalledWith("chatVideoPlayer-v", s.player);
+  s.media.handleVideoPaused(s.row.msgId);
+  expect(s.releaseAwake).toHaveBeenCalledWith("chatVideoPlayer-v");
+  s.media.handleVideoPlaying(s.row.msgId);
+  s.media.pauseChatVideos();
+  expect(s.releaseAwake).toHaveBeenLastCalledWith("chatVideoPlayer-v");
+});
+
+it.each(["APP-IOS", "APP-HARMONY"])("releases %s screen wake state on pause and page hide", platform => {
+  const s = setup(platform);
+  s.media.handleVideoPlaying(s.row.msgId);
+  expect(s.setKeepScreenOn).toHaveBeenLastCalledWith({ keepScreenOn: true });
+  s.media.handleVideoPaused(s.row.msgId);
+  expect(s.setKeepScreenOn).toHaveBeenLastCalledWith({ keepScreenOn: false });
+  s.media.handleVideoPlaying(s.row.msgId);
+  s.media.pauseChatVideos();
+  expect(s.setKeepScreenOn).toHaveBeenLastCalledWith({ keepScreenOn: false });
+});
+
+it.each(["APP-IOS", "APP-HARMONY"])("handles %s container fullscreen controls and restores its poster on exit", platform => {
+  vi.useFakeTimers();
+  try {
+    const s = setup(platform);
+    s.page.fullscreenElement = s.player;
+    s.media.handleContainerVideoShellChange(s.row.msgId);
+    s.media.handleVideoPlaying(s.row.msgId);
+    s.media.toggleContainerFullscreenVideo(s.row.msgId);
+    expect(s.pause).toHaveBeenCalledOnce();
+    s.page.fullscreenElement = null;
+    s.media.handleContainerVideoShellChange(s.row.msgId);
+    vi.advanceTimersByTime(250);
+    expect(s.row.videoPlayUrl).toBe("");
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible covers serially during pressure on %s", async (platform) => {
   const rows = ["one", "two"].map((id) => Object.assign(new ImMsgRow(), { msgId: id, videoUrl: `/api/f/s3/${id}.mp4` }));
@@ -306,7 +352,8 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     // 微信式点按即全屏：挂载行直接 requestFullScreen + 起播（nextTick 异步）。
     s.media.handleVideoMsgTap(s.row);
     await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
-    expect(s.requestFullScreen).toHaveBeenCalledWith({ direction: 0 });
+    expect(s.requestFullScreen).toHaveBeenCalledWith(platform !== "APP-ANDROID"
+      ? { orientation: "portrait", navigationUI: "hide" } : { direction: 0 });
     s.media.handleVideoPlaying(s.row.msgId);
     expect(s.sign).not.toHaveBeenCalled();
     expect(s.downloadFile).not.toHaveBeenCalled();
@@ -512,17 +559,17 @@ it("keeps the player mounted while ending fullscreen and restores the poster aft
   }
 });
 
-it("does not restore the poster when the video replays before exiting fullscreen", async () => {
+it("restores the poster when a replaying video exits fullscreen on Android", async () => {
   vi.useFakeTimers();
   try {
     const s = setup("APP-ANDROID");
     s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: true } });
     s.media.handleVideoEnded(s.row.msgId);
-    // 全屏内重播：不再是「播完待回封面」态，退出后保持停帧续看。
+    // 全屏内重播后退出，仍回到原封面和待播放状态。
     s.media.handleVideoPlaying(s.row.msgId);
     s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: false } });
     vi.advanceTimersByTime(250);
-    expect(s.row.videoPlayUrl).toBe("stream");
+    expect(s.row.videoPlayUrl).toBe("");
   } finally {
     vi.useRealTimers();
   }

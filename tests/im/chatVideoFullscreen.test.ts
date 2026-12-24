@@ -15,7 +15,7 @@ function harness(platform = "android", disabled = false) {
   const scope: any = {
     ref: (value: unknown) => ({ value }),
     getCurrentPages: () => [page],
-    uni: { getElementById: vi.fn(() => player), navigateTo: vi.fn(), navigateBack: vi.fn() },
+    uni: { getElementById: vi.fn(() => player), getWindowInfo: () => ({ windowHeight: 800 }), navigateTo: vi.fn(), navigateBack: vi.fn() },
   };
   const confirmedControlsState = ["ios", "harmony"].includes(platform) ? ",confirmedChatVideoControlsPlayerId,fullscreenChatVideoHiddenBarPlayerId" : "";
   const control = loadUtsClass("utils/chatVideoControl.uts", `({
@@ -91,6 +91,18 @@ describe("native chat video fullscreen", () => {
 });
 
 describe("back gestures stay on the chat page while fullscreen", () => {
+  it.each(["ios", "harmony"])("%s exits on a vertical swipe and keeps the control area usable", platform => {
+    const h = harness(platform);
+    h.control.beginChatVideoFullscreen("chatVideoPlayer-42");
+    h.control.confirmChatVideoFullscreen(true, "chatVideoPlayer-42");
+    const start = (x: number, y: number) => h.control.startChatVideoBackSwipe({ touches: [{ clientX: x, clientY: y }] });
+    const end = (x: number, y: number) => h.control.finishChatVideoBackSwipe({ type: "touchend", changedTouches: [{ clientX: x, clientY: y }] });
+    start(300, 700); end(300, 790);
+    start(300, 200); end(450, 300);
+    expect(h.player.exitFullScreen).not.toHaveBeenCalled();
+    start(300, 200); end(310, 310);
+    expect(h.player.exitFullScreen).toHaveBeenCalledOnce();
+  });
   it.each(["android", "ios"])("%s consumes back only until native fullscreen exits", platform => {
     const h = harness(platform);
     expect(h.back()).toBe(false);
@@ -116,6 +128,17 @@ describe("back gestures stay on the chat page while fullscreen", () => {
     expect(h.style.disableSwipeBack).toBe(true);
     h.control.confirmChatVideoFullscreen(false, "chatVideoPlayer-42");
     expect(h.style.disableSwipeBack).toBe(false);
+  });
+
+  it.each(["ios", "harmony"])("%s exits the fullscreen container before the player", platform => {
+    const h = harness(platform);
+    const exit = vi.fn();
+    Object.assign(h.page, { fullscreenElement: {}, exitFullscreen: exit });
+    h.control.beginChatVideoFullscreen("chatVideoPlayer-42");
+    h.control.confirmChatVideoFullscreen(true, "chatVideoPlayer-42");
+    expect(h.control.exitChatVideoFullscreenOnBack()).toBe(true);
+    expect(exit).toHaveBeenCalledExactlyOnceWith(null);
+    expect(h.player.exitFullScreen).not.toHaveBeenCalled();
   });
 
 });

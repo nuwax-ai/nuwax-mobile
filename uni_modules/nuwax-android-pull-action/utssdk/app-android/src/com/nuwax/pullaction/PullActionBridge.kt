@@ -317,15 +317,31 @@ private class PullActionSession(
             }
         })
 
-        parent.removeViewAt(index)
-        val contentParams = ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        )
-        wrapper.addView(target, contentParams)
-        val outerParams = originalLayoutParams
-            ?: ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        parent.addView(wrapper, index, outerParams)
+        // 挂载途中任一步失败都要把目标放回原位，避免列表节点留在未上屏的 wrapper 中。
+        try {
+            parent.removeViewAt(index)
+            val contentParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            wrapper.addView(target, contentParams)
+            val outerParams = originalLayoutParams
+                ?: ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            parent.addView(wrapper, index, outerParams)
+        } catch (error: Throwable) {
+            try {
+                if (target.parent === wrapper) wrapper.removeView(target)
+                if (wrapper.parent === parent) parent.removeView(wrapper)
+                if (target.parent == null) {
+                    val params = originalLayoutParams
+                        ?: ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    parent.addView(target, min(index, parent.childCount), params)
+                }
+            } catch (rollbackError: Throwable) {
+                Log.w("NuwaxPullAction", "attach rollback failed for $key", rollbackError)
+            }
+            throw error
+        }
         refreshLayout = wrapper
         setEnabled(enabled)
         return true

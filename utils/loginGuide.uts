@@ -3,10 +3,10 @@ import { apiUserInfo } from "@/servers/account";
 import { apiPersonalAgentList, PA_TYPE_ASSISTANT } from "@/servers/personalAgent";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
-import { peekLoginCheckPending } from "@/utils/profileSetupGate";
+import { isAssistantOnlyCheck, markAssistantCheckPending, peekLoginCheckPending } from "@/utils/profileSetupGate";
+import { getAuthSessionIdentity } from "@/utils/authSessionIdentity";
 import { readCachedWorkCommercialEdition } from "@/utils/workCommercial";
-import { ACCESS_TOKEN, PERSONAL_ASSISTANT_LIST } from "@/constants/home.constants";
-import { readStorageString } from "@/utils/readStorageString";
+import { PERSONAL_ASSISTANT_LIST } from "@/constants/home.constants";
 
 /**
  * 「登录后引导」判定（2026-12-10 产品口径，替换原「弹窗/独立页设置昵称」逻辑）。
@@ -23,8 +23,8 @@ import { readStorageString } from "@/utils/readStorageString";
  * 只有商业版（/api/tenant/config 的 workCommercialEdition === true）才走创建引导；
  * 非商业版登录后不引导（主界面判定处会清掉标记）。
  *
- * 触发时机沿用原 gate（profileSetupGate）：登录写新 token 时置位；引导未完成时
- * 标记保留，杀 App 重开可续上引导；判定为无需引导或引导页完成后清除。
+ * 登录时置位；App 启动时也为保留登录态的会话补查助理。引导未完成时
+ * 标记保留，杀 App 重开后重新查询；判定为无需引导或引导页完成后清除。
  * 接口失败保留标记，下次重试。
  */
 
@@ -56,14 +56,24 @@ const LOGIN_GUIDE_UNRESOLVED = -2;
 /** 判定结果缓存（同一次待引导会话内复用，登录成功 toast 期间即可预取好）。 */
 let cachedStep: number = LOGIN_GUIDE_UNRESOLVED;
 /**
- * 缓存对应的登录 token：退出登录 / 换号清空 storage 时模块级缓存不会自动失效，
- * 下次登录必须按 token 比对丢弃旧结果，否则会复用上一个会话的判定。
+ * 缓存对应的会话：退出登录 / 换号后丢弃旧结果，凭据无感续期不重复判定。
  */
-let cachedToken: string = "";
+let cachedSession: string = "";
 /** 在途判定共享同一个 Promise，避免预取与页面判定重复请求/互相误判失败。 */
 let inFlightPromise: Promise<number> | null = null;
+let inFlightSession: string = "";
 /** 判定代次：reset 后旧请求的结果不再写缓存，避免跨会话串用。 */
 let resolveToken = 0;
+/** 只在当前进程中为每个登录会话补查一次，未完成时由持久标记继续重试。 */
+let checkedStartupSession: string = "";
+
+export function ensureAssistantStartupCheck(): void {
+  if (!hasLoginSession()) return;
+  const session = getAuthSessionIdentity();
+  if (session.length == 0 || session == checkedStartupSession) return;
+  checkedStartupSession = session;
+  markAssistantCheckPending();
+}
 
 function readText(value: any | null): string {
   return value != null ? `${value}`.trim() : "";
@@ -89,18 +99,17 @@ export function hasAssistantAgent(dataRaw: any | null): boolean {
 }
 
 /** 查当前用户是否已有个人助理；接口失败返回 -1（未知）。 */
-async function queryAssistantState(): Promise<number> {
+async function queryAssistantState(session: string): Promise<number> {
   try {
     const paRes = await apiPersonalAgentList(PA_TYPE_ASSISTANT);
     if (apiResCode(paRes) != SUCCESS_CODE) {
       return -1;
     }
+    if (getAuthSessionIdentity() != session) return -1;
     const data = apiResData<any>(paRes);
-    if (data != null) {
-      uni.setStorageSync(PERSONAL_ASSISTANT_LIST, JSON.stringify(data));
-    } else {
-      uni.setStorageSync(PERSONAL_ASSISTANT_LIST, "[]");
-    }
+    // 成功响应也必须包含列表；未知数据不能当成“没有助理”触发创建。
+    if (data == null || !Array.isArray(data)) return -1;
+    uni.setStorageSync(PERSONAL_ASSISTANT_LIST, JSON.stringify(data));
     return hasAssistantAgent(data) ? 1 : 0;
   } catch (_e) {
     return -1;
@@ -108,7 +117,7 @@ async function queryAssistantState(): Promise<number> {
 }
 
 /** 真正发请求的判定逻辑（不读写缓存）。 */
-async function runResolve(): Promise<number> {
+async function runResolve(session: string): Promise<number> {
   if (peekLoginCheckPending() != true || hasLoginSession() != true) {
     return LOGIN_GUIDE_NONE;
   }
@@ -126,12 +135,14 @@ async function runResolve(): Promise<number> {
     return LOGIN_GUIDE_FAILED;
   }
   const nickName = readText(userRaw["nickName"]);
-  const assistantState = await queryAssistantState();
+  if (getAuthSessionIdentity() != session) return LOGIN_GUIDE_FAILED;
+  const assistantState = await queryAssistantState(session);
   if (assistantState < 0) {
     // 助理状态未知：不引导也不错判，保留标记下次重试
     return LOGIN_GUIDE_FAILED;
   }
   const hasAssistant = assistantState == 1;
+  if (isAssistantOnlyCheck() && hasAssistant) return LOGIN_GUIDE_NONE;
   if (nickName.length == 0) {
     return hasAssistant ? LOGIN_GUIDE_NICKNAME_ONLY : LOGIN_GUIDE_NICKNAME_AND_ASSISTANT;
   }
@@ -139,27 +150,30 @@ async function runResolve(): Promise<number> {
 }
 
 function startResolve(): Promise<number> {
+  const session = getAuthSessionIdentity();
   const existing = inFlightPromise;
-  if (existing != null) {
+  if (existing != null && inFlightSession == session) {
     return existing;
   }
   resolveToken += 1;
   const token = resolveToken;
-  const sessionToken = readStorageString(ACCESS_TOKEN);
-  const p: Promise<number> = runResolve()
+  inFlightSession = session;
+  const p: Promise<number> = runResolve(session)
     .then((res: number): number => {
       if (token == resolveToken) {
         inFlightPromise = null;
-        if (res != LOGIN_GUIDE_FAILED && readStorageString(ACCESS_TOKEN) == sessionToken) {
+        inFlightSession = "";
+        if (res != LOGIN_GUIDE_FAILED && getAuthSessionIdentity() == session) {
           cachedStep = res;
-          cachedToken = sessionToken;
+          cachedSession = session;
         }
       }
-      return res;
+      return getAuthSessionIdentity() == session ? res : LOGIN_GUIDE_FAILED;
     })
     .catch((_e: any | null): number => {
       if (token == resolveToken) {
         inFlightPromise = null;
+        inFlightSession = "";
       }
       return LOGIN_GUIDE_FAILED;
     });
@@ -171,13 +185,14 @@ function startResolve(): Promise<number> {
 export function resetLoginGuideStepCache(): void {
   resolveToken += 1;
   cachedStep = LOGIN_GUIDE_UNRESOLVED;
-  cachedToken = "";
+  cachedSession = "";
   inFlightPromise = null;
+  inFlightSession = "";
 }
 
-/** 当前登录会话是否与缓存结果匹配（退出重登换了 token 时旧结果作废）。 */
+/** 当前登录会话是否与缓存结果匹配。 */
 function cacheMatchesSession(): boolean {
-  return cachedStep != LOGIN_GUIDE_UNRESOLVED && cachedToken == readStorageString(ACCESS_TOKEN);
+  return cachedStep != LOGIN_GUIDE_UNRESOLVED && cachedSession == getAuthSessionIdentity();
 }
 
 /**
@@ -187,7 +202,7 @@ function cacheMatchesSession(): boolean {
 export function prefetchLoginGuideStep(): void {
   if (readCachedWorkCommercialEdition() == false) return;
   if (peekLoginCheckPending() != true || hasLoginSession() != true) return;
-  if (cacheMatchesSession() || inFlightPromise != null) return;
+  if (cacheMatchesSession() || (inFlightPromise != null && inFlightSession == getAuthSessionIdentity())) return;
   void startResolve();
 }
 
@@ -199,12 +214,12 @@ export function resolveLoginGuideStep(): Promise<number> {
   // 明确非商业版不走引导
   if (readCachedWorkCommercialEdition() == false) {
     cachedStep = LOGIN_GUIDE_UNRESOLVED;
-    cachedToken = "";
+    cachedSession = "";
     return Promise.resolve(LOGIN_GUIDE_NONE);
   }
   if (peekLoginCheckPending() != true || hasLoginSession() != true) {
     cachedStep = LOGIN_GUIDE_UNRESOLVED;
-    cachedToken = "";
+    cachedSession = "";
     return Promise.resolve(LOGIN_GUIDE_NONE);
   }
   if (cacheMatchesSession()) {

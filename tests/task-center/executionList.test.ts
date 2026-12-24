@@ -143,3 +143,34 @@ it("仅轮询当前页的执行中任务，页面失效后不再调度", async (
   await Promise.resolve();
   expect(timers).toHaveLength(0);
 });
+
+it("返回刷新时，跨分页的修改时间交错不改变已展示任务的相对顺序", async () => {
+  const { ctx, rows, api, hooks, show } = taskPage();
+  ctx.taskTimestamp = (value: string) => Number(value) || 0;
+  (ctx as any).taskClockText = () => "09:00";
+  (ctx as any).formatListTimeAgo = () => "";
+  rows.forEach((row, index) => { (row as any).modified = String(2000000 - index * 1000); });
+  (rows[0] as any).modified = "100";
+  (rows[1] as any).modified = "200";
+  await show();
+  await api.loadMore();
+  const before = ctx.runs.value.map(row => row.key);
+  hooks.hide();
+  rows[35].taskStatus = "COMPLETE";
+  await show();
+  expect(ctx.runs.value.map(row => row.key)).toEqual(before);
+  expect(ctx.runs.value.find(row => row.conversationId === 36)?.running).toBe(false);
+});
+
+it("刷新时保留已有任务顺序，同时更新状态并反映新增和移除", async () => {
+  const { ctx, rows, hooks, show } = taskPage();
+  await show();
+  const initial = ctx.runs.value.map(row => row.key);
+  rows.splice(0, 1);
+  rows.unshift({ id: 999, agentId: 17, topic: "新任务", taskStatus: "EXECUTING" });
+  rows[3].taskStatus = "COMPLETE";
+  hooks.hide();
+  await show();
+  expect(ctx.runs.value.map(row => row.key)).toEqual([...initial.filter(key => key !== "conv:1"), "conv:999"]);
+  expect(ctx.runs.value.find(row => row.conversationId === 4)?.running).toBe(false);
+});

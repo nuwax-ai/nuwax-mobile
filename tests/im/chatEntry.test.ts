@@ -648,6 +648,63 @@ it('keeps the live history window bounded and tracks only actual window updates'
   expect(observeWindowFlush).toHaveBeenCalledTimes(2);
 });
 
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("keeps image bindings through a fast reversal but bounds the retained window on %s", platform => {
+  const pressure = { value: false };
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, chatForegroundPressure: pressure,
+    createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    setTimeout: () => 1,
+  }, platform);
+  const media = { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() };
+  const timeline = new Timeline({
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    gestures: { cancelChatRowPress: vi.fn() }, presentation: { dividerTimeOf: () => "" }, media,
+  });
+  const rows = Array.from({ length: 500 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i), msgType: "image", imageUrl: "/cache/" + i, imageLoaded: true, imageNaturalWidth: 240, imageNaturalHeight: 360,
+  }));
+  timeline.messages.value = rows;
+  timeline.syncChatWindowRows();
+  timeline.chatRowOffsets.replace(rows.map(() => 360));
+  timeline.chatScrolling.value = true;
+  const slide = (index: number, sign: number) => {
+    timeline.chatLastScrollTop = timeline.chatRowOffsets.at(index);
+    timeline.chatScrollDirection = sign;
+    timeline.updateChatWindow();
+    const window = timeline.chatRenderWindow.value;
+    expect(window.start).toBeLessThanOrEqual(index);
+    expect(timeline.chatRowOffsets.at(window.end)).toBeGreaterThanOrEqual(timeline.chatLastScrollTop + 800);
+    return window;
+  };
+  slide(100, 1);
+  const binding = timeline.chatRowBindingOf(rows[100]);
+  expect(binding).toBeGreaterThan(0);
+  slide(105, 1);
+  timeline.chatScrolling.value = false;
+  timeline.updateChatWindow();
+  expect(timeline.chatRowBindingOf(rows[100])).toBe(binding);
+  timeline.chatScrolling.value = true;
+  slide(100, -1);
+  expect(timeline.chatRowBindingOf(rows[100])).toBe(binding);
+  expect(media.releaseChatWindowRow).not.toHaveBeenCalledWith(rows[100]);
+
+  // 同一段距离，若中间隔着地图卡片，不能为了复用一张图片延长整段卡片的生命周期。
+  Object.assign(rows[102], { msgType: "location", locationValid: true, imageUrl: "", imageLoaded: false });
+  slide(105, 1);
+  expect(timeline.chatRowBindingOf(rows[100])).toBe(0);
+  expect(timeline.chatRowBindingOf(rows[102])).toBe(0);
+  for (let i = 104; i < 400; i += 4) {
+    const window = slide(i, 1);
+    expect(window.end - window.start).toBeLessThanOrEqual(14);
+  }
+  expect(timeline.chatRowBindingOf(rows[392])).toBeGreaterThan(0);
+  pressure.value = true;
+  timeline.updateChatWindow(true);
+  expect(timeline.chatRowBindingOf(rows[392])).toBe(0);
+  slide(15, -1);
+  expect(timeline.chatRowBindingOf(rows[396])).toBe(0);
+});
+
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("retires overscan and rehydrates rich rows on %s", (platform) => {
   let measuredScrollTop = 0;
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {

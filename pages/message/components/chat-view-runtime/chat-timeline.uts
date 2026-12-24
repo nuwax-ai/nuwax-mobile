@@ -480,6 +480,44 @@ export class ChatTimeline {
   }
   // #endif
 
+  // #ifdef APP
+  // 只把已经画出的相邻图片和视频封面留给短距离折返，不为此挂新节点。
+  // 用实际行高和行数双重限额，遇到地图、投票等复杂组件或缓存空洞就停止。
+  private retainNearbyPictures(next: ImRowWindow, previous: ImRowWindow, count: number): ImRowWindow {
+    if (previous.end <= next.start || previous.start >= next.end || previous.end > count) return next;
+    let start = next.start;
+    let end = next.end;
+    const limit = Math.min(6, 14 - (end - start));
+    if (limit <= 0) return next;
+    const rows = toRaw<ImMsgRow[]>(this.messages.value);
+    const maxHeight = this.chatRowOffsets.at(end) - this.chatRowOffsets.at(start) + 3 * this.chatViewport;
+    for (let i = start - 1; i >= previous.start && i >= next.start - limit; i--) {
+      const row = rows[i];
+      if (row.historyReservedHeight > 0 || row.dataCard != null || row.locationValid ||
+          this.chatRowOffsets.at(end) - this.chatRowOffsets.at(i) > maxHeight) break;
+      if (this.hasPaintedChatPicture(row)) start = i;
+    }
+    const remaining = limit - (next.start - start);
+    for (let i = end; i < previous.end && i < next.end + remaining; i++) {
+      const row = rows[i];
+      if (row.historyReservedHeight > 0 || row.dataCard != null || row.locationValid ||
+          this.chatRowOffsets.at(i + 1) - this.chatRowOffsets.at(start) > maxHeight) break;
+      if (this.hasPaintedChatPicture(row)) end = i + 1;
+    }
+    if (start == next.start && end == next.end) return next;
+    return new ImRowWindow(start, end, this.chatRowOffsets.at(start), this.chatRowOffsets.at(count) - this.chatRowOffsets.at(end));
+  }
+
+  private hasPaintedChatPicture(row: ImMsgRow): boolean {
+    if (row.videoCoverUrl.length > 0 || (row.imageUrl.length > 0 && row.imageLoaded && !row.imageFailed)) return true;
+    for (let i = 0; i < row.imageAtts.length; i++) {
+      const att = row.imageAtts[i];
+      if (att.loaded && !att.imageFailed) return true;
+    }
+    return false;
+  }
+  // #endif
+
   updateChatWindow(rebuilt: boolean = false): void {
     const count = this.historyGaps.renderCount();
     let offset = Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin);
@@ -527,8 +565,14 @@ export class ChatTimeline {
       start = Math.min(previous.start, this.chatRowOffsets.range(offset, this.chatViewport, compact, direction).start);
     }
     // #endif
-    const next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction)
+    let next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction)
       : new ImRowWindow(start, count, this.chatRowOffsets.at(start), 0);
+    // #ifdef APP
+    // 短暂停顿也保留相邻图片，避免下一次手势开始时重新解码。跳转、数据变化和内存保护优先。
+    if (!firstPage && !rebuilt && !anchoring && !this.historyLock.value && !this.chatRenderProtected.value) {
+      next = this.retainNearbyPictures(next, previous, count);
+    }
+    // #endif
     next.end = Math.min(next.end, count);
     next.start = Math.min(next.start, next.end);
     this.chatWindowCompact = compact;

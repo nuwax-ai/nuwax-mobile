@@ -111,21 +111,21 @@ it.each([true, false])("prepares a sent Harmony preview locally with remote fall
   expect(thumbnail).toHaveBeenCalledTimes(localUsable ? 1 : 2);
 });
 
-it("notifies reused Android image rows after their load callbacks", () => {
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("finishes cached image paints without rebuilding the window or losing concurrent source changes on %s", platform => {
   vi.useFakeTimers();
   try {
     const ref = <T>(value: T) => ({ value });
-    const attachment = Object.assign(new ImMsgAtt(), { url: "/cache/image.jpg" });
-    const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/main.jpg", imageAtts: [attachment] });
+    const attachment = Object.assign(new ImMsgAtt(), { url: "/cache/image.jpg", imageLoading: true });
+    const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/main.jpg", imageAtts: [attachment], imageLoading: true });
     const updateChatWindow = vi.fn();
     const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
       ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
-      createImWorkSampler: () => () => {},
-    }, "APP-ANDROID");
+      createImWorkSampler: () => () => {}, ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
+    }, platform);
     const media = new Media({
       session: { pageDisposed: false, isChatCurrent: () => true, isChatActive: () => true, chatUiTimerCount: () => 0 },
       timeline: {
-        messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]),
+        chatScrolling: ref(true), messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]),
         chatRenderWindow: ref({ start: 0, end: 1 }), historyDiagnostics: { listInstance: "test" },
         chatWorkStage: () => "visible", updateChatWindow,
       },
@@ -136,8 +136,15 @@ it("notifies reused Android image rows after their load callbacks", () => {
     expect(attachment.loaded).toBe(true);
     expect(media.chatMediaRevision.value).toBe(0);
     vi.advanceTimersByTime(50);
-    expect(media.chatMediaRevision.value).toBe(1);
-    expect(updateChatWindow).toHaveBeenCalledOnce();
+    expect([row.imageLoading, attachment.imageLoading]).toEqual([false, false]);
+    if (platform === "APP-ANDROID") expect(media.chatMediaRevision.value).toBe(1);
+    expect(updateChatWindow).not.toHaveBeenCalled();
+
+    row.imageLoaded = false;
+    media.handleImageRenderLoaded(row);
+    media.scheduleChatMediaRefresh();
+    vi.advanceTimersByTime(50);
+    expect(updateChatWindow).toHaveBeenCalledExactlyOnceWith(true);
   } finally {
     vi.useRealTimers();
   }

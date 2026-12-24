@@ -14,8 +14,32 @@
     </view>
 
     <scroll-view class="gi-body" direction="vertical" :show-scrollbar="false">
-      <view v-if="loading" class="gi-state">
-        <text class="gi-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
+      <!-- 仅为位置固定的概览、公告和成员卡占位；后续卡片受身份影响，等数据返回再显示。 -->
+      <view v-if="loading" class="gi-list">
+        <view class="gi-card">
+          <view class="gi-group-row">
+            <view class="gi-skel gi-skel--ava" />
+            <view class="gi-group-col">
+              <view class="gi-skel gi-skel--line" style="width: 130px" />
+              <view class="gi-skel gi-skel--line gi-skel--sm" style="width: 76px; margin-top: 8px" />
+            </view>
+          </view>
+        </view>
+        <view class="gi-card gi-card--flush">
+          <view class="gi-skel-cell">
+            <view class="gi-skel gi-skel--line" style="width: 90px" />
+          </view>
+        </view>
+        <view class="gi-card gi-card--flush">
+          <view class="gi-skel-cell">
+            <view class="gi-skel gi-skel--line" style="width: 90px" />
+          </view>
+          <view class="gi-strip-wrap">
+            <view class="gi-strip__row">
+              <view v-for="i in skelDots" :key="i" class="gi-skel gi-skel--dot" />
+            </view>
+          </view>
+        </view>
       </view>
       <view v-else-if="loadFailed" class="gi-state" @click="handleRetry">
         <text class="gi-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
@@ -87,8 +111,8 @@
             <text class="gi-member-more">{{ memberCountText }}</text>
             <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c3c1cd" />
           </view>
-          <!-- 头像条内边距放在包裹层：按压态行满宽铺底，同时保住 calcStripSlots 的
-               「卡宽 - 条宽 = 30px」折算基准（本层 14×2 + 卡边框 1×2） -->
+          <!-- 头像条内边距放在包裹层：按压态行满宽铺底（本层 14×2 + 卡边框 1×2
+               构成 STRIP_INSET_PX 的卡内段，改内距须同步 estimateStripSlots） -->
           <view class="gi-strip-wrap">
           <view id="giMemberStrip" class="gi-strip">
             <view class="gi-strip__row">
@@ -116,6 +140,8 @@
                   />
                 </view>
               </view>
+              <!-- 成员列表为空且没有添加权限时，仍保留头像行高度。 -->
+              <view v-if="stripMembers.length == 0 && !canAdd" class="gi-member-cell" />
               <view
                 v-if="canAdd"
                 class="gi-member-cell"
@@ -227,7 +253,7 @@
   import { switchMainTab } from "@/utils/mainTabNavigation";
   import { jumpComplaintPage } from "@/utils/commonBusiness";
 
-  import { computed, nextTick, ref, type ComponentPublicInstance } from "vue";
+  import { computed, ref, type ComponentPublicInstance } from "vue";
   import { onLoad, onResize, onShow } from "@dcloudio/uni-app";
   // #ifdef APP-HARMONY
   import ImBufferedAvatar from "@/components/im-buffered-avatar/im-buffered-avatar.uvue";
@@ -258,11 +284,11 @@
   const STRIP_GAP_PX = 8;
   const STRIP_INSET_PX = 62;
 
-  /** 一行格子数（成员头像 + 添加圆）：按模块实际内宽动态算，宽屏多显、窄屏少显。 */
+  /** 一行格子数（成员头像 + 添加圆）：onLoad 按窗口宽一次算定，宽屏多显、窄屏少显。 */
   const stripSlots = ref<number>(6);
 
-  /** 窗口宽估算格子数：px 定值不随屏宽折算（原 rpx 版真机折算有偏差，iPhone 上
-   * 算多格子致末格右缘被裁），仅作量不到元素时的兜底。 */
+  /** 渲染前按窗口宽计算格数，避免加载完成后重新测量导致头像数量变化。
+   *  页面内边距与单元格尺寸使用 px；窗口宽度与实际布局的对应关系需跨端验证。 */
   function estimateStripSlots(): void {
     try {
       const win = uni.getWindowInfo();
@@ -272,78 +298,21 @@
       const innerPx = win.windowWidth - STRIP_INSET_PX;
       const stridePx = STRIP_CELL_PX + STRIP_GAP_PX;
       const gapPx = STRIP_GAP_PX;
-      const slots = Math.floor((innerPx + gapPx) / stridePx);
-      if (slots > 0) {
-        stripSlots.value = slots;
+      let slots = Math.floor((innerPx + gapPx) / stridePx);
+      // 浮点余量兜底：总宽越界则减格，保证末格完整（原实测版同款）
+      while (slots > 1 && slots * stridePx - gapPx > innerPx) {
+        slots--;
       }
+      stripSlots.value = Math.max(1, slots);
     } catch (_e) {
       // 取不到窗口信息：保持现值（兜底 6）
     }
   }
 
-  // ===== 页面态（★须先于 calcStripSlots：UTS 不提升声明）=====
+  // ===== 页面态 =====
   const loading = ref<boolean>(false);
   const loadFailed = ref<boolean>(false);
   let inited = false;
-
-  /**
-   * 重算一行格子数（首选实测）：量首张卡与头像条的渲染宽，差值即卡内边距+边框
-   * （30px）的真实像素——反推渲染折算比，再按头像条实际内宽取整格子数，
-   * 末格（添加圆）必完整露出，不受折算偏差影响；加载态元素未挂载量不到时
-   * 退回窗口宽估算。
-   */
-  function calcStripSlots(): void {
-    // 加载/失败态列表未渲染（.gi-card 不存在）：web 端 query 内部访问缺失节点
-    // 会直接抛 TypeError（parentElement of null），先退回窗口宽估算
-    if (loading.value || loadFailed.value) {
-      estimateStripSlots();
-      return;
-    }
-    try {
-      uni.createSelectorQuery()
-        .select(".gi-card")
-        .boundingClientRect()
-        .select(".gi-strip")
-        .boundingClientRect()
-        .exec((results: Array<any>) => {
-          if (results.length < 2 || results[0] == null || results[1] == null) {
-            estimateStripSlots();
-            return;
-          }
-          const cardRect = results[0] as NodeInfo;
-          const stripRect = results[1] as NodeInfo;
-          if (cardRect.width == null || stripRect.width == null) {
-            estimateStripSlots();
-            return;
-          }
-          const cardW = parseFloat(`${cardRect.width}`);
-          const stripW = parseFloat(`${stripRect.width}`);
-          if (cardW <= 0 || stripW <= 0) {
-            estimateStripSlots();
-            return;
-          }
-          // 卡宽 - 条宽 = (padding 14×2 + border 1×2)px 的渲染像素 → 真实折算比
-          const scale = (cardW - stripW) / 30;
-          const stridePx = (STRIP_CELL_PX + STRIP_GAP_PX) * scale;
-          const gapPx = STRIP_GAP_PX * scale;
-          if (scale <= 0 || stridePx <= 0) {
-            estimateStripSlots();
-            return;
-          }
-          let slots = Math.floor((stripW + gapPx) / stridePx);
-          // 浮点余量兜底：总宽越界则减格，保证末格完整
-          while (slots > 1 && slots * stridePx - gapPx > stripW) {
-            slots--;
-          }
-          if (slots > 0) {
-            stripSlots.value = slots;
-          }
-        });
-    } catch (_e) {
-      // web 端节点缺失/未挂载时 query 可能同步抛错：退回窗口宽估算
-      estimateStripSlots();
-    }
-  }
 
   /**
    * 群成员行（横滑条数据源，GET /conversations/{convId}/members）。
@@ -422,6 +391,15 @@
       return [];
     }
     return members.value.slice(0, max);
+  });
+
+  /** 骨架格子占位（v-for 数字迭代端兼容性不稳，出下标数组）：与真实条同格数。 */
+  const skelDots = computed((): number[] => {
+    const out: number[] = [];
+    for (let i = 0; i < stripSlots.value; i++) {
+      out.push(i);
+    }
+    return out;
   });
 
   const memberCountText = computed((): string => {
@@ -718,10 +696,6 @@
       }
       loading.value = false;
       inited = true;
-      // 列表渲染后按实测宽度重算格子数（onLoad/onShow 时多为加载态量不到元素）
-      nextTick((): void => {
-        calcStripSlots();
-      });
     } catch (_error) {
       loading.value = false;
       if (!silent) {
@@ -915,22 +889,24 @@
   onLoad((options: any) => {
     convId.value = readOption(options, "convId");
     groupName.value = readOption(options, "name");
-    calcStripSlots();
+    // 格子数渲染前一次算定（骨架与真实列表用同一值，见 estimateStripSlots 注释）
+    estimateStripSlots();
     loadAll();
   });
 
   onShow(() => {
-    // 顺带重算格子数（旋转/分屏后模块宽度变化）；从子页（公告/成员/申请/设置）
-    // 返回后刷新：成员数/角标/开关可能已变
-    calcStripSlots();
+    // 从子页（公告/成员/申请/设置）返回后刷新：成员数/角标/开关可能已变；
+    // 窗口宽没变时重算同值不触发渲染，旋转/分屏场景由 onResize 兜
     if (inited) {
       loadAll();
     }
   });
 
-  /** 旋转/分屏窗口尺寸变化：实测格子数跟随容器宽度。 */
+  /** 旋转/分屏窗口尺寸变化：格子数跟随窗口宽度重算（仅此处允许变更格子数）。 */
   function handleWindowResize(_options: OnResizeOptions): void {
-    calcStripSlots();
+    estimateStripSlots();
+    // 宽屏新增的可见成员可能尚未解析受保护头像。
+    resolveMemberAvatars();
   }
 
   onResize(handleWindowResize);
@@ -1014,6 +990,43 @@
     font-size: 14px;
     line-height: 20px;
     color: #9a98a5;
+  }
+
+  /* ===== 加载骨架：顶部三张卡与真实内容使用相同尺寸 ===== */
+  .gi-skel {
+    background-color: #f1f0f6;
+    border-radius: 4px;
+  }
+
+  .gi-skel--ava {
+    width: 60px;
+    height: 60px;
+    border-radius: 15px;
+    flex-shrink: 0;
+  }
+
+  .gi-skel--line {
+    height: 20px;
+  }
+
+  .gi-skel--sm {
+    height: 14px;
+  }
+
+  .gi-skel--dot {
+    width: 38px;
+    height: 38px;
+    border-radius: 19px;
+    margin-right: 8px;
+    flex-shrink: 0;
+  }
+
+  .gi-skel-cell {
+    height: 56px;
+    padding: 0 14px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
   }
 
   .gi-list {
@@ -1190,8 +1203,8 @@
     color: #ffffff;
   }
 
-  /* ===== 群成员头像条（固定一行，格子宽 = 圆片宽；格数按模块内宽动态计算
-     见 calcStripSlots：手机竖屏 5 头像 + 添加圆，宽屏自适应多显，均不截断；
+  /* ===== 群成员头像条（固定一行，格子宽 = 圆片宽；格数 onLoad 按窗口宽一次算定
+     见 estimateStripSlots：手机竖屏 5 头像 + 添加圆，宽屏自适应多显，均不截断；
      格子不收缩，防头像被挤压互相叠边）。头部行同 gi-cell：
      min-height 真机不生效，固定高 56px ===== */
   .gi-member-head {

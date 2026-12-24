@@ -31,7 +31,7 @@ function taskPage() {
   const ctx = {
     onLoad: (fn: Function) => { hooks.load = fn; }, onShow: (fn: Function) => { hooks.show = fn; },
     onHide: (fn: Function) => { hooks.hide = fn; }, eventBus: { on: vi.fn() }, TASK_CONVERSATION_CHANGED: "", onTaskChanged: vi.fn(),
-    getImSessionStamp: () => "current", taskSession: "", pageEpoch: 0, testRefreshTimer: 0, taskPollTimer: 0, scheduleTaskPoll: vi.fn(),
+    getImSessionStamp: () => "current", taskSession: "", pageEpoch: 0, testRefreshTimer: 0, taskPollTimer: 0, taskSwipeBlockUntil: 0, scheduleTaskPoll: vi.fn(),
     tab: ref(0), loading: ref(false), loaded: ref(false), refreshing: ref(false), appending: ref(false), pullVersion: ref(0),
     runMenuOpen: {}, menuRuleId: {}, saving: {}, ruleActionBusy: {}, openingRule: {}, defaultAgentId: {},
     runs: ref<any[]>([]), rules: ref<any[]>([]), runsFailed: ref(false), rulesFailed: ref(false), logsFailed: ref(false),

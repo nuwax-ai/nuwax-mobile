@@ -355,6 +355,16 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(s.media.videoFullscreenPendingId).toBe("");
   });
 
+  it("restores the poster and replays from scratch after an inline end on %s", async () => {
+    const s = setup(platform);
+    // 微信式播完复位：行内回封面 + ▶（卸下 videoPlayUrl），再点重新预载起播。
+    s.media.handleVideoEnded(s.row.msgId);
+    expect(s.row.videoPlayUrl).toBe("");
+    s.media.handleVideoMsgTap(s.row);
+    await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+    expect(s.row.videoPlayUrl).toContain("/play/");
+  });
+
   it("plays a just-sent video before its index or cover is ready and falls back on the same tap", async () => {
     const s = setup(platform);
     const path = "/tmp/sent.mp4";
@@ -480,6 +490,39 @@ it("delays the fullscreen-exit pause one beat so native controls do not flash on
     vi.advanceTimersByTime(250);
     expect(s.pause).toHaveBeenCalledOnce();
     expect(s.media.chatVideoFullscreenSettleTimer).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps the player mounted while ending fullscreen and restores the poster after exit", async () => {
+  vi.useFakeTimers();
+  try {
+    const s = setup("APP-ANDROID");
+    // 全屏中播完：不立即拆 <video>（原生视图还在全屏容器里）。
+    s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: true } });
+    s.media.handleVideoEnded(s.row.msgId);
+    expect(s.row.videoPlayUrl).toBe("stream");
+    // 退出全屏：布局稳定后复位回封面 + ▶。
+    s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: false } });
+    vi.advanceTimersByTime(250);
+    expect(s.row.videoPlayUrl).toBe("");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("does not restore the poster when the video replays before exiting fullscreen", async () => {
+  vi.useFakeTimers();
+  try {
+    const s = setup("APP-ANDROID");
+    s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: true } });
+    s.media.handleVideoEnded(s.row.msgId);
+    // 全屏内重播：不再是「播完待回封面」态，退出后保持停帧续看。
+    s.media.handleVideoPlaying(s.row.msgId);
+    s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: false } });
+    vi.advanceTimersByTime(250);
+    expect(s.row.videoPlayUrl).toBe("stream");
   } finally {
     vi.useRealTimers();
   }

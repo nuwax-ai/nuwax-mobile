@@ -75,42 +75,6 @@ it("未执行和未绑定的规则不误开同一智能体的历史，专属会�
   expect(resume).not.toHaveBeenCalled();
 });
 
-it("按已加载会话数续页，失败重试不跳项，重叠日志与会话从原末行后追加", async () => {
-  const source = readFileSync("pages/task-center/task-center.uvue", "utf8");
-  const actions = source.slice(source.indexOf("function updateRunSections("), source.indexOf("async function reload("));
-  const code = transformSync(actions + "\n;loadRuns;", { loader: "ts" }).code;
-  const first = { key: "conv:3", timestamp: 30, section: "Mobile.Message.today" };
-  const next = { key: "conv:2", conversationId: 2, timestamp: 20 };
-  const runs = { value: [first] };
-  const original = runs.value;
-  const hasMoreRuns = { value: true };
-  const hasMoreLogs = { value: false };
-  const taskConversationPage = vi.fn()
-    .mockResolvedValueOnce(null)
-    .mockResolvedValueOnce({ rows: [first, next], count: 20, hasMore: true })
-    .mockResolvedValueOnce({ rows: [first, next], count: 21, hasMore: false });
-  const loadRuns = runInNewContext(code, {
-    process: { env: {} }, loadedChatCount: 0, taskConversationPage,
-    runs, hasMoreRuns, hasMoreLogs, pageEpoch: 1, hasMoreChats: { value: true },
-    executionAgentId: { value: 4175 },
-    t: (key: string) => key, taskDayOffset: () => 0, taskClockText: () => "09:00",
-    personalSpace: { value: 1 }, logsFailed: { value: false }, logPage: { value: 0 },
-    UTSJSONObject: Object, apiTaskCenterLogList: async () => ({}), apiResCode: () => 0, SUCCESS_CODE: 0,
-    apiResData: () => ({ records: [{ key: "log:1", logId: "1", agentId: 4175, timestamp: 25 }] }),
-    objectRows: (rows: unknown) => rows, logToRun: (row: unknown) => row,
-  });
-  expect(await loadRuns(true)).toBe(false);
-  expect(runs.value).toHaveLength(1);
-  await loadRuns(true);
-  expect(runs.value).toBe(original);
-  expect(runs.value.map(row => row.section)).toEqual(["Mobile.Message.today", ""]);
-  hasMoreLogs.value = true;
-  await loadRuns(true);
-  expect(runs.value.map(row => row.key)).toEqual(["conv:3", "conv:2", "log:1"]);
-  expect(taskConversationPage.mock.calls.map(call => call[1])).toEqual([0, 0, 20]);
-  expect(hasMoreRuns.value).toBe(false);
-});
-
 it("置顶的旧会话夹在首批时仍能按已加载数继续，预读项只在下一页展示", async () => {
   const source = readFileSync("utils/taskConversation.uts", "utf8");
   const actions = source.slice(source.indexOf("export class TaskRun")).replaceAll("export ", "");

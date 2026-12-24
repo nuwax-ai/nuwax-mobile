@@ -37,9 +37,6 @@
         <text class="tasks-empty-text">{{ t("Mobile.TaskCenter.loadFailed") }}</text>
       </view>
       <view v-else-if="tab == 0">
-        <view v-if="logsFailed" class="tasks-more" @click="reload">
-          <text class="tasks-more-text">{{ t("Mobile.TaskCenter.loadFailed") }}</text>
-        </view>
         <view v-if="runs.length == 0" class="tasks-empty">
           <text class="tasks-empty-text">{{ t("Mobile.Common.noData") }}</text>
         </view>
@@ -87,6 +84,9 @@
             <text class="tasks-rule-title" :class="row.paused ? 'tasks-rule-title--paused' : ''" :lines="1">
               {{ row.title }}
             </text>
+            <text v-if="row.running" class="tasks-running">{{ t("Mobile.TaskCenter.running") }}</text>
+            <text v-else-if="row.status == 'FAIL' || row.status == 'OVERFLOW_MAX_EXEC_TIMES'" class="tasks-rule-error">{{ t("Mobile.TaskCenter.failed") }}</text>
+            <text v-else-if="row.status == 'COMPLETE'" class="tasks-rule-frequency-text">{{ t("Mobile.ImVote.statusEnded") }}</text>
             <text v-if="row.description.length > 0" class="tasks-rule-description" :lines="2">
               {{ row.description }}
             </text>
@@ -321,7 +321,7 @@ import pinIcon from "@/static/icons/pin.svg";
 import { taskConversationPage, TaskRun } from "@/utils/taskConversation";
 import { taskDayOffset, latestBoundLogId, nextTaskSlot, taskClockText, taskDateText, taskField as read, taskTimestamp } from "@/utils/taskExecution";
 import {
-  apiTaskCenterList,
+  apiTaskCenterAgentList,
   apiTaskCenterCreate,
   apiTaskCenterUpdate,
   apiTaskCenterExecute,
@@ -346,6 +346,7 @@ class TaskRule {
   schedule: TaskCenterSchedule = new TaskCenterSchedule();
   latest: string = "";
   running: boolean = false;
+  status: string = "";
   paused: boolean = false;
   stopped: boolean = false;
   raw: UTSJSONObject = new UTSJSONObject();
@@ -356,15 +357,11 @@ const appending = ref<boolean>(false);
 const loaded = ref<boolean>(false);
 const runsFailed = ref<boolean>(false);
 const rulesFailed = ref<boolean>(false);
-const logsFailed = ref<boolean>(false);
 const refreshing = ref<boolean>(false);
 const pullVersion = ref<number>(0);
 const runs = ref<TaskRun[]>([] as TaskRun[]);
 const rules = ref<TaskRule[]>([] as TaskRule[]);
 const hasMoreRuns = ref<boolean>(false);
-const hasMoreChats = ref<boolean>(false);
-const hasMoreLogs = ref<boolean>(false);
-const logPage = ref<number>(0);
 let loadedChatCount = 0;
 const personalSpace = ref<any | null>(null);
 const defaultAgentId = ref<number>(0);
@@ -400,6 +397,7 @@ let originalOnceDate = "";
 let originalOnceTime = "";
 let pageEpoch = 0;
 let testRefreshTimer = 0;
+let taskPollTimer = 0;
 const intervalValues: number[] = [30, 60, 120, 360, 720];
 const timeSlots: string[] = [] as string[];
 for (let i = 0; i < 48; i++)
@@ -501,6 +499,7 @@ function ruleFrom(raw: UTSJSONObject): TaskRule {
   row.id = read(raw, "id");
   row.title = read(raw, "taskName");
   const status = read(raw, "status");
+  row.status = status;
   row.running = status == "EXECUTING";
   row.paused = status == "CANCEL";
   row.stopped = row.paused || status == "COMPLETE";
@@ -531,34 +530,24 @@ function ruleFrom(raw: UTSJSONObject): TaskRule {
   return row;
 }
 async function loadRules(epoch: number = pageEpoch): Promise<boolean> {
-  if (personalSpace.value == null) return false;
-  const res = await apiTaskCenterList(`${personalSpace.value}`);
+  if (!(executionAgentId.value > 0)) return false;
+  const res = await apiTaskCenterAgentList(executionAgentId.value);
   if (epoch != pageEpoch || apiResCode(res) != SUCCESS_CODE) return false;
-  const raw = apiResData<any>(res);
-  const items = objectRows(raw);
+  const items = objectRows(apiResData<any>(res));
   const out: TaskRule[] = [];
   for (let i = 0; i < items.length; i++) {
     const row = ruleFrom(items[i]);
-    if (
-      row.id.length > 0 &&
-      (scopedAgentId.value <= 0 ||
-        (read(items[i], "targetType") == "Agent" && numberOf(items[i]["targetId"]) == scopedAgentId.value))
-    )
-      out.push(row);
+    if (row.id.length > 0) out.push(row);
   }
+  out.sort((a: TaskRule, b: TaskRule): number => {
+    let at = taskTimestamp(read(a.raw, "modified"));
+    let bt = taskTimestamp(read(b.raw, "modified"));
+    if (at <= 0) at = taskTimestamp(read(a.raw, "created"));
+    if (bt <= 0) bt = taskTimestamp(read(b.raw, "created"));
+    return bt - at;
+  });
   rules.value = out;
   return true;
-}
-function logToRun(log: UTSJSONObject): TaskRun {
-  const row = new TaskRun();
-  row.logId = read(log, "id");
-  row.key = "log:" + row.logId;
-  row.agentId = read(log, "targetType") == "Agent" ? numberOf(log["targetId"]) : 0;
-  row.conversationId = numberOf(log["conversationId"]);
-  row.title = read(log, "input");
-  if (row.title.length == 0) row.title = read(log, "targetName");
-  row.timestamp = taskTimestamp(read(log, "createTime"));
-  return row;
 }
 function updateRunSections(out: TaskRun[], prior: number, now: Date): void {
   let previous = prior;
@@ -588,92 +577,25 @@ function compareRuns(a: TaskRun, b: TaskRun, now: Date): number {
   const todayA = taskDayOffset(a.timestamp, now) == 0;
   const todayB = taskDayOffset(b.timestamp, now) == 0;
   if (todayA != todayB) return todayA ? -1 : 1;
-  if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
   return b.timestamp - a.timestamp;
 }
 async function loadRuns(append: boolean, epoch: number = pageEpoch, refresh: boolean = false): Promise<boolean> {
   const agentId = executionAgentId.value;
   if (!(agentId > 0)) return false;
-  // 两路请求都结束才提交游标，避免进入详情打断请求后跳过一页。
-  let chatCount = append || refresh ? loadedChatCount : 0;
-  let nextLogPage = append ? logPage.value : 0;
-  let moreChats = !append || hasMoreChats.value;
-  let moreLogs = personalSpace.value != null && (!append || hasMoreLogs.value);
-  let logError = append ? logsFailed.value : personalSpace.value == null;
-  const out: TaskRun[] = [];
   const seen = new Set<string>();
   if (append) {
     for (let i = 0; i < runs.value.length; i++) seen.add(runs.value[i].key);
   }
-  if (moreChats) {
-    const page = await taskConversationPage(agentId, chatCount, seen, refresh);
-    if (epoch != pageEpoch || page == null) return false;
-    const rows = page.rows;
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (!seen.has(row.key)) {
-        out.push(row);
-        seen.add(row.key);
-      }
-    }
-    moreChats = page.hasMore;
-    chatCount = page.count;
-  }
-  if (moreLogs) {
-    try {
-      const filter = new UTSJSONObject();
-      filter["spaceId"] = personalSpace.value;
-      filter["from"] = "task_center";
-      filter["targetType"] = "Agent";
-      filter["targetId"] = `${agentId}`;
-      const body = new UTSJSONObject();
-      body["queryFilter"] = filter;
-      body["current"] = nextLogPage + 1;
-      // 返回时一次更新已加载的日志范围，后续翻页仍按每页 20 条接续。
-      const pageSize = refresh ? Math.max(1, logPage.value) * 20 : 20;
-      body["pageSize"] = pageSize;
-      const logRes = await apiTaskCenterLogList(body);
-      if (epoch != pageEpoch) return false;
-      if (apiResCode(logRes) == SUCCESS_CODE) {
-        const data = apiResData<any>(logRes) as UTSJSONObject | null;
-        const logs = data != null ? objectRows(data["records"]) : ([] as UTSJSONObject[]);
-        for (let i = 0; i < logs.length; i++) {
-          const run = logToRun(logs[i]);
-          if (run.agentId != agentId) continue;
-          if (run.logId.length > 0 && !seen.has(run.key)) {
-            out.push(run);
-            seen.add(run.key);
-          }
-        }
-        nextLogPage = refresh ? Math.max(1, Math.ceil(logs.length / 20)) : nextLogPage + 1;
-        moreLogs = logs.length == pageSize;
-        logError = false;
-      } else {
-        logError = true;
-        moreLogs = false;
-      }
-    } catch (_error) {
-      if (epoch != pageEpoch) return false;
-      logError = true;
-      moreLogs = false;
+  const page = await taskConversationPage(agentId, append || refresh ? loadedChatCount : 0, seen, refresh);
+  if (epoch != pageEpoch || page == null) return false;
+  const out: TaskRun[] = [];
+  for (let i = 0; i < page.rows.length; i++) {
+    const row = page.rows[i];
+    if (!seen.has(row.key)) {
+      out.push(row);
+      seen.add(row.key);
     }
   }
-  if (refresh && logError && personalSpace.value != null) return false;
-  if (!append) {
-    for (let i = 0; i < rules.value.length; i++) {
-      const rule = rules.value[i];
-      if (!rule.running || read(rule.raw, "targetType") != "Agent" || numberOf(rule.raw["targetId"]) != agentId) continue;
-      const run = new TaskRun();
-      run.agentId = agentId;
-      run.key = "active:" + rule.id;
-      run.ruleId = rule.id;
-      run.title = rule.title;
-      run.running = true;
-      run.timestamp = taskTimestamp(read(rule.raw, "latestExecTime"));
-      out.push(run);
-    }
-  }
-  // 新页从原加载行的位置接续，只排序本批数据，不移动已展示的任务。
   const now = new Date();
   out.sort((a: TaskRun, b: TaskRun): number => compareRuns(a, b, now));
   let previous = -1;
@@ -687,15 +609,8 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch, refresh: boo
   } else {
     runs.value = out;
   }
-  loadedChatCount = chatCount;
-  logPage.value = nextLogPage;
-  hasMoreChats.value = moreChats;
-  hasMoreLogs.value = moreLogs;
-  logsFailed.value = logError;
-  hasMoreRuns.value = moreChats || moreLogs;
-  // #ifdef APP-ANDROID
-  if (process.env.NODE_ENV == "development") console.log("[task-page] count=" + loadedChatCount + " added=" + out.length + " total=" + runs.value.length + " more=" + hasMoreRuns.value);
-  // #endif
+  loadedChatCount = page.count;
+  hasMoreRuns.value = page.hasMore;
   return true;
 }
 // 智能体会话的路由可能早于 IM 详情返回。未确定范围前不请求个人列表，也不开放新建。
@@ -751,7 +666,10 @@ async function reload(): Promise<void> {
     let context = loaded.value && personalSpace.value != null;
     if (!context) context = await loadContext(epoch);
     if (epoch != pageEpoch) return;
-    if (context) rulesOK = await loadRules(epoch);
+  } catch (_error) {}
+  if (epoch != pageEpoch) return;
+  try {
+    rulesOK = await loadRules(epoch);
   } catch (_error) {
     rulesOK = false;
   }
@@ -812,7 +730,7 @@ async function openLatest(row: TaskRule): Promise<void> {
     menuRuleId.value = "";
     return;
   }
-  if (openingRule.value || personalSpace.value == null) return;
+  if (openingRule.value) return;
   const params = cloneTaskCenterParams(row.raw["params"]);
   const conversation = read(params, "conversationId");
   const target = read(row.raw, "targetId");
@@ -828,7 +746,7 @@ async function openLatest(row: TaskRule): Promise<void> {
   const openConversation = (): void => {
     jumpToAgentDetailPage(numberOf(target), numberOf(conversation));
   };
-  if (row.running) {
+  if (row.running || personalSpace.value == null) {
     openConversation();
     return;
   }
@@ -1055,7 +973,7 @@ async function saveRule(): Promise<void> {
   const targetId =
     previous != null
       ? read(raw, "targetId")
-      : `${scopedAgentId.value > 0 ? scopedAgentId.value : defaultAgentId.value}`;
+      : `${executionAgentId.value}`;
   if (targetId.length == 0 || targetId == "0") {
     toast(t("Mobile.TaskCenter.noAgent"));
     return;
@@ -1124,6 +1042,37 @@ async function saveRule(): Promise<void> {
     if (epoch == pageEpoch) saving.value = false;
   }
 }
+function scheduleTaskPoll(epoch: number): void {
+  if (taskPollTimer != 0) clearTimeout(taskPollTimer);
+  if (epoch != pageEpoch) return;
+  taskPollTimer = setTimeout((): void => {
+    taskPollTimer = 0;
+    const refresh = async (): Promise<void> => {
+      if (epoch != pageEpoch) return;
+      if (!loading.value && !saving.value && !ruleActionBusy.value) {
+        const currentTab = tab.value;
+        let running = false;
+        if (currentTab == 0) {
+          for (let i = 0; i < runs.value.length; i++) if (runs.value[i].running) running = true;
+        } else {
+          for (let i = 0; i < rules.value.length; i++) if (rules.value[i].running) running = true;
+        }
+        if (running) {
+          loading.value = true;
+          try {
+            if (currentTab == 0) await loadRuns(false, epoch, true);
+            else await loadRules(epoch);
+          } catch (_error) {
+          } finally {
+            if (epoch == pageEpoch) loading.value = false;
+          }
+        }
+      }
+      if (epoch == pageEpoch) scheduleTaskPoll(epoch);
+    };
+    refresh();
+  }, 15000) as number;
+}
 const onTaskChanged = (data: any): void => {
   if (data == null) return;
   const change = data as UTSJSONObject;
@@ -1175,9 +1124,14 @@ onShow((): void => {
     hasMoreRuns.value = false;
   }
   reload();
+  scheduleTaskPoll(pageEpoch);
 });
 onHide((): void => {
   pageEpoch++;
+  if (taskPollTimer != 0) {
+    clearTimeout(taskPollTimer);
+    taskPollTimer = 0;
+  }
   runMenuOpen.value = false;
   if (testRefreshTimer != 0) {
     clearTimeout(testRefreshTimer);
@@ -1195,6 +1149,7 @@ onHide((): void => {
 </script>
 
 <style lang="scss">
+.tasks-rule-error { color: #e54d4d; font-size: 12px; }
 .tasks-page {
   flex: 1;
   display: flex;

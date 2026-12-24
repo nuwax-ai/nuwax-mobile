@@ -19,7 +19,7 @@ import { ChatThumbnailCache } from "@/utils/im/chatThumbnailCache";
 import { prepareChatImageThumbnail, releaseChatImageThumbnail, CHAT_THUMBNAIL_VARIANT } from "@/utils/im/chatImageThumbnail";
 // #endif
 import { t as translateFn } from "@/utils/i18n";
-import { chatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoPlaying, setChatVideoPlaying, updateChatVideoProgress } from "@/utils/chatVideoControl.uts";
+import { beginChatVideoFullscreen, chatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoFullscreen, isChatVideoPlaying, setChatVideoFullscreen, updateChatVideoProgress } from "@/utils/chatVideoControl.uts";
 // #ifdef APP-ANDROID
 import { finishAndroidVideoProgress } from "@/utils/chatVideoControl.uts";
 // #endif
@@ -28,13 +28,13 @@ import { defaultAvatarInitial, defaultAvatarTone } from "@/utils/im/defaultAvata
 // #ifdef APP-ANDROID
 import { hasCompleteVideoBlocks } from "@/utils/im/localMediaCache";
 // #endif
-import { flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
+import { flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, peekLocalVideoCover, peekLocalVideoDuration, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { getApiBaseUrl } from "@/constants/config";
 // #endif
 // #ifdef APP-ANDROID
-import { confirmAndroidChatVideoControls } from "@/utils/androidChatVideoLayout.uts";
+import { cancelAndroidChatVideoInlineLayout, confirmAndroidChatVideoControls, prepareAndroidChatVideoInlineLayout } from "@/utils/androidChatVideoLayout.uts";
 // #endif
 import { isVoipAudioOccupied } from "@/features/voip/audioFocus";
 import type { ChatViewRuntime } from "./chat-view-runtime";
@@ -377,8 +377,9 @@ export class ChatMedia {
   /** 解析进度百分比（-1=不确定，无进度回调的平台只显「下载中」；模板直读）。 */
   readonly videoLoadPercent = ref<number>(-1);
 
-  /** 任一视频是否全屏（模块级 ref，与自绘控制条共用：模板 :controls 直读——行内 false
-   *  走自绘条、全屏 true 让系统条回来，系统条的左上返回是全屏里唯一的退出键）。 */
+  /** 任一视频是否全屏（模块级 ref，跨组件共用：模板 :controls 直读——微信式点按即
+   *  全屏、行内不出播放 UI；全屏 true 交回系统条管进度/暂停，退出另有 Android
+   *  左上自绘 ✕ 与返回手势/物理返回多入口）。 */
   private readonly videoFullscreen = chatVideoFullscreen;
 
   /** 原始 url → 已解析 src 缓存（重放免二次下载；temp 文件由 OS 回收，这里只缓存路径）。 */
@@ -401,10 +402,19 @@ export class ChatMedia {
 
   private chatVideoFullscreenSettleTimer = 0;
 
+  /** 微信式点按即全屏：解析中/原生节点未挂载的点击先记 msgId，首次 play 后接管全屏。 */
+  private videoFullscreenPendingId = "";
+  private chatVideoFullscreenRequestBusy = false;
+  private chatVideoFullscreenAbortTimer = 0;
+
   cancelChatVideoFullscreenSettle(): void {
     if (this.chatVideoFullscreenSettleTimer != 0) {
       clearTimeout(this.chatVideoFullscreenSettleTimer);
       this.chatVideoFullscreenSettleTimer = 0;
+    }
+    if (this.chatVideoFullscreenAbortTimer != 0) {
+      this.view.session.cancelChatUiTimeout(this.chatVideoFullscreenAbortTimer);
+      this.chatVideoFullscreenAbortTimer = 0;
     }
   }
 
@@ -505,6 +515,7 @@ export class ChatMedia {
     // #ifdef APP
     if (this.videoServer != null) flushVideoBlockIndex();
     this.cancelVideoStartTimer();
+    this.videoFullscreenPendingId = "";
     // #endif
     this.videoStartId.value = "";
     this.cancelChatVideoFullscreenSettle();
@@ -654,7 +665,26 @@ export class ChatMedia {
 
   private restoreVideoCover(row: ImMsgRow): boolean {
     const known = this.videoCovers.get(row.videoUrl);
-    if (known == null) return false;
+    if (known == null) {
+      // 内存缓存 miss 时同步探一次持久索引（只读内存，不读盘不取帧）：再进会话/
+      // 行滚回窗口时封面随行首帧即达，不再先闪深色占位再等异步回填。
+      // #ifdef APP
+      const convId = this.view.session.convId.value;
+      const cached = peekLocalVideoCover(row.videoUrl, convId);
+      if (cached.length > 0) {
+        row.videoCoverUrl = cached;
+        const aspect = peekLocalVideoAspect(row.videoUrl, convId, cached);
+        if (aspect > 0 && row.videoAspect != aspect) {
+          row.videoAspect = aspect;
+          this.videoFrameAspects.set(row.msgId, aspect);
+        }
+        const duration = peekLocalVideoDuration(row.videoUrl, convId, cached);
+        if (duration > 0 && row.videoDuration != duration) row.videoDuration = duration;
+        return true;
+      }
+      // #endif
+      return false;
+    }
     let changed = false;
     if (known.path.length > 0 && row.videoCoverUrl != known.path) {
       row.videoCoverUrl = known.path;
@@ -910,6 +940,7 @@ export class ChatMedia {
     this.cancelChatVideoFullscreenSettle();
     // #ifdef APP
     this.cancelVideoStartTimer();
+    this.videoFullscreenPendingId = "";
     // #endif
     this.videoStartId.value = "";
     this.chatVideoPreviewPrepared = false;
@@ -1979,6 +2010,13 @@ export class ChatMedia {
     this.traceVideo("play");
     this.view.timeline.setChatVideoPinned(msgId, true);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), true);
+    // #ifdef APP
+    // 微信式点按即全屏：解析期间的点击（videoFullscreenPendingId）在首次 play 后接管全屏。
+    if (this.videoFullscreenPendingId == msgId) {
+      this.videoFullscreenPendingId = "";
+      this.requestChatVideoFullscreen(msgId);
+    }
+    // #endif
   }
 
   handleVideoPaused(msgId: string): void {
@@ -2120,6 +2158,16 @@ export class ChatMedia {
     confirmAndroidChatVideoControls(playerId, fullscreen);
     // #endif
     this.cancelChatVideoFullscreenSettle();
+    if (!fullscreen) {
+      // 微信式退出：关全屏即停在当前帧（行内无控制条，续看再点进全屏）。
+      const exitEl = this.getChatVideoElement(msgId);
+      if (exitEl != null) {
+        try {
+          exitEl.pause();
+        } catch (_error) {}
+      }
+      return;
+    }
     this.chatVideoFullscreenSettleTimer = setTimeout((): void => {
       this.chatVideoFullscreenSettleTimer = 0;
       if (!this.view.session.isChatActive() || chatVideoFullscreen.value != fullscreen) {
@@ -2128,18 +2176,72 @@ export class ChatMedia {
       const el = this.getChatVideoElement(msgId);
       if (el == null) return;
       try {
-        if (fullscreen) {
-          if (!isChatVideoPlaying(playerId)) {
-            el.play();
-          }
+        if (!isChatVideoPlaying(playerId)) {
+          el.play();
         }
       } catch (_error) {}
     }, 300) as number;
   }
 
-  /** 视频区点按：已挂载=轻触整面切换播放/暂停（原生中央播放键只覆盖中心小区域，
-   *  表面其余区域 5.13+ 基座不拦截触摸、会冒泡到本层——补齐微信同款整面轻触切换；
-   *  中央键/控制条仍归原生，各自消费各自的触摸不会双触发）；未挂载=占位卡 ▶ 手动预载。 */
+  // #ifdef APP
+  /** 微信式点按直接全屏：复用当前播放器进原生全屏并起播（时序对齐原自绘控制条
+   *  的 toggleFullscreen：Android 先装原位布局守卫，再乐观置位 + requestFullScreen）。
+   *  进全屏同时暂停其余行内播放；原生层拒绝全屏时 1.8s 仍未确认则暂停裸播放
+   *  （行内无控制条，不能留着只响声音的画面）。 */
+  private requestChatVideoFullscreen(msgId: string): void {
+    if (this.chatVideoFullscreenRequestBusy) return;
+    const el = this.getChatVideoElement(msgId);
+    if (el == null) return;
+    const playerId = this.chatVideoKeyOf(msgId);
+    this.chatVideoFullscreenRequestBusy = true;
+    // 切换观看目标：其余行内播放停在当前帧，避免双音频。
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      const other = rows[i];
+      if (other.msgId != msgId && other.videoPlayUrl.length > 0 &&
+          isChatVideoPlaying(this.chatVideoKeyOf(other.msgId))) {
+        this.getChatVideoElement(other.msgId)?.pause();
+      }
+    }
+    // #ifdef APP-ANDROID
+    prepareAndroidChatVideoInlineLayout(playerId, el);
+    // #endif
+    beginChatVideoFullscreen(playerId);
+    nextTick((): void => {
+      try {
+        if (!this.view.session.isChatActive() || !isChatVideoFullscreen()) {
+          setChatVideoFullscreen(false);
+          // #ifdef APP-ANDROID
+          cancelAndroidChatVideoInlineLayout(playerId);
+          // #endif
+          return;
+        }
+        // 显式类型避免原生参数转换失败。
+        const fullscreenOptions: RequestFullScreenOptions = { direction: 0 };
+        el.requestFullScreen(fullscreenOptions);
+        if (!isChatVideoPlaying(playerId)) el.play();
+        if (this.chatVideoFullscreenAbortTimer == 0) {
+          this.chatVideoFullscreenAbortTimer = this.view.session.scheduleChatUiTimeout((): void => {
+            this.chatVideoFullscreenAbortTimer = 0;
+            // 乐观态已被看门狗撤回 = 原生层没进全屏：暂停行内裸播放，回到可再点的静止帧。
+            if (!this.videoFullscreen.value && isChatVideoPlaying(playerId)) el.pause();
+          }, 1800);
+        }
+      } catch (_error) {
+        setChatVideoFullscreen(false);
+        // #ifdef APP-ANDROID
+        cancelAndroidChatVideoInlineLayout(playerId);
+        // #endif
+      } finally {
+        this.chatVideoFullscreenRequestBusy = false;
+      }
+    });
+  }
+  // #endif
+
+  /** 视频区点按（微信式）：点消息直接进原生全屏起播，行内不出播放 UI；
+   *  解析中/原生节点未挂载先保留这次点击，首次 play 后接全屏（videoFullscreenPendingId）。
+   *  失败行优先重发；H5/小程序保持行内原生 controls 轻触切换播放/暂停。 */
   handleVideoMsgTap(msg: ImMsgRow): void {
     if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed()) {
       return;
@@ -2155,38 +2257,38 @@ export class ChatMedia {
     if (msg.videoUrl.length == 0 || this.videoFullscreen.value || isVoipAudioOccupied()) return;
     this.stopChatAudio();
     msg.videoCoverLoading = false;
+    // #ifdef APP
     if (msg.videoPlayUrl.length > 0) {
       const el = this.getChatVideoElement(msg.msgId);
       if (el != null) {
-        // #ifdef APP
-        if (msg.videoStarting) {
-          if (this.videoStartId.value == msg.msgId) {
-            el.play();
-          } else {
-            this.videoStartId.value = msg.msgId;
-            this.startSelectedVideo(msg);
-          }
-          return;
-        }
-        // #endif
-        this.videoStartId.value = "";
-        if (isChatVideoPlaying(this.chatVideoKeyOf(msg.msgId))) el.pause();
-        else el.play();
+        this.requestChatVideoFullscreen(msg.msgId);
         return;
       }
     }
-    // 解析中或地址已回填、原生节点尚未挂载时也保留这次点击。
+    // 解析中或地址已回填、原生节点尚未挂载时也保留这次点击，起播后接全屏。
     this.videoStartId.value = msg.msgId;
-    // #ifdef APP
+    this.videoFullscreenPendingId = msg.msgId;
     if (msg.videoPlayUrl.length > 0) this.startSelectedVideo(msg);
-    // #endif
     if (msg.videoPlayUrl.length == 0 && !this.preparingVideoRows.has(msg.msgId)) {
-      let localSource = "";
-      // #ifdef APP
-      localSource = msg.videoLocalSource;
-      // #endif
-      this.preloadChatVideoRow(msg.msgId, msg.videoUrl, true, 0, localSource);
+      this.preloadChatVideoRow(msg.msgId, msg.videoUrl, true, 0, msg.videoLocalSource);
     }
+    return;
+    // #endif
+    // #ifndef APP
+    if (msg.videoPlayUrl.length > 0) {
+      const webEl = this.getChatVideoElement(msg.msgId);
+      if (webEl != null) {
+        this.videoStartId.value = "";
+        if (isChatVideoPlaying(this.chatVideoKeyOf(msg.msgId))) webEl.pause();
+        else webEl.play();
+        return;
+      }
+    }
+    this.videoStartId.value = msg.msgId;
+    if (msg.videoPlayUrl.length == 0 && !this.preparingVideoRows.has(msg.msgId)) {
+      this.preloadChatVideoRow(msg.msgId, msg.videoUrl, true, 0, "");
+    }
+    // #endif
   }
 
   // ===== 语音转文字（长按「转文字」：客户端闭环 /api/audio/stt，不落库不漫游） =====

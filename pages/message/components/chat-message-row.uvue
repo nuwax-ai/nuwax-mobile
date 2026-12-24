@@ -287,14 +287,13 @@
           <!-- App 独立加载封面，点按后加载播放器。两种状态共用实际画面尺寸。
                ★videoPlayUrl/videoLoadingId/videoLoadPercent 须在模板表达式直读
                （App-Android 方法调用绑定不收集方法体内依赖，包进方法 UI 会冻结，readInfoTick 先例）；
-               预载挂载后轻触视频任意位置切换播放/暂停；
-               全屏复用当前原生播放器，退出后在原位继续播放，不切换播放页。
-               ★App 三端行内关掉系统 controls，改用自绘控制条 <chat-video-bar>（系统条的时间
-               文案不可调字号，时长一长就把最右的全屏键挤出去）；H5/小程序仍用原生 controls。
-               全屏态反过来开 controls（videoFullscreen）：系统全屏的退出键同样挂在 controls
-               闸门后，见 utils/chatVideoControl.uts。
+               微信式点按即全屏：行内不出播放 UI（无自绘控制条），点消息进原生全屏起播，
+               退出全屏停在当前帧，再点再进全屏（见 chat-media requestChatVideoFullscreen）。
+               ★App 三端行内关掉系统 controls；全屏态开 controls（androidChatVideoControlsPlayerId /
+               confirmedChatVideoControlsPlayerId）：进度/暂停交回系统条，退出另有
+               Android 左上自绘 ✕ 与返回手势/物理返回多入口，见 utils/chatVideoControl.uts。
                ★iOS 坑：勿往 <video> 里挂子组件（全屏切换子节点销毁闪退 #22070 未修复），
-               控制条因此是 <video> 的兄弟节点，由外层 .chat-video（position:relative）定位 -->
+               全屏 ✕ 因此是 <video> 的兄弟节点，由外层 .chat-video（position:relative）定位 -->
           <view
             v-else-if="(msg.msgType == 'video' || msg.msgType == 'file') && msg.videoUrl.length > 0"
             class="chat-video"
@@ -398,11 +397,20 @@
               <text v-if="chatMediaRevision >= 0 && videoDurationText.length > 0" class="chat-video__duration">{{ videoDurationText }}</text>
               <!-- #endif -->
             </view>
-            <!-- #ifdef APP -->
-            <!-- 自绘控制条（系统 controls 的时间文案不可调、长时长会把全屏键挤出去）：
-                 与 <video> 兄弟挂载——iOS 往 video 里挂子节点全屏切换会闪退（#22070）。
-                 收到播放事件才撤下封面、显示控制条。 -->
-            <chat-video-bar v-if="chatMediaRevision >= 0 && msg.videoPlayUrl.length > 0 && !msg.videoStarting" :key="msg.msgId" :player-id="'chatVideoPlayer-' + msg.msgId" @toggle="handleVideoMsgTap(msg)" />
+            <!-- #ifdef APP-ANDROID -->
+            <!-- 微信式全屏显式退出 ✕：Android 全屏是页面内 JS 容器，页面 fixed 层可叠在其上；
+                 iOS/鸿蒙是原生全屏层（系统条自带返回/完成），压不上不自绘。
+                 仅真进入全屏（controlsPlayerId 命中）才显示，退出即隐藏。 -->
+            <view
+              v-if="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
+              class="chat-video__exit"
+              @click.stop="handleVideoExitFullscreen"
+            >
+              <view class="chat-video__exit-x">
+                <view class="chat-video__exit-bar chat-video__exit-bar--a" />
+                <view class="chat-video__exit-bar chat-video__exit-bar--b" />
+              </view>
+            </view>
             <!-- #endif -->
           </view>
           <view
@@ -639,9 +647,9 @@
                 <!-- #endif -->
               </template>
             </view>
-            <!-- rich_text 内嵌视频附件：气泡内联播放（播放器/预载/全屏/自绘控制条与
-                 单视频消息同管线，App 点播后才回填 videoPlayUrl；iOS 坑同外层：
-                 勿往 <video> 挂子组件（全屏切换闪退 #22070），控制条走兄弟节点） -->
+            <!-- rich_text 内嵌视频附件：播放器/预载/全屏与单视频消息同管线
+                 （App 点播后才回填 videoPlayUrl；微信式点按即全屏、行内无播放 UI；
+                 iOS 坑同外层：勿往 <video> 挂子组件（全屏切换闪退 #22070）） -->
             <view
               v-if="msg.videoUrl.length > 0"
               class="chat-video chat-video--in-bubble"
@@ -739,9 +747,18 @@
                 <text v-if="chatMediaRevision >= 0 && videoDurationText.length > 0" class="chat-video__duration">{{ videoDurationText }}</text>
                 <!-- #endif -->
               </view>
-              <!-- #ifdef APP -->
-              <!-- 控制条与独立视频消息保持一致 -->
-              <chat-video-bar v-if="chatMediaRevision >= 0 && msg.videoPlayUrl.length > 0 && !msg.videoStarting" :key="msg.msgId" :player-id="'chatVideoPlayer-' + msg.msgId" @toggle="handleVideoMsgTap(msg)" />
+              <!-- #ifdef APP-ANDROID -->
+              <!-- 全屏退出 ✕ 与独立视频消息保持一致（见外层注释） -->
+              <view
+                v-if="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
+                class="chat-video__exit"
+                @click.stop="handleVideoExitFullscreen"
+              >
+                <view class="chat-video__exit-x">
+                  <view class="chat-video__exit-bar chat-video__exit-bar--a" />
+                  <view class="chat-video__exit-bar chat-video__exit-bar--b" />
+                </view>
+              </view>
               <!-- #endif -->
             </view>
             <!-- 文件 / 链接附件：带后缀真文件画微信文件卡片（点开进文件详情页），
@@ -881,7 +898,7 @@
   import { resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
   import { pictureBoxStyle } from "./chat-view-model/picture-layout";
   // #ifdef APP
-  import { formatVideoClock } from "@/utils/chatVideoControl.uts";
+  import { exitChatVideoFullscreenOnBack, formatVideoClock } from "@/utils/chatVideoControl.uts";
   import { videoBoxStyle } from "./chat-view-model/video-layout";
   // #endif
   import { chatBodyNeedsWidth } from "./chat-view-model/bubble-layout";
@@ -1143,6 +1160,12 @@
   function handleVideoMsgTap(msg: ImMsgRow): void {
     chat.media.handleVideoMsgTap(msg);
   }
+  // #ifdef APP-ANDROID
+  /** 全屏左上 ✕：显式退出全屏（与返回手势/物理返回同一出口，不导航不重建播放器）。 */
+  function handleVideoExitFullscreen(): void {
+    exitChatVideoFullscreenOnBack();
+  }
+  // #endif
   const asrTick = chat.media.asrTick;
   function voiceAsrStateOf(msg: ImMsgRow, _tick: number): number {
     return chat.media.voiceAsrStateOf(msg, _tick);

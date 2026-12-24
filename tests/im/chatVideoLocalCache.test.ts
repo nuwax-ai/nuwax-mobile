@@ -19,7 +19,8 @@ function setup(platform: string, complete = false) {
   const play = vi.fn();
   const pause = vi.fn();
   const seek = vi.fn();
-  const player = { play, pause, seek };
+  const requestFullScreen = vi.fn();
+  const player = { play, pause, seek, requestFullScreen };
   const element = vi.fn((): typeof player | null => player);
   const nextTick = vi.fn((fn: () => void) => Promise.resolve().then(fn));
   const lookup = vi.fn(async () => "");
@@ -38,10 +39,13 @@ function setup(platform: string, complete = false) {
     resolveAuthProtectedFileFetchUrl: (url: string) => url.startsWith("https://") ? url : `https://example.com${url}`,
     buildAuthProtectedFileHeaders: () => ({ Authorization: "Bearer secret" }), isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     fetchAuthProtectedFileAkUrl: sign,
-    isChatVideoPlaying: () => false, isVoipAudioOccupied: () => false, setChatVideoPlaying: vi.fn(), updateChatVideoProgress: progress,
+    isChatVideoPlaying: (key: string) => playing.has(key), isVoipAudioOccupied: () => false,
+    setChatVideoPlaying: (key: string, value: boolean) => { value ? playing.add(key) : playing.delete(key); },
+    updateChatVideoProgress: progress,
     finishAndroidVideoProgress: control.finishAndroidVideoProgress,
   }, platform);
   const timer = vi.fn((_fn: () => void, _delay: number) => 1);
+  const playing = new Set<string>();
   const media = new Media({
     session: { convId: ref("conv"), isChatCurrent: () => true, isChatActive: () => true,
       scheduleChatUiTimeout: timer, cancelChatUiTimeout: vi.fn() },
@@ -52,7 +56,7 @@ function setup(platform: string, complete = false) {
   media.stopChatAudio = vi.fn();
   const row = Object.assign(new ImMsgRow(), { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024 });
   Object.assign(media.view.timeline, { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), setChatVideoPinned: vi.fn() });
-  return { media, row, control, showToast, trace, lookup, resolve, sign, downloadFile, address, play, pause, seek, element, timer, progress, switchAccount: () => { stamp = "account-b"; } };
+  return { media, row, control, showToast, trace, lookup, resolve, sign, downloadFile, address, play, pause, seek, requestFullScreen, element, timer, progress, switchAccount: () => { stamp = "account-b"; } };
 }
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible covers serially during pressure on %s", async (platform) => {
@@ -299,9 +303,11 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(await s.media.resolveChatVideo(s.row.videoUrl, null)).toContain("/play/1");
     s.lookup.mockResolvedValue("/local/video.mp4");
     expect(await s.media.resolveChatVideo(s.row.videoUrl, null)).toBe("/local/video.mp4");
+    // 微信式点按即全屏：挂载行直接 requestFullScreen + 起播（nextTick 异步）。
     s.media.handleVideoMsgTap(s.row);
+    await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+    expect(s.requestFullScreen).toHaveBeenCalledWith({ direction: 0 });
     s.media.handleVideoPlaying(s.row.msgId);
-    expect(s.play).toHaveBeenCalledOnce();
     expect(s.sign).not.toHaveBeenCalled();
     expect(s.downloadFile).not.toHaveBeenCalled();
   });
@@ -324,6 +330,8 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     }
     s.media.handleVideoPlaying(s.row.msgId);
     expect(s.media.videoStartId.value).toBe("");
+    // pending 点击在首次 play 后接管全屏（requestFullScreen 经 nextTick 异步）。
+    await vi.waitFor(() => expect(s.requestFullScreen).toHaveBeenCalledOnce());
     s.media.chatVideoFullscreenSettleTimer = setTimeout(s.play, 300);
     s.media.handleVideoEnded(s.row.msgId);
     if (platform === "APP-IOS") s.media.handleVideoWaiting(s.row.msgId);
@@ -331,8 +339,10 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(s.pause).toHaveBeenCalledOnce();
     expect(s.seek).not.toHaveBeenCalled();
     expect(s.play).not.toHaveBeenCalled();
+    // 微信式再点：已结束的行重新全屏起播（iOS/Android 挂载时序不同，用相对计数）。
+    const replays = s.play.mock.calls.length;
     s.media.handleVideoMsgTap(s.row);
-    expect(s.play).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(s.play.mock.calls.length).toBeGreaterThan(replays));
   });
 
   it("plays a just-sent video before its index or cover is ready and falls back on the same tap", async () => {
@@ -427,8 +437,9 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(s.media.refreshVideoCovers).not.toHaveBeenCalled();
     expect(s.row.videoStarting).toBe(false);
     s.play.mockClear();
+    // 微信式点按即全屏：挂载行 tap 经 nextTick 异步起播。
     s.media.handleVideoMsgTap(s.row);
-    expect(s.play).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
     expect(s.seek).not.toHaveBeenCalled();
     s.media.handleVideoPlaying(s.row.msgId);
     expect(s.progress).toHaveBeenLastCalledWith(key, 2.1, 8);

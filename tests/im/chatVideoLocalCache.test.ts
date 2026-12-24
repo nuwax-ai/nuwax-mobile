@@ -525,18 +525,19 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
   });
 });
 
-it("delays the fullscreen-exit pause one beat so native controls do not flash on the returning frame", async () => {
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("pauses immediately on exit and restores the poster after native layout on %s", platform => {
   vi.useFakeTimers();
   try {
-    const s = setup("APP-ANDROID");
+    const s = setup(platform);
+    s.media.handleVideoPlaying(s.row.msgId);
     s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: false } });
-    // 微信式退出停帧保留，但 pause 推迟一拍：立即暂停会让原生控制器以暂停态
-    // 在返回帧上闪现（真机：退出全屏后底部播放控件在封面上闪一下）。
-    expect(s.pause).not.toHaveBeenCalled();
-    expect(s.media.chatVideoFullscreenSettleTimer).not.toBe(0);
-    vi.advanceTimersByTime(250);
     expect(s.pause).toHaveBeenCalledOnce();
-    expect(s.media.chatVideoFullscreenSettleTimer).toBe(0);
+    expect(s.row.videoPlayUrl).toBe("stream");
+    if (platform == "APP-ANDROID") expect(s.releaseAwake).toHaveBeenCalledWith("chatVideoPlayer-v");
+    else expect(s.setKeepScreenOn).toHaveBeenLastCalledWith({ keepScreenOn: false });
+    vi.advanceTimersByTime(250);
+    expect(s.row.videoPlayUrl).toBe("");
+    expect(s.pause).toHaveBeenCalledOnce();
   } finally {
     vi.useRealTimers();
   }

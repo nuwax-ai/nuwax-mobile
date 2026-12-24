@@ -147,6 +147,21 @@ describe("IM row windows", () => {
     }
   });
 
+  it("keeps the next screen mounted in the fling direction and releases it at rest", () => {
+    const rows = new ImRowOffsets();
+    rows.replace(Array.from({ length: 1000 }, (_, i) => [60, 240, 70, 320][i % 4]));
+    const view = 700;
+    for (const sign of [-1, 1]) {
+      for (let y = 2000; y < 30000; y += 293) {
+        const moving = rows.range(y, view, false, sign);
+        const rest = rows.range(y, view, true, sign);
+        expect(rows.coversViewport(moving, y + sign * view, view)).toBe(true);
+        expect(rows.at(moving.end) - rows.at(moving.start)).toBeLessThanOrEqual(3.5 * view + 640);
+        expect(rest.end - rest.start).toBeLessThan(moving.end - moving.start);
+      }
+    }
+  });
+
   it("retains a mounted window only while it still covers the viewport and scroll margin", () => {
     const rows = new ImRowOffsets();
     rows.replace(Array.from({ length: 100 }, () => 100));

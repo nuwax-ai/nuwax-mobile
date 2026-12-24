@@ -733,7 +733,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("preserves video row geometry
     },
   }, platform);
   const timeline = new Timeline({
-    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    session: { isChatActive: () => true, isGroupLike: { value: false }, convId: { value: "conv" } },
     presentation: { dividerTimeOf: () => "" },
     gestures: { cancelChatRowPress: vi.fn() },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
@@ -850,7 +850,7 @@ it("reuses compatible media slots and preserves overlapping messages and playbac
   const releaseChatWindowRow = vi.fn();
   const cancelChatRowPress = vi.fn();
   const timeline = new Timeline({
-    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    session: { isChatActive: () => true, isGroupLike: { value: false }, convId: { value: "conv" } },
     presentation: { dividerTimeOf: () => "" },
     gestures: { cancelChatRowPress },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow, restoreCachedChatWindowRow: vi.fn() },

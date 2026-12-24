@@ -272,3 +272,36 @@ it("iOS 锚点节点不可用时退回普通定位，保留新增消息且不阻
   expect(t.scrollToAnchorWithSettle).toHaveBeenCalledWith("msg-10");
   expect(t.historyLock.value).toBe(false);
 });
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 恢复时只补偿原行的偏移，触摸后不再校正", platform => {
+  const timers: (() => void)[] = [];
+  const boxes = new Map([
+    ["im-chat-body", { top: 100, height: 640 }], ["chat-bottom", { top: 3000, height: 1 }],
+    ["chat-window-origin", { top: -900, height: 0 }], ["msg-10", { top: 52, height: 170 }],
+  ]);
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getElementById: (id: string) =>
+      boxes.has(id) ? { getBoundingClientRect: () => boxes.get(id) } : null },
+  }, platform);
+  const t = new Timeline({ session: { isChatActive: () => true, scheduleChatUiTimeout: (fn: () => void) => timers.push(fn) } });
+  t.listSettled.value = true;
+  t.messages.value = [Object.assign(new ImMsgRow(), { msgId: "10" })];
+  t.chatRenderWindow.value.end = 1;
+  t.chatRowsOrigin = 32;
+  t.chatLastScrollTop = 1032;
+  t.suspendHistoryForHide();
+  t.restoreVisibleRow();
+  timers[0]();
+  expect(t.resumeScrollTop.value).toBe(0);
+  boxes.get("msg-10")!.top += 70;
+  timers[1]();
+  expect(t.resumeScrollTop.value).toBe(1102);
+  t.suspendHistoryForHide();
+  t.restoreVisibleRow();
+  t.shouldPullHistoryFromTop();
+  boxes.get("msg-10")!.top += 120;
+  timers[2]();
+  timers[3]();
+  expect(t.resumeScrollTop.value).toBe(1102);
+});

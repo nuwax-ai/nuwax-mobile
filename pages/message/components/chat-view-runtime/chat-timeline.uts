@@ -115,6 +115,11 @@ export class ChatTimeline {
   private chatRowsRetired = 0;
   private chatWindowCompact = false;
   private chatWindowScrollTimer = 0;
+  private chatScrollDirection = 0;
+  readonly resumeScrollTop = ref<number>(0);
+  private resumeRowId = "";
+  private resumeRowTop = 0;
+  private resumeRevision = 0;
   private chatPressureTimer = 0;
   readonly chatRenderProtected = chatForegroundPressure;
 
@@ -230,7 +235,7 @@ export class ChatTimeline {
     });
     members.forEach((binding: ChatWindowBinding, id: string): void => {
       this.restoreChatRichBody(binding.row);
-      if (previousMembers.get(id) !== binding) this.view.media.restoreCachedChatWindowRow(binding.row);
+      if (previousMembers.get(id) !== binding) this.view.media.restoreCachedChatWindowRow(binding.row, next);
     });
   }
 
@@ -345,11 +350,18 @@ export class ChatTimeline {
   private estimateChatRowHeight(row: ImMsgRow, index: number): number {
     const textHeight = 70 + Math.min(450, Math.floor(row.bodyText.length / 24) * 18);
     if (row.revoked) return textHeight;
+    // 未测量的卡片如果都按一行文字估高，快滑经过一组卡片会错算数屏，
+    // 还会一次挂载过多地图与投票组件。按地图、标题与操作区的实际布局留位。
+    if ((row.msgType == "location" && row.locationValid) || (row.msgType == "vote" && row.dataCard != null)) {
+      const sender = this.view.session.isGroupLike.value && !this.view.presentation.isMine(row) ? 23 : 0;
+      const divider = this.view.presentation.dividerTimeOf(index).length > 0 ? 34 : 0;
+      return (row.msgType == "location" ? 228 : 190) + 18 + sender + divider;
+    }
     const standalone = row.msgType == "image" && row.imageUrl.length > 0;
     const photos = pictureContentHeight(row);
     // #ifdef APP
-    // 首屏向上展开时，竖屏视频可高达 320px。按气泡实际比例留位，避免用固定 200px 导致跳动。
-    if (this.isInitialChatWindow() && row.videoUrl.length > 0 && (row.msgType == "video" || row.msgType == "file")) {
+    // 历史页的竖屏视频同样可高达 320px。按气泡实际比例留位，避免用固定 200px 导致跳动。
+    if (row.videoUrl.length > 0 && (row.msgType == "video" || row.msgType == "file")) {
       const aspect = row.videoAspect > 0 ? row.videoAspect : peekLocalVideoAspect(row.videoUrl, this.view.session.convId.value, "");
       const name = this.view.session.isGroupLike.value && !this.view.presentation.isMine(row) ? 23 : 0;
       const time = this.view.presentation.dividerTimeOf(index).length > 0 ? 34 : 0;
@@ -385,7 +397,8 @@ export class ChatTimeline {
   }
 
   private measureChatWindow(): void {
-    if (!this.view.session.isChatActive()) return;
+    // 惯性滚动时原生位置与上一拍的 scrollTop 不同步，不能用两者的差重算列表原点。
+    if (!this.view.session.isChatActive() || this.chatScrolling.value) return;
     const list = uni.getElementById("im-chat-body");
     const origin = uni.getElementById("chat-window-origin");
     if (list == null || origin == null) return;
@@ -500,8 +513,9 @@ export class ChatTimeline {
     }
     // #endif
     const compact = tail || (!anchoring && !this.chatScrolling.value && !this.historyLock.value);
+    const direction = !anchoring && this.chatScrolling.value && !this.chatRenderProtected.value ? this.chatScrollDirection : 0;
     if (!rebuilt && (!compact || this.chatWindowCompact) &&
-        this.chatRowOffsets.coversViewport(previous, offset, this.chatViewport)) {
+        this.chatRowOffsets.coversViewport(previous, offset, this.chatViewport, direction)) {
       return;
     }
     let start = 0;
@@ -510,10 +524,10 @@ export class ChatTimeline {
       start = this.initialTailStart(count);
       if (previous.end == count) start = Math.min(start, previous.start);
     } else if (expanding) {
-      start = Math.min(previous.start, this.chatRowOffsets.range(offset, this.chatViewport, compact).start);
+      start = Math.min(previous.start, this.chatRowOffsets.range(offset, this.chatViewport, compact, direction).start);
     }
     // #endif
-    const next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact)
+    const next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction)
       : new ImRowWindow(start, count, this.chatRowOffsets.at(start), 0);
     next.end = Math.min(next.end, count);
     next.start = Math.min(next.start, next.end);
@@ -559,6 +573,7 @@ export class ChatTimeline {
       if (!this.view.session.isChatCurrent() || !this.view.session.chatInitialized) return;
       this.recordChatLifecycle("resume");
       this.resumeDeferredAnchor();
+      this.restoreVisibleRow();
     });
     watch((): ChatWindowView | null => this.captureChatWindow.value ? this.chatRows.value : null,
       (window: ChatWindowView | null): void => {
@@ -634,6 +649,8 @@ export class ChatTimeline {
 
   shouldPullHistoryFromTop(): boolean {
     // #ifdef APP
+    this.resumeRowId = "";
+    this.resumeRevision++;
     this.historyGestureUntil = this.listSettled.value && !this.historyLock.value ? Date.now() + this.HISTORY_GESTURE_MS : 0;
     // #endif
     this.chatWindowAnchorUntil = 0;
@@ -1104,6 +1121,8 @@ export class ChatTimeline {
   // #endif
 
   scrollToAnchorWithSettle(anchorId: string, followLatest: boolean = false): void {
+    this.resumeRowId = "";
+    this.resumeRevision++;
     this.historyGestureUntil = 0;
     this.cancelSettle();
     if (!this.canSettleEntry()) {
@@ -1390,7 +1409,58 @@ export class ChatTimeline {
   private historyVisibilityRevision = 0;
   private interruptedOlderPending = false;
 
+  // 同一页面从后台恢复时，记住首个可见消息在屏内的像素位置。只在几何确实变化时
+  // 纠偏，避免把行内阅读位置强制对齐到行首。新手势、搜索定位和再次隐藏均优先。
+  private rememberVisibleRow(): void {
+    this.resumeRevision++;
+    this.resumeRowId = "";
+    if (!this.listSettled.value || this.loadingOlder.value || this.jumpLocating || this.unreadLocating ||
+        this.pendingJumpId.length > 0 || this.chatLastScrollTop <= this.chatRowsOrigin + 50 ||
+        this.chatRenderWindow.value.end == 0 || this.messages.value.length == 0) return;
+    const body = uni.getElementById("im-chat-body");
+    const end = uni.getElementById("chat-bottom");
+    if (body == null || end == null) return;
+    const rect = body.getBoundingClientRect();
+    if (rect.height <= 0 || end.getBoundingClientRect().top <= rect.top + rect.height + this.NEAR_BOTTOM_PX) return;
+    const id = this.firstVisibleRowKey().msgId;
+    const node = uni.getElementById("msg-" + id);
+    if (node == null) return;
+    const row = node.getBoundingClientRect();
+    const y = row.top - rect.top;
+    if (y >= rect.height || y + row.height <= 2) return;
+    this.resumeRowId = id;
+    this.resumeRowTop = y;
+  }
+
+  restoreVisibleRow(): void {
+    if (this.resumeRowId.length == 0 || !this.view.session.isChatActive()) return;
+    const id = this.resumeRowId;
+    this.resumeRowId = "";
+    const revision = this.resumeRevision;
+    const top = this.resumeRowTop;
+    const correct = (): void => {
+      if (revision != this.resumeRevision || !this.view.session.isChatActive() || this.jumpLocating ||
+          this.unreadLocating || this.pendingJumpId.length > 0 || this.loadingOlder.value) return;
+      const body = uni.getElementById("im-chat-body");
+      const node = uni.getElementById("msg-" + id);
+      const origin = uni.getElementById("chat-window-origin");
+      if (body == null || node == null || origin == null) return;
+      const rect = body.getBoundingClientRect();
+      const row = node.getBoundingClientRect();
+      if (rect.height <= 0 || row.height <= 0 || Math.abs(row.top - rect.top - top) < 2) return;
+      // 用同一拍的两个原生矩形消除惯性位移，避免依赖鸿蒙不可靠的元素 scrollTop 读值。
+      const target = Math.max(0, this.chatRowsOrigin + row.top - origin.getBoundingClientRect().top - top);
+      this.scrollAnchor.value = "";
+      this.resumeScrollTop.value = target;
+    };
+    this.view.session.scheduleChatUiTimeout(correct, 32);
+    this.view.session.scheduleChatUiTimeout(correct, 220);
+  }
+
   suspendHistoryForHide(): void {
+    // #ifdef APP
+    this.rememberVisibleRow();
+    // #endif
     this.historyVisibilityRevision++;
     if (this.loadingOlder.value && !this.jumpLocating && !this.unreadLocating) {
       this.interruptedOlderPending = true;
@@ -1444,6 +1514,7 @@ export class ChatTimeline {
     this.chatScrollIdleTimer = 0;
     this.scrollMemoSaveTimer = 0;
     this.chatWindowScrollTimer = 0;
+    this.chatScrollDirection = 0;
     this.chatScrolling.value = false;
   }
 
@@ -1451,10 +1522,23 @@ export class ChatTimeline {
     if (!this.view.session.isChatActive()) return;
     const previousTop = this.chatLastScrollTop;
     this.chatLastScrollTop = Math.max(0, e.detail.scrollTop);
-    this.chatLastScrollAt = Date.now();
-    this.historyDiagnostics.scroll(this.chatLastScrollAt);
+    const now = Date.now();
+    const delta = this.chatLastScrollTop - previousTop;
+    const elapsed = Math.max(8, now - this.chatLastScrollAt);
+    // 按实际位移识别快滑，忽略程序化定位及首个没有速度样本的事件。
+    if (!this.chatScrolling.value || elapsed > 160) this.chatScrollDirection = 0;
+    else if (Math.abs(delta) * 400 >= this.chatViewport * elapsed) this.chatScrollDirection = delta < 0 ? -1 : 1;
+    else if (delta * this.chatScrollDirection < 0) this.chatScrollDirection = 0;
+    this.chatLastScrollAt = now;
+    this.historyDiagnostics.scroll(now);
     if (this.chatScrolling.value != true) {
       this.chatScrolling.value = true;
+    }
+    // 已消耗到安全余量时当次补行，不再额外等 16ms。普通移动仍合并更新和空洞预取。
+    const window = this.chatRenderWindow.value;
+    if (window.end > window.start && !this.chatRowOffsets.coversViewport(window,
+        Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin), this.chatViewport)) {
+      this.updateChatWindow();
     }
     if (this.chatWindowScrollTimer == 0) {
       this.chatWindowScrollTimer = setTimeout((): void => {

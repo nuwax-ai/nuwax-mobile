@@ -1,26 +1,30 @@
 <template>
-  <!-- 与 video 兄弟挂载，避免 iOS 全屏时销毁播放器子节点。画面点击独立接收，
-       长按与滚动仍交给消息行，只有控制条拦截触摸。 -->
+  <!-- 全屏时触摸层始终保留，隐藏的只是控件；合并转发页保留行内播放交互。 -->
   <view
     class="cvb"
     <!-- #ifdef APP-ANDROID -->
-    v-show="androidChatVideoHiddenBarPlayerId != props.playerId"
+    v-show="props.fullscreenOverlay == true || androidChatVideoHiddenBarPlayerId != props.playerId"
     <!-- #endif -->
     <!-- #ifdef APP-IOS || APP-HARMONY -->
     v-show="props.fullscreenOverlay == true || fullscreenChatVideoHiddenBarPlayerId != props.playerId"
     <!-- #endif -->
-    @click.stop="togglePlay"
+    @click.stop="handleSurfaceTap"
   >
     <view class="cvb__surface"
       @touchstart="handleFullscreenTouchStart($event)"
       @touchend="handleFullscreenTouchEnd($event)"
       @touchcancel="handleFullscreenTouchEnd($event)">
       <text v-if="dragPct >= 0" class="cvb__preview">{{ curText }} / {{ durText }}</text>
-      <view v-else-if="!playing" class="cvb__resume">
+      <view v-else-if="controlsVisible && !playing" class="cvb__resume" @click.stop="togglePlay">
         <image class="cvb__resume-icon" src="/static/images/icon-video-play.png" mode="aspectFit" />
       </view>
     </view>
-    <view class="cvb__bar" :class="props.fullscreenOverlay == true ? 'cvb__bar--fullscreen' : ''"
+    <view v-if="props.fullscreenOverlay == true && controlsVisible" class="cvb__close" @click.stop="closeFullscreen"
+      @touchstart.stop="blockTouch" @touchend.stop="blockTouch">
+      <view class="cvb__cross cvb__cross--left" />
+      <view class="cvb__cross cvb__cross--right" />
+    </view>
+    <view v-if="controlsVisible" class="cvb__bar" :class="props.fullscreenOverlay == true ? 'cvb__bar--fullscreen' : ''"
       @click.stop="blockTap" @touchstart.stop="blockTouch"
       @touchmove.stop="blockTouch" @touchend.stop="blockTouch" @touchcancel.stop="blockTouch">
       <text class="cvb__time">{{ clockText }}</text>
@@ -45,7 +49,7 @@
           <view v-if="hasDuration" class="cvb__track-dot" :style="{ left: pctText }" />
         </view>
       </view>
-      <view class="cvb__btn" @click.stop="toggleFullscreen">
+      <view v-if="props.fullscreenOverlay != true" class="cvb__btn" @click.stop="toggleFullscreen">
         <image class="cvb__expand" src="/static/images/icon-fullscreen.svg" mode="aspectFit" />
       </view>
     </view>
@@ -53,9 +57,10 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, nextTick, onUnmounted, ref } from "vue";
+  import { computed, nextTick, onUnmounted, ref, watch } from "vue";
   import {
     beginChatVideoFullscreen,
+    exitChatVideoFullscreenOnBack,
     formatVideoClock,
     chatVideoCurrentRef,
     chatVideoDurationRef,
@@ -83,8 +88,19 @@
   let fullscreenRequestPending = false;
   let barDisposed = false;
 
+  const revealed = ref(false);
+  let hideTimer = 0;
+
+  function clearHideTimer(): void {
+    if (hideTimer != 0) clearTimeout(hideTimer);
+    hideTimer = 0;
+  }
+
   onUnmounted(() => {
+    clearHideTimer();
     barDisposed = true;
+    // 全屏覆盖层的销毁由 fullscreenchange 驱动，Android 返回布局守卫尚需完成最后一帧。
+    if (props.fullscreenOverlay == true) return;
     // #ifdef APP-IOS || APP-HARMONY
     if (fullscreenChatVideoHiddenBarPlayerId.value == props.playerId) setChatVideoFullscreen(false);
     // #endif
@@ -105,6 +121,24 @@
   const dragPct = ref<number>(-1);
   /** 播放态（模板直读 computed，App-Android 方法调用绑定不收集方法体内依赖）。 */
   const playing = computed<boolean>((): boolean => playingRef.value);
+  const controlsVisible = computed<boolean>((): boolean => props.fullscreenOverlay != true || revealed.value);
+
+  function scheduleHide(): void {
+    clearHideTimer();
+    if (props.fullscreenOverlay != true || !revealed.value || !playing.value || dragPct.value >= 0) return;
+    hideTimer = setTimeout((): void => {
+      hideTimer = 0;
+      revealed.value = false;
+    }, 3000);
+  }
+
+  // 初次挂载时尚未收到 play，不把缓冲阶段误认作用户暂停。
+  if (props.fullscreenOverlay == true) {
+    watch(playing, (active: boolean): void => {
+      clearHideTimer();
+      revealed.value = !active;
+    });
+  }
   const hasDuration = computed<boolean>((): boolean => durRef.value > 0);
 
   const curText = computed<string>((): string => formatVideoClock(
@@ -164,6 +198,21 @@
   function togglePlay(): void {
     // 共用消息行的多选、长按、语音互斥和通话占用判断。
     if (dragPct.value < 0 && !fullscreenRequestPending) emit("toggle");
+  }
+
+  function handleSurfaceTap(): void {
+    if (props.fullscreenOverlay != true) {
+      togglePlay();
+      return;
+    }
+    if (dragPct.value >= 0) return;
+    revealed.value = !playing.value || !revealed.value;
+    scheduleHide();
+  }
+
+  function closeFullscreen(): void {
+    clearHideTimer();
+    exitChatVideoFullscreenOnBack();
   }
 
   /** 复用当前播放器进入原生全屏；先提交 controls，避免全屏层没有退出键。 */
@@ -259,17 +308,19 @@
     if (ratio < 0) {
       return;
     }
+    clearHideTimer();
     dragPct.value = Math.round(ratio * 1000) / 10;
   }
 
   function cancelTrackTouch(): void {
     dragPct.value = -1;
+    scheduleHide();
   }
 
   function handleTrackTouchEnd(): void {
     if (dragPct.value >= 0) {
       seekToRatio(dragPct.value / 100);
-      dragPct.value = -1;
+      cancelTrackTouch();
     }
   }
 </script>
@@ -290,6 +341,30 @@
     align-items: center;
     justify-content: center;
     background-color: rgba(0, 0, 0, 0.01);
+  }
+  .cvb__close {
+    position: absolute;
+    left: 16px;
+    top: 56px;
+    width: 40px;
+    height: 40px;
+    border-radius: 20px;
+    background-color: rgba(52, 52, 52, 0.8);
+  }
+  .cvb__cross {
+    position: absolute;
+    top: 10px;
+    left: 18.5px;
+    width: 3px;
+    height: 20px;
+    border-radius: 1px;
+    background-color: #ffffff;
+  }
+  .cvb__cross--left {
+    transform: rotate(45deg);
+  }
+  .cvb__cross--right {
+    transform: rotate(-45deg);
   }
   .cvb__resume {
     width: 48px;
@@ -322,7 +397,8 @@
     background-color: rgba(0, 0, 0, 0.64);
   }
   .cvb__bar--fullscreen {
-    margin-bottom: 24px;
+    margin-bottom: 32px;
+    padding-right: 20px;
   }
   .cvb__btn {
     width: 44px;

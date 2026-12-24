@@ -2,6 +2,7 @@ import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
 import { createImWorkSampler } from "@/utils/diagnostics/imWork";
 import { objectI18nParams } from "@/utils/i18nParams";
 import { nextTick, ref } from "vue";
+import { ImRowWindow } from "@/utils/im/rowWindow";
 import { ImMsgAtt, ImMsgRow } from "../chat-view-model/message-types";
 import { ChatAudioPlayback } from "../chat-view-model/audio-playback";
 import { AudioFile, AudioUploader } from "@/servers/audioUploader";
@@ -164,12 +165,16 @@ export class ChatMedia {
     return retry == 0 ? `${edge}:${url}` : `${edge}:retry-${retry}:${url}`;
   }
 
-  private restoreHarmonyPicture(url: string, retry: number): string {
+  private restoreHarmonyPicture(url: string, retry: number, next: ImRowWindow | null = null): string {
     const edge = this.CHAT_ATTACHMENT_THUMBNAIL_EDGE;
     const key = this.chatThumbnailKey(url, edge, retry);
     const path = this.chatThumbnails.cachedPath(key);
     if (path.length > 0 || retry > 0 || !this.view.session.isChatCurrent()) return path;
     const cached = peekLocalChatImage(imageWidthVariant(url, edge), this.view.session.convId.value);
+    // 索引已命中时也要先回收离屏项。等异步队列腾位置会使快滑中已缓存的图出现空档。
+    if (cached.length > 0 && !this.chatThumbnails.canResolve(key, edge, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)) {
+      this.trimChatThumbnailCache(1, edge * edge * 4, next);
+    }
     return this.chatThumbnails.restore(key, edge, cached, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES);
   }
 
@@ -1072,10 +1077,10 @@ export class ChatMedia {
   private readonly avatarAttemptedUrls = new Set<string>();
 
   // #ifdef APP-HARMONY
-  private trimChatThumbnailCache(reserveEntries: number = 0, reserveBytes: number = 0): void {
+  private trimChatThumbnailCache(reserveEntries: number = 0, reserveBytes: number = 0, next: ImRowWindow | null = null): void {
     const pinned = new Set<string>();
     const timeline = this.view.timeline;
-    const range = timeline.chatRenderWindow.value;
+    const range = next ?? timeline.chatRenderWindow.value;
     const rows = timeline.messages.value;
     const pressured = timeline.chatRenderProtected.value;
     for (let i = range.start; i < range.end && i < rows.length; i++) {
@@ -1536,7 +1541,7 @@ export class ChatMedia {
   }
   // #endif
 
-  restoreCachedChatWindowRow(row: ImMsgRow): void {
+  restoreCachedChatWindowRow(row: ImMsgRow, next: ImRowWindow | null = null): void {
     // #ifdef APP
     // 随行恢复已就绪的封面和比例，滚动期间不读盘、不取帧。
     if (row.videoUrl.length > 0 && this.view.session.isChatCurrent()) {
@@ -1559,19 +1564,17 @@ export class ChatMedia {
     for (let i = 0; i < row.imageAtts.length; i++) this.restoreLocalChatImage(row, row.imageAtts[i]);
     // #endif
     // #ifdef APP-HARMONY
-    // Even a cached source creates a native image node. Harmony can miss its
-    // first paint if the node is mounted during a scroll. The idle pump reuses
-    // the cached path once scrolling settles.
-    if (this.view.timeline.chatRenderProtected.value || this.view.timeline.chatScrolling.value) return;
+    // 滑动时只复用缓存索引里的缩略图。未命中仍等停稳后进限流队列，不取原图。
+    if (this.view.timeline.chatRenderProtected.value) return;
     if (row.imageUrl.length > 0 && !row.imageFailed && row.imageThumbnailUrl.length == 0) {
       const original = this.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl;
-      row.imageThumbnailUrl = this.restoreHarmonyPicture(original, row.imageRetry);
+      row.imageThumbnailUrl = this.restoreHarmonyPicture(original, row.imageRetry, next);
     }
     for (let i = 0; i < row.imageAtts.length; i++) {
       const attachment = row.imageAtts[i];
       if (attachment.url.length == 0 || attachment.imageFailed || attachment.thumbnailUrl.length > 0) continue;
       const original = this.chatMediaOrigins.get(attachment.url) ?? attachment.url;
-      attachment.thumbnailUrl = this.restoreHarmonyPicture(original, attachment.imageRetry);
+      attachment.thumbnailUrl = this.restoreHarmonyPicture(original, attachment.imageRetry, next);
     }
     // #endif
   }
@@ -1815,7 +1818,13 @@ export class ChatMedia {
   }
 
   refreshChatWindowMedia(): void {
-    if (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value) return;
+    if (!this.view.session.isChatActive()) return;
+    if (this.view.timeline.chatScrolling.value) {
+      // 快速连续经过同一批图片可能一次都没停在它们上面。每次换窗至多启动一次
+      // 文件预取，不启动解码队列，不在异步返回时改写已复用的消息行。
+      if (this.chatImageWorkers == 0) this.prefetchChatPictures(true);
+      return;
+    }
     const range = this.view.timeline.chatRenderWindow.value;
     const rows = this.view.timeline.messages.value;
     const workerLimit = this.view.timeline.chatRenderProtected.value ? 1 : this.CHAT_IMAGE_WORKERS;
@@ -1830,36 +1839,32 @@ export class ChatMedia {
   }
 
   /**
-   * 窗口外上方相邻区图片预取（微信式「提前取」，refreshVideoCovers 同款口径）：
-   * 滚动停止后由 refreshChatWindowMedia 尾部带动，把窗口上缘以上
-   * CHAT_WINDOW_PREFETCH_ROWS 行内受保护图片地址先过 resolveChatImage 落进
-   * 本地文件缓存——行滚进窗口时 prepareChatRowImage 的 lookupLocalMediaFile
-   * 直接命中，挂载不再等网络（鸿蒙 additionally 只差本地缩略图派生）。
-   * 翻历史是主场景，只向上预取；远程直链原生挂载即可拉取、SVG 有独立链，均
-   * 不经此队列。不写行字段（行不在窗口，进窗后由正常解析链绑定）；会话代际
-   * 由 resolveChatImage 内部 stamp 校验兜底。完成一张继续下一张直到队列清空。
+   * 只把受保护的图片变体放进本地文件缓存。滑动时只取当前窗口，停止后串行预取
+   * 上方相邻行。共用单个在途请求，使用 resolveChatImage 的会话和版本校验。
    */
-  private prefetchChatPictures(): void {
+  private prefetchChatPictures(moving: boolean = false): void {
     // #ifdef APP
     if (this.chatPicturePrefetchBusy || !this.view.session.isChatActive()) return;
     const timeline = this.view.timeline;
-    if (timeline.chatScrolling.value || timeline.chatRenderProtected.value) return;
+    if (timeline.chatScrolling.value != moving || timeline.chatRenderProtected.value) return;
     const range = timeline.chatRenderWindow.value;
     const rows = timeline.messages.value;
-    const from = Math.max(0, range.start - this.CHAT_WINDOW_PREFETCH_ROWS);
+    const from = moving ? range.start : Math.max(0, range.start - this.CHAT_WINDOW_PREFETCH_ROWS);
+    const end = moving ? range.end : range.start;
     let pending = "";
     let pendingEdge = 0;
-    for (let i = range.start - 1; i >= from && pending.length == 0; i--) {
+    for (let i = end - 1; i >= from && pending.length == 0; i--) {
       if (i >= rows.length) continue;
       const row = rows[i];
-      if (row.revoked || row.local) continue;
-      pending = this.nextPrefetchPictureUrl(row.imageUrl);
+      if (row.revoked || row.local || row.historyReservedHeight > 0) continue;
+      if (!row.imageFailed && !row.imageLoaded) pending = this.nextPrefetchPictureUrl(row.imageUrl);
       if (pending.length > 0) {
         pendingEdge = 300;
         break;
       }
       for (let a = 0; a < row.imageAtts.length && pending.length == 0; a++) {
-        pending = this.nextPrefetchPictureUrl(row.imageAtts[a].url);
+        const att = row.imageAtts[a];
+        if (!att.imageFailed && !att.loaded) pending = this.nextPrefetchPictureUrl(att.url);
       }
       if (pending.length > 0) pendingEdge = 260;
     }
@@ -2266,6 +2271,9 @@ export class ChatMedia {
     this.applyVideoFullscreenChange(msgId, fullscreen);
   }
 
+  // #endif
+
+  // #ifdef APP
   toggleContainerFullscreenVideo(msgId: string): void {
     const playerId = this.chatVideoKeyOf(msgId);
     const el = this.getChatVideoElement(msgId);
@@ -2292,24 +2300,17 @@ export class ChatMedia {
     // #endif
     this.cancelChatVideoFullscreenSettle();
     if (!fullscreen) {
-      // 全屏退出后暂停，恢复封面与待播放状态。
-      // pause 推迟一拍：立即暂停会让原生控制器以「暂停态」在返回帧上浮现一闪
-      // （真机：退出全屏后底部播放控件在封面上闪现）；先让 controls=false 的
-      // 响应式提交与 Android 原位布局守卫的返回帧走完。期间又进全屏则不停。
+      // 先停止声音和常亮，再等原生容器归位后卸载播放器。原生 pause 回调可能晚于卸载。
+      try { this.getChatVideoElement(msgId)?.pause(); } catch (_error) {}
+      this.settlePausedVideo(msgId);
       this.chatVideoFullscreenSettleTimer = setTimeout((): void => {
         this.chatVideoFullscreenSettleTimer = 0;
         if (chatVideoFullscreen.value) return;
-        const exitEl = this.getChatVideoElement(msgId);
-        if (exitEl != null) {
-          try {
-            exitEl.pause();
-          } catch (_error) {}
-        }
         // #ifdef APP
         // 全屏退出后恢复原封面和待播放状态，不保留暂停帧。
         this.restoreVideoPosterRow(msgId);
         // #endif
-      }, 250) as number;
+      }, 80) as number;
       return;
     }
     this.chatVideoFullscreenSettleTimer = setTimeout((): void => {

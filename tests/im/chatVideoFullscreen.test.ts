@@ -173,7 +173,7 @@ describe.each(["ios", "harmony"])("%s chat video control visibility", platform =
 
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("isolates scrub preview, cancel and release from play toggles on %s", platform => {
+function videoBar(platform: string, fullscreenOverlay: boolean) {
   const source = readFileSync("components/chat-video-bar/chat-video-bar.uvue", "utf8");
   const script = source.split('<script setup lang="uts">')[1].split("</script>")[0]
     .replace(/^\s*import [\s\S]*?from "[^"]+";/gm, "");
@@ -182,16 +182,50 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("isolates scrub preview, canc
     "({ chatVideoCurrentRef, chatVideoDurationRef, chatVideoPlayingRef, formatVideoClock, updateChatVideoProgress })", { ref }, platform);
   control.updateChatVideoProgress("video", 12, 120);
   const emit = vi.fn(), seek = vi.fn();
+  let notify = (_active: boolean) => {};
+  let dispose = () => {};
   const track = { getBoundingClientRect: () => ({ left: 15, width: 100 }) };
   const api = new Function("scope", `with(scope) {
     ${transformSync(utsForPlatform(script, platform), {loader:"ts"}).code}
-    return { togglePlay, handleTrackTouch, handleTrackTouchEnd, cancelTrackTouch, curText };
+    return { togglePlay, handleSurfaceTap, controlsVisible, handleTrackTouch, handleTrackTouchEnd, cancelTrackTouch, curText };
   }`)({
     ...control, ref, computed: (fn: Function) => ({ get value() { return fn(); } }),
-    defineProps: () => ({ playerId: "video" }), defineEmits: () => emit, onUnmounted: () => {},
+    defineProps: () => ({ playerId: "video", fullscreenOverlay }), defineEmits: () => emit,
+    onUnmounted: (fn: () => void) => { dispose = fn; },
+    watch: (_ref: unknown, fn: typeof notify) => { notify = fn; },
     uni: { getElementById: (id: string) => id === "video" ? { seek } : track },
   });
   const drag = (clientX: number) => api.handleTrackTouch({ touches: [{ clientX }] });
+  const play = (active: boolean) => { control.chatVideoPlayingRef("video").value = active; notify(active); };
+  return { api, emit, seek, drag, play, dispose };
+}
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reveals fullscreen controls without pausing, defers hiding during seek and keeps pause controls on %s", platform => {
+  const { api, emit, play, drag, dispose } = videoBar(platform, true);
+  expect(api.controlsVisible.value).toBe(false);
+  play(true);
+  expect(api.controlsVisible.value).toBe(false);
+  api.handleSurfaceTap();
+  expect(api.controlsVisible.value).toBe(true);
+  expect(emit).not.toHaveBeenCalled();
+  drag(65);
+  vi.advanceTimersByTime(4000);
+  expect(api.controlsVisible.value).toBe(true);
+  api.handleTrackTouchEnd();
+  vi.advanceTimersByTime(3000);
+  expect(api.controlsVisible.value).toBe(false);
+  play(false);
+  vi.advanceTimersByTime(4000);
+  expect(api.controlsVisible.value).toBe(true);
+  play(true);
+  expect(api.controlsVisible.value).toBe(false);
+  api.handleSurfaceTap();
+  dispose();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("isolates scrub preview, cancel and release from play toggles on %s", platform => {
+  const { api, seek, emit, drag } = videoBar(platform, false);
   drag(65);
   expect(api.curText.value).toBe("01:00");
   api.togglePlay();

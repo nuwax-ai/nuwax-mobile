@@ -543,6 +543,7 @@ it("loads an older page after one downward pull starting at the message boundary
     ref: (value: unknown) => ({ value }),
     resetChatSwipeClickGuard: vi.fn(),
     startChatVideoBackSwipe: vi.fn(),
+    setChatBodyTouchLocked: vi.fn(), stopChatBodyFling: () => false,
   }, "APP-ANDROID");
   const gestures = new Gestures({
     timeline: { shouldPullHistoryFromTop: () => true, handleLoadOlder: load },
@@ -558,12 +559,15 @@ it("loads an older page after one downward pull starting at the message boundary
 
 function loadChatGestures() {
   const calls: { name: string; args: unknown[] }[] = [];
+  const setBodyTouchLocked = vi.fn();
+  const stopBodyFling = vi.fn(() => false);
   const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {
     ref: (value: unknown) => ({ value }),
     resetChatSwipeClickGuard: vi.fn(),
     startChatVideoBackSwipe: vi.fn(),
     finishChatVideoBackSwipe: vi.fn(),
     markChatSwipeClickSwallowed: vi.fn(),
+    setChatBodyTouchLocked: setBodyTouchLocked, stopChatBodyFling: stopBodyFling,
     chatMoreDrawerShown: { value: false },
     uni: { hideKeyboard: vi.fn() },
   }, "APP-ANDROID");
@@ -579,7 +583,7 @@ function loadChatGestures() {
   gestures.moreDrawerRef.value = {
     $callMethod: (name: string, ...args: unknown[]) => calls.push({ name, args }),
   };
-  return { gestures, calls };
+  return { gestures, calls, setBodyTouchLocked, stopBodyFling };
 }
 
 const finger = (x: number, y: number, id: number) => ({ identifier: id, screenX: x, screenY: y, clientX: x, clientY: y });
@@ -649,6 +653,22 @@ it("Android 左滑拉出抽屉跟手期间阻止消息列表滚动，纵向滚�
   expect(vertical.calls).toEqual([]);
 });
 
+it("Android 消息主体起手锁住列表原生触摸拦截并中止惯性滚动，纵向意图或抬手放开", () => {
+  const horizontal = loadChatGestures();
+  horizontal.gestures.handleBodyTouchStart({ touches: [finger(300, 400, 1)] });
+  expect(horizontal.stopBodyFling).toHaveBeenCalledTimes(1);
+  expect(horizontal.setBodyTouchLocked.mock.calls).toEqual([[true]]);
+  horizontal.gestures.handlePageTouchMove({ touches: [finger(260, 402, 1)], preventDefault() {} });
+  expect(horizontal.setBodyTouchLocked.mock.calls).toEqual([[true]]);
+  horizontal.gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(260, 402, 1)] });
+  expect(horizontal.setBodyTouchLocked).toHaveBeenLastCalledWith(false);
+
+  const vertical = loadChatGestures();
+  vertical.gestures.handleBodyTouchStart({ touches: [finger(300, 400, 1)] });
+  vertical.gestures.handlePageTouchMove({ touches: [finger(298, 340, 1)], preventDefault() {} });
+  expect(vertical.setBodyTouchLocked).toHaveBeenLastCalledWith(false);
+});
+
 it("ignores split multi-touch events from Android where each finger arrives in its own touches array", () => {
   const { gestures, calls } = loadChatGestures();
   const right = finger(299.17, 459.77, 1);
@@ -699,7 +719,7 @@ it.each(platforms)("%s 隐藏时立即移除透明抽屉的触摸拦截，恢复
 it("iOS 仅列表收到取消事件时结束抽屉跟手，下一次单指仍可翻页", () => {
   const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {
     ref: (value: unknown) => ({ value }), resetChatSwipeClickGuard: vi.fn(), startChatVideoBackSwipe: vi.fn(),
-    finishChatVideoBackSwipe: vi.fn(), markChatSwipeClickSwallowed: vi.fn(), uni: { hideKeyboard: vi.fn() },
+    finishChatVideoBackSwipe: vi.fn(), markChatSwipeClickSwallowed: vi.fn(), uni: { hideKeyboard: vi.fn() }, setChatBodyTouchLocked: vi.fn(), stopChatBodyFling: () => false,
   }, "APP-IOS");
   const load = vi.fn(), drawer = vi.fn();
   const g = new Gestures({

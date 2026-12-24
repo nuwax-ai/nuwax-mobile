@@ -114,11 +114,14 @@ export class ChatMedia {
   private readonly chatImageRetryVersions = new Map<string, number>();
   private chatImageGeneration = 0;
 
-  /** 窗口外上方相邻区图片预取（微信式「提前取」）：单飞背压 + url 尝试去重
-   *  （尝试集超上限整体清空，重试代价只是一次缓存查询）；详见 prefetchChatPictures。 */
+  /** 窗口外上方相邻区预取半径（行）：图片缓存预落与视频封面预生成共用，
+   *  微信式「提前取」——行滚进窗口时缓存/封面已就绪。 */
+  private readonly CHAT_WINDOW_PREFETCH_ROWS = 12;
+
+  /** 图片预取（详见 prefetchChatPictures）：单飞背压 + url 尝试去重
+   *  （尝试集超上限整体清空，重试代价只是一次缓存查询）。 */
   private chatPicturePrefetchBusy = false;
   private readonly chatPicturePrefetchAttempts = new Set<string>();
-  private readonly CHAT_PICTURE_PREFETCH_ROWS = 12;
 
   // #ifdef APP-HARMONY
   private readonly chatThumbnails = new ChatThumbnailCache();
@@ -676,13 +679,21 @@ export class ChatMedia {
     const range = this.view.timeline.chatRenderWindow.value;
     const rows = this.view.timeline.messages.value;
     let candidate: ImMsgRow | null = null;
-    for (let i = Math.min(range.end, rows.length) - 1; i >= range.start; i--) {
+    // 窗口上缘外再探 CHAT_WINDOW_PREFETCH_ROWS 行：视频封面预生成（微信对视频的
+    // 「提前」= 封面/首帧，本体仍点播流式不预拉）；窗口外行只排候选不回填行字段，
+    // 封面落 videoCovers 缓存，行滚进窗口时 restoreVideoCover 直接命中。
+    const prefetchFrom = Math.max(0, range.start - this.CHAT_WINDOW_PREFETCH_ROWS);
+    for (let i = Math.min(range.end, rows.length) - 1; i >= prefetchFrom; i--) {
       const row = rows[i];
       if (row.videoUrl.length == 0 || row.revoked) continue;
-      if (this.restoreVideoCover(row)) {
-        this.scheduleChatMediaRefresh();
-      } else if (candidate == null && !this.videoCoverAttempts.has(row.videoUrl) &&
-          (row.videoCoverUrl.length == 0 || row.videoLocalSource.length > 0 || (row.local && row.localPath.length > 0))) {
+      if (i >= range.start) {
+        if (this.restoreVideoCover(row)) {
+          this.scheduleChatMediaRefresh();
+        } else if (candidate == null && !this.videoCoverAttempts.has(row.videoUrl) &&
+            (row.videoCoverUrl.length == 0 || row.videoLocalSource.length > 0 || (row.local && row.localPath.length > 0))) {
+          candidate = row;
+        }
+      } else if (candidate == null && !row.local && !this.videoCoverAttempts.has(row.videoUrl) && row.videoCoverUrl.length == 0) {
         candidate = row;
       }
     }
@@ -1730,7 +1741,7 @@ export class ChatMedia {
   /**
    * 窗口外上方相邻区图片预取（微信式「提前取」，refreshVideoCovers 同款口径）：
    * 滚动停止后由 refreshChatWindowMedia 尾部带动，把窗口上缘以上
-   * CHAT_PICTURE_PREFETCH_ROWS 行内受保护图片地址先过 resolveChatImage 落进
+   * CHAT_WINDOW_PREFETCH_ROWS 行内受保护图片地址先过 resolveChatImage 落进
    * 本地文件缓存——行滚进窗口时 prepareChatRowImage 的 lookupLocalMediaFile
    * 直接命中，挂载不再等网络（鸿蒙 additionally 只差本地缩略图派生）。
    * 翻历史是主场景，只向上预取；远程直链原生挂载即可拉取、SVG 有独立链，均
@@ -1744,7 +1755,7 @@ export class ChatMedia {
     if (timeline.chatScrolling.value || timeline.chatRenderProtected.value) return;
     const range = timeline.chatRenderWindow.value;
     const rows = timeline.messages.value;
-    const from = Math.max(0, range.start - this.CHAT_PICTURE_PREFETCH_ROWS);
+    const from = Math.max(0, range.start - this.CHAT_WINDOW_PREFETCH_ROWS);
     let pending = "";
     let pendingEdge = 0;
     for (let i = range.start - 1; i >= from && pending.length == 0; i--) {

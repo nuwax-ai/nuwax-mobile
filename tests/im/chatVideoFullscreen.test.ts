@@ -41,7 +41,10 @@ function harness(platform = "android", disabled = false) {
     computed: (read: () => unknown) => ({ get value() { return read(); } }),
     getImSessionStamp: () => "test-account",
   }, platformFlag);
-  const session = new Session({ gestures: { closePullEntryDialog: () => false } });
+  const session = new Session({
+    composer: { expanded: { value: false } },
+    gestures: { closePullEntryDialog: () => false },
+  });
   const handleBack = session.onPageBackPress.bind(session);
   const chat = readFileSync("pages/message/chat.uvue", "utf8");
   const backStart = chat.indexOf("  onBackPress(");

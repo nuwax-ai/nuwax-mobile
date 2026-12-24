@@ -1,6 +1,7 @@
 import { computed, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
 // #ifdef APP-ANDROID
 import AppCompatEditText from "androidx.appcompat.widget.AppCompatEditText";
+import Build from "android.os.Build";
 import Gravity from "android.view.Gravity";
 import Layout from "android.text.Layout";
 // #endif
@@ -326,6 +327,16 @@ export class ChatKeyboard {
     this.blurMainChatInput();
   }
 
+  // #ifdef APP-ANDROID
+  handleAndroidKeyboardClosed(): void {
+    if (this.view.composer.expanded.value) {
+      this.view.composer.handleAndroidExpandedKeyboardClosed();
+      return;
+    }
+    this.blurMainChatInputAfterKeyboardClosed();
+  }
+  // #endif
+
   /**
    * 键盘被系统收起但输入框没失焦（Android 键盘右上「下三角」/ 鸿蒙收起箭头）时强制重开：
    * 原生控件仍持焦点、光标还在闪，`focus` 属性对已聚焦控件是空操作，键盘唤不回。
@@ -492,27 +503,28 @@ export class ChatKeyboard {
    *  帧首读 insets → 同帧内落地让位，节拍与键盘动画帧天然同源）。 */
   androidImeRafId: number = 0;
 
-  /** 直读 IME insets 高度（CSS px）；仅 APP-ANDROID 有实现，其余平台恒 0。 */
+  /** 直读 IME insets 高度（CSS px），-1 表示当前没有可用读数。 */
   private readAndroidImeHeight(): number {
     // #ifdef APP-ANDROID
+    if (Build.VERSION.SDK_INT < 30) return -1;
     try {
       const activity = UTSAndroid.getUniActivity();
-      if (activity == null) return 0;
+      if (activity == null) return -1;
       const win = activity.getWindow();
-      if (win == null) return 0;
+      if (win == null) return -1;
       const decor = win.getDecorView();
-      if (decor == null) return 0;
+      if (decor == null) return -1;
       const insets = decor.getRootWindowInsets();
-      if (insets == null) return 0;
+      if (insets == null) return -1;
       const ime = insets.getInsets(8);
-      if (ime == null || ime.bottom <= 0) return 0;
+      if (ime == null) return -1;
       const height = UTSAndroid.devicePX2px(ime.bottom);
       return height > 0 ? height : 0;
     } catch (_error) {
-      return 0;
+      return -1;
     }
     // #endif
-    return 0;
+    return -1;
   }
 
   /** 面板开启时间戳（setPanel 开面板时记录）：区分键盘收起动画的过渡高度与真升起。 */
@@ -594,6 +606,16 @@ export class ChatKeyboard {
       // #endif
     }
   }
+
+  // #ifdef APP-IOS
+  /** 显式收起展开输入框时，与键盘动画同时启动会话让位的回落。 */
+  resetIosExpandedInputLift(): void {
+    this.cancelIosKbDebounce();
+    this.cancelIosKbShortHold();
+    this.kbFocusReqTs = 0;
+    this.applyKeyboardHeight(0, "predict");
+  }
+  // #endif
 
   /* ★armKbWatchdog / scheduleIosKbApply 声明在 applyKeyboardHeight 之后（UTS 不提升
      声明，error18）：两者回调体引用它；其调用点（focus 预测预抬 / iOS 键盘事件分发）
@@ -736,15 +758,16 @@ export class ChatKeyboard {
     // 与事件回调读数一致时不动（事件正常的机型零开销）；不一致 = 事件丢了，轮询接管；
     // 升降动画沿的中间回声值拦下（isKbEdgeEcho：升沿矮回声/降沿正回声），终值/归零放行
     let applied = false;
-    if (height != this.keyboardHeight.value && !this.isKbEdgeEcho(height)) {
+    if (height >= 0 && height != previousHeight && !this.isKbEdgeEcho(height)) {
       this.applyKeyboardHeight(height, "event");
       applied = true;
     }
-    // 部分机型收起键盘不派发 blur，且键盘高度事件也可能丢失；轮询确认从正高度归零后
-    // 主动断开输入框焦点，避免键盘消失后光标仍闪烁。
+    // 高度事件丢失时，轮询归零接管系统收起后的面板和焦点处理。
+    // #ifdef APP-ANDROID
     if (applied && height <= 0 && previousHeight > 0) {
-      this.blurMainChatInputAfterKeyboardClosed();
+      this.handleAndroidKeyboardClosed();
     }
+    // #endif
     if (applied) {
       this.imeReadStreak = this.imeReadStreak + 1;
     } else {
@@ -791,13 +814,14 @@ export class ChatKeyboard {
 
   startAndroidImePolling(): void {
     // #ifdef APP-ANDROID
+    if (Build.VERSION.SDK_INT < 30) return;
     this.stopAndroidImePolling();
     // 弹起沿立即武装：transition 即刻 0ms（首笔真实高度到达直接落地，不等连续变化判定）；
     // keyboardHeight 保持真实值不预抬。武装解除见 pollAndroidImeHeight（连稳 3 拍/无键盘）
     this.kbRiseArmed = true;
     this.kbRiseStableTicks = 0;
     // 聚焦瞬间先校准：IME 实际未开而残留旧值时清零，避免输入坞跳到上一轮高度
-    if (this.keyboardHeight.value > 0 && this.readAndroidImeHeight() <= 0) {
+    if (this.keyboardHeight.value > 0 && this.readAndroidImeHeight() == 0) {
       this.applyKeyboardHeight(0, "event");
     }
     // 首拍走 rAF：下一渲染帧即捕获 IME insets 动画起步，让位与键盘同拍起步

@@ -20,7 +20,7 @@ vi.mock('../constants/i18n.local.constants.uts', () => ({ getLocalFallback: () =
 import request from '../servers/useRequest.uts';
 import { apiAuthIdpLoginList, apiAuthIdpSession } from '../servers/authIdp.uts';
 import { apiSpaceInviteInfo, apiSpaceInviteJoin } from '../servers/spaceInvite.uts';
-import { apiImConvDetail, apiImCreateP2pConversation, apiImCreateAgentConversation, apiImSpaceEnter } from '../servers/im.uts';
+import { apiImConvDetail, apiImCreateP2pConversation, apiImCreateAgentConversation, apiImSpaceEnter, apiImMessages } from '../servers/im.uts';
 
 class WebUTSJSONObject {
   constructor(value = {}) { Object.assign(this, value); }
@@ -65,6 +65,27 @@ describe('可选接口路由探测的错误提示', () => {
 function respond(code: string, data: unknown = null) {
   state.pending.success({ statusCode: 200, data: JSON.stringify({ code, data, message: '/login?local=1' }), header: {} });
 }
+
+it('会话后台刷新不提示临时错误，手动加载仍提示且后台鉴权失效仍跳转', async () => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10000);
+  try {
+    const background = apiImMessages('group', 0, 40, true);
+    respond('IM_10503');
+    await background;
+    expect(uni.showToast).not.toHaveBeenCalled();
+
+    const foreground = apiImMessages('group', 0, 40);
+    respond('IM_10503');
+    await foreground;
+    expect(uni.showToast).toHaveBeenCalledOnce();
+
+    const expired = apiImMessages('group', 0, 40, true);
+    respond('4010');
+    await expired;
+    expect(state.clear).toHaveBeenCalledOnce();
+    expect(state.redirect).toHaveBeenCalledOnce();
+  } finally { clock.mockRestore(); }
+});
 
 describe('H5 联合登录真实请求层', () => {
   it.each(['4010', '4011'])('邀请接口 %s 向登录处理器传递完整业务目标', async code => {

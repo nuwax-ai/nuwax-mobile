@@ -71,6 +71,7 @@
 - 样式变量统一放在 [uni.scss](uni.scss)
 - 统一主色（品牌蓝）为 `#1457F0`（SCSS：`$nuwax-selection-color`，UTS：`NUWAX_SELECTION_COLOR`，见 [constants/ui-colors.uts](constants/ui-colors.uts)）。后续需求中凡提到「蓝色」「淡蓝色」或「项目中统一的蓝色」，一律使用该色值，不要另起新的蓝色；淡色需求用该色的透明/浅色衍生值，不更换色相。
 - 业务接入本地诊断日志、性能采集和导出验收，先看 [docs/engineering/local-diagnostics.md](docs/engineering/local-diagnostics.md)，复用统一接口并遵守其中的隐私与平台边界。
+- 切 tab、滚动、进群首屏这类响应性能的分析与验收，按 [响应性能验收标准](docs/engineering/performance-acceptance.md) 执行：先对导出的诊断日志跑 `pnpm perf:accept` 再下结论；版本对比只在同机型同操作之间进行。
 
 ## 鸿蒙聊天输入框
 

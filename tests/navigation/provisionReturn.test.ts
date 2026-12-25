@@ -79,6 +79,7 @@ describe("配网完成返回终端", () => {
     setup(readFileSync("subpackages/pages/provision/provision-entry/provision-entry.uvue", "utf8"), {
       ref: (value: unknown) => ({ value }), useEspProvisioning: () => ({}),
       onLoad: (fn: (options: unknown) => void) => fn({}), onReady: vi.fn(),
+      setCurrentPageNavigationBarTitle: vi.fn(),
       setProvisionReturnUrl, PROVISION_TERMINAL_PAGE,
     }, "");
     expect(setProvisionReturnUrl).toHaveBeenCalledWith(terminalPath);

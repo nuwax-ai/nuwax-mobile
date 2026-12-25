@@ -49,6 +49,9 @@ export const chatOrder = loadUtsClass("pages/message/components/chat-view-model/
 
 export const chatTimelineImports = {
   ...chatOrder,
+  isWorkCommercialBlockedSync: () => false,
+  resolveRepoRequestOrigin: () => "https://example.test",
+  parseImRepoDocLinks: () => [],
   ...loadUtsClass("utils/im/imChatCache.uts", "({ CHAT_ENTRY_PAGE_SIZE })", {}),
   chatDeleteVersion: () => 0,
   getCachedChatHasMore: () => null,

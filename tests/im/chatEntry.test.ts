@@ -630,6 +630,21 @@ it('uses the actual list height for text and falls back safely during transition
   }
 });
 
+it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('covers the first viewport with a bounded window of location cards on %s', platform => {
+  const { timeline } = firstPageFixture(platform, 640);
+  timeline.messages.value = Array.from({ length: 20 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i), msgType: i >= 15 ? 'location' : 'text',
+    locationValid: i >= 15, bodyText: i >= 15 ? '' : '普通消息',
+  }));
+  timeline.putChatAnchorInWindow('chat-bottom');
+  const { start, end } = timeline.chatRenderWindow.value;
+  const selected = timeline.messages.value.slice(start, end);
+  const minimumHeight = selected.reduce((total: number, row: ImMsgRow) => total + (row.locationValid ? 190 : 56), 0);
+  expect(minimumHeight).toBeGreaterThanOrEqual(640);
+  expect(selected.length).toBeLessThan(10);
+  expect(selected.at(-1)?.msgId).toBe('19');
+});
+
 it('expands the first window when measured rows are shorter than cached video estimates', () => {
   const { timeline, rows } = firstPageFixture('APP-IOS');
   timeline.putChatAnchorInWindow('chat-bottom');

@@ -12,7 +12,7 @@
 | **PC web（基准）** | `ds-markdown`（内包 react-markdown 10.1）+ remark/rehype 生态，原生 HTML 矢量渲染 | Web | 对齐目标 |
 | **当前分支（proxy-web）** | 隐藏 web-view KaTeX → html2canvas 截 PNG → `<image>` 回填；H5 另保留 v-html 原生 | App + H5 + 小程序 | 当前主线 |
 
-**关键机制**：会话 markdown 有两条解析路径（调度 [aiMsgMarkdownParser.uts](subpackages/components/ai-msg/aiMsgMarkdownParser.uts)）——纯文本流式走 **uni-cmark**（cmark-gfm 全语法）；一旦含 ```` ``` ````/`![`/`$$`/`\[`/`\(`/表格/自定义标签，**整段切到自研 fallback**（[appMarkdownFallback.uts](subpackages/components/ai-msg/appMarkdownFallback.uts)）。fallback 的 `parseInline` 在 `12397a98` 已补齐多数行内语法；剩余缺口主要是嵌套列表、任务列表、图片错误占位等。
+**关键机制**：会话 markdown 有两条解析路径（调度 [aiMsgMarkdownParser.uts](../../subpackages/components/ai-msg/aiMsgMarkdownParser.uts)）——纯文本流式走 **uni-cmark**（cmark-gfm 全语法）；一旦含 ```` ``` ````/`![`/`$$`/`\[`/`\(`/表格/自定义标签，**整段切到自研 fallback**（[appMarkdownFallback.uts](../../subpackages/components/ai-msg/appMarkdownFallback.uts)）。fallback 的 `parseInline` 在 `12397a98` 已补齐多数行内语法；剩余缺口主要是嵌套列表、任务列表、图片错误占位等。
 
 ---
 

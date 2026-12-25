@@ -1,4 +1,6 @@
 // #ifdef APP
+import { hasPendingApiRequests } from "@/servers/useRequest";
+import { chatForegroundPressure } from "@/utils/im/chatFlushPressure";
 import { ImConvRow } from "./im-row-models.uts";
 import { isSystemConv } from "./im-row-helpers";
 import { ChatHistorySource } from "./chat-view-runtime/chat-history-source";
@@ -54,22 +56,51 @@ class EntryCandidate {
   }
 }
 
-/** 只在消息列表前台空闲期执行。先准备两个会话的详情，再串行准备末屏资源。 */
+// 只取与滚动容器相交的行，部分露出的首尾行也算可见。
+export function visibleChatRows(rows: ImConvRow[], top: number, height: number, rowHeight: number): ImConvRow[] {
+  if (height <= 0 || rowHeight <= 0) return [];
+  const offset = Math.max(0, top);
+  return rows.slice(Math.floor(offset / rowHeight), Math.min(rows.length, Math.ceil((offset + height) / rowHeight)));
+}
+
+class MediaBudget {
+  images = 6;
+  avatars = 4;
+  covers = 2;
+}
+
+// 列表切换时旧请求可能仍未结束。所有列表实例共用一个后台执行位。
+let preloadRunning = false;
+
+function delay(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => { setTimeout((): void => { resolve(); }, ms); });
+}
+
+/** 业务请求直接发出。只有列表预拉会在派发前等待空闲，持续繁忙时放弃本轮。 */
+async function waitForSlot(gap: number, current: () => boolean): Promise<boolean> {
+  if (gap > 0) await delay(gap);
+  for (let i = 0; i < 12 && current(); i++) {
+    if (!hasPendingApiRequests()) return true;
+    await delay(250);
+  }
+  return false;
+}
+
 export class ChatListPreload {
   private readonly source = new ChatHistorySource();
   private readonly stamp = getImSessionStamp();
   private readonly recent = new Map<string, number>();
-  private readonly votes = new Map<string, ImVoteCardState>();
+  private readonly order: string[] = [];
+  private vote: ImVoteCardState | null = null;
   private timer = 0;
   private generation = 0;
-  private running = false;
 
   stop(): void {
     this.generation++;
     if (this.timer != 0) clearTimeout(this.timer);
     this.timer = 0;
-    this.votes.forEach((vote: ImVoteCardState): void => { vote.release(); });
-    this.votes.clear();
+    this.vote?.release();
+    this.vote = null;
   }
 
   schedule(rows: () => ImConvRow[], visible: () => boolean, idle: () => boolean): void {
@@ -77,79 +108,117 @@ export class ChatListPreload {
     const generation = this.generation;
     this.timer = setTimeout((): void => {
       this.timer = 0;
-      if (this.generation != generation || !visible() || this.stamp != getImSessionStamp()) return;
-      if (this.running || !idle()) {
+      if (this.generation != generation || !visible() || this.stamp != getImSessionStamp() ||
+          chatForegroundPressure.value || isVoipAudioOccupied()) return;
+      if (preloadRunning || !idle()) {
         this.schedule(rows, visible, idle);
         return;
       }
       const revision = getLocalMediaCacheRevision();
       const current = (): boolean => this.generation == generation && visible() && idle() &&
-        this.stamp == getImSessionStamp() && revision == getLocalMediaCacheRevision() && !isVoipAudioOccupied();
-      void this.run(rows, current);
+        this.stamp == getImSessionStamp() && revision == getLocalMediaCacheRevision() &&
+        !chatForegroundPressure.value && !isVoipAudioOccupied();
+      void this.run(rows, current).then((): void => {
+        // 手势打断时只合并一次停稳检查，不在 scroll 回调逐行创建任务。
+        if (generation == this.generation && visible() && !idle()) this.schedule(rows, visible, idle);
+      }).catch((_error): void => { /* 后台准备失败不影响列表操作。 */ });
     }, 500);
   }
 
   private async run(rows: () => ImConvRow[], current: () => boolean): Promise<void> {
-    this.running = true;
+    preloadRunning = true;
     try {
       const list = rows();
       const entries: EntryCandidate[] = [];
-      for (let i = 0; i < Math.min(list.length, 8) && entries.length < 2; i++) {
+      const seen = new Set<string>();
+      for (let i = 0; i < list.length; i++) {
         const row = list[i];
-        if (row.convId.length == 0 || row.lastMsgSeq <= 0 || isSystemConv(row) ||
-            (row.convType != 2 && (row.convType != 1 || row.peerAgentId > 0 || row.tag.length > 0))) continue;
+        // 与 ChatSession.isGroupLike 一致，空间全员群属于团队会话。
+        const group = row.convType == 2 || row.convType == 4;
+        const direct = row.convType == 1 && row.peerAgentId <= 0 && row.tag.length == 0 && !isSystemConv(row);
+        if ((!group && !direct) || row.convId.length == 0 || row.lastMsgSeq <= 0 || seen.has(row.convId)) continue;
+        seen.add(row.convId);
         entries.push(new EntryCandidate(row.convId, row.lastMsgSeq, row.convType));
       }
       const valid = (entry: EntryCandidate): boolean => {
         if (!current() || chatDeleteVersion(entry.id) != entry.version) return false;
         const live = rows();
-        for (let i = 0; i < Math.min(live.length, 8); i++) {
+        for (let i = 0; i < live.length; i++) {
           if (live[i].convId == entry.id) return live[i].lastMsgSeq == entry.seq;
         }
         return false;
       };
       const ready: EntryCandidate[] = [];
+      let attempts = 0;
+      let transportFailures = 0;
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
-        if (!valid(entry)) continue;
         const key = entry.id + "|" + entry.seq + "|" + entry.version + "|" + getLocalMediaCacheRevision();
-        if (Date.now() - (this.recent.get(key) ?? 0) < 60000) continue;
-        // 暂时失败也要限频，不能在每次列表静默刷新时连续重试。
-        if (this.recent.size >= 16) this.recent.clear();
-        this.recent.set(key, Date.now() - 50000);
+        if (Date.now() < (this.recent.get(key) ?? 0)) continue;
+        // 两个会话一批，批内也串行。缓存命中仍让出时间给首屏绘制。
+        const gap = attempts == 0 ? 0 : (attempts % 2 == 0 ? 350 : 120);
+        if (!(await waitForSlot(gap, current))) return;
+        if (!valid(entry)) continue;
+        if (attempts == 0) recordDiagnosticMeasurements("chat_preload", "/pages/message/message",
+          `stage=window rows=${list.length} eligible=${entries.length}`);
+        attempts++;
+        if (!this.recent.has(key)) {
+          if (this.order.length >= 64) this.recent.delete(this.order.splice(0, 1)[0]);
+          this.order.push(key);
+        }
+        this.recent.set(key, Date.now() + 10000);
+        let fetched = false;
         try {
-          const records = await this.source.preloadEntry(entry.id, entry.seq, (): boolean => valid(entry));
+          const records = await this.source.preloadEntry(entry.id, entry.seq, (): boolean => valid(entry),
+            (): void => { fetched = true; });
+          if (fetched) transportFailures = 0;
           if (records == null || !valid(entry)) continue;
-          this.recent.set(key, Date.now());
+          this.recent.set(key, Date.now() + 60000);
+          // 消息页已可供进页使用，缩略图解析让到下一轮事件，避免回包与解析挤在同一帧。
+          await delay(16);
+          if (!valid(entry)) continue;
           entry.preview.collect(records);
           ready.push(entry);
-          recordDiagnosticMeasurements("chat_preload", "/pages/message/message", `stage=entry slot=${i} count=${records.length} type=${entry.kind}`);
-        } catch (_error) { /* 预拉失败仍由聊天页正常首拉。 */ }
+          recordDiagnosticMeasurements("chat_preload", "/pages/message/message",
+            `stage=entry slot=${i} count=${records.length} type=${entry.kind} network=${fetched ? 1 : 0}`);
+        } catch (_error) {
+          // 弱网连续失败不遍历整屏重试，保留前台正常首拉。
+          if (fetched) transportFailures++;
+          if (transportFailures >= 2) return;
+        }
       }
+      const budget = new MediaBudget();
       for (let i = 0; i < ready.length; i++) {
         const entry = ready[i];
         if (!valid(entry)) continue;
         try {
-          await this.prepareMedia(entry, (): boolean => valid(entry));
+          await this.prepareMedia(entry, (): boolean => valid(entry), budget);
         } catch (_error) { /* 某条资源不可用不影响其它会话。 */ }
       }
+      // 投票详情由共享状态异步拉取，放到队尾，不与图片或首拉同时启动。
+      for (let i = 0; i < ready.length && this.vote == null; i++) {
+        const entry = ready[i];
+        if (entry.preview.vote.length == 0 || !valid(entry)) continue;
+        if (await waitForSlot(150, (): boolean => valid(entry))) this.vote = acquireImVoteCard(entry.preview.vote);
+      }
     } finally {
-      this.running = false;
+      preloadRunning = false;
     }
   }
 
-  private async prepareMedia(entry: EntryCandidate, active: () => boolean): Promise<void> {
+  private async prepareMedia(entry: EntryCandidate, active: () => boolean, budget: MediaBudget): Promise<void> {
     const preview = entry.preview;
-    if (preview.vote.length > 0 && this.votes.size < 2 && !this.votes.has(preview.vote)) {
-      this.votes.set(preview.vote, acquireImVoteCard(preview.vote));
-    }
     let images = 0;
     let avatars = 0;
-    for (let i = 0; i < preview.images.length && active(); i++) {
+    for (let i = 0; i < preview.images.length && budget.images > 0; i++) {
+      if (!(await waitForSlot(120, active))) return;
+      budget.images--;
       const request = imageWidthVariant(preview.images[i], IMAGE_CHAT_WIDTH);
       if ((await resolveCachedDisplayImageUrl(request, 300, 300, "image", entry.id)).length > 0) images++;
     }
-    for (let i = 0; i < preview.avatars.length && active(); i++) {
+    for (let i = 0; i < preview.avatars.length && budget.avatars > 0; i++) {
+      if (!(await waitForSlot(120, active))) return;
+      budget.avatars--;
       const request = imageWidthVariant(preview.avatars[i], IMAGE_AVATAR_WIDTH);
       if ((await resolveCachedDisplayImageUrl(request, 96, 96, "avatar", entry.id)).length > 0) avatars++;
     }
@@ -158,7 +227,9 @@ export class ChatListPreload {
     let cover = false;
     if (video.length > 0) {
       cover = peekLocalVideoCover(video, entry.id).length > 0;
-      if (!cover) {
+      if (!cover && budget.covers > 0) {
+        if (!(await waitForSlot(250, active))) return;
+        budget.covers--;
         const server = new ChatVideoRangeServer(active);
         const temporary = new Set<string>();
         try {

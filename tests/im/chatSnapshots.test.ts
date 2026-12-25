@@ -17,7 +17,7 @@ function storage() {
 }
 function chat() {
   return loadUtsClass("utils/im/imChatCache.uts",
-    "({ getCachedChatRecords, setCachedChatRecords, getCachedChatHasMore, invalidateCachedChatRecords, patchCachedChatReaction })",
+    "({ getCachedChatRecords, setCachedChatRecords, getCachedChatHasMore, setCachedChatScroll, getCachedChatScroll, invalidateCachedChatRecords, patchCachedChatReaction })",
     { ...storage(), getImSessionStamp: () => owner });
 }
 beforeEach(() => {
@@ -64,17 +64,17 @@ it("淘汰旧会话不影响卡片，过期、超限或错误会话的消息按�
   const s = storage();
   s.saveChatSnapshot("vote", "1", { title: "first" });
   s.saveChatSnapshot("vote", "1", { title: "latest" });
-  for (let i = 0; i < 7; i++) s.saveChatSnapshot("page", String(i), { records: [{ convId: "x", msgId: "1" }] });
+  for (let i = 0; i < 17; i++) s.saveChatSnapshot("page", String(i), { records: [{ convId: "x", msgId: "1" }] });
   vi.runAllTimers();
   expect(s.readChatSnapshot("page", "0")).toBeNull();
-  expect(s.readChatSnapshot("page", "6")).toBeTruthy();
-  expect(chat().getCachedChatRecords("6")).toBeNull();
+  expect(s.readChatSnapshot("page", "16")).toBeTruthy();
+  expect(chat().getCachedChatRecords("16")).toBeNull();
   expect(s.readChatSnapshot("vote", "1")).toEqual({ title: "latest" });
   s.saveChatSnapshot("vote", "1", { title: "x".repeat(25000) });
   vi.runAllTimers();
   expect(s.readChatSnapshot("vote", "1")).toBeNull();
   vi.advanceTimersByTime(86400001);
-  expect(s.readChatSnapshot("page", "6")).toBeNull();
+  expect(s.readChatSnapshot("page", "16")).toBeNull();
 });
 
 it("本地成员仅预填展示字段，不把旧名单作为已刷新名单或权限依据", () => {
@@ -126,4 +126,23 @@ it("投票热缓存跟随会话、撤销和过期失效，重复挂载不再读�
     s.dropChatSnapshot("vote", "v");
     expect(s.readChatSnapshot("vote", "v")).toBeNull();
   } finally { get.mockRestore(); }
+});
+
+it("整屏预拉读写不淘汰已打开会话的锚点，写盘之前也可立即进入，撤回立即失效", () => {
+  const c = chat();
+  const page = (convId: string) => [{ convId, msgId: "1" }];
+  for (const id of ["a", "b", "c"]) {
+    c.setCachedChatRecords(id, page(id), true);
+    c.setCachedChatScroll(id, { anchorId: "1", distBottom: 80 });
+  }
+  for (let i = 0; i < 11; i++) c.setCachedChatRecords(String(i), page(String(i)), false, true);
+  expect(c.getCachedChatRecords("0", true)).toEqual(page("0"));
+  c.invalidateCachedChatRecords("1");
+  expect(c.getCachedChatRecords("1")).toBeNull();
+  vi.runAllTimers();
+  for (let i = 2; i < 11; i++) expect(c.getCachedChatRecords(String(i), true)).toEqual(page(String(i)));
+  for (const id of ["a", "b", "c"]) expect(c.getCachedChatScroll(id)?.distBottom).toBe(80);
+  expect(c.getCachedChatRecords("0")).toEqual(page("0"));
+  expect(c.getCachedChatHasMore("0")).toBe(false);
+  expect(c.getCachedChatScroll("a") == null).toBe(true);
 });

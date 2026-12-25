@@ -20,11 +20,21 @@ class PendingChatEntry {
 }
 let pendingEntry: PendingChatEntry | null = null;
 
-function matchingEntry(id: string, version: number): Promise<RequestResponse<any>> | null {
+function matchingEntry(id: string, version: number): Promise<RequestResponse<any> | null> | null {
   const pending = pendingEntry;
   if (pending == null || pending.id != id || pending.version != version ||
       pending.stamp != getImSessionStamp() || Date.now() - pending.started > 1500) return null;
-  return pending.task;
+  // 前台只给同会话的预拉一个短暂接管窗口。弱网时不等预拉超时。
+  return new Promise<RequestResponse<any> | null>((resolve) => {
+    const timer = setTimeout((): void => { resolve(null); }, 300);
+    pending.task.then((res: RequestResponse<any>): void => {
+      clearTimeout(timer);
+      resolve(res);
+    }).catch((_error): void => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+  });
 }
 // #endif
 
@@ -54,12 +64,13 @@ export class ChatHistorySource {
 
   // #ifdef APP
   /** 只准备详情页实际使用的原始快照，不创建时间线、不上报已读、不推进历史游标。 */
-  async preloadEntry(id: string, latest: number, current: () => boolean): Promise<UTSJSONObject[] | null> {
+  async preloadEntry(id: string, latest: number, current: () => boolean, onFetch: () => void): Promise<UTSJSONObject[] | null> {
     if (!current()) return null;
-    const cached = this.readEntry(id);
+    const cached = getCachedChatRecords(id, true);
     if (cached != null && cached.length > 0 && readNumber(cached[cached.length - 1], "seq", 0) >= latest) return cached;
     const version = chatDeleteVersion(id);
-    const pending = new PendingChatEntry(id, version, apiImMessages(id, 0, CHAT_ENTRY_PAGE_SIZE));
+    onFetch();
+    const pending = new PendingChatEntry(id, version, apiImMessages(id, 0, CHAT_ENTRY_PAGE_SIZE, true));
     pendingEntry = pending;
     try {
       const res = await pending.task;
@@ -75,7 +86,7 @@ export class ChatHistorySource {
       }
       // 列表摘要可能比从库新，不能用落后的页覆盖旧快照。
       if (readNumber(records[records.length - 1], "seq", 0) < latest) return null;
-      this.saveEntry(id, records, readBool(data, "hasMore"));
+      setCachedChatRecords(id, records, readBool(data, "hasMore"), true);
       return records;
     } finally {
       if (pendingEntry === pending) pendingEntry = null;
@@ -131,7 +142,7 @@ export class ChatHistorySource {
       if (beforeSeq == 0 && cursor == 0) {
         const pending = matchingEntry(convId, deleteVersion);
         if (pending != null) {
-          try { prepared = await pending; } catch (_error) { /* 预拉失败可发起一次正常首拉。 */ }
+          prepared = await pending;
           if (!current()) return null;
         }
       }

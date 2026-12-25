@@ -6,6 +6,8 @@ const PREFIX = "IM_CHAT_V1_";
 const INDEX = PREFIX + "index";
 const MAX_AGE = 24 * 60 * 60 * 1000;
 const queued = new Map<string, number>();
+// 预拉页不进入已读会话的 LRU。等待落盘的 240ms 内，进页可直接复用同一份记录。
+const writingPages = new Map<string, UTSJSONObject>();
 
 // 同一投票离窗再进入时直接按上次详情排版，不在每一帧重复读盘和解析。
 const voteSnapshots = new Map<string, UTSJSONObject>();
@@ -42,6 +44,7 @@ function savedKeys(): string[] {
 export function clearChatSnapshots(): void {
   queued.forEach((timer: number, _key: string): void => { clearTimeout(timer); });
   queued.clear();
+  writingPages.clear();
   voteSnapshots.clear();
   voteOrder.splice(0, voteOrder.length);
   try {
@@ -57,6 +60,7 @@ function cancelWrite(key: string): void {
   const timer = queued.get(key);
   if (timer != null) clearTimeout(timer);
   queued.delete(key);
+  writingPages.delete(key);
 }
 
 export function dropChatSnapshot(kind: string, id: string): void {
@@ -73,6 +77,7 @@ export function readChatSnapshot(kind: string, id: string): UTSJSONObject | null
     if (owner.length == 0) return null;
     const key = snapshotKey(kind, id);
     let entry: UTSJSONObject | null = kind == "vote" ? voteSnapshots.get(key) ?? null : null;
+    if (kind == "page") entry = writingPages.get(key) ?? null;
     const fromMemory = entry != null;
     if (entry == null) {
       const text = readStorageString(key);
@@ -98,12 +103,14 @@ export function saveChatSnapshot(kind: string, id: string, data: UTSJSONObject):
   if (owner.length == 0) return;
   const key = snapshotKey(kind, id);
   cancelWrite(key);
+  const entry = { owner: owner, key: key, at: Date.now(), data: data } as UTSJSONObject;
+  if (kind == "page") writingPages.set(key, entry);
   const timer = setTimeout((): void => {
     queued.delete(key);
+    writingPages.delete(key);
     try {
       if (owner != getPersistentAuthSessionId()) return;
       const large = kind == "page" || kind == "members";
-      const entry = { owner: owner, key: key, at: Date.now(), data: data } as UTSJSONObject;
       const text = JSON.stringify(entry);
       if (text == null || text.length > (large ? 180000 : 24000)) {
         if (kind == "vote") forgetVote(key);
@@ -112,7 +119,7 @@ export function saveChatSnapshot(kind: string, id: string, data: UTSJSONObject):
       }
       const keys = savedKeys();
       const group = PREFIX + kind + "_";
-      let remaining = (large ? 6 : 32) - 1;
+      let remaining = (kind == "page" ? 16 : (large ? 6 : 32)) - 1;
       for (let i = keys.length - 1; i >= 0; i--) {
         const old = keys[i];
         if (old == key) keys.splice(i, 1);

@@ -120,7 +120,7 @@ it("keeps concurrent changes in history and reconnect responses without retrying
   const pending: Array<(r: any) => void> = [];
   const request = vi.fn(() => new Promise(resolve => pending.push(resolve)));
   const api = loadUtsClass("servers/im.uts", "({apiImMessages, apiImSync})", {
-    ...c, request, UTSJSONObject: class {}, SUCCESS_CODE: "ok",
+    ...c, request, UTSJSONObject: class {}, API_TIMEOUT: 30000, SUCCESS_CODE: "ok",
     apiResCode: (r: any) => r.code, apiResData: (r: any) => r.data,
   }, "APP-ANDROID");
   const history = api.apiImMessages("group", 0, 20);

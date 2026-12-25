@@ -180,7 +180,8 @@
   import ConfirmModal from "@/components/confirm-modal/confirm-modal.uvue";
   // 组件化重构 Stage 1：行模型与行渲染纯函数抽至本地 uts 模块（panes 子组件共用）
   // #ifdef APP
-  import { ChatListPreload } from "./components/chat-list-preload";
+  import { IM_DIRECTORY_ROW_HEIGHT } from "@/utils/im/rowWindow";
+  import { ChatListPreload, visibleChatRows } from "./components/chat-list-preload";
   // #endif
   import { ImConvRow, ImContactRow, ImSpaceRow, ImRowMenuAct } from "./components/im-row-models.uts";
   import {
@@ -249,7 +250,6 @@
   import { getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
   // #ifdef APP-ANDROID || APP-IOS
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
-  import { IM_DIRECTORY_ROW_HEIGHT } from "@/utils/im/rowWindow";
   import { lookupLocalMediaFile, readLocalAvatarPaths } from "@/utils/im/localMediaCache";
   import { ensureMediaCacheIdentity } from "@/utils/im/mediaCacheIdentity";
   // #endif
@@ -399,6 +399,7 @@
    *  原 listScrolling + 160ms idle 尾窗已撤：读点全改起手快照（尾窗连坐死点击，见
    *  rowTouchDuringScroll 声明处注释）。 */
   let lastScrollEventAt = 0;
+  let pageTouchActive = false;
 
   // ===== 长按行操作浮层 / 横滑切 tab 页级状态（须先于 handleListScroll 等使用方：UTS 不提升声明）=====
   /** 长按操作浮层是否展开（无蒙层：行浅灰高亮 + 行旁锚定气泡）。 */
@@ -496,7 +497,9 @@
   const sampleAvatarResolve = createImWorkSampler("/pages/message/message", "avatar_resolve", listDiagnostics.listInstance);
 
   let firstVisibleConvIndex = 0;
-  function handleListScroll(firstVisibleIndex: number): void {
+  let conversationScrollTop = 0;
+  function handleListScroll(firstVisibleIndex: number, scrollTop: number): void {
+    conversationScrollTop = scrollTop;
     firstVisibleConvIndex = firstVisibleIndex;
     lastScrollEventAt = Date.now();
     if (messagePageVisible.value) listDiagnostics.scroll(lastScrollEventAt);
@@ -684,11 +687,23 @@
   // #ifdef APP
   const chatPreload = new ChatListPreload();
   function scheduleChatPreload(): void {
+    // 空闲后只测一次真实滚动容器，不能把导航栏、底栏和虚拟列表缓冲行算入首屏。
+    let height = 0;
     chatPreload.schedule(
-      (): ImConvRow[] => conversations.value,
-      (): boolean => !messagePageDisposed && messagePageVisible.value && !isAppInBackground() &&
-        messagePageSession == getImSessionStamp(),
-      (): boolean => Date.now() - lastScrollEventAt >= 450 && !convLoading.value);
+      (): ImConvRow[] => {
+        if (height <= 0) {
+          let id = "partner-conv-scroll";
+          // #ifndef APP-HARMONY
+          id += "-" + listDiagnostics.listInstance;
+          // #endif
+          const pane = uni.getElementById(id);
+          if (pane != null) height = pane.getBoundingClientRect().height;
+        }
+        return visibleChatRows(conversations.value, conversationScrollTop, height, IM_DIRECTORY_ROW_HEIGHT + 1);
+      },
+      (): boolean => !messagePageDisposed && messagePageVisible.value && !isAppInBackground(),
+      (): boolean => !pageTouchActive && !rowMenuVisible.value &&
+        Date.now() - lastScrollEventAt >= 450 && !convLoading.value);
   }
   watch(messagePageVisible, (visible: boolean): void => {
     if (visible) scheduleChatPreload();
@@ -807,7 +822,6 @@
   // 旧数组构建列表→丢消息，故不做）。3s 绝对自清兜底 touchend/cancel 全漏的异常，
   // 防刷新永停。声明须早于 runIconTableRefresh/scheduleConvRefresh/scheduleShowRefresh
   // 与触摸处理器（UTS 不提升，前向引用报 error18）。
-  let pageTouchActive = false;
   let pageTouchIdleTimer = 0;
   let pageTouchHardTimer = 0;
 
@@ -4062,6 +4076,7 @@
     convRevision += 1;
     conversationPageDepth = 1;
     firstVisibleConvIndex = 0;
+    conversationScrollTop = 0;
     conversations.value = [];
     clearMessageUiResources();
     // 列表缓存同清：登出/换账号/切域名不串号（信封账号 tag 校验兜底）

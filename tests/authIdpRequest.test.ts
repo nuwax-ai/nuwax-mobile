@@ -20,7 +20,7 @@ vi.mock('../constants/i18n.local.constants.uts', () => ({ getLocalFallback: () =
 import request from '../servers/useRequest.uts';
 import { apiAuthIdpLoginList, apiAuthIdpSession } from '../servers/authIdp.uts';
 import { apiSpaceInviteInfo, apiSpaceInviteJoin } from '../servers/spaceInvite.uts';
-import { apiImConvDetail, apiImCreateP2pConversation, apiImCreateAgentConversation, apiImSpaceEnter } from '../servers/im.uts';
+import { apiImMessages, apiImConvDetail, apiImCreateP2pConversation, apiImCreateAgentConversation, apiImSpaceEnter } from '../servers/im.uts';
 
 class WebUTSJSONObject {
   constructor(value = {}) { Object.assign(this, value); }
@@ -152,4 +152,17 @@ describe('鉴权响应晚于同一会话的凭证更新', () => {
     expect(state.clear).not.toHaveBeenCalled();
     expect(state.redirect).not.toHaveBeenCalled();
   });
+});
+
+it('列表预拉的短超时与静默错误只作用于后台请求，正常首拉可同时发出', async () => {
+  const warm = apiImMessages('a', 0, 40, true);
+  const pending = state.pending;
+  const foreground = apiImMessages('b', 0, 40);
+  expect(state.pending).not.toBe(pending);
+  expect(pending.timeout).toBeLessThan(state.pending.timeout);
+  respond('0000', { records: [] });
+  await foreground;
+  pending.success({ statusCode: 500, data: JSON.stringify({ status: 500, message: 'fixture error' }), header: {} });
+  await warm;
+  expect(uni.showToast).not.toHaveBeenCalled();
 });

@@ -659,6 +659,21 @@ it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('keeps the visible tail after
   expect(timeline.chatRenderWindow.value.start).toBe(0);
 });
 
+it('鸿蒙缓存首帧前按整窗预算挂载末屏，不按未测量放大的 1.25 倍预算多挂行', () => {
+  const { timeline } = firstPageFixture('APP-HARMONY', 0);
+  timeline.view.media.harmonyImgOn = { value: false };
+  timeline.entryFromCache.value = true;
+  timeline.messages.value = Array.from({ length: 17 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i + 1), msgType: 'text', bodyText: 'hello',
+  }));
+  timeline.putChatAnchorInWindow('chat-bottom');
+  timeline.updateChatWindow(true);
+  const { start, end } = timeline.chatRenderWindow.value;
+  // 整窗 800 预算：短文本行估算 56，覆盖首屏但不再挂到 1000 预算的 18 行。
+  expect((end - start) * 56).toBeGreaterThanOrEqual(800);
+  expect((end - start) * 56).toBeLessThan(1000);
+});
+
 it('uses the actual list height for text and falls back safely during transitions', () => {
   for (const height of [0, 50, 640]) {
     const { timeline, rows } = firstPageFixture('APP-HARMONY', height);

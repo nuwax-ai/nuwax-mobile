@@ -1,4 +1,5 @@
-import { loadImRepoDocPreview } from "@/utils/im/imRepoDocPreview";
+import { applyImRepoDocPreview, loadImRepoDocPreview, parseImRepoDocLinks } from "@/utils/im/imRepoDocPreview";
+import { resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
 import { parseImAmapLinks } from "@/utils/im/imLocationCard";
 import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
 import { ImRowOffsets, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
@@ -958,6 +959,30 @@ export class ChatTimeline {
 
   jumpLatestCheckTimer = 0;
 
+  /** 进页后仅为缓存末屏最近一条文档发起校验，不等待原生布局和滚动探测。 */
+  private prepareCachedEntryRepoDoc(): void {
+    if (!this.view.session.isChatCurrent() || this.view.gestures.pullEntryDialog ||
+        this.unreadViewportRead || this.pendingJumpId.length > 0 || isWorkCommercialBlockedSync()) return;
+    const rows = this.messages.value;
+    for (let i = rows.length - 1; i >= Math.max(0, rows.length - 8); i--) {
+      const row = rows[i];
+      if (row.revoked || row.status != 1 || row.hasOrderedSegments ||
+          (row.msgType != "text" && row.msgType != "rich_text") || row.bodyText.indexOf("/repo/doc/") < 0) continue;
+      const links = parseImRepoDocLinks(row.bodyText, resolveRepoRequestOrigin());
+      if (links.length == 0) continue;
+      row.repoDocSource = row.bodyText;
+      row.repoDocLinks = links;
+      row.repoDocPending = true;
+      const link = links[0];
+      loadImRepoDocPreview(link.slug, this.view.session.pageSessionStamp).then((preview): void => {
+        if (!this.view.session.isChatCurrent() || rows != this.messages.value || rows.indexOf(row) < 0 ||
+            row.revoked || row.repoDocLinks != links || isWorkCommercialBlockedSync()) return;
+        applyImRepoDocPreview(link, preview);
+      });
+      return;
+    }
+  }
+
   private loadVisibleRepoDocPreviews(nodes: NodeInfo[], viewportTop: number, viewportBottom: number): void {
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i];
@@ -972,14 +997,8 @@ export class ChatTimeline {
       for (let j = 0; j < links.length; j++) {
         const link = links[j];
         loadImRepoDocPreview(link.slug, this.view.session.pageSessionStamp).then((preview): void => {
-          if (preview != null && this.view.session.isChatCurrent() && !isWorkCommercialBlockedSync()) {
-            link.iconFileName = preview.iconFileName;
-            link.excerpt = preview.excerpt;
-            link.owner = preview.owner;
-            link.permissionKey = preview.permissionKey;
-            link.title = preview.title;
-            link.inaccessible = preview.inaccessible;
-          }
+          if (this.view.session.isChatCurrent())
+            applyImRepoDocPreview(link, !isWorkCommercialBlockedSync() ? preview : null);
         });
       }
     }
@@ -2771,6 +2790,7 @@ export class ChatTimeline {
       this.messages.value = [];
       this.historyGaps.noteHistoryPage(cached);
       this.mergeSyncedMessages(cached);
+      this.prepareCachedEntryRepoDoc();
       // 失败行发件箱回显（幂等）：缓存/历史重建都会清掉本地行，两条路径都要补
       this.view.delivery.chatOutbox.restoreFailedRows(this.view.session.members.value);
       // 进页基线：缓存窗口里的消息都不算「离开期间来的新消息」（同步补来的另行推导）

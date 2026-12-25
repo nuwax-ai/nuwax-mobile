@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { apiRepoPageBySlug } from "@/servers/repo";
+import { ImMsgRow } from "@/pages/message/components/chat-view-model/message-types.uts";
+import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
 import {
   formatImRepoDocExcerpt,
+  applyImRepoDocPreview,
   loadImRepoDocPreview,
   parseImRepoDocLinks,
 } from "@/utils/im/imRepoDocPreview";
@@ -56,6 +59,46 @@ describe("聊天资料库链接识别", () => {
     expect(parseImRepoDocLinks(links.slice(0, 5).join(" "), origin)).toHaveLength(5);
     expect(parseImRepoDocLinks(links.join(" "), origin)).toEqual([]);
   });
+});
+
+it("待校验时先使用资料卡占位，成功或失败后按结果更新", () => {
+  const pending = parseImRepoDocLinks(link, origin)[0];
+  expect(pending).toMatchObject({ resolving: true, title: "", excerpt: "", inaccessible: false });
+  applyImRepoDocPreview(pending, {
+    title: "已授权文档", iconFileName: "doc.docx", excerpt: "摘要", owner: "作者",
+    permissionKey: "Mobile.ImDocCard.view", inaccessible: false,
+  });
+  expect(pending).toMatchObject({ resolving: false, title: "已授权文档", excerpt: "摘要" });
+
+  const failed = parseImRepoDocLinks(link, origin)[0];
+  applyImRepoDocPreview(failed, null);
+  expect(failed).toMatchObject({ resolving: false, raw: link, title: "", excerpt: "" });
+});
+
+it("打开已缓存会话时只提前检查末屏最近一个文档，过期的行不接收回包", async () => {
+  let finish!: (preview: unknown) => void;
+  const load = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, parseImRepoDocLinks, applyImRepoDocPreview,
+    resolveRepoRequestOrigin: () => origin, loadImRepoDocPreview: load,
+    createListDiagnosticPerformance: () => ({}),
+  }, "APP-HARMONY");
+  const timeline = new Timeline({
+    session: { isChatCurrent: () => true, pageSessionStamp: "user-a" },
+    gestures: { pullEntryDialog: false },
+  });
+  const earlier = Object.assign(new ImMsgRow(), { msgId: "earlier", bodyText: link });
+  const latest = Object.assign(new ImMsgRow(), { msgId: "latest", bodyText: "/repo/doc/second" });
+  timeline.messages.value = [earlier, latest];
+  timeline.prepareCachedEntryRepoDoc();
+  expect(load).toHaveBeenCalledExactlyOnceWith("second", "user-a");
+  expect(latest.repoDocLinks[0]).toMatchObject({ resolving: true, title: "" });
+  expect(earlier.repoDocLinks).toEqual([]);
+
+  timeline.messages.value = [earlier];
+  finish({ title: "旧文档", excerpt: "", owner: "", iconFileName: "", permissionKey: "", inaccessible: false });
+  await Promise.resolve();
+  expect(latest.repoDocLinks[0].title).toBe("");
 });
 
 describe("聊天资料库卡片权限", () => {

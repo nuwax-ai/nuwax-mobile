@@ -735,6 +735,12 @@ export class ChatTimeline {
 
   readonly loading = ref<boolean>(false);
 
+  /** 首屏来源已确定（缓存命中或缺缓存待网络拉取）。首帧兜底态在确定前不显示「暂无消息」。 */
+  readonly entryResolved = ref<boolean>(false);
+
+  /** 命中缓存：揭幕等待期间不显示加载提示；列表仍由 listSettled 遮蔽防跳位。 */
+  readonly entryFromCache = ref<boolean>(false);
+
   readonly loadFailed = ref<boolean>(false);
 
   readonly hasMore = ref<boolean>(false);
@@ -2747,6 +2753,8 @@ export class ChatTimeline {
     if (this.loading.value) {
       return;
     }
+    this.entryResolved.value = false;
+    this.entryFromCache.value = false;
     // #ifdef APP-HARMONY
     this.entryOffsetUsed = false;
     this.settledOffsetUsed = false;
@@ -2768,22 +2776,22 @@ export class ChatTimeline {
       if (!this.view.session.isChatCurrent()) return;
     }
     const infoReadyAt = Date.now();
-    // #ifdef APP-HARMONY
-    // 首屏数据等首帧渲染完成再落地（见 harmonyImgOn 头注）：首帧只画页签骨架与输入坞，
-    // 页面轻、onReady 来得快；数据渲染与页签图标、头像真图同拍出现，且这些 <image>
-    // 全部生在「首帧已呈现」之后，不会卡在 UniImageElement 的 Hidden 初值上。
-    await this.view.media.waitHarmonyFirstPaint();
-    if (!this.view.session.isChatCurrent()) return;
-    // #endif
-    // 命中缓存：免网络立即渲染上次窗口并滚底，随后静默增量同步（Q3：重进不重新 load）
-    const dataStartedAt = this.historyDiagnostics.startData();
+    // 命中缓存：免网络立即渲染上次窗口并滚底，随后静默增量同步（Q3：重进不重新 load）。
+    // 鸿蒙缓存首屏不再等页面首帧后再落数据：先挂消息行（图片节点由 harmonyImgOn
+    // 闸到 onReady 后创建），把缓存提交与原生首帧并行；防跳位仍由 listSettled 遮蔽
+    // 与底部稳定探测保证。未命中缓存的首进才继续等首帧，保持页签/图标同拍出现。
+    const cacheReadStartedAt = this.historyDiagnostics.startData();
     const cached = this.source.readEntry(this.view.session.convId.value);
-    const dataReceivedAt = this.historyDiagnostics.startData();
-    if (dataStartedAt > 0) {
-      recordDiagnosticMeasurements("chat_entry", "/pages/message/chat",
-        `list_instance=${this.historyDiagnostics.listInstance} trigger=${trigger} info_ms=${Math.max(0, infoReadyAt - entryAt)} paint_ms=${Math.max(0, dataStartedAt - infoReadyAt)}`);
-    }
+    const cacheReadFinishedAt = this.historyDiagnostics.startData();
     if (cached != null) {
+      const dataStartedAt = cacheReadStartedAt;
+      const dataReceivedAt = cacheReadFinishedAt;
+      if (dataStartedAt > 0) {
+        recordDiagnosticMeasurements("chat_entry", "/pages/message/chat",
+          `list_instance=${this.historyDiagnostics.listInstance} trigger=${trigger} info_ms=${Math.max(0, infoReadyAt - entryAt)} paint_ms=${Math.max(0, Date.now() - infoReadyAt)}`);
+      }
+      this.entryResolved.value = true;
+      this.entryFromCache.value = true;
       this.loading.value = false;
       this.loadFailed.value = false;
       this.historyGaps.reset();
@@ -2819,6 +2827,19 @@ export class ChatTimeline {
       this.view.realtime.refreshReadStatus();
       return;
     }
+    // #ifdef APP-HARMONY
+    // 未命中缓存：仍等首帧渲染完成再拉网络首屏，页签/头像等真图与数据同拍创建。
+    await this.view.media.waitHarmonyFirstPaint();
+    if (!this.view.session.isChatCurrent()) return;
+    // #endif
+    const dataStartedAt = this.historyDiagnostics.startData();
+    const dataReceivedAt = this.historyDiagnostics.startData();
+    if (dataStartedAt > 0) {
+      recordDiagnosticMeasurements("chat_entry", "/pages/message/chat",
+        `list_instance=${this.historyDiagnostics.listInstance} trigger=${trigger} info_ms=${Math.max(0, infoReadyAt - entryAt)} paint_ms=${Math.max(0, dataStartedAt - infoReadyAt)}`);
+    }
+    this.entryResolved.value = true;
+    this.entryFromCache.value = false;
     this.reopenedDuringFirstPage = false;
     this.loading.value = true;
     this.loadFailed.value = false;

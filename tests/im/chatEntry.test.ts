@@ -30,6 +30,50 @@ function fixture(cached: unknown[] | null, cachedHasMore: boolean | null = null)
     bottom, history, finish: () => finish(), timeline,
   };
 }
+it('鸿蒙缓存重进不等首帧放行，未命中缓存的首进仍等待首帧', async () => {
+  let releasePaint: () => void = () => {};
+  const paint = new Promise<void>(resolve => releasePaint = resolve);
+  function make(cached: unknown[] | null) {
+    const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+      ...chatTimelineImports,
+      getCachedChatRecords: () => cached,
+      createListDiagnosticPerformance: () => ({ startData: () => 0, timedDataReady: vi.fn() }),
+      setChatNewMsgTipCount: vi.fn(),
+    }, 'APP-HARMONY');
+    const media = { waitHarmonyFirstPaint: vi.fn(() => paint) };
+    const timeline = new Timeline({
+      session: { convId: { value: 'a' }, myUserId: { value: 'self' }, members: { value: [] }, isChatCurrent: () => true, chatUiTimerCount: () => 0 },
+      delivery: { chatOutbox: { restoreFailedRows: vi.fn() } },
+      gestures: { pullEntryDialog: false },
+      realtime: { reportReadIfNeeded: vi.fn(), refreshReadStatus: vi.fn(), readInfoCount: () => 0 },
+      media,
+    });
+    timeline.mergeSyncedMessages = vi.fn();
+    timeline.scrollToBottom = vi.fn();
+    timeline.loadHistory = vi.fn(async () => {});
+    timeline.silentSyncLatest = vi.fn(async () => {});
+    return { timeline, media };
+  }
+  const cached = make([{ msgId: 'cached' }]);
+  await cached.timeline.initHistory();
+  expect(cached.timeline.entryResolved.value).toBe(true);
+  expect(cached.timeline.entryFromCache.value).toBe(true);
+  expect(cached.media.waitHarmonyFirstPaint).not.toHaveBeenCalled();
+  expect(cached.timeline.scrollToBottom).toHaveBeenCalledTimes(1);
+
+  const network = make(null);
+  const pending = network.timeline.initHistory();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(network.media.waitHarmonyFirstPaint).toHaveBeenCalledTimes(1);
+  expect(network.timeline.entryResolved.value).toBe(false);
+  expect(network.timeline.entryFromCache.value).toBe(false);
+  releasePaint();
+  await pending;
+  expect(network.timeline.entryResolved.value).toBe(true);
+  expect(network.timeline.entryFromCache.value).toBe(false);
+  expect(network.timeline.loadHistory).toHaveBeenCalledWith(0);
+});
 it('opens cached chats at the latest message, then follows fresh sync', async () => {
   const f = fixture([{msgId:'cached'}]);
   await f.initHistory();

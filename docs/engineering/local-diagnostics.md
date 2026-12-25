@@ -81,6 +81,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | 日志事件 | 读取方式 |
 | --- | --- |
 | `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。按 `foreground` 区分回前台轮次，聊天首屏的 `stage` 表示提交前是可见、预热还是隐藏。 |
+| `custom.perf.chat_entry` | 每次进群一条，列表揭幕时写出；到页面卸载仍未揭幕的也在卸载时写出，`reason=none`。`list_instance` 对应 `chat_lifecycle` 和首屏记录。`trigger` 区分首次加载（`entry`）、手动重试（`manual`）和重连补拉（`reconnect`），`entry` 区分页面进入和预热（`pull`）。`source` 是首屏数据来源：内存 `memory`、磁盘快照 `disk`、网络 `network`。`target` 是进入目标：贴底 `bottom`、未读定位 `unread`、跳转定位 `jump`。`reveal_ms` 是页面显示到列表揭幕，`layout_ms` 是页面显示到列表首次量到尺寸，`indicator_ms` 是「加载中…」在页面显示之后的可见时长，三者都从页面 onShow 起算，`-1` 表示没有发生。可见空白是 `reveal_ms` 减去 `layout_ms`，不低于 0。`reason` 是揭幕路径：原生贴底 `native`、两次布局探测 `probe`、原生滚动通知 `scroll`、贴底确认 `confirm`、重设锚点 `anchor`、跟随补滚 `follow`、跳转兜底 `jump`、加载失败 `error`。`info_ms` 是等待用户资料的时间，`paint_ms` 是缓存落位或鸿蒙首帧放行的等待。不含会话 ID 和消息内容。 |
 | `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内连续两次独立的聊天 Vue 更新超过 500 ms 时记录一次，覆盖首屏与历史窗口更新。可见会话触发时进入聊天渲染和媒体资源保护。默认智能体会话继续预热。用 `list_instance` 和 `foreground` 关联聊天首屏和窗口日志。 |
 | `custom.perf.list_scroll` | 一次采样输出一条汇总。按 `list_instance` 对应到首屏，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
 | `custom.perf.pull_gesture` | 消息列表下拉智能体。用 `interaction` 串联 `start`（开始时是否已挂载、已初始化）、`wait` / `ready`（等待和就绪）、`commit`（开始展开）和 `entered`（展开结束且列表仍在前台）。`generation` 对应 `chat_lifecycle` 的预热组件代数。`rejected` / `aborted` 的 `reason` 说明入口拒绝或退出原因。`fallback` 记录回退原因，`fallback_opened` / `fallback_failed` 记录独立页面的跳转回调。`short`、`retreat`、`cancel` 分别表示距离不足、越线回拉和手势取消。`preview` 表示开始时使用轻量预览，`missing_shell` / `missing_chat` 表示移动期间曾取不到外层或已经请求挂载的背层节点。移动期间只在内存汇总，`moves` 和 `peak_px` 分别为移动事件数和最大位移。节点和动画状态不能证明设备实际绘制了消息内容。 |
@@ -180,7 +181,7 @@ iOS 和鸿蒙共用异步文件队列。运行日志按约 4 KiB 或 750 ms 合�
 ## 聊天异常定位
 
 - 三端的 `request_failed` 在失败回调中记录发起时的页面、固定接口分类 `group`、错误类别 `kind`、平台错误码 `err_code` 和 `duration_ms`。无法归类时使用 `other`。该事件不含请求地址、错误原文或消息内容。错误码与 HTTP 响应码分开记录。
-- 用 `list_instance` 关联 `custom.perf.chat_entry` 和 `custom.perf.list_initial_data`。前者区分首次加载、手动重试和重连补拉，记录用户资料等待 `info_ms` 以及鸿蒙首帧放行等待 `paint_ms`。后者的总耗时从本次页面初始化开始，可能包含此前失败的尝试。
+- 用 `list_instance` 关联 `custom.perf.chat_entry` 和 `custom.perf.list_initial_data`。前者区分首次加载、手动重试和重连补拉，记录用户资料等待 `info_ms` 以及鸿蒙首帧放行等待 `paint_ms`；它在列表揭幕时写出，`source` 分内存、磁盘和网络，`reveal_ms`、`layout_ms`、`indicator_ms` 用来判定命中缓存的重进有没有露出加载过程，判定门槛见[响应性能验收标准](performance-acceptance.md)。后者的总耗时从本次页面初始化开始，可能包含此前失败的尝试。
 - `custom.perf.chat_video` 记录播放、暂停、结束、出错和释放视频服务。对照 `custom.perf.local_media_cache` 的媒体文件写入量、包含待保存视频块的索引提交次数 `video_commits`、最长耗时 `index_max_ms` 和主动保存失败次数 `index_failures`。缓存按时间窗口汇总，多种媒体共用，不能由此推算堆内存。新视频分块最多按 8 块或 8 秒合并保存索引，暂停或关闭时提前保存。进程异常退出可能需要重新拉取最后未提交的块。
 - 原生通话结束可区分正常结束、断开、媒体或系统错误等白名单原因。未知值仍归为 `other`。
 - 鸿蒙崩溃报告中的 `stack_files`、`stack_read`、`stack_failed` 分别是系统附带的文件数、成功读取数、读取失败数。仅检查允许目录内最多 4 个文件，每个读取前 128 KiB。对照 `stack_candidates` 和 `stack_frames` 查看候选和最终保留帧数，能识别时记录信号名。导出仍依赖系统提供有效内容。

@@ -79,3 +79,21 @@ it("keeps the Harmony crash report if one attachment fails and recovers safe fra
   expect(details).toContain("#00 pc 0000fe libdemo.so");
   expect(details).not.toMatch(/secret|private|denied/);
 });
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("remembers when the top page was shown, with diagnostics off, and never exports it on %s", platform => {
+  vi.useFakeTimers();
+  vi.setSystemTime(5000);
+  const write = vi.fn();
+  const page = { route: platform === "APP-ANDROID" ? "pages/message/chat" : "/pages/message/chat" };
+  const api = loadUtsClass("utils/diagnostics/events.uts", "({ recordDiagnosticPageShow, diagnosticPageShownAt })", {
+    canRecordLocalDiagnosticLogs: () => false,
+    appendDiagnosticEvent: write, recordPortableDiagnosticEvent: write,
+    getCurrentPages: () => [page],
+  }, platform);
+  expect(api.diagnosticPageShownAt("/pages/message/chat")).toBe(0);
+  api.recordDiagnosticPageShow();
+  expect(api.diagnosticPageShownAt("/pages/message/chat")).toBe(5000);
+  expect(api.diagnosticPageShownAt("pages/message/chat")).toBe(5000);
+  expect(api.diagnosticPageShownAt("pages/message/message")).toBe(0);
+  expect(write).not.toHaveBeenCalled();
+});

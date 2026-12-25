@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { chatTimelineImports, loadUtsClass } from './runtimeHarness';
 import { applyChatRichText } from '../../pages/message/components/chat-view-model/message-rich-text.uts';
 
-function fixture(cached: unknown[] | null, cachedHasMore: boolean | null = null) {
+function fixture(cached: unknown[] | null, cachedHasMore: boolean | null = null, scope: Record<string, unknown> = {}) {
   const bottom = vi.fn();
   const history = vi.fn(async () => {});
   let finish: () => void = () => {};
@@ -14,6 +14,7 @@ function fixture(cached: unknown[] | null, cachedHasMore: boolean | null = null)
     getCachedChatHasMore: () => cachedHasMore,
     createListDiagnosticPerformance: () => ({ startData: () => 0, timedDataReady: vi.fn() }),
     setChatNewMsgTipCount: vi.fn(),
+    ...scope,
   }, 'APP-ANDROID');
   const timeline = new Timeline({
     session: { convId: { value: 'a' }, myUserId: { value: 'self' }, members: { value: [] }, isChatCurrent: () => true, chatUiTimerCount: () => 0 },
@@ -123,7 +124,7 @@ it('stops a pending sync jump after the user starts reading history, but still a
 });
 
 function entryLayout(platform: string, bottomTop: () => number | null, session: Record<string, unknown> = {},
-  lastRow?: () => { top: number, height: number } | null) {
+  lastRow?: () => { top: number, height: number } | null, scope: Record<string, unknown> = {}) {
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
     ...chatTimelineImports, nextTick: (fn: () => void) => Promise.resolve().then(fn),
     createListDiagnosticPerformance: () => ({}),
@@ -136,6 +137,7 @@ function entryLayout(platform: string, bottomTop: () => number | null, session: 
       const top = bottomTop();
       return id === 'chat-bottom' && top != null ? { getBoundingClientRect: () => ({ top, height: 2 }) } : null;
     } },
+    ...scope,
   }, platform);
   const timeline = new Timeline({ session: { isChatActive: () => true, allowsHiddenEntrySettle: () => false, ...session } });
   timeline.messages.value = [new ImMsgRow()];
@@ -1285,4 +1287,175 @@ it("鸿蒙首屏还差不到 120px 时也要显示完整末条，不把接近最
   t.checkJumpLatest();
   expect(t.resumeScrollTop.value).toBeGreaterThanOrEqual(490);
   expect(t.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+});
+
+/** 诊断开启时的依赖。进页记录到揭幕或页面卸载时才写出。 */
+function recording(record: ReturnType<typeof vi.fn>, extra: Record<string, unknown> = {}) {
+  return {
+    recordDiagnosticMeasurements: record,
+    canRecordLocalDiagnosticLogs: () => true,
+    createListDiagnosticPerformance: () => ({ startData: () => 1, timedDataReady: vi.fn(), setStage: vi.fn(), listInstance: '1798183042383-54' }),
+    ChatPerformance: class { lifecycle() {} },
+    ...extra,
+  };
+}
+const entryLine = (record: ReturnType<typeof vi.fn>, index = 0) => record.mock.calls[index] as [string, string, string];
+
+it('进页记录等到揭幕才写：从页面显示起算的揭幕耗时、列表有尺寸的时刻、加载提示时长和揭幕路径', async () => {
+  vi.useFakeTimers();
+  try {
+    const record = vi.fn();
+    const f = fixture([{ msgId: 'cached' }], null, recording(record));
+    f.timeline.scheduleJumpLatestCheck = vi.fn();
+    await f.initHistory();
+    expect(record).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(10);
+    f.timeline.noteChatPageShown(Date.now());
+    vi.advanceTimersByTime(30);
+    f.timeline.noteChatListLaidOut();
+    vi.advanceTimersByTime(45);
+    f.timeline.finishSettle('probe');
+    const [name, route, line] = entryLine(record);
+    expect([name, route]).toEqual(['chat_entry', '/pages/message/chat']);
+    expect(line).toContain('list_instance=1798183042383-54 trigger=entry entry=page source=memory target=bottom');
+    expect(line).toMatch(/reveal_ms=75 layout_ms=30 indicator_ms=0 reason=probe$/);
+    f.timeline.finishSettle('follow');
+    expect(record).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('到离开都没揭幕的进页在卸载时写出；磁盘快照记作 disk；页面显示之前的加载提示不计入', async () => {
+  vi.useFakeTimers();
+  try {
+    const record = vi.fn();
+    const f = fixture([{ msgId: 'cached' }], null, recording(record, { cachedChatRecordsFromDisk: () => true }));
+    await f.initHistory();
+    f.timeline.noteEntryLoading(true);
+    vi.advanceTimersByTime(10);
+    f.timeline.noteChatPageShown(Date.now());
+    vi.advanceTimersByTime(40);
+    f.timeline.noteEntryLoading(false);
+    expect(record).not.toHaveBeenCalled();
+    f.timeline.recordChatLifecycle('dispose');
+    expect(entryLine(record)[2]).toMatch(/source=disk target=bottom .*reveal_ms=-1 layout_ms=-1 indicator_ms=40 reason=none$/);
+  } finally {
+    vi.useRealTimers();
+  }
+  const record = vi.fn();
+  const network = fixture(null, null, recording(record));
+  await network.initHistory();
+  network.timeline.recordChatLifecycle('dispose');
+  expect(entryLine(record)[2]).toMatch(/trigger=entry entry=page source=network target=bottom info_ms=0 paint_ms=0/);
+});
+
+it('加载提示的显示条件只有一处：网络首屏排版期间显示，命中缓存时不显示', () => {
+  const timeline = fixture(null).timeline;
+  timeline.view.navigation = { showGroupWelcome: { value: false } };
+  timeline.messages.value = [new ImMsgRow()];
+  timeline.listSettled.value = false;
+  expect(timeline.entryLoadingVisible.value).toBe(true);
+  timeline.entryFromCache.value = true;
+  expect(timeline.entryLoadingVisible.value).toBe(false);
+  timeline.entryFromCache.value = false;
+  timeline.view.navigation.showGroupWelcome.value = true;
+  expect(timeline.entryLoadingVisible.value).toBe(false);
+  timeline.view.navigation.showGroupWelcome.value = false;
+  timeline.listSettled.value = true;
+  expect(timeline.entryLoadingVisible.value).toBe(false);
+  timeline.messages.value = [];
+  timeline.loading.value = true;
+  expect(timeline.entryLoadingVisible.value).toBe(true);
+});
+
+it('安卓缓存贴底进入：原生贴底成功就同步揭幕，守卫生效期间的重排不另起滚动', () => {
+  vi.useFakeTimers();
+  try {
+    let top = 800;
+    const cancel = vi.fn();
+    const pin = vi.fn(() => cancel);
+    const timeline = entryLayout('APP-ANDROID', () => top, {}, undefined, { pinChatBottomBeforeDraw: pin });
+    timeline.view.gestures = { pullEntryDialog: false };
+    timeline.entryFromCache.value = true;
+    timeline.scheduleChatWindowMeasure = vi.fn();
+    timeline.scrollToBottom();
+    expect(pin.mock.calls[0].slice(0, 2)).toEqual(['im-chat-body', 'chat-bottom']);
+    expect(timeline.listSettled.value).toBe(true);
+    expect(timeline.scrollAnchor.value).toBe('chat-bottom');
+    expect(pin.mock.calls[0][2]()).toBe(true);
+    const rescroll = vi.fn();
+    timeline.scrollToBottom = rescroll;
+    timeline.handleChatContentResize();
+    expect(rescroll).not.toHaveBeenCalled();
+    // 揭幕之后守卫仍在岗；用户摸了列表、改成别的定位目标或离页才撤。
+    timeline.entryUserTouched = true;
+    expect(pin.mock.calls[0][2]()).toBe(false);
+    timeline.entryUserTouched = false;
+    timeline.scrollAnchor.value = 'msg-1';
+    expect(pin.mock.calls[0][2]()).toBe(false);
+    timeline.scrollAnchor.value = 'chat-bottom';
+    expect(pin.mock.calls[0][2]()).toBe(true);
+    pin.mock.calls[0][3]();
+    expect(rescroll).not.toHaveBeenCalled();
+    // 守卫自己撤了：内容再把末屏顶出视口时，回到原来的补滚。
+    pin.mock.calls[0][3]();
+    timeline.handleChatContentResize();
+    expect(rescroll).toHaveBeenCalledOnce();
+    expect(rescroll).toHaveBeenCalledWith(true);
+    expect(cancel).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('离页时撤下贴底守卫', () => {
+  const cancel = vi.fn();
+  const timeline = entryLayout('APP-ANDROID', () => 800, {}, undefined, { ...recording(vi.fn()), pinChatBottomBeforeDraw: () => cancel });
+  timeline.view.gestures = { pullEntryDialog: false };
+  timeline.entryFromCache.value = true;
+  timeline.scheduleChatWindowMeasure = vi.fn();
+  timeline.scheduleJumpLatestCheck = vi.fn();
+  timeline.scrollToBottom();
+  expect(cancel).not.toHaveBeenCalled();
+  timeline.recordChatLifecycle('hide');
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+it('原生贴底不可用时照旧挂锚点，等两次布局探测后揭幕', async () => {
+  vi.useFakeTimers();
+  try {
+    const timeline = entryLayout('APP-ANDROID', () => 698, {}, () => ({ top: 600, height: 98 }), { pinChatBottomBeforeDraw: () => null });
+    timeline.view.gestures = { pullEntryDialog: false };
+    timeline.entryFromCache.value = true;
+    timeline.scrollToBottom();
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(32);
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(32);
+    expect(timeline.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('这些进页不走原生贴底：网络首屏、未读或跳转定位、用户已触摸、预热实例、非安卓', () => {
+  vi.useFakeTimers();
+  const skip = (platform: string, setup: (timeline: any) => void) => {
+    const pin = vi.fn(() => null);
+    const timeline = entryLayout(platform, () => 698, {}, undefined, { pinChatBottomBeforeDraw: pin });
+    timeline.view.gestures = { pullEntryDialog: false };
+    timeline.entryFromCache.value = true;
+    setup(timeline);
+    timeline.scrollToBottom();
+    expect(pin).not.toHaveBeenCalled();
+  };
+  skip('APP-ANDROID', timeline => { timeline.entryFromCache.value = false; });
+  skip('APP-ANDROID', timeline => { timeline.unreadViewportRead = true; });
+  skip('APP-ANDROID', timeline => { timeline.pendingJumpId = 'm1'; });
+  skip('APP-ANDROID', timeline => { timeline.entryUserTouched = true; });
+  skip('APP-ANDROID', timeline => { timeline.view.gestures.pullEntryDialog = true; });
+  skip('APP-IOS', () => {});
+  skip('APP-HARMONY', () => {});
+  vi.useRealTimers();
 });

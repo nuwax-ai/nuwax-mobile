@@ -83,4 +83,9 @@ export const chatTimelineImports = {
   // IM sync 水位线（真实实现在 utils/im/imSeqWatermarks.uts，页面合并后推进）
   noteImLocalSeq: () => {},
   createImWorkSampler: () => () => {},
+  // 进页记录默认关闭，缓存默认算内存命中；安卓原生贴底默认不可用，走原有的「挂锚点 + 探测」。
+  recordDiagnosticMeasurements: () => {},
+  canRecordLocalDiagnosticLogs: () => false,
+  cachedChatRecordsFromDisk: () => false,
+  pinChatBottomBeforeDraw: () => null,
 };

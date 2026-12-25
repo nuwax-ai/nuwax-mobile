@@ -23,7 +23,7 @@ import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImMsgDetail } from "@/servers/im";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import { mergeAgentStatusItems, parseAgentStatusDetail } from "@/utils/im/imAgentStatus";
-import { preserveImPrependAnchor, forceScrollToElement } from "@/utils/im/imPrependAnchor";
+import { pinChatBottomBeforeDraw, preserveImPrependAnchor, forceScrollToElement } from "@/utils/im/imPrependAnchor";
 import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
 import { noteImLocalSeq } from "@/utils/im/imSeqWatermarks";
 import { CHAT_ENTRY_PAGE_SIZE, ChatScrollMemo, setCachedChatScroll } from "@/utils/im/imChatCache";
@@ -328,10 +328,123 @@ export class ChatTimeline {
     } else if (event == "hide" || event == "dispose") {
       if (this.chatPressureTimer != 0) clearTimeout(this.chatPressureTimer);
       this.chatPressureTimer = 0;
-      if (event == "dispose") this.historyCache.reset();
+      this.releaseEntryBottomPin();
+      if (event == "dispose") {
+        this.historyCache.reset();
+        this.flushEntryRecord();
+      }
     }
     this.chatPerformance.lifecycle(event, stage, this.messages.value.length);
   }
+
+  /** 开始记一次进页。被重连重试顶替、尚未写出的上一次记录直接丢弃。 */
+  private beginEntryRecord(trigger: string): void {
+    this.entryRecordAt = Date.now();
+    this.entryRecordArmed = canRecordLocalDiagnosticLogs();
+    this.entryRecordPull = this.view.gestures.pullEntryDialog;
+    this.entryRecordTrigger = trigger;
+    this.entryRecordSource = "";
+    this.entryRecordTarget = this.pendingJumpId.length > 0 ? "jump" : (this.unreadViewportRead ? "unread" : "bottom");
+    this.entryRecordInfoMs = 0;
+    this.entryRecordPaintMs = 0;
+    this.entryRevealedAt = 0;
+    this.entryRevealReason = "none";
+    this.entryIndicatorSince = 0;
+    this.entryIndicatorMs = 0;
+  }
+
+  /** 列表首次量到非零尺寸；可见空白从这一刻起算。 */
+  noteChatListLaidOut(): void {
+    if (this.entryLaidOutAt == 0) this.entryLaidOutAt = Date.now();
+  }
+
+  /** 页面首次显示时页面 onShow 钩子的时刻。早于本次进页的是别的页面的旧值，不取。 */
+  noteChatPageShown(shownAt: number): void {
+    if (this.entryShownAt == 0 && shownAt >= this.entryRecordAt) this.entryShownAt = shownAt;
+  }
+
+  /** 揭幕与布局耗时的起点：页面显示的时刻；没取到（预热实例）退回进页开始。 */
+  private entryBase(): number {
+    return this.entryShownAt > 0 ? this.entryShownAt : this.entryRecordAt;
+  }
+
+  /** 加载提示显隐，与模板同源。只累计页面显示之后的部分。 */
+  private noteEntryLoading(visible: boolean): void {
+    if (visible) {
+      if (this.entryIndicatorSince == 0) this.entryIndicatorSince = Date.now();
+      return;
+    }
+    if (this.entryIndicatorSince == 0) return;
+    this.entryIndicatorMs += Math.max(0, Date.now() - Math.max(this.entryIndicatorSince, this.entryBase()));
+    this.entryIndicatorSince = 0;
+  }
+
+  watchEntryLoading(): void {
+    watch((): boolean => this.entryLoadingVisible.value, (visible: boolean): void => {
+      this.noteEntryLoading(visible);
+    });
+  }
+
+  /** 揭幕的唯一出口：记下揭幕路径与时刻，写出进页记录。 */
+  private revealChatList(reason: string): void {
+    if (this.entryRecordArmed && this.entryRevealedAt == 0) {
+      this.entryRevealedAt = Date.now();
+      this.entryRevealReason = reason;
+    }
+    this.listSettled.value = true;
+    this.flushEntryRecord();
+  }
+
+  private flushEntryRecord(): void {
+    if (!this.entryRecordArmed) return;
+    this.entryRecordArmed = false;
+    // 首屏来源还没确定就离开了页面，这次进页没有可报的内容。
+    if (this.entryRecordSource.length == 0) return;
+    const now = Date.now();
+    const base = this.entryBase();
+    let indicatorMs = this.entryIndicatorMs;
+    if (this.entryIndicatorSince > 0) indicatorMs += Math.max(0, now - Math.max(this.entryIndicatorSince, base));
+    const revealMs = this.entryRevealedAt > 0 ? Math.max(0, this.entryRevealedAt - base) : -1;
+    const layoutMs = this.entryLaidOutAt > 0 ? Math.max(0, this.entryLaidOutAt - base) : -1;
+    // 只有耗时、来源和揭幕路径，不含会话与消息内容。
+    recordDiagnosticMeasurements("chat_entry", "/pages/message/chat",
+      `list_instance=${this.historyDiagnostics.listInstance} trigger=${this.entryRecordTrigger} entry=${this.entryRecordPull ? "pull" : "page"}` +
+      ` source=${this.entryRecordSource} target=${this.entryRecordTarget} info_ms=${this.entryRecordInfoMs} paint_ms=${this.entryRecordPaintMs}` +
+      ` reveal_ms=${revealMs} layout_ms=${layoutMs} indicator_ms=${Math.round(indicatorMs)} reason=${this.entryRevealReason}`);
+  }
+
+  releaseEntryBottomPin(): void {
+    const cancel = this.cancelEntryBottomPin;
+    this.cancelEntryBottomPin = null;
+    if (cancel != null) cancel();
+  }
+
+  /** 贴底守卫继续生效的条件：仍是这次贴底进入，用户没有碰列表，也没有改成别的定位目标。 */
+  private shouldKeepEntryBottomPinned(): boolean {
+    return this.entryFromCache.value && this.entryFollowLatest && !this.entryUserTouched &&
+      !this.unreadViewportRead && !this.unreadLocating && this.pendingJumpId.length == 0 && !this.jumpLocating &&
+      (this.scrollAnchor.value == "chat-bottom" || this.settlingAnchor == "chat-bottom") &&
+      this.view.session.isChatActive() && !this.view.gestures.pullEntryDialog;
+  }
+
+  /** 可以开始贴底：守卫的条件都满足，且还没揭幕、当前目标就是贴底。 */
+  private canPinEntryBottom(): boolean {
+    return !this.listSettled.value && this.settlingAnchor == "chat-bottom" && this.shouldKeepEntryBottomPinned();
+  }
+
+  // #ifdef APP-ANDROID
+  /** 原生同步贴底并挂绘制前守卫。失败返回 false，照旧走「挂锚点 + 两次布局探测」。 */
+  private pinEntryBottomBeforeDraw(): boolean {
+    if (!this.canPinEntryBottom()) return false;
+    const cancel = pinChatBottomBeforeDraw("im-chat-body", "chat-bottom",
+      (): boolean => this.shouldKeepEntryBottomPinned(), (): void => { this.cancelEntryBottomPin = null; });
+    if (cancel == null) return false;
+    this.releaseEntryBottomPin();
+    this.cancelEntryBottomPin = cancel;
+    this.scrollAnchor.value = "chat-bottom";
+    return true;
+  }
+  // #endif
 
   private chatViewport = uni.getWindowInfo().windowHeight;
   private chatLastScrollTop = 0;
@@ -744,6 +857,13 @@ export class ChatTimeline {
   /** 命中缓存：揭幕等待期间不显示加载提示；列表仍由 listSettled 遮蔽防跳位。 */
   readonly entryFromCache = ref<boolean>(false);
 
+  /** 「加载中…」是否显示。模板与进页记录共用这一处条件，不要在模板里另写一份。 */
+  readonly entryLoadingVisible = computed<boolean>((): boolean => {
+    if (this.loading.value && this.messages.value.length == 0) return true;
+    return !this.listSettled.value && this.messages.value.length > 0 &&
+      this.view.navigation.showGroupWelcome.value != true && this.entryFromCache.value != true;
+  });
+
   readonly loadFailed = ref<boolean>(false);
 
   readonly hasMore = ref<boolean>(false);
@@ -762,6 +882,23 @@ export class ChatTimeline {
   // 进页同步、快捷任务等待回执期间可跟随最新消息，用户触摸会话即停止跟随。
   entryFollowLatest = true;
   entryUserTouched = false;
+
+  // ===== 进页记录（custom.perf.chat_entry）：从 initHistory 记到揭幕，揭幕或页面卸载时写出 =====
+  private entryRecordAt = 0;
+  private entryRecordArmed = false;
+  private entryRecordPull = false;
+  private entryRecordTrigger = "";
+  private entryRecordSource = "";
+  private entryRecordTarget = "";
+  private entryRecordInfoMs = 0;
+  private entryRecordPaintMs = 0;
+  private entryShownAt = 0;
+  private entryLaidOutAt = 0;
+  private entryRevealedAt = 0;
+  private entryRevealReason = "none";
+  private entryIndicatorSince = 0;
+  private entryIndicatorMs = 0;
+  private cancelEntryBottomPin: (() => void) | null = null;
 
   // ===== 「定位到聊天位置」高亮（引用详情页跳回后背景快速切换） =====
   readonly highlightId = ref<string>("");
@@ -1110,7 +1247,8 @@ export class ChatTimeline {
     }
   }
 
-  private finishSettle(): void {
+  /** 落定并揭幕。reason 是进页记录里的揭幕路径，写进 reason 字段。 */
+  private finishSettle(reason: string = "other"): void {
     // #ifdef APP
     // 回前台时原生列表可能已经贴底却没有派发 scroll。若一直沿用 0，锚点保护到期后
     // 窗口会误判在顶部，补挂全部前置行，估高差会把已显示的消息挤出视口。
@@ -1130,7 +1268,7 @@ export class ChatTimeline {
     }
     // #endif
     this.settlingAnchor = "";
-    this.listSettled.value = true;
+    this.revealChatList(reason);
     // 程序化定位不必然派发 @scroll，落定后主动校准浮钮。
     this.scheduleJumpLatestCheck(60);
   }
@@ -1168,7 +1306,7 @@ export class ChatTimeline {
       if (version != this.settleVersion || !this.canSettleEntry()) return;
       const layout = this.entryBottomLayout();
       if (layout != null && layout.length > 0 && layout == previous) {
-        this.finishSettle();
+        this.finishSettle("probe");
         return;
       }
       const remaining = Math.max(0, deadline - Date.now());
@@ -1238,7 +1376,7 @@ export class ChatTimeline {
       if (version != this.settleVersion || !this.canSettleEntry()) return;
       if (this.listSettled.value && !this.entryFollowLatest) return;
       if (this.scrollAnchor.value != "chat-bottom" || attempt >= 7) {
-        this.finishSettle();
+        this.finishSettle("confirm");
         return;
       }
       const body = uni.getElementById("im-chat-body");
@@ -1269,7 +1407,7 @@ export class ChatTimeline {
         }
       }
       if (visible && wasVisible) {
-        this.finishSettle();
+        this.finishSettle("confirm");
         return;
       }
       this.confirmChatBottom(version, attempt + 1, visible);
@@ -1288,6 +1426,13 @@ export class ChatTimeline {
     }
     this.settlingAnchor = anchorId;
     this.putChatAnchorInWindow(anchorId);
+    // #ifdef APP-ANDROID
+    // 缓存命中贴底进入：原生同步贴底，不等两次布局探测。失败就走下面的常规路径。
+    if (this.pinEntryBottomBeforeDraw()) {
+      this.finishSettle("native");
+      return;
+    }
+    // #endif
     const version = this.settleVersion;
     // 静默同步或快捷任务补滚排队后，用户可能已开始翻历史。首屏揭幕前仍需完成定位。
     const canSettle = (): boolean => {
@@ -1305,7 +1450,7 @@ export class ChatTimeline {
         // #ifdef APP
         if (followLatest && this.listSettled.value && anchorId == "chat-bottom" &&
             this.scrollAnchor.value == anchorId && this.chatBottomVisible()) {
-          this.finishSettle();
+          this.finishSettle("follow");
           return;
         }
         // #endif
@@ -1320,10 +1465,10 @@ export class ChatTimeline {
               return;
             }
             // #endif
-            this.finishSettle();
+            this.finishSettle("anchor");
           });
         } else {
-          this.finishSettle();
+          this.finishSettle("anchor");
         }
       };
       // #ifdef APP
@@ -1353,6 +1498,8 @@ export class ChatTimeline {
   /** 消息内容异步改变高度时，仅继续尚未被用户接管的底部定位。 */
   handleChatContentResize(): void {
     this.scheduleChatWindowMeasure();
+    // 绘制前贴底守卫生效期间，重排由它在绘制前拉回，不清空重设锚点。
+    if (this.cancelEntryBottomPin != null) return;
     if (!this.entryFollowLatest || !this.view.session.isChatActive() ||
         this.unreadLocating || this.jumpLocating || this.pendingJumpId.length > 0 || this.historyLock.value) return;
     if (this.scrollAnchor.value != "chat-bottom" && this.settlingAnchor != "chat-bottom") return;
@@ -1686,7 +1833,7 @@ export class ChatTimeline {
         !this.unreadViewportRead && !this.unreadLocating && !this.jumpLocating && this.pendingJumpId.length == 0) {
       const layout = this.entryBottomLayout();
       if (layout != null && layout.length > 0) {
-        this.finishSettle();
+        this.finishSettle("scroll");
         this.cancelSettle();
       }
     }
@@ -2471,7 +2618,7 @@ export class ChatTimeline {
           if (this.messages.value.length > 0) {
             this.scrollToBottom();
           } else {
-            this.listSettled.value = true;
+            this.revealChatList("jump");
           }
         }
         return;
@@ -2758,6 +2905,7 @@ export class ChatTimeline {
     }
     this.entryResolved.value = false;
     this.entryFromCache.value = false;
+    this.beginEntryRecord(trigger);
     // #ifdef APP-HARMONY
     this.entryOffsetUsed = false;
     this.settledOffsetUsed = false;
@@ -2789,10 +2937,9 @@ export class ChatTimeline {
     if (cached != null) {
       const dataStartedAt = cacheReadStartedAt;
       const dataReceivedAt = cacheReadFinishedAt;
-      if (dataStartedAt > 0) {
-        recordDiagnosticMeasurements("chat_entry", "/pages/message/chat",
-          `list_instance=${this.historyDiagnostics.listInstance} trigger=${trigger} info_ms=${Math.max(0, infoReadyAt - entryAt)} paint_ms=${Math.max(0, Date.now() - infoReadyAt)}`);
-      }
+      this.entryRecordSource = this.source.entryFromDisk ? "disk" : "memory";
+      this.entryRecordInfoMs = Math.max(0, infoReadyAt - entryAt);
+      this.entryRecordPaintMs = Math.max(0, Date.now() - infoReadyAt);
       this.entryResolved.value = true;
       this.entryFromCache.value = true;
       this.loading.value = false;
@@ -2837,10 +2984,9 @@ export class ChatTimeline {
     // #endif
     const dataStartedAt = this.historyDiagnostics.startData();
     const dataReceivedAt = this.historyDiagnostics.startData();
-    if (dataStartedAt > 0) {
-      recordDiagnosticMeasurements("chat_entry", "/pages/message/chat",
-        `list_instance=${this.historyDiagnostics.listInstance} trigger=${trigger} info_ms=${Math.max(0, infoReadyAt - entryAt)} paint_ms=${Math.max(0, dataStartedAt - infoReadyAt)}`);
-    }
+    this.entryRecordSource = "network";
+    this.entryRecordInfoMs = Math.max(0, infoReadyAt - entryAt);
+    this.entryRecordPaintMs = Math.max(0, dataStartedAt - infoReadyAt);
     this.entryResolved.value = true;
     this.entryFromCache.value = false;
     this.reopenedDuringFirstPage = false;
@@ -2870,7 +3016,7 @@ export class ChatTimeline {
         return;
       }
       // 异常路径没有走 scrollToBottom 的揭幕：直接揭，避免失败/空态被遮蔽卡住
-      this.listSettled.value = true;
+      this.revealChatList("error");
     }
   }
 

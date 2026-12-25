@@ -1079,6 +1079,56 @@ it.each(['APP-IOS', 'APP-ANDROID', 'APP-HARMONY'])('%s 在页面先于 App 恢�
   }
 });
 
+it("鸿蒙首屏末端在屏外时提前纠偏，仍等待末行稳定且不抢用户触摸", async () => {
+  vi.useFakeTimers();
+  try {
+    let anchorTop = 900;
+    const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+      ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+      nextTick: (fn: () => void) => Promise.resolve().then(fn),
+      uni: { ...chatTimelineImports.uni, getElementById: (id: string) => {
+        if (id === "im-chat-body") return { scrollTop: 0, getBoundingClientRect: () => ({ top: 100, height: 600 }) };
+        if (id === "chat-window-origin") return { getBoundingClientRect: () => ({ top: 40 }) };
+        if (id === "chat-bottom") return { getBoundingClientRect: () => ({ top: anchorTop, height: 2 }) };
+        if (id === "msg-last") return { getBoundingClientRect: () => ({ top: anchorTop - 80, height: 80 }) };
+        return null;
+      } },
+    }, "APP-HARMONY");
+    const makeTimeline = () => {
+      const timeline = new Timeline({ session: { isChatActive: () => true, allowsHiddenEntrySettle: () => false } });
+      timeline.messages.value = [Object.assign(new ImMsgRow(), { msgId: "last" })];
+      timeline.putChatAnchorInWindow = vi.fn();
+      timeline.scheduleJumpLatestCheck = vi.fn();
+      return timeline;
+    };
+    const timeline = makeTimeline();
+    let offset = 0;
+    Object.defineProperty(timeline.resumeScrollTop, "value", {
+      get: () => offset,
+      set: (value: number) => { offset = value; anchorTop = 698; },
+    });
+    timeline.scrollToAnchorWithSettle("chat-bottom");
+    await vi.advanceTimersByTimeAsync(20);
+    expect(offset).toBeGreaterThan(0);
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(timeline.listSettled.value).toBe(true);
+
+    anchorTop = 900;
+    const touched = makeTimeline();
+    touched.scrollToAnchorWithSettle("chat-bottom");
+    touched.entryUserTouched = true;
+    await vi.advanceTimersByTimeAsync(20);
+    expect(touched.resumeScrollTop.value).toBe(0);
+    expect(touched.listSettled.value).toBe(false);
+    touched.cancelSettle();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("鸿蒙慢布局在揭幕前后分别限一次纠偏，已触摸或末端可见时不抢位置", () => {
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),

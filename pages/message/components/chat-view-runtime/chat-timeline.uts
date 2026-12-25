@@ -1101,6 +1101,16 @@ export class ChatTimeline {
     }
   }
 
+  // #ifdef APP-HARMONY
+  // 仅在用户开启本地诊断时记录首屏定位阶段，不写会话或消息内容。
+  private entryRevealStartedAt = 0;
+  private entryFirstProbeAt = 0;
+  private entryProbeCount = 0;
+  private entryProbeMask = 0;
+  private entryProbeRetries = 0;
+  private entryRevealReason = "other";
+  // #endif
+
   private finishSettle(): void {
     // #ifdef APP
     // 回前台时原生列表可能已经贴底却没有派发 scroll。若一直沿用 0，锚点保护到期后
@@ -1122,6 +1132,14 @@ export class ChatTimeline {
     // #endif
     this.settlingAnchor = "";
     this.listSettled.value = true;
+    // #ifdef APP-HARMONY
+    if (this.entryRevealStartedAt > 0) {
+      const firstProbeMs = this.entryFirstProbeAt > 0 ? Math.max(0, this.entryFirstProbeAt - this.entryRevealStartedAt) : 0;
+      recordDiagnosticMeasurements("chat_entry_reveal", "/pages/message/chat",
+        `list_instance=${this.historyDiagnostics.listInstance} reveal_ms=${Math.max(0, Date.now() - this.entryRevealStartedAt)} first_probe_ms=${firstProbeMs} probes=${this.entryProbeCount} mask=${this.entryProbeMask} retries=${this.entryProbeRetries} reason=${this.entryRevealReason}`);
+      this.entryRevealStartedAt = 0;
+    }
+    // #endif
     // 程序化定位不必然派发 @scroll，落定后主动校准浮钮。
     this.scheduleJumpLatestCheck(60);
   }
@@ -1135,20 +1153,53 @@ export class ChatTimeline {
   // 未完成排版返回 null，底部在视口外返回空串，可见时返回末行布局供下一次比对。
   private entryBottomLayout(): string | null {
     const rows = this.messages.value;
-    if (rows.length == 0 || this.scrollAnchor.value != "chat-bottom" || !this.view.session.isChatActive()) return null;
+    if (rows.length == 0 || this.scrollAnchor.value != "chat-bottom" || !this.view.session.isChatActive()) {
+      // #ifdef APP-HARMONY
+      if (this.entryRevealStartedAt > 0) this.entryProbeMask |= 1;
+      // #endif
+      return null;
+    }
     const body = uni.getElementById("im-chat-body");
     const end = uni.getElementById("chat-bottom");
-    if (body == null || end == null) return null;
+    if (body == null || end == null) {
+      // #ifdef APP-HARMONY
+      if (this.entryRevealStartedAt > 0) this.entryProbeMask |= 2;
+      // #endif
+      return null;
+    }
     const viewport = body.getBoundingClientRect();
     const anchor = end.getBoundingClientRect();
-    if (viewport.height <= 0 || anchor.height <= 0) return null;
+    if (viewport.height <= 0 || anchor.height <= 0) {
+      // #ifdef APP-HARMONY
+      if (this.entryRevealStartedAt > 0) this.entryProbeMask |= 4;
+      // #endif
+      return null;
+    }
     // 屏外末行可能拿到临时高度，不能用它阻塞首次补滚。
-    if (anchor.top < viewport.top || anchor.top + anchor.height > viewport.top + viewport.height + 1) return "";
+    if (anchor.top < viewport.top || anchor.top + anchor.height > viewport.top + viewport.height + 1) {
+      // #ifdef APP-HARMONY
+      if (this.entryRevealStartedAt > 0) this.entryProbeMask |= 8;
+      // #endif
+      return "";
+    }
     const id = rows[rows.length - 1].msgId;
     const last = uni.getElementById("msg-" + id);
-    if (last == null) return null;
+    if (last == null) {
+      // #ifdef APP-HARMONY
+      if (this.entryRevealStartedAt > 0) this.entryProbeMask |= 16;
+      // #endif
+      return null;
+    }
     const row = last.getBoundingClientRect();
-    if (row.height <= 0 || row.top + row.height <= viewport.top || row.top + row.height > anchor.top + 1) return null;
+    if (row.height <= 0 || row.top + row.height <= viewport.top || row.top + row.height > anchor.top + 1) {
+      // #ifdef APP-HARMONY
+      if (this.entryRevealStartedAt > 0) this.entryProbeMask |= 32;
+      // #endif
+      return null;
+    }
+    // #ifdef APP-HARMONY
+    if (this.entryRevealStartedAt > 0) this.entryProbeMask |= 64;
+    // #endif
     return `${id}:${viewport.height}:${anchor.top - viewport.top}:${row.top - viewport.top}:${row.height}`;
   }
 
@@ -1157,8 +1208,17 @@ export class ChatTimeline {
     this.settleTimer = setTimeout((): void => {
       this.settleTimer = 0;
       if (version != this.settleVersion || !this.canSettleEntry()) return;
+      // #ifdef APP-HARMONY
+      if (this.entryRevealStartedAt > 0) {
+        if (this.entryFirstProbeAt == 0) this.entryFirstProbeAt = Date.now();
+        this.entryProbeCount++;
+      }
+      // #endif
       const layout = this.entryBottomLayout();
       if (layout != null && layout.length > 0 && layout == previous) {
+        // #ifdef APP-HARMONY
+        this.entryRevealReason = "probe";
+        // #endif
         this.finishSettle();
         return;
       }
@@ -1167,6 +1227,21 @@ export class ChatTimeline {
       if (remaining < 20 && (previous.length > 0 || layout == null || layout.length == 0)) {
         this.settleTimer = setTimeout(retry, remaining);
       } else if (layout == "" && !corrected) {
+        // #ifdef APP-HARMONY
+        // 已测得底端落在视口下方：提前执行现有限次纠偏，无须等 150ms 重定位。
+        // 纠偏后仍须连续两次测到末行稳定；不可校正时保留原有锚点重试。
+        const body = uni.getElementById("im-chat-body");
+        const end = uni.getElementById("chat-bottom");
+        if (body != null && end != null) {
+          const viewport = body.getBoundingClientRect();
+          const anchor = end.getBoundingClientRect();
+          const distance = anchor.top + anchor.height - viewport.top - viewport.height;
+          if (this.correctMissedEntryBottom(distance)) {
+            this.probeEntryBottom(version, deadline, "", true, retry);
+            return;
+          }
+        }
+        // #endif
         this.scrollAnchor.value = "";
         nextTick((): void => {
           if (version != this.settleVersion || !this.canSettleEntry()) return;
@@ -1229,6 +1304,9 @@ export class ChatTimeline {
       if (version != this.settleVersion || !this.canSettleEntry()) return;
       if (this.listSettled.value && !this.entryFollowLatest) return;
       if (this.scrollAnchor.value != "chat-bottom" || attempt >= 7) {
+        // #ifdef APP-HARMONY
+        this.entryRevealReason = "confirm_fallback";
+        // #endif
         this.finishSettle();
         return;
       }
@@ -1260,6 +1338,9 @@ export class ChatTimeline {
         }
       }
       if (visible && wasVisible) {
+        // #ifdef APP-HARMONY
+        this.entryRevealReason = "confirm";
+        // #endif
         this.finishSettle();
         return;
       }
@@ -1292,6 +1373,9 @@ export class ChatTimeline {
       const retry = (): void => {
         this.settleTimer = 0;
         if (!canSettle()) return;
+        // #ifdef APP-HARMONY
+        if (this.entryRevealStartedAt > 0) this.entryProbeRetries++;
+        // #endif
         // 跟随补偿已经生效时，避免 150ms 后再次驱动原生滚动。
         // #ifdef APP
         if (followLatest && this.listSettled.value && anchorId == "chat-bottom" &&
@@ -1677,6 +1761,9 @@ export class ChatTimeline {
         !this.unreadViewportRead && !this.unreadLocating && !this.jumpLocating && this.pendingJumpId.length == 0) {
       const layout = this.entryBottomLayout();
       if (layout != null && layout.length > 0) {
+        // #ifdef APP-HARMONY
+        this.entryRevealReason = "scroll";
+        // #endif
         this.finishSettle();
         this.cancelSettle();
       }
@@ -2784,6 +2871,9 @@ export class ChatTimeline {
         `list_instance=${this.historyDiagnostics.listInstance} trigger=${trigger} info_ms=${Math.max(0, infoReadyAt - entryAt)} paint_ms=${Math.max(0, dataStartedAt - infoReadyAt)}`);
     }
     if (cached != null) {
+      // #ifdef APP-HARMONY
+      if (trigger == "entry" && canRecordLocalDiagnosticLogs()) this.entryRevealStartedAt = entryAt;
+      // #endif
       this.loading.value = false;
       this.loadFailed.value = false;
       this.historyGaps.reset();

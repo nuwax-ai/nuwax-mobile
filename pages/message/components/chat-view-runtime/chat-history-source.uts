@@ -7,27 +7,6 @@ import { invalidateCachedConvMembers } from "@/utils/im/convMembersCache";
 import { readBool, readNumber } from "../chat-view-model/message-record";
 import { t } from "./chat-text";
 
-// #ifdef APP
-import { getImSessionStamp } from "@/utils/im/imSessionScope";
-// #endif
-
-// #ifdef APP
-// 列表串行预拉。只有同账号、同一会话且未发生删除/撤回时，聊天首拉才能接管短时在途请求。
-class PendingChatEntry {
-  readonly stamp = getImSessionStamp();
-  readonly started = Date.now();
-  constructor(readonly id: string, readonly version: number, readonly task: Promise<RequestResponse<any>>) {}
-}
-let pendingEntry: PendingChatEntry | null = null;
-
-function matchingEntry(id: string, version: number): Promise<RequestResponse<any>> | null {
-  const pending = pendingEntry;
-  if (pending == null || pending.id != id || pending.version != version ||
-      pending.stamp != getImSessionStamp() || Date.now() - pending.started > 1500) return null;
-  return pending.task;
-}
-// #endif
-
 /** 每个聊天实例独立持有一页预取。群聊与私聊共享读取、游标推进、撤回版本和缓存规则。
  *  不持有页面或行对象，视口、滚动和已读由调用方负责。 */
 export class ChatHistorySource {
@@ -51,37 +30,6 @@ export class ChatHistorySource {
     invalidateCachedConvMembers(convId);
     return true;
   }
-
-  // #ifdef APP
-  /** 只准备详情页实际使用的原始快照，不创建时间线、不上报已读、不推进历史游标。 */
-  async preloadEntry(id: string, latest: number, current: () => boolean): Promise<UTSJSONObject[] | null> {
-    if (!current()) return null;
-    const cached = this.readEntry(id);
-    if (cached != null && cached.length > 0 && readNumber(cached[cached.length - 1], "seq", 0) >= latest) return cached;
-    const version = chatDeleteVersion(id);
-    const pending = new PendingChatEntry(id, version, apiImMessages(id, 0, CHAT_ENTRY_PAGE_SIZE));
-    pendingEntry = pending;
-    try {
-      const res = await pending.task;
-      if (!current() || pending.stamp != getImSessionStamp() || version != chatDeleteVersion(id)) return null;
-      const code = apiResCode(res);
-      if (this.rejectAccess(id, code) || code != SUCCESS_CODE) return null;
-      const data = apiResData<UTSJSONObject>(res) as UTSJSONObject | null;
-      if (data == null || !Array.isArray(data["records"])) return null;
-      const records = data["records"] as UTSJSONObject[];
-      if (records.length == 0 || records.length > CHAT_ENTRY_PAGE_SIZE) return null;
-      for (let i = 0; i < records.length; i++) {
-        if (records[i] == null || `${records[i]["convId"]}` != id || records[i]["msgId"] == null) return null;
-      }
-      // 列表摘要可能比从库新，不能用落后的页覆盖旧快照。
-      if (readNumber(records[records.length - 1], "seq", 0) < latest) return null;
-      this.saveEntry(id, records, readBool(data, "hasMore"));
-      return records;
-    } finally {
-      if (pendingEntry === pending) pendingEntry = null;
-    }
-  }
-  // #endif
 
   // 只预取一页数据，不提前改变列表；触顶后才按当前视口安装锚点并合并。
   private olderPrefetch: Promise<RequestResponse<any> | null> | null = null;
@@ -126,16 +74,7 @@ export class ChatHistorySource {
     while (true) {
       const deleteVersion = chatDeleteVersion(convId);
       const prefetched = beforeSeq > 0 && cursor == beforeSeq ? this.takeOlderPrefetch(convId, cursor, generation) : null;
-      let prepared: RequestResponse<any> | null = prefetched != null ? await prefetched : null;
-      // #ifdef APP
-      if (beforeSeq == 0 && cursor == 0) {
-        const pending = matchingEntry(convId, deleteVersion);
-        if (pending != null) {
-          try { prepared = await pending; } catch (_error) { /* 预拉失败可发起一次正常首拉。 */ }
-          if (!current()) return null;
-        }
-      }
-      // #endif
+      const prepared = prefetched != null ? await prefetched : null;
       res = prepared != null ? prepared : await apiImMessages(convId, cursor, beforeSeq > 0 ? this.OLDER_PAGE_SIZE : CHAT_ENTRY_PAGE_SIZE);
       if (!current()) return null;
       if (deleteVersion != chatDeleteVersion(convId)) {

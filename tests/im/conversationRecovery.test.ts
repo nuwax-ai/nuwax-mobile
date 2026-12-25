@@ -56,14 +56,12 @@ it.each(["APP-ANDROID", "APP-IOS"])("binds local avatars before the first conver
     isRemoteSvgUrl: url => url.endsWith(".svg"), CONV_ICON_REFRESH_MAX_DIRTY_ROWS: 6,
     readLocalAvatarPaths: vi.fn(() => new Map([[url + "?w=192", cached]])),
     mergeDraftConversationRows: items => items, reorderConvRows: items => items, assignConvFallbacks: vi.fn(),
-    scheduleChatPreload: vi.fn(() => expect(commits).toHaveLength(1)),
     scheduleCurrentConvRowsIcons: vi.fn(), listDiagnostics: { startData: () => 0, timedDataReady: vi.fn() },
   };
   const page = utsForPlatform(source, platform);
   const code = transformSync(extract("bindFirstScreenAvatars", false, page) +
     extract("hydrateConversationsFromCache", false, page), { loader: "ts" }).code;
   new Function(...Object.keys(scope), code + "hydrateConversationsFromCache();")(...Object.values(scope));
-  expect(scope.scheduleChatPreload).toHaveBeenCalledOnce();
   expect(scope.readLocalAvatarPaths).toHaveBeenCalledWith([url + "?w=192", rows[2].avatarUrl], "alice");
   expect(commits).toEqual([[cached, "", "", ""]]);
   expect(scope.resolvedIconCache.get(url)).toBe(cached);

@@ -5,13 +5,15 @@ import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
-function fixture(platform: string, reply: unknown = { code: 503 }) {
+function fixture(platform: string, reply: unknown = { code: 503 }, contentId = "") {
   const apiImMessages = vi.fn(async () => reply);
   let deleteVersion = 0;
   const preserve = vi.fn((_body: string, _row: string, done: (reason: string) => void): (() => void) | null =>
     () => done("cancel"));
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
-    ...chatTimelineImports, nextTick: (fn: () => void) => Promise.resolve().then(fn),
+    ...chatTimelineImports,
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => id === contentId ? {} : null },
+    nextTick: (fn: () => void) => Promise.resolve().then(fn),
     apiImMessages, preserveImPrependAnchor: preserve, canRecordLocalDiagnosticLogs: () => false,
     chatDeleteVersion: () => deleteVersion,
     apiResCode: res => res.code, apiResData: res => res.data, SUCCESS_CODE: 0,
@@ -304,4 +306,40 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 恢复时只补偿原行�
   timers[2]();
   timers[3]();
   expect(t.resumeScrollTop.value).toBe(1102);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 翻页中反向滚动，按回包时的首条可见消息安装守卫和渲染窗口", async platform => {
+  const { timeline: t, apiImMessages, preserve } = fixture(platform, older, "content-msg-11");
+  const second = Object.assign(new ImMsgRow(), { msgId: "11", seq: 11 });
+  t.messages.value.push(second);
+  let visible = t.messages.value[0];
+  t.firstVisibleRowKey = () => visible;
+  let reply!: (value: unknown) => void;
+  apiImMessages.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+  t.listSettled.value = true;
+  t.nearChatBottom.value = true;
+  const pending = t.handleLoadOlder();
+  expect(t.nearChatBottom.value).toBe(false);
+  visible = second;
+  reply(older);
+  await pending;
+  expect(t.messages.value.map(r => r.msgId)).toEqual(["9", "10", "11"]);
+  // 时间分隔条是行首子节点，插入同一时段的消息后会消失，正文锚点仍然保留。
+  expect(preserve.mock.calls[0][1]).toBe("content-msg-11");
+  expect(t.putChatAnchorInWindow).toHaveBeenCalledWith("msg-11");
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 主动返回最新以后，迟到的历史页不能再移动窗口", async platform => {
+  const { timeline: t, apiImMessages, preserve } = fixture(platform);
+  let reply!: (value: unknown) => void;
+  apiImMessages.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+  t.listSettled.value = true;
+  const pending = t.handleLoadOlder();
+  t.scrollToBottom();
+  reply(older);
+  await pending;
+  expect(preserve).not.toHaveBeenCalled();
+  expect(t.messages.value.map(r => r.msgId)).toEqual(["10"]);
+  expect(t.scrollAnchor.value).toBe("chat-bottom");
+  expect(t.historyLock.value).toBe(false);
 });

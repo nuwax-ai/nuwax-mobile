@@ -1145,3 +1145,61 @@ it("鸿蒙首屏过慢且没有 scroll 回调时保留尾部窗口，手指接�
   timeline.updateChatWindow(true);
   expect(timeline.chatRenderWindow.value.start).toBe(0);
 });
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 原生滚底且末行可见即可展示，撤销滞后的定位重试", async platform => {
+  vi.useFakeTimers();
+  try {
+    const t = entryLayout(platform, () => 698, {}, () => ({ top: 620, height: 78 }));
+    t.historyDiagnostics.scroll = vi.fn();
+    t.updateChatWindow = vi.fn();
+    t.scrollToBottom();
+    await Promise.resolve();
+    t.handleChatScroll({ detail: { scrollTop: 1000, deltaY: 1000 } });
+    expect(t.listSettled.value).toBe(true);
+    t.scrollAnchor.value = "";
+    await vi.advanceTimersByTimeAsync(120);
+    expect(t.scrollAnchor.value).toBe("");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 首批 40 条视频快速滑到历史入口时不同时挂满整页", platform => {
+  const { timeline: t, rows } = firstPageFixture(platform);
+  t.messages.value = rows.concat(rows.map((row, i) => Object.assign(new ImMsgRow(), row, { msgId: String(i + 21) })));
+  t.putChatAnchorInWindow("chat-bottom");
+  t.listSettled.value = true;
+  t.entryUserTouched = true;
+  t.entryFollowLatest = false;
+  t.shouldPullHistoryFromTop();
+  t.chatScrolling.value = true;
+  for (let i = 32; i >= 0; i -= 4) {
+    t.chatLastScrollTop = t.chatRowOffsets.at(i);
+    t.updateChatWindow();
+    const w = t.chatRenderWindow.value;
+    expect(w.start).toBeLessThanOrEqual(i);
+    expect(t.chatRowOffsets.at(w.end)).toBeGreaterThanOrEqual(t.chatLastScrollTop + 800);
+    expect(w.end - w.start).toBeLessThan(16);
+  }
+  expect(t.shouldPullHistoryFromTop()).toBe(true);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 文字为主的首批消息来回滚动不重复挂载末行", platform => {
+  const { timeline: t, restore } = firstPageFixture(platform);
+  t.messages.value = Array.from({ length: 40 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i + 1), msgType: "text", bodyText: "一条文字消息", status: 1,
+  }));
+  t.putChatAnchorInWindow("chat-bottom");
+  t.listSettled.value = true;
+  t.entryUserTouched = true;
+  t.entryFollowLatest = false;
+  t.shouldPullHistoryFromTop();
+  t.chatScrolling.value = true;
+  restore.mockClear();
+  t.chatLastScrollTop = 0;
+  t.updateChatWindow();
+  expect(t.chatRenderWindow.value.start).toBe(0);
+  t.chatLastScrollTop = t.chatRowOffsets.at(40) - 800;
+  t.updateChatWindow();
+  expect(restore.mock.calls.some(([row]) => row.msgId === "40")).toBe(false);
+});

@@ -6,7 +6,7 @@ import { loadUtsClass } from "./runtimeHarness";
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
-function fixture() {
+function fixture(pixelRatio = 1) {
   let contentTop = 80;
   let listener: any;
   let scrollY = 35; // 原生滚动真值（view 持有；body.scrollTop 为其代理——断言面不变）
@@ -23,12 +23,12 @@ function fixture() {
     getBoundingClientRect: () => ({ top: 100 }),
     getAndroidView: () => view,
   };
-  const anchor = { getBoundingClientRect: () => ({ top: 100 + contentTop - scrollY }) };
+  const anchor = { id: "anchor", getBoundingClientRect: () => ({ top: 100 + (contentTop - scrollY) / pixelRatio }) };
   const preserve = loadUtsClass("utils/im/imPrependAnchor.uts", "preserveImPrependAnchor", {
-    uni: { getElementById: (id: string) => id === 'body' ? body : anchor },
+    uni: { getWindowInfo: () => ({ pixelRatio }), getElementById: (id: string) => id === 'body' ? body : anchor.id === id ? anchor : null },
   });
   const cancel = preserve('body', 'anchor');
-  return { body, observer, view, cancel, draw: () => listener.onPreDraw(), prepend: (height: number) => contentTop += height };
+  return { body, observer, view, anchor, cancel, draw: () => listener.onPreDraw(), prepend: (height: number) => contentTop += height };
 }
 it('keeps the current reading offset before drawing prepended messages', () => {
   const f = fixture();
@@ -57,4 +57,20 @@ it('releases an unchanged or abandoned layout without retaining its views', () =
   hidden.cancel(); hidden.prepend(400);
   expect(hidden.draw()).toBe(true);
   expect(hidden.body.scrollTop).toBe(35);
+});
+
+it('红米 450dpi 下前插只补偿一次物理高度，惯性滑动不触发二次补偿', () => {
+  const f = fixture(450 / 160);
+  f.prepend(18743);
+  expect(f.draw()).toBe(false);
+  expect(f.body.scrollTop).toBe(18778);
+  expect(f.draw()).toBe(true);
+  f.body.scrollTop -= 713;
+  expect(f.draw()).toBe(true);
+  expect(f.body.scrollTop).toBe(18065);
+  f.anchor.id = 'recycled';
+  f.prepend(5000);
+  expect(f.draw()).toBe(true);
+  expect(f.body.scrollTop).toBe(18065);
+  expect(f.observer.removeOnPreDrawListener).toHaveBeenCalledOnce();
 });

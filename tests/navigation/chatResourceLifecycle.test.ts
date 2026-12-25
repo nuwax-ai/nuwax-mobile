@@ -391,7 +391,7 @@ it("background and resume defer prepared chat mounting until a pull or releases 
     let backgroundDeferredPullChatUrl = "", resumePrepareGuardUntil = 0, deferredPullChatSettling = false;
     const RESUME_PREPARE_GUARD_MS = 3000;
     const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
-    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChat",
+    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChatWithGuard", "preparePullChat",
       "applyBackgroundDeferredPullChat", "waitForDeferredPullChatReleases"].map((name) => body(tabs, name)).join("\n")}
     return { preparePullChat, apply: applyBackgroundDeferredPullChat,
       setGuard: (until: number) => { resumePrepareGuardUntil = until; },
@@ -426,7 +426,7 @@ it("background and resume defer prepared chat mounting until a pull or releases 
     let backgroundDeferredPullChatUrl = "", resumePrepareGuardUntil = 0, deferredPullChatSettling = false;
     const RESUME_PREPARE_GUARD_MS = 3000;
     const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
-    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChat",
+    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChatWithGuard", "preparePullChat",
       "applyBackgroundDeferredPullChat", "waitForDeferredPullChatReleases"].map((name) => body(tabs, name)).join("\n")}
     return { preparePullChat };
   `, {
@@ -463,7 +463,7 @@ it("reuses the prepared chat when the message list returns to the same target", 
     const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
     const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
     ${body(messageList, "buildAgentChatUrl")}
-    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChat"].map((name) => body(tabs, name)).join("\n")}
+    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChatWithGuard", "preparePullChat"].map((name) => body(tabs, name)).join("\n")}
     preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
     preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
     preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "New name", "20") + "&avatar=changed");
@@ -513,7 +513,7 @@ it.each([
     const currentShell = { value: shellNode as typeof shellNode | null };
     const source = forPlatform(tabs, platform);
     const methods = ["clearStageNodes", "resolveStageNodes", "resetPullStage",
-      "discardPreparedChat", "preparePullChat", "mountPullChat", "pullTargetChange", "tracePullTarget", "chatUrlParam",
+      "discardPreparedChat", "preparePullChatWithGuard", "preparePullChat", "mountPullChat", "pullTargetChange", "tracePullTarget", "chatUrlParam",
       "isPreparedChatCurrent", "initPreparedChat", "showPreparedChat", "handlePullGestureStart",
       "handlePullGestureMove", "applyPullFrame", "handlePullGestureEnd", "handlePullGestureCancel",
       "applyBackgroundDeferredPullChat"];

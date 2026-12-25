@@ -61,6 +61,16 @@ describe("按位移主轴判定手势方向", () => {
     expect(resolve(2, 3)).toBe(-1);
     expect(resolve(-4, -5)).toBe(-1);
   });
+  it("越过容差后纵向锁定，后续横向位移不改轴", async () => {
+    const tracker = await gesture();
+    expect(tracker.move(2, 10)).toBe(-1);
+    expect(tracker.move(40, 12)).toBe(-1);
+  });
+  it("越过容差后横向锁定，交给原生分页跟手", async () => {
+    const tracker = await gesture();
+    expect(tracker.move(10, 2)).toBe(1);
+    expect(tracker.move(12, 30)).toBe(1);
+  });
 });
 
 describe("原生滚动所有权", () => {

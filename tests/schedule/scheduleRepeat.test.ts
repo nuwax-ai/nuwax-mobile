@@ -12,6 +12,7 @@ const words: Record<string, string> = {
   "Mobile.Discover.scheduleRepeatCustomDay": "每{n}天重复",
   "Mobile.Discover.scheduleRepeatCustomWeek": "每{n}周的{weekday}重复",
   "Mobile.Discover.scheduleRepeatCustomMonth": "每{n}个月的{day}日重复",
+  "Mobile.Discover.scheduleRepeatCustomMonthNth": "每{n}个月的第{pos}个{weekday}重复",
   "Mobile.Discover.scheduleRepeatCustomYear": "每{n}年重复",
 };
 
@@ -33,6 +34,8 @@ function loadRepeat() {
       REPEAT_UNIT_MONTH,
       REPEAT_UNIT_YEAR,
       scheduleRepeatCustomKey,
+      scheduleRepeatCustomWeekKey,
+      scheduleRepeatCustomMonthKey,
       scheduleRepeatParseCustom,
       scheduleRepeatLabel,
       scheduleRepeatDto,
@@ -95,7 +98,7 @@ describe("自定义重复", () => {
   it("服务端 interval>1 回显为自定义 key，interval=1 仍走原固定选项", () => {
     const api = loadRepeat();
     expect(api.scheduleRepeatModeFromRule("DAILY", [], 0, 3)).toBe("custom:day:3");
-    expect(api.scheduleRepeatModeFromRule("WEEKLY", [5], 0, 2)).toBe("custom:week:2");
+    expect(api.scheduleRepeatModeFromRule("WEEKLY", [5], 0, 2)).toBe("custom:week:2:5");
     expect(api.scheduleRepeatModeFromRule("MONTHLY", [], 0, 4)).toBe("custom:month:4");
     expect(api.scheduleRepeatModeFromRule("YEARLY", [], 0, 5)).toBe("custom:year:5");
     expect(api.scheduleRepeatModeFromRule("DAILY", [], 0, 1)).toBe("daily");
@@ -120,5 +123,49 @@ describe("自定义重复", () => {
     const yearKey = api.scheduleRepeatCustomKey(api.REPEAT_UNIT_YEAR, 2);
     expect(api.scheduleRepeatMatchesDay(yearKey, start, 5, 12, 25, "2028-12-25")).toBe(true);
     expect(api.scheduleRepeatMatchesDay(yearKey, start, 6, 12, 25, "2027-12-25")).toBe(false);
+  });
+
+  it("自定义周可多选星期几，提交与本地展开都带上这些天", () => {
+    const api = loadRepeat();
+    const key = api.scheduleRepeatCustomWeekKey(52, [1, 5]);
+    expect(key).toBe("custom:week:52:1,5");
+    expect(api.scheduleRepeatParseCustom(key).interval).toBe(52);
+    expect(api.scheduleRepeatParseCustom(key).weekdays).toEqual([1, 5]);
+    expect(api.scheduleRepeatLabel(key, start)).toBe("每52周的周一、周五重复");
+    const dto = api.scheduleRepeatDto(key, start);
+    expect(dto.freq).toBe("WEEKLY");
+    expect(dto.interval).toBe(52);
+    expect(dto.weekdays).toEqual([1, 5]);
+    expect(api.scheduleRepeatModeFromRule("WEEKLY", [1, 5], 0, 52)).toBe("custom:week:52:1,5");
+    expect(api.scheduleRepeatModeFromRule("WEEKLY", [1, 5], 0, 1)).toBe("custom:week:1:1,5");
+    expect(api.scheduleRepeatMatchesDay(key, start, 5, 12, 25, start)).toBe(true);
+    expect(api.scheduleRepeatMatchesDay(key, start, 1, 12, 28, "2026-12-28")).toBe(true);
+    expect(api.scheduleRepeatMatchesDay(key, start, 1, 1, 4, "2027-01-04")).toBe(false);
+    expect(api.scheduleRepeatMatchesDay(api.scheduleRepeatCustomWeekKey(1, [1, 5]), start, 1, 12, 28, "2026-12-28")).toBe(true);
+    expect(api.scheduleRepeatMatchesDay(api.scheduleRepeatCustomWeekKey(1, [1, 5]), start, 3, 12, 30, "2026-12-30")).toBe(false);
+    expect(api.scheduleRepeatDto("custom:week:2:1", start).weekdays).toEqual([1, 5]);
+  });
+
+  it("自定义月可按开始日几号或第几个星期几提交", () => {
+    const api = loadRepeat();
+    const byDay = api.scheduleRepeatCustomMonthKey(99, false);
+    expect(byDay).toBe("custom:month:99");
+    expect(api.scheduleRepeatLabel(byDay, start)).toBe("每99个月的25日重复");
+    const dayDto = api.scheduleRepeatDto(byDay, start);
+    expect(dayDto.freq).toBe("MONTHLY");
+    expect(dayDto.interval).toBe(99);
+    expect(dayDto.setPos).toBeNull();
+
+    const byWeek = api.scheduleRepeatCustomMonthKey(99, true);
+    expect(byWeek).toBe("custom:month:99:nth");
+    expect(api.scheduleRepeatLabel(byWeek, start)).toBe("每99个月的第四个周五重复");
+    const weekDto = api.scheduleRepeatDto(byWeek, start);
+    expect(weekDto.freq).toBe("MONTHLY");
+    expect(weekDto.interval).toBe(99);
+    expect(weekDto.setPos).toBe(4);
+    expect(weekDto.weekdays).toEqual([5]);
+    expect(api.scheduleRepeatModeFromRule("MONTHLY", [5], 4, 99)).toBe("custom:month:99:nth");
+    expect(api.scheduleRepeatMatchesDay(api.scheduleRepeatCustomMonthKey(2, true), start, 5, 2, 26, "2027-02-26")).toBe(true);
+    expect(api.scheduleRepeatMatchesDay(api.scheduleRepeatCustomMonthKey(2, true), start, 5, 1, 22, "2027-01-22")).toBe(false);
   });
 });

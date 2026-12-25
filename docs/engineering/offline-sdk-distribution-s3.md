@@ -16,7 +16,7 @@
 | `work/` 派生产物（`build/` `out/` DerivedData） | ❌ | 跨机不可用（DerivedData 绑绝对路径/签名），由各机构建脚本按需生成 |
 | **iOS 证书 / Profile / 密钥** | ❌❌ | **绝不打包、绝不外传**。见下文「iOS 签名」 |
 
-打包脚本：[`scripts/publish-offline-sdk-s3.sh`](../scripts/publish-offline-sdk-s3.sh) 打包 `sdk/ + archives/ + iOS ESP 源码`，排除 `work/` 的派生产物。已核实包内无 `.p12 / .mobileprovision / .cer / .key`。
+打包脚本：[`scripts/publish-offline-sdk-s3.sh`](../../scripts/publish-offline-sdk-s3.sh) 打包 `sdk/ + archives/ + iOS ESP 源码`，排除 `work/` 的派生产物。已核实包内无 `.p12 / .mobileprovision / .cer / .key`。
 
 ## 发布（维护者）
 

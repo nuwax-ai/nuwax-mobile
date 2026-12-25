@@ -71,7 +71,7 @@ NUWAX_HX_VERSION=5.34 NUWAX_BASE_VERSION=2.1.0 NUWAX_BASE_NO_PROMOTE=1 make base
 | `SKIP_PUBLISH=1` | 跳过 S3，只本地出包 |
 | `TARGETS=android` 等 | 只打部分平台（同 `package-custom-bases.sh`） |
 
-实现：[`scripts/ship-custom-bases.sh`](../scripts/ship-custom-bases.sh)。
+实现：[`scripts/ship-custom-bases.sh`](../../scripts/ship-custom-bases.sh)。
 
 ### 3.2 仅出包（不上传）
 

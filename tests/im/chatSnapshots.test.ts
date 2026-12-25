@@ -17,7 +17,7 @@ function storage() {
 }
 function chat() {
   return loadUtsClass("utils/im/imChatCache.uts",
-    "({ getCachedChatRecords, setCachedChatRecords, getCachedChatHasMore, invalidateCachedChatRecords, patchCachedChatReaction })",
+    "({ getCachedChatRecords, setCachedChatRecords, getCachedChatHasMore, invalidateCachedChatRecords, patchCachedChatReaction, cachedChatRecordsFromDisk })",
     { ...storage(), getImSessionStamp: () => owner });
 }
 beforeEach(() => {
@@ -42,6 +42,22 @@ it("重启后首屏保留完整一页和反应，撤回会取消尚未落盘的�
   reload.invalidateCachedChatRecords("c");
   vi.runAllTimers();
   expect(chat().getCachedChatRecords("c")).toBeNull();
+});
+
+it("进页能分清缓存来自内存还是磁盘快照，未命中不算磁盘", () => {
+  const live = chat();
+  live.setCachedChatRecords("c", [{ convId: "c", msgId: "1" }], false);
+  live.getCachedChatRecords("c");
+  expect(live.cachedChatRecordsFromDisk()).toBe(false);
+  vi.runAllTimers();
+  const restarted = chat();
+  restarted.getCachedChatRecords("c");
+  expect(restarted.cachedChatRecordsFromDisk()).toBe(true);
+  restarted.getCachedChatRecords("c");
+  expect(restarted.cachedChatRecordsFromDisk()).toBe(false);
+  restarted.invalidateCachedChatRecords("c");
+  expect(restarted.getCachedChatRecords("c")).toBeNull();
+  expect(restarted.cachedChatRecordsFromDisk()).toBe(false);
 });
 
 it("跨会话不读取、不补写，登出清除所有聊天快照且不碰其他存储", () => {

@@ -29,6 +29,8 @@ export const LIMITS = Object.freeze({
   chatNetworkFirstScreens: 1,
   chatCacheReadMs: 200,
   chatCacheCommitMs: { p50: 250, p95: 500, max: 800 },
+  // 页面显示之后、列表揭幕之前用户能看到的空白；首帧还没画出来的那段时间不算。
+  chatVisibleBlankMs: 100,
   // 滚动
   scrollMinFrames: 10,
   minScrollSamples: 3,
@@ -41,6 +43,7 @@ export const LIMITS = Object.freeze({
   regressionRatio: 1.3,
   regressionTabMs: 15,
   regressionChatMs: 50,
+  regressionChatBlankMs: 30,
 });
 
 const TAB_ROUTES = new Set([
@@ -64,6 +67,25 @@ const number = (value) => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
 };
+
+/**
+ * 一条进页记录（custom.perf.chat_entry）。reveal_ms、layout_ms 为 -1 表示到离开都没有发生。
+ * blankMs 是用户能看到的空白：列表有尺寸到揭幕，再裁掉页面显示之前的部分；量不到为 null。
+ */
+function chatEntryRecord(fields) {
+  const revealMs = number(fields.reveal_ms);
+  const layoutMs = number(fields.layout_ms);
+  return {
+    trigger: fields.trigger ?? "", entry: fields.entry ?? "page", source: fields.source ?? "", target: fields.target ?? "bottom",
+    reason: fields.reason ?? "", revealMs, layoutMs, indicatorMs: number(fields.indicator_ms),
+    blankMs: revealMs >= 0 && layoutMs >= 0 ? Math.max(0, revealMs - Math.min(revealMs, layoutMs)) : null,
+  };
+}
+
+/** 贴底进入的缓存命中：只有这种进页要求看不到加载过程。 */
+function cachedBottomEntries(records) {
+  return records.filter((item) => item.entry !== "pull" && (item.source === "memory" || item.source === "disk") && item.target === "bottom");
+}
 
 function readFields(text) {
   const fields = {};
@@ -166,7 +188,7 @@ export function collectPerformance(events) {
     span: sorted.length ? { from: sorted[0].at, to: sorted[sorted.length - 1].at, events: sorted.length } : { from: "", to: "", events: 0 },
     tabs: { total: 0, sessions: 0, byTarget: {}, gaps: [], handlerMax: 0, queueMax: 0, coalesced: 0, retap: 0, rebuilds: 0, requests: {} },
     lists: {},
-    chat: { page: {}, pull: {} },
+    chat: { page: {}, pull: {}, entry: { legacy: 0, records: [] } },
     scroll: { valid: 0, short: 0, frames: 0, longFrames: 0, hitches: 0, freezes: 0, worst: null },
     navigation: { opened: [], other: 0 },
     history: { failed: 0, slowApply: 0 },
@@ -231,6 +253,11 @@ export function collectPerformance(events) {
   for (const [key, list] of Object.entries(metrics.lists)) metrics.lists[key] = finish(list);
   for (const entry of ["page", "pull"]) {
     for (const [source, chat] of Object.entries(metrics.chat[entry])) metrics.chat[entry][source] = finish(chat);
+  }
+  // 旧版本在来源确定时就写出 chat_entry，没有来源与揭幕字段（source 缺失），只能计数。
+  for (const event of ofName("custom.perf.chat_entry")) {
+    if (event.fields.source == null) metrics.chat.entry.legacy += 1;
+    else metrics.chat.entry.records.push(chatEntryRecord(event.fields));
   }
 
   // 只有帧数足够的采样段才代表持续滚动；1–2 帧的段多是手指刚停时采到的收尾间隔。
@@ -328,7 +355,33 @@ export function evaluatePerformance(metrics) {
       `最大 ${cache.sourceMsMax}ms`, `≤ ${LIMITS.chatCacheReadMs}ms`);
     gates("cache", "缓存首屏提交", cache, LIMITS.chatCacheCommitMs, "");
   }
-  add("cache", "命中缓存时不出现可见加载态", "unmeasured", "日志不记录列表揭幕与「加载中…」的显示时长", "录屏逐帧核对");
+  // 加载提示与可见空白只看贴底进入的缓存命中。带未读或跳转目标的进入本来就要等定位，
+  // 预热实例不是页面进入，都不参与；它们只在明细里报。
+  const records = metrics.chat.entry?.records ?? [];
+  const cachedEntries = cachedBottomEntries(records);
+  const unrevealed = cachedEntries.filter((item) => item.reason === "none").length;
+  const decided = cachedEntries.filter((item) => item.reason !== "none");
+  if (decided.length === 0) {
+    // 有缓存页面进入却一条带揭幕字段的记录都没有：旧版本日志。既不能判通过，也不能判不通过。
+    const legacy = records.length === 0 && (cache?.n ?? 0) > 0;
+    const detail = legacy
+      ? `日志里的 chat_entry 没有揭幕字段（旧版本，${metrics.chat.entry?.legacy ?? 0} 条）`
+      : `n=0${unrevealed > 0 ? `，另有 ${unrevealed} 次到离开仍未揭幕` : ""}`;
+    add("cache", "命中缓存时不出现加载提示", legacy ? "unmeasured" : "insufficient", detail, "0 次");
+    add("cache", "命中缓存时内容区可见空白", legacy ? "unmeasured" : "insufficient", detail, `≤ ${LIMITS.chatVisibleBlankMs}ms`);
+  } else {
+    // 样本不足时只要有一次违规就先判不通过，不能因为样本少而放过。
+    const short = decided.length < LIMITS.minChatSamples;
+    const shown = decided.filter((item) => item.indicatorMs > 0);
+    add("cache", "命中缓存时不出现加载提示", shown.length > 0 ? "fail" : short ? "insufficient" : "pass",
+      `${shown.length}/${decided.length} 次出现，最长 ${shown.length ? Math.max(...shown.map((item) => item.indicatorMs)) : 0}ms`, "0 次");
+    const measured = decided.filter((item) => item.blankMs != null);
+    const over = measured.filter((item) => item.blankMs > LIMITS.chatVisibleBlankMs);
+    const blankMax = measured.length ? Math.max(...measured.map((item) => item.blankMs)) : null;
+    add("cache", "命中缓存时内容区可见空白", over.length > 0 ? "fail" : short || measured.length < decided.length ? "insufficient" : "pass",
+      `最大 ${ms(blankMax)}，超限 ${over.length}/${decided.length} 次`, `≤ ${LIMITS.chatVisibleBlankMs}ms`);
+  }
+  if (unrevealed > 0) add("cache", "进页后到离开仍未揭幕", "warn", `${unrevealed} 次（reason=none）`, "0 次");
 
   const scroll = metrics.scroll;
   if (scroll.valid < LIMITS.minScrollSamples) {
@@ -371,6 +424,13 @@ function compareBaseline(metrics, base, checks) {
     add("进群缓存首屏提交对比基线", worse(current.p50, previous.p50, LIMITS.regressionChatMs) ? "fail" : "pass",
       `${ms(previous.p50)} → ${ms(current.p50)}`);
   }
+  const blankOf = (item) => cachedBottomEntries(item.chat.entry?.records ?? []).filter((entry) => entry.blankMs != null).map((entry) => entry.blankMs);
+  const blank = blankOf(metrics);
+  const baseBlank = blankOf(base);
+  if (blank.length >= LIMITS.minChatSamples && baseBlank.length >= LIMITS.minChatSamples) {
+    add("进群缓存可见空白对比基线", worse(percentile(blank, 0.5), percentile(baseBlank, 0.5), LIMITS.regressionChatBlankMs) ? "fail" : "pass",
+      `${ms(percentile(baseBlank, 0.5))} → ${ms(percentile(blank, 0.5))}`);
+  }
 }
 
 export function analyzeDiagnosticsText(text, baselineText = null) {
@@ -394,20 +454,23 @@ export function analyzeDiagnosticsText(text, baselineText = null) {
 const STATUS_LABEL = { pass: "通过", fail: "不通过", warn: "待核对", insufficient: "样本不足", unmeasured: "无法判定" };
 const GROUP_TITLE = { tab: "Tab 切换响应", cache: "二次进群与缓存加载", scroll: "滑动与加载", zero: "零容忍", regression: "与基线对比" };
 
-/** 每个场景的主指标是否可判定：切换看有没有哪个 tab 的样本够数，进群与滚动看主指标是否样本不足。 */
+/** 每个场景的主指标是否可判定：切换看有没有哪个 tab 的样本够数，进群与滚动看主指标是否样本不足；
+ *  进群还可能是日志本身量不了（旧版本没有揭幕字段）。 */
 function scenarioCoverage(checks) {
   const decided = (group, pattern) => checks.some((check) =>
     check.group === group && pattern.test(check.name) && (check.status === "pass" || check.status === "fail"));
+  const chat = checks.filter((check) => check.group === "cache");
   return {
     tab: decided("tab", / (P50|P95|最大值)$/) ? "decided" : "insufficient",
-    cache: checks.some((check) => check.group === "cache" && check.status === "insufficient") ? "insufficient" : "decided",
+    cache: chat.some((check) => check.status === "insufficient") ? "insufficient"
+      : chat.some((check) => check.status === "unmeasured") ? "unmeasured" : "decided",
     scroll: checks.some((check) => check.group === "scroll" && check.status === "insufficient") ? "insufficient" : "decided",
   };
 }
 
 export function overallStatus(checks) {
   if (checks.some((check) => check.status === "fail")) return "fail";
-  if (checks.some((check) => check.status === "warn")) return "warn";
+  if (checks.some((check) => check.status === "warn" || check.status === "unmeasured")) return "warn";
   const coverage = scenarioCoverage(checks);
   return Object.values(coverage).every((state) => state === "insufficient") ? "insufficient" : "pass";
 }
@@ -447,6 +510,26 @@ function formatMetrics(metrics) {
     lines.push("| 进群方式 | 首屏来源 | 样本 | P50 | P95 | 最大 | 读缓存最大(ms) |", "| --- | --- | --- | --- | --- | --- | --- |");
     lines.push(...chatRows, "");
   }
+  const records = metrics.chat.entry?.records ?? [];
+  if (records.length > 0) {
+    lines.push("| 进群方式 | 数据来源 | 进入目标 | 样本 | 揭幕 P50 / P95 / 最大 | 可见空白 P50 / 最大 | 加载提示最长 | 揭幕路径 |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- |");
+    const groups = new Map();
+    for (const item of records) groups.set(`${item.entry}|${item.source}|${item.target}`, [...(groups.get(`${item.entry}|${item.source}|${item.target}`) ?? []), item]);
+    for (const [key, items] of groups) {
+      const [kind, source, target] = key.split("|");
+      const revealed = items.filter((item) => item.revealMs >= 0).map((item) => item.revealMs);
+      const blank = items.filter((item) => item.blankMs != null).map((item) => item.blankMs);
+      const reasons = new Map();
+      for (const item of items) reasons.set(item.reason || "-", (reasons.get(item.reason || "-") ?? 0) + 1);
+      lines.push(`| ${kind === "pull" ? "预热" : "页面进入"} | ${source} | ${target} | ${items.length}` +
+        ` | ${revealed.length ? `${ms(percentile(revealed, 0.5))} / ${ms(percentile(revealed, 0.95))} / ${ms(Math.max(...revealed))}` : "-"}` +
+        ` | ${blank.length ? `${ms(percentile(blank, 0.5))} / ${ms(Math.max(...blank))}` : "-"}` +
+        ` | ${Math.max(...items.map((item) => item.indicatorMs))}ms` +
+        ` | ${[...reasons].map(([reason, count]) => `${reason}×${count}`).join(" ")} |`);
+    }
+    lines.push("", "揭幕与可见空白都从页面显示起算；可见空白不含首帧之前的时间。`-1` 表示到离开都没有揭幕或量到列表尺寸。", "");
+  }
   const others = Object.entries(metrics.lists).filter(([key]) => !key.startsWith(`${CHAT_ROUTE}|`));
   if (others.length > 0) {
     lines.push("| 列表首屏 | 样本 | P50 | P95 | 最大 | 行数 |", "| --- | --- | --- | --- | --- | --- |");
@@ -475,10 +558,12 @@ export function formatReport(reports) {
     const coverage = scenarioCoverage(checks);
     const decided = Object.keys(coverage).filter((group) => coverage[group] === "decided").map((group) => GROUP_TITLE[group]);
     const missing = Object.keys(coverage).filter((group) => coverage[group] === "insufficient").map((group) => GROUP_TITLE[group]);
+    const unmeasured = Object.keys(coverage).filter((group) => coverage[group] === "unmeasured").map((group) => GROUP_TITLE[group]);
     lines.push(`## ${meta.device || "未知机型"} ${meta.system} · ${meta.version || "?"}(${meta.build || "?"})`, "",
       `来源：${file}`, "",
       `事件 ${metrics.span.events} 条，${clock(metrics.span.from)} – ${clock(metrics.span.to)}`,
-      `结论：**${STATUS_LABEL[status]}**。已判定：${decided.join("、") || "无"}；样本不足：${missing.join("、") || "无"}。`, "",
+      `结论：**${STATUS_LABEL[status]}**。已判定：${decided.join("、") || "无"}；样本不足：${missing.join("、") || "无"}` +
+      `${unmeasured.length > 0 ? `；无法判定：${unmeasured.join("、")}` : ""}。`, "",
       formatChecks(checks), "### 指标明细", "", formatMetrics(metrics), "");
   }
   return `${lines.join("\n")}\n`;

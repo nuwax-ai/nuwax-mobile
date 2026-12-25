@@ -74,3 +74,111 @@ it('红米 450dpi 下前插只补偿一次物理高度，惯性滑动不触发�
   expect(f.body.scrollTop).toBe(18065);
   expect(f.observer.removeOnPreDrawListener).toHaveBeenCalledOnce();
 });
+
+/**
+ * 缓存命中贴底进入的原生通道夹具。滚动区顶在 100、高 600，末屏锚点底边在内容坐标 1500，
+ * 所以贴底要往下滚 900 逻辑像素。view.scrollTo 按最大滚动距离截断，rect 同步反映滚动。
+ */
+function pinFixture(pixelRatio = 1) {
+  let listener: any;
+  let scrollY = 0;
+  let maxScroll = Number.MAX_SAFE_INTEGER;
+  let contentBottom = 1500;
+  let live = true;
+  let scrollWorks = true;
+  const observer = { isAlive: () => true, addOnPreDrawListener: (v: any) => listener = v, removeOnPreDrawListener: vi.fn() };
+  const view = {
+    getViewTreeObserver: () => observer,
+    invalidate: vi.fn(),
+    getScrollY: () => scrollY,
+    scrollTo: (_x: number, y: number) => { if (scrollWorks) scrollY = Math.min(Math.max(0, y), maxScroll); },
+  };
+  const body = { height: 600, getAndroidView: () => view, getBoundingClientRect: () => ({ top: 100, height: body.height }) };
+  const end = { getBoundingClientRect: () => ({ top: 98 + contentBottom - (live ? scrollY / pixelRatio : 0), height: 2 }) };
+  const pin = loadUtsClass("utils/im/imPrependAnchor.uts", "pinChatBottomBeforeDraw", {
+    uni: { getWindowInfo: () => ({ pixelRatio }), getElementById: (id: string) => id === 'body' ? body : id === 'end' ? end : null },
+  }, 'APP-ANDROID');
+  return {
+    pin, observer, view,
+    install: (shouldPin: () => boolean = () => true, onStopped?: () => void) => pin('body', 'end', shouldPin, onStopped),
+    draw: () => listener.onPreDraw(),
+    reflow: (height: number) => { contentBottom += height; },
+    get scrollY() { return scrollY; },
+    clampScroll: (max: number) => { maxScroll = max; },
+    breakScroll: () => { scrollWorks = false; },
+    staleRects: () => { live = false; },
+    unlaid: () => { body.height = 0; },
+  };
+}
+it('缓存贴底进入：原生同步滚到底，之后的重排在绘制前拉回，连续三拍稳定即撤', () => {
+  const f = pinFixture();
+  expect(f.install()).toBeTypeOf('function');
+  expect(f.scrollY).toBe(900);
+  expect(f.draw()).toBe(true);
+  f.reflow(120); // 气泡宽度修正后列表变高，末屏被顶出视口
+  expect(f.draw()).toBe(false); // 这一拍不画
+  expect(f.scrollY).toBe(1020);
+  expect(f.draw()).toBe(true);
+  expect(f.draw()).toBe(true);
+  expect(f.draw()).toBe(true);
+  expect(f.observer.removeOnPreDrawListener).toHaveBeenCalledOnce();
+  f.reflow(300); // 守卫已撤，不再干预
+  expect(f.draw()).toBe(true);
+  expect(f.scrollY).toBe(1020);
+});
+it('滚动被最大滚动距离截断仍算贴底；滚动没生效或布局未完成时返回 null', () => {
+  const clamped = pinFixture();
+  clamped.clampScroll(800);
+  expect(clamped.install()).toBeTypeOf('function');
+  expect(clamped.scrollY).toBe(800);
+  expect(clamped.draw()).toBe(true); // 推不动就收手放行，不逐帧取消绘制
+  expect(clamped.observer.removeOnPreDrawListener).toHaveBeenCalledOnce();
+
+  const stale = pinFixture(); // 同一拍内 rect 还没反映刚做的滚动，但滚动值确实动了
+  stale.staleRects();
+  expect(stale.install()).toBeTypeOf('function');
+
+  const frozen = pinFixture();
+  frozen.breakScroll();
+  expect(frozen.install()).toBeNull();
+  const unlaid = pinFixture();
+  unlaid.unlaid();
+  expect(unlaid.install()).toBeNull();
+  expect(frozen.pin('body', 'missing', () => true)).toBeNull();
+});
+it('撤除时通知调用方一次：守卫自己撤了，调用方不能还当它在岗', () => {
+  const stopped = vi.fn();
+  const self = pinFixture();
+  const cancel = self.install(() => false, stopped);
+  self.draw();
+  cancel();
+  vi.advanceTimersByTime(600);
+  expect(stopped).toHaveBeenCalledOnce();
+
+  const timed = pinFixture();
+  timed.install(() => true, stopped);
+  vi.advanceTimersByTime(600);
+  expect(stopped).toHaveBeenCalledTimes(2);
+});
+it('按物理像素换算；到期与外部取消只撤除一次监听；用户接管后不再拉回', () => {
+  const f = pinFixture(3);
+  f.install();
+  expect(f.scrollY).toBe(2700);
+  vi.advanceTimersByTime(600);
+  expect(f.observer.removeOnPreDrawListener).toHaveBeenCalledOnce();
+
+  let following = true;
+  const touched = pinFixture();
+  const cancel = touched.install(() => following);
+  touched.reflow(200);
+  following = false; // 用户摸了列表
+  expect(touched.draw()).toBe(true);
+  expect(touched.scrollY).toBe(900);
+  expect(touched.observer.removeOnPreDrawListener).toHaveBeenCalledOnce();
+  cancel();
+  expect(touched.observer.removeOnPreDrawListener).toHaveBeenCalledOnce();
+});
+it('不是 Android 时没有原生通道，返回 null', () => {
+  const pin = loadUtsClass("utils/im/imPrependAnchor.uts", "pinChatBottomBeforeDraw", {}, 'APP-IOS');
+  expect(pin('body', 'end', () => true)).toBeNull();
+});

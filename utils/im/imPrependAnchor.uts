@@ -84,6 +84,80 @@ class PrependDrawAnchor implements ViewTreeObserver.OnPreDrawListener {
     return false;
   }
 }
+
+/**
+ * 缓存命中贴底进入的绘制前守卫：首帧之后列表还会重排（气泡宽度按列表宽修正后文字重新折行），
+ * 重排把末屏顶出视口就在绘制前拉回，所以列表可以在首帧就揭幕，不必等两次布局探测。
+ * 连续三拍无偏差或 600ms 到期即撤；shouldPin 为假（用户已触摸、离页、改了定位目标）自行撤除。
+ * 撤除时回调 onStopped 一次，调用方据此知道守卫已经不在了。
+ */
+class EntryBottomDrawPin implements ViewTreeObserver.OnPreDrawListener {
+  body: UniElement;
+  end: UniElement;
+  view: View;
+  observer: ViewTreeObserver;
+  pixelRatio: number;
+  shouldPin: () => boolean;
+  onStopped: (() => void) | null = null;
+  stable: number = 0;
+  timer: number = 0;
+  stopped: boolean = false;
+
+  constructor(body: UniElement, end: UniElement, view: View, shouldPin: () => boolean) {
+    this.pixelRatio = uni.getWindowInfo().pixelRatio;
+    this.body = body;
+    this.end = end;
+    this.view = view;
+    this.observer = view.getViewTreeObserver();
+    this.shouldPin = shouldPin;
+  }
+
+  /** 末屏底边超出视口底边的距离（逻辑像素）；量不到返回 -1。 */
+  over(): number {
+    const viewport = this.body.getBoundingClientRect();
+    const anchor = this.end.getBoundingClientRect();
+    if (viewport.height <= 0 || anchor.height <= 0) return -1;
+    return anchor.top + anchor.height - (viewport.top + viewport.height);
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.observer.isAlive()) this.observer.removeOnPreDrawListener(this);
+    if (this.timer != 0) {
+      clearTimeout(this.timer);
+      this.timer = 0;
+    }
+    const cb = this.onStopped;
+    if (cb != null) cb();
+  }
+
+  override onPreDraw(): boolean {
+    if (this.stopped) return true;
+    if (!this.shouldPin()) {
+      this.stop();
+      return true;
+    }
+    const over = this.over();
+    if (over <= 0.5) {
+      this.stable++;
+      if (this.stable >= 3) this.stop();
+      return true;
+    }
+    this.stable = 0;
+    // DOMRect 为逻辑像素，原生 scrollY 为物理像素。
+    const before = this.view.getScrollY();
+    this.view.scrollTo(0, Math.max(0, before + Math.round(over * this.pixelRatio)).toInt());
+    // 滚动值推不动说明到了最大滚动距离，或滚动没有生效：收手并放行这一拍，不逐帧取消绘制。
+    if (this.view.getScrollY() == before) {
+      this.stop();
+      return true;
+    }
+    this.view.invalidate();
+    // 与 PrependDrawAnchor 同款：取消这一拍绘制，下一拍直接呈现拉回后的画面。
+    return false;
+  }
+}
 // #endif
 
 /**
@@ -259,6 +333,50 @@ export function forceScrollToElement(bodyId: string, targetId: string): boolean 
   // #endif
   // #ifndef APP-ANDROID
   return false;
+  // #endif
+}
+
+/**
+ * 缓存命中贴底进入：原生同步滚到底并回读核对，成功时挂绘制前守卫（EntryBottomDrawPin），
+ * 返回取消函数。布局未完成、核对不上或不是 Android 时返回 null，调用方照旧走
+ * 「挂锚点 + 两次布局探测」。只复用 PrependDrawAnchor 已验证的读写方式。
+ */
+export function pinChatBottomBeforeDraw(
+  bodyId: string,
+  endId: string,
+  shouldPin: () => boolean,
+  onStopped: (() => void) | null = null,
+): (() => void) | null {
+  // #ifdef APP-ANDROID
+  const body = uni.getElementById(bodyId);
+  const end = uni.getElementById(endId);
+  if (body == null || end == null) return null;
+  const view = body.getAndroidView();
+  if (view == null) return null;
+  const guard = new EntryBottomDrawPin(body, end, view, shouldPin);
+  const distance = guard.over();
+  if (distance < 0) return null;
+  if (distance > 0.5) {
+    const before = view.getScrollY();
+    view.scrollTo(0, Math.max(0, before + Math.round(distance * guard.pixelRatio)).toInt());
+    view.invalidate();
+    // 滚动值没动、末屏底边也还在视口外，说明滚动没有生效。滚动值会被最大滚动距离截断
+    //（到底后末屏底边比视口底边高出一个底部内边距），所以不按目标值比对。滚动值动了就接受：
+    // 这一拍里 rect 可能还没跟上，残留偏差由守卫在下一帧绘制前拉回。
+    const after = guard.over();
+    if (view.getScrollY() == before && (after < 0 || after > 1)) return null;
+  }
+  guard.onStopped = onStopped;
+  guard.observer.addOnPreDrawListener(guard);
+  guard.timer = setTimeout((): void => {
+    guard.stop();
+  }, 600);
+  return (): void => {
+    guard.stop();
+  };
+  // #endif
+  // #ifndef APP-ANDROID
+  return null;
   // #endif
 }
 

@@ -34,14 +34,36 @@ function tabTaps(count: number, ui: number, gapMs = 500): string[] {
   return lines;
 }
 
-/** 一次进群：页面进入默认不带阶段里的预热标记，与 Android 导出的写法一致。 */
-function chatEntry(offsetMs: number, instance: number, source: "cache" | "network", ui: number, entry = "page"): string[] {
+type EntryShape = {
+  /** 旧版本日志：chat_entry 在来源确定时就写出，没有来源和揭幕字段。 */
+  legacy?: boolean;
+  /** 杀进程后重开，缓存来自磁盘快照。 */
+  disk?: boolean;
+  target?: string;
+  revealMs?: number;
+  layoutMs?: number;
+  indicatorMs?: number;
+  reason?: string;
+};
+
+/** 一次进群：页面进入默认不带阶段里的预热标记，与 Android 导出的写法一致。
+ *  chat_entry 默认是一回合格的贴底进入：页面显示后 30ms 列表有尺寸，55ms 揭幕，看不到加载提示。 */
+function chatEntry(
+  offsetMs: number, instance: number, source: "cache" | "network", ui: number, entry = "page", shape: EntryShape = {},
+): string[] {
+  const listInstance = `list_instance=1798183042383-${instance}`;
+  const reveal = shape.legacy
+    ? ev(offsetMs + 30, "custom.perf.chat_entry", "/pages/message/chat", `${listInstance} trigger=entry info_ms=2 paint_ms=6`)
+    : ev(offsetMs + (shape.revealMs ?? 55), "custom.perf.chat_entry", "/pages/message/chat",
+      `${listInstance} trigger=entry entry=${entry} source=${source === "cache" ? (shape.disk ? "disk" : "memory") : "network"}` +
+      ` target=${shape.target ?? "bottom"} info_ms=2 paint_ms=6 reveal_ms=${shape.revealMs ?? 55} layout_ms=${shape.layoutMs ?? 30}` +
+      ` indicator_ms=${shape.indicatorMs ?? 0} reason=${shape.reason ?? "probe"}`);
   return [
-    ev(offsetMs, "custom.perf.chat_lifecycle", "/pages/message/chat",
-      `list_instance=1798183042383-${instance} entry=${entry} stage=hidden event=init rows=0`),
+    ev(offsetMs, "custom.perf.chat_lifecycle", "/pages/message/chat", `${listInstance} entry=${entry} stage=hidden event=init rows=0`),
     ev(offsetMs + 30, "custom.perf.list_initial_data", "pages/message/chat",
-      `source=${source} rows=40 ui_commit_ms=${ui} list_instance=1798183042383-${instance} rendered_rows=12 source_ms=0 ` +
+      `source=${source} rows=40 ui_commit_ms=${ui} ${listInstance} rendered_rows=12 source_ms=0 ` +
       `prepare_ms=11 flush_ms=19 foreground=5 stage=${entry === "pull" ? "preloaded" : "hidden"}`),
+    reveal,
   ];
 }
 
@@ -101,6 +123,74 @@ it("requires a revisited group to open on cached rows without counting preloaded
   const slow = firstReport(section("1.5.0", "150", cacheEntries((index) => 300 + index * 10)));
   expect(check(slow, "缓存首屏提交 P50")).toBe("fail");
   expect(slow.status).toBe("fail");
+});
+
+/** count 次贴底进入的缓存命中，都带着 shape 描述的揭幕记录。 */
+const cachedVisits = (shape: EntryShape = {}, count = 3): string[] =>
+  Array.from({ length: count }, (_, index) => chatEntry(1400 + index * 400, index + 1, "cache", 60, "page", shape)).flat();
+const INDICATOR = "命中缓存时不出现加载提示";
+const BLANK = "命中缓存时内容区可见空白";
+
+it("fails a cached revisit that shows a loading indicator or a blank longer than the limit", () => {
+  const clean = firstReport(section("1.5.0", "150", cachedVisits({ disk: true })));
+  expect(check(clean, INDICATOR)).toBe("pass");
+  expect(check(clean, BLANK)).toBe("pass");
+  expect(clean.status).toBe("pass");
+  // 可见空白从列表有尺寸起算，不是从页面显示起算；磁盘来源单独可见。
+  expect(clean.metrics.chat.entry.records.map((item: { source: string; blankMs: number | null }) => [item.source, item.blankMs])).toEqual(
+    [["disk", 25], ["disk", 25], ["disk", 25]]);
+
+  // 加载提示只要出现过就不通过，样本再少也一样。
+  const indicator = firstReport(section("1.5.0", "150",
+    [...cachedVisits({}, 2), ...chatEntry(2200, 3, "cache", 60, "page", { indicatorMs: 40 })]));
+  expect(check(indicator, INDICATOR)).toBe("fail");
+  expect(indicator.status).toBe("fail");
+
+  // 页面显示 40ms 后列表才有尺寸，180ms 才揭幕：用户盯着 140ms 空白。
+  const blank = firstReport(section("1.5.0", "150",
+    [...cachedVisits({}, 2), ...chatEntry(2200, 3, "cache", 60, "page", { revealMs: 180, layoutMs: 40 })]));
+  expect(check(blank, BLANK)).toBe("fail");
+  expect(check(blank, INDICATOR)).toBe("pass");
+
+  // 鸿蒙式：页面显示 300ms 后才画出首帧，330ms 揭幕。只看揭幕耗时会误判，可见空白其实只有 30ms。
+  const slowFirstFrame = firstReport(section("1.5.0", "150", cachedVisits({ revealMs: 330, layoutMs: 300 })));
+  expect(check(slowFirstFrame, BLANK)).toBe("pass");
+});
+
+it("never passes or fails an old log and keeps positioning entries out of the verdict", () => {
+  // 旧版本日志有缓存页面进入，但 chat_entry 没有揭幕字段：两条都无法判定，整体待核对。
+  const legacy = firstReport(section("1.5.0", "150", cachedVisits({ legacy: true })));
+  expect(check(legacy, INDICATOR)).toBe("unmeasured");
+  expect(check(legacy, BLANK)).toBe("unmeasured");
+  expect(check(legacy, "二次进群首屏命中缓存")).toBe("pass");
+  expect(legacy.status).toBe("warn");
+
+  // 到离开都没揭幕的进页没有可判定的内容，记待核对而不是通过。
+  const unrevealed = firstReport(section("1.5.0", "150",
+    [...cachedVisits({}, 2), ...chatEntry(2200, 3, "cache", 60, "page", { reason: "none", revealMs: -1, layoutMs: -1 })]));
+  expect(check(unrevealed, "进页后到离开仍未揭幕")).toBe("warn");
+  expect(check(unrevealed, BLANK)).toBe("insufficient");
+  expect(unrevealed.status).toBe("warn");
+
+  // 带未读定位、跳转目标的进入本来就要等定位，预热实例不是页面进入：都不计入，只在明细里报。
+  for (const excluded of [cachedVisits({ target: "unread", revealMs: 900, layoutMs: 30 }),
+    Array.from({ length: 3 }, (_, index) => chatEntry(1400 + index * 400, index + 1, "cache", 60, "pull", { revealMs: 900 })).flat()]) {
+    const report = firstReport(section("1.5.0", "150", excluded));
+    expect(check(report, BLANK)).toBe("insufficient");
+    expect(check(report, INDICATOR)).toBe("insufficient");
+  }
+  expect(check(firstReport(section("1.5.0", "150", cachedVisits({}, 2))), BLANK)).toBe("insufficient");
+});
+
+it("compares the visible blank of cached revisits against a baseline from the same device", () => {
+  const baseline = section("1.5.0", "150", cachedVisits());
+  const [fixed] = analyzeDiagnosticsText(section("1.5.0", "151", cachedVisits({ revealMs: 20, layoutMs: 15 })), baseline);
+  expect(check(fixed, "进群缓存可见空白对比基线")).toBe("pass");
+  // 90ms 的空白没超 100ms 的硬门槛，但比基线慢了这么多，对比基线要拦下。
+  const [regressed] = analyzeDiagnosticsText(section("1.5.0", "151", cachedVisits({ revealMs: 120, layoutMs: 30 })), baseline);
+  expect(check(regressed, BLANK)).toBe("pass");
+  expect(check(regressed, "进群缓存可见空白对比基线")).toBe("fail");
+  expect(regressed.status).toBe("fail");
 });
 
 it("ignores scroll tail samples, fails on frozen frames and blocks on memory warnings", () => {

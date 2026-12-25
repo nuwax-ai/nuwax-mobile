@@ -1,0 +1,1 @@
+import{ar as t,dz as n}from"./index-C7zpEwyL.js";function r(r){try{const c=t(n,!0);if(null==c||0=="".concat(c).trim().length)return!0;const a=UTS.JSON.parse("".concat(c),UTSJSONObject);if(null==a)return!0;const e=a[r];return null==e||"false"!="".concat(e)}catch(c){return!0}}export{r as i};

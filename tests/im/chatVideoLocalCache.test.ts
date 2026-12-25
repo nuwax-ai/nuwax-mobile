@@ -6,7 +6,7 @@ const ImMsgRow = loadUtsClass("pages/message/components/chat-view-model/message-
 
 const ref = <T>(value: T) => ({ value });
 
-function setup(platform: string, complete = false) {
+function setup(platform: string, complete = false, overrides: Record<string, unknown> = {}) {
   let stamp = "account-a";
   const downloadFile = vi.fn();
   const showToast = vi.fn();
@@ -49,6 +49,7 @@ function setup(platform: string, complete = false) {
     updateChatVideoProgress: progress,
     finishAndroidVideoProgress: control.finishAndroidVideoProgress,
     keepAndroidChatVideoAwake: keepAwake, releaseAndroidChatVideoAwake: releaseAwake,
+    ...overrides,
   }, platform);
   const timer = vi.fn((_fn: () => void, _delay: number) => 1);
   const playing = new Set<string>();
@@ -260,13 +261,76 @@ it("recovers a silent iOS range player once and ignores the timeout after play",
   } finally { log.mockRestore(); }
 });
 
+describe("Android chat video fullscreen acknowledgement", () => {
+  function tappedVideo() {
+    const control = loadUtsClass("utils/chatVideoControl.uts",
+      "({ beginChatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoFullscreen, setChatVideoFullscreen, chatVideoFullscreen })",
+      { ref }, "APP-ANDROID");
+    const s = setup("APP-ANDROID", false, control);
+    s.media.view.session.scheduleChatUiTimeout = setTimeout;
+    s.media.view.session.cancelChatUiTimeout = clearTimeout;
+    Object.assign(s.row, { videoPlayUrl: "", videoLocalSource: "/cache/v.mp4", videoCoverUrl: "/poster.jpg" });
+    s.media.handleVideoMsgTap(s.row);
+    return s;
+  }
+
+  it("clears the loading indicator on dismissal before the first play event and permits a fresh tap", async () => {
+    vi.useFakeTimers();
+    try {
+      const s = tappedVideo();
+      await vi.advanceTimersByTimeAsync(0);
+      s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: true } });
+      s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: false } });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(s.media.videoStartId.value).toBe("");
+      expect(s.row).toMatchObject({ videoPlayUrl: "", videoStarting: false, videoCoverUrl: "/poster.jpg" });
+      expect(s.requestFullScreen).toHaveBeenCalledOnce();
+      s.media.handleVideoMsgTap(s.row);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(s.requestFullScreen).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["confirmed", "native", "lost", "hidden", "timeout"])("handles %s fullscreen callbacks without leaving inline playback", async outcome => {
+    vi.useFakeTimers();
+    try {
+      const s = tappedVideo();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(s.requestFullScreen).toHaveBeenCalledOnce();
+      s.media.handleVideoPlaying(s.row.msgId);
+      const confirm = () => s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: true } });
+      if (outcome === "confirmed") confirm();
+      if (outcome === "native") s.page.fullscreenElement = s.player;
+      if (outcome === "hidden") s.media.pauseChatVideos();
+      await vi.advanceTimersByTimeAsync(700);
+      const retry = outcome === "lost" || outcome === "timeout";
+      expect(s.requestFullScreen).toHaveBeenCalledTimes(retry ? 2 : 1);
+      if (outcome === "lost") confirm();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(s.requestFullScreen).toHaveBeenCalledTimes(retry ? 2 : 1);
+      if (outcome === "timeout") {
+        expect(s.pause).toHaveBeenCalledOnce();
+        expect(s.row).toMatchObject({ videoPlayUrl: "", videoStarting: false, videoCoverUrl: "/poster.jpg" });
+        s.media.handleVideoMsgTap(s.row);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(s.requestFullScreen).toHaveBeenCalledTimes(3);
+      } else if (outcome !== "hidden") {
+        expect(s.pause).not.toHaveBeenCalled();
+        expect(s.play).toHaveBeenCalledOnce();
+      }
+    } finally { vi.useRealTimers(); }
+  });
+});
+
 it("transfers a tap across upload confirmation and recovers a silent local player", async () => {
   const s = setup("APP-ANDROID");
   Object.assign(s.row, { videoLocalSource: "/cache/upload.mp4", videoPlayUrl: "" });
   // 确认时列表仍在滚动，封面排队不能耽误已经发生的点播。
   s.media.view.timeline.chatScrolling = ref(true);
   s.media.videoStartId.value = "local-1";
+  s.media.videoFullscreenPendingId = "local-1";
   s.media.continueSentVideo("local-1", s.row);
+  await vi.waitFor(() => expect(s.requestFullScreen).toHaveBeenCalledOnce());
   await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
   expect(s.media.videoStartId.value).toBe(s.row.msgId);
   const log = vi.spyOn(console, "error").mockImplementation(() => {});

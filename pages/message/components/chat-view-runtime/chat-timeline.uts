@@ -1030,8 +1030,8 @@ export class ChatTimeline {
         return;
       }
       // #ifdef APP-HARMONY
-      // 早期几何不可测或测到旧树时，揭幕后按最终布局再确认一次。
-      if (distBottom > this.NEAR_BOTTOM_PX && this.correctMissedEntryBottom(distBottom)) {
+      // 新消息跟随的 120px 容差可能遮掉末条的几行正文，首次定位按实际底边判断。
+      if (this.correctMissedEntryBottom(distBottom)) {
         this.scheduleJumpLatestCheck(120);
         return;
       }
@@ -1846,15 +1846,53 @@ export class ChatTimeline {
       merged.sort((a: ImMsgRow, b: ImMsgRow): number => compareChatRows(a, b));
     }
     // 确定有新行才在变更布局前安装守卫。空页、重复页无需锁住列表等待布局。
-    if (preserveAnchor.length > 0 && this.view.session.isChatActive()) this.engagePrependAnchor(preserveAnchor);
+    let afterMerge: (() => void) | null = null;
+    if (preserveAnchor.length > 0 && this.view.session.isChatActive()) afterMerge = this.engagePrependAnchor(preserveAnchor);
     this.messages.value = merged;
+    if (preserveAnchor.length > 0) this.putChatAnchorInWindow(preserveAnchor);
+    if (afterMerge != null) afterMerge();
     return true;
   }
+
+  // #ifdef APP-HARMONY
+  // 鸿蒙不能通过元素 scrollTop 同步写位置。前插与 scroll-top 同批提交，避免
+  // 新的顶部占位先显示一整屏，再由 scroll-into-view 把正文顶到行首。
+  private captureHarmonyPrepend(anchorId: string, targetId: string): (() => void) | null {
+    const body = uni.getElementById("im-chat-body");
+    const target = uni.getElementById(targetId);
+    if (body == null || target == null) return null;
+    const viewport = body.getBoundingClientRect();
+    const row = target.getBoundingClientRect();
+    const top = row.top - viewport.top;
+    if (viewport.height <= 0 || row.height <= 0 || top >= viewport.height || top + row.height <= 0) return null;
+    const revision = ++this.resumeRevision;
+    const correct = (): void => {
+      if (revision != this.resumeRevision || !this.view.session.isChatActive() ||
+          this.jumpLocating || this.unreadLocating || this.pendingJumpId.length > 0) return;
+      const node = uni.getElementById(targetId);
+      const origin = uni.getElementById("chat-window-origin");
+      if (node == null || origin == null) return;
+      const rect = node.getBoundingClientRect();
+      if (rect.height <= 0 || Math.abs(rect.top - body.getBoundingClientRect().top - top) < 2) return;
+      // 用同一次布局的相对坐标消除 scroll 事件延迟。新手势或显式定位会使 revision 失效。
+      const offset = this.chatRowsOrigin + rect.top - origin.getBoundingClientRect().top - top;
+      if (Number.isFinite(offset) && offset >= 0) this.resumeScrollTop.value = offset;
+    };
+    return (): void => {
+      const index = this.chatRowIndices.get(anchorId.substring(4));
+      if (index == null || revision != this.resumeRevision) return;
+      const divider = targetId != anchorId && this.view.presentation.dividerTimeOf(index).length > 0 ? 34 : 0;
+      this.resumeScrollTop.value = Math.max(0, this.chatRowsOrigin + this.chatRowOffsets.at(index) + divider - top);
+      this.view.session.scheduleChatUiTimeout(correct, 32);
+      this.view.session.scheduleChatUiTimeout(correct, 220);
+    };
+  }
+  // #endif
 
   /** 翻页/定位插入前的锚定守卫安装。iOS 交互锁由守卫 onDone 解（stable/idle/abs/cancel
    *  任一即渲染稳定/收工）。锚定安装异常不得吞掉整页数据（iOS 疑点：安装抛错会中断
    * loadHistory，prepend 永不执行——beforeSeq 原地踏步、页面无新增行）；降级 scroll-into-view。 */
-  private engagePrependAnchor(anchorId: string): void {
+  private engagePrependAnchor(anchorId: string): (() => void) | null {
     this.releasePrependAnchor();
     let anchorDone: ((reason: string) => void) | null = null;
     // #ifdef APP-IOS
@@ -1868,12 +1906,19 @@ export class ChatTimeline {
       const contentId = "content-" + anchorId;
       const targetId = uni.getElementById(contentId) != null ? contentId : anchorId;
       this.cancelPrependAnchor = preserveImPrependAnchor("im-chat-body", targetId, anchorDone);
+      // #ifdef APP-HARMONY
+      if (this.cancelPrependAnchor == null) {
+        const restore = this.captureHarmonyPrepend(anchorId, targetId);
+        if (restore != null) return restore;
+      }
+      // #endif
     } catch (_e) {
       console.error("[ImHistory] anchor install error");
       console.error(_e);
       this.cancelPrependAnchor = null;
     }
     if (this.cancelPrependAnchor == null) this.scrollToAnchorWithSettle(anchorId);
+    return null;
   }
 
   /** 首屏 + 向上翻页共用：beforeSeq<=0 取最新一页，否则取 seq<beforeSeq 的更早一页。 */
@@ -1954,8 +1999,7 @@ export class ChatTimeline {
           // 从触顶到回包可能又滑了数屏。原生守卫与虚拟窗口必须使用同一条当前可见消息。
           const anchor = preserveAnchor.length > 0 && this.messages.value.length > 0
             ? "msg-" + this.firstVisibleRowKey().msgId : "";
-          const prepended = this.prependHistoryRecords(records, anchor);
-          if (prepended && anchor.length > 0) this.putChatAnchorInWindow(anchor);
+          this.prependHistoryRecords(records, anchor);
         } else {
           this.mergeSyncedMessages(records);
         }

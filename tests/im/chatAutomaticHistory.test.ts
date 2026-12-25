@@ -343,3 +343,39 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 主动返回最新以后�
   expect(t.scrollAnchor.value).toBe("chat-bottom");
   expect(t.historyLock.value).toBe(false);
 });
+
+it("鸿蒙前插随新窗口先补位，正文实测后修正；再次触摸取消剩余补偿", () => {
+  const boxes = new Map([
+    ["im-chat-body", { top: 100, height: 640 }],
+    ["content-msg-10", { top: 176, height: 120 }],
+    ["chat-window-origin", { top: 142, height: 0 }],
+  ]);
+  const timers: (() => void)[] = [];
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+    preserveImPrependAnchor: () => null,
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) =>
+      boxes.has(id) ? { getBoundingClientRect: () => boxes.get(id) } : null },
+  }, "APP-HARMONY");
+  const t = new Timeline({
+    session: { isChatActive: () => true, scheduleChatUiTimeout: (fn: () => void) => timers.push(fn) },
+    presentation: { dividerTimeOf: () => "" },
+  });
+  t.chatRowsOrigin = 42;
+  t.listSettled.value = true;
+  const after = t.engagePrependAnchor("msg-10");
+  // 新窗口前插两条，时间分隔条消失；真实排版比原先估计多出 30px。
+  t.chatRowIndices.set("10", 2);
+  t.chatRowOffsets.replace([500, 600, 120]);
+  after();
+  expect(t.resumeScrollTop.value).toBe(1066);
+  expect(t.scrollAnchor.value).toBe("");
+  boxes.get("chat-window-origin")!.top = 142 - 1066;
+  boxes.get("content-msg-10")!.top = 206;
+  timers[0]();
+  expect(t.resumeScrollTop.value).toBe(1096);
+  t.shouldPullHistoryFromTop();
+  boxes.get("content-msg-10")!.top += 400;
+  timers[1]();
+  expect(t.resumeScrollTop.value).toBe(1096);
+});

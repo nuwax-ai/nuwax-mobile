@@ -107,3 +107,23 @@ it("损坏的索引可恢复，旧登录没有随机会话号时不写入凭证"
   vi.runAllTimers();
   expect(storage().readChatSnapshot("vote", "a")).toEqual({ id: "a" });
 });
+
+it("投票热缓存跟随会话、撤销和过期失效，重复挂载不再读取存储", () => {
+  const s = storage();
+  s.saveChatSnapshot("vote", "v", { title: "已加载" });
+  vi.runAllTimers();
+  const get = vi.spyOn(disk, "get");
+  try {
+    expect(s.readChatSnapshot("vote", "v")).toEqual({ title: "已加载" });
+    expect(get).not.toHaveBeenCalled();
+    owner = "user-b";
+    expect(s.readChatSnapshot("vote", "v")).toBeNull();
+    owner = "user-a";
+    vi.advanceTimersByTime(86400001);
+    expect(s.readChatSnapshot("vote", "v")).toBeNull();
+    s.saveChatSnapshot("vote", "v", { title: "更新" });
+    vi.runAllTimers();
+    s.dropChatSnapshot("vote", "v");
+    expect(s.readChatSnapshot("vote", "v")).toBeNull();
+  } finally { get.mockRestore(); }
+});

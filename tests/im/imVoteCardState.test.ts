@@ -285,3 +285,20 @@ it("换账号或卸载后不能续发旧选择、弹跨账号提示或复用旧�
   await tick();
   expect(mock.request).toHaveBeenCalledTimes(4);
 });
+
+it("快滑命中快照时立即铺开全部选项，停稳才静默更新，不能以快照投票", async () => {
+  mock.read.mockReturnValueOnce(detail([1]).data);
+  const card = mount(true);
+  expect(card.loading.value).toBe(false);
+  expect(card.view.value.options).toHaveLength(3);
+  card.cast(2);
+  expect(mock.request).not.toHaveBeenCalled();
+  const finish = hold();
+  card.startDetail();
+  expect(card.loading.value).toBe(false);
+  expect(card.selected.value).toEqual([1]);
+  finish(detail([3]));
+  await tick();
+  expect(card.selected.value).toEqual([3]);
+  expect(mock.request).toHaveBeenCalledOnce();
+});

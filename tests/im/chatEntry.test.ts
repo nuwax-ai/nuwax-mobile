@@ -1203,3 +1203,27 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 文字为主的首批消�
   t.updateChatWindow();
   expect(restore.mock.calls.some(([row]) => row.msgId === "40")).toBe(false);
 });
+
+it("鸿蒙首屏还差不到 120px 时也要显示完整末条，不把接近最新当作已贴底", () => {
+  const query = {
+    select: () => ({ boundingClientRect: () => {} }),
+    exec: (cb: (result: unknown[]) => void) => cb([{ top: 100, height: 600 }, { top: 790 }]),
+  };
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+    uni: { ...chatTimelineImports.uni, createSelectorQuery: () => query, getElementById: (id: string) => ({
+      getBoundingClientRect: () => ({ top: id === "im-chat-body" ? 100 : -300, height: 600 }),
+    }) },
+  }, "APP-HARMONY");
+  const t = new Timeline({
+    session: { isChatCurrent: () => true, isChatActive: () => true },
+    messageActions: { multiSelectMode: { value: false } }, keyboard: { kbLandedTs: 0, bodySlackPx: { value: 0 } },
+  });
+  t.messages.value = [new ImMsgRow()];
+  t.listSettled.value = true;
+  t.scrollAnchor.value = "chat-bottom";
+  t.scheduleJumpLatestCheck = vi.fn();
+  t.checkJumpLatest();
+  expect(t.resumeScrollTop.value).toBeGreaterThanOrEqual(490);
+  expect(t.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+});

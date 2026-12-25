@@ -1096,3 +1096,33 @@ it("鸿蒙用户头像先下载，内置资源直接显示，群头像不会覆�
   row.senderAvatar = "record";
   expect(media.avatarRawOfRow(row)).toBe("record");
 });
+
+it("停稳后仅预取上方最近的有效投票，进入窗口后再交还引用", () => {
+  const ref = <T>(value: T) => ({ value });
+  const release = vi.fn();
+  const acquireImVoteCard = vi.fn(() => ({ release }));
+  const pending: (() => void)[] = [];
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {}, ChatThumbnailCache, acquireImVoteCard, nextTick: (cb: () => void) => pending.push(cb),
+  }, "APP-HARMONY");
+  const rows = ["older", "near", "revoked", "visible"].map(id =>
+    Object.assign(new ImMsgRow(), { msgId: id, dataCard: { kind: "vote", dataId: id }, revoked: id === "revoked" }));
+  const timeline = { messages: ref(rows), chatScrolling: ref(true), chatRenderProtected: ref(false),
+    historyDiagnostics: { listInstance: "test" }, chatRenderWindow: ref({ start: 3, end: 4 }) };
+  const media = new Media({ session: { isChatActive: () => true }, timeline });
+  for (const method of ["prefetchChatPictures", "resolveRowMedia", "scheduleTallImages", "preloadChatVideos"]) {
+    vi.spyOn(media, method).mockImplementation(() => {});
+  }
+  media.refreshChatWindowMedia();
+  expect(acquireImVoteCard).not.toHaveBeenCalled();
+  timeline.chatScrolling.value = false;
+  media.refreshChatWindowMedia();
+  media.refreshChatWindowMedia();
+  expect(acquireImVoteCard).toHaveBeenCalledExactlyOnceWith("near");
+  timeline.chatRenderWindow.value.start = 0;
+  media.refreshChatWindowMedia();
+  expect(release).not.toHaveBeenCalled();
+  pending.forEach(fn => fn());
+  expect(release).toHaveBeenCalledOnce();
+});

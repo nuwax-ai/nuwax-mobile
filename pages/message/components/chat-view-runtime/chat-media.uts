@@ -1,3 +1,4 @@
+import { acquireImVoteCard, ImVoteCardState } from "@/utils/im/imVoteCardState";
 import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
 import { createImWorkSampler } from "@/utils/diagnostics/imWork";
 import { objectI18nParams } from "@/utils/i18nParams";
@@ -1383,7 +1384,22 @@ export class ChatMedia {
     // #endif
   }
 
+  // 最多持有一个靠近窗口的投票引用，实际挂载时复用详情和在途请求。
+  private aheadVote: ImVoteCardState | null = null;
+  private aheadVoteId = "";
+
+  private warmVote(id: string): void {
+    if (this.aheadVoteId == id) return;
+    // 窗口切换先于子组件挂载，等新卡片接管引用后再释放预取引用。
+    const previous = this.aheadVote;
+    if (previous != null) nextTick((): void => { previous.release(); });
+    this.aheadVote = null;
+    this.aheadVoteId = id;
+    if (id.length > 0) this.aheadVote = acquireImVoteCard(id);
+  }
+
   releaseChatImages(): void {
+    this.warmVote("");
     this.chatWindowMediaEpoch++;
     this.chatImageGeneration++;
     // #ifdef APP
@@ -1807,6 +1823,19 @@ export class ChatMedia {
     const range = this.view.timeline.chatRenderWindow.value;
     const rows = this.view.timeline.messages.value;
     const workerLimit = this.view.timeline.chatRenderProtected.value ? 1 : this.CHAT_IMAGE_WORKERS;
+    let voteId = "";
+    if (!this.view.timeline.chatRenderProtected.value) {
+      const from = Math.max(0, range.start - this.CHAT_WINDOW_PREFETCH_ROWS);
+      for (let i = Math.min(rows.length, range.start) - 1; i >= from; i--) {
+        const row = rows[i];
+        const card = row.dataCard;
+        if (card != null && card.kind == "vote" && !row.revoked && row.historyReservedHeight <= 0) {
+          voteId = card.dataId;
+          break;
+        }
+      }
+    }
+    this.warmVote(voteId);
     for (let i = range.end - 1; i >= range.start; i--) {
       if (i >= rows.length) continue;
       // A row may already be prepared while its avatar waited for the pressure queue.

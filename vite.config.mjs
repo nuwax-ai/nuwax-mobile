@@ -47,7 +47,7 @@ function prepareOfflineH5(source) {
 }
 
 function prepareIosCloudPack(source) {
-  const dataDir = process.env.USER_DATA_PATH || resolve(homedir(), 'Library/Application Support/HBuilder X');
+  const dataDir = process.env.NUWAX_IOS_USER_DATA_PATH || process.env.USER_DATA_PATH || resolve(homedir(), 'Library/Application Support/HBuilder X');
   const selected = spawnSync('python3', [resolve(source, 'scripts/ios-broadcast/selected_cloud_mode.py'), source, dataDir], {
     cwd: source, env: process.env, encoding: 'utf8',
   });

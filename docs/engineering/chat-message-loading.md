@@ -43,6 +43,20 @@
 - 行内发送者头像优先，然后使用本人或私聊对端头像。群成员头像缺失时显示姓名首字。不要用群头像代替成员。
 - Android 与 iOS 的可缓存位图先解析本地地址。鸿蒙的受保护图片和用户头像先拿到本地文件，再交给窗口共享的缩略图队列处理。包内素材直接读取。头像与普通图片共享媒体缓存，重试、占位、绘制完成状态按窗口独立维护。
 
+## 会话视频播放
+
+群聊、私聊的独立视频和气泡内视频都经 ChatMedia.handleVideoMsgTap 点播。消息解析、缓存、封面、播放进度、音频互斥、控制条 [ChatVideoBar](../../components/chat-video-bar/chat-video-bar.uvue) 和返回入口 [chatVideoControl](../../utils/chatVideoControl.uts) 共用。播放层如何显示和退出由各端适配。
+
+| 平台 | 播放器位置和进入方式 | 退出方式 |
+| --- | --- | --- |
+| Android | 消息行内视频请求原生全屏，未确认时限次补发 | 原生返回或下滑手势退出，等原生布局归位再恢复封面 |
+| 鸿蒙 | 将视频及控制层所在容器整体切到全屏 | 页面退出全屏，等待容器归位后恢复封面 |
+| iOS | [ChatIosVideo](../../pages/message/components/chat-ios-video.uvue) 在聊天页顶层挂载单个播放器，消息行只留封面 | 在页面内关闭播放层并立即恢复封面，避免移动行内视频时收到过早的退出事件 |
+
+三端退出都要取消起播、停止声音、释放常亮、恢复同一张封面并支持复播。用 [chatVideoLocalCache.test.ts](../../tests/im/chatVideoLocalCache.test.ts) 的参数化测试检查这些结果。合并转发详情页另有播放器。
+
+iOS 真机验收时分别打开横屏和竖屏视频。检查播放时群标题与输入栏不可见，点按才出现控制条，下滑后恢复封面且不改变列表位置，重新点按从头播放。再检查缓冲时下滑退出和切后台。诊断阶段 `fs_overlay` 记录创建播放层的意图，实际画面仍需看真机。
+
 ## 验收
 
 运行 `pnpm exec vitest run tests/im tests/navigation/chatResourceLifecycle.test.ts tests/navigation/loginGuideUpgrade.test.ts tests/favorite.test.ts`。真机至少检查首次无缓存、返回重进、强停后重进、上翻中静默回包、切后台、连续快划后重进、旧卡片已被删除及切换账号。分别记录首条可见位置、末条是否在视口、诊断中的首屏来源和条数、长帧与内存。不要用首屏数据命中耗时代替首帧渲染耗时。

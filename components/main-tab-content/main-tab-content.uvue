@@ -159,7 +159,10 @@
   import { getStatusBarHeight } from "@/utils/system.uts";
   import { readMainTabSafeArea, type MainTabSafeArea } from "@/utils/mainTabSafeArea";
   import { MAIN_TAB_BAR_ITEMS_HEIGHT_PX, mainTabBarTotalHeight } from "@/utils/mainTabBarMetrics";
-  import { appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
+  import { appBackgroundRevision, appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
+  // #ifdef APP-HARMONY
+  import { hasPendingDetachedDomReleases, whenDetachedDomReleasesSettled } from "@/utils/harmonyDomRelease.uts";
+  // #endif
   import { getAuthSessionIdentity } from "@/utils/authSessionIdentity";
   import {
     LOGIN_GUIDE_FAILED,
@@ -567,6 +570,10 @@
   let pullChatInitTimer = 0;
   let pullChatLayoutTimer = 0;
   let chatPressureRecoveryTimer = 0;
+  let backgroundDeferredPullChatUrl = "";
+  let resumePrepareGuardUntil = 0;
+  const RESUME_PREPARE_GUARD_MS = 3000;
+  let deferredPullChatSettling = false;
   // #ifdef APP-ANDROID
   let pullChatLayoutPending = false;
   // #endif
@@ -1858,15 +1865,56 @@
     nextTick((): void => { initPreparedChat(key, 0); });
   }
 
-  function preparePullChat(url: string): void {
+  // #ifdef APP-HARMONY
+  function waitForDeferredPullChatReleases(): void {
+    if (deferredPullChatSettling) return;
+    deferredPullChatSettling = true;
+    whenDetachedDomReleasesSettled((): void => {
+      deferredPullChatSettling = false;
+      if (hasPendingDetachedDomReleases()) {
+        waitForDeferredPullChatReleases();
+        return;
+      }
+      if (backgroundDeferredPullChatUrl.length == 0 || isAppInBackground() || !props.visible) return;
+      if (Date.now() < resumePrepareGuardUntil) return;
+      if (stageAnimating || pullGestureActive || pullChatActive.value || closeGestureActive) return;
+      const url = backgroundDeferredPullChatUrl;
+      backgroundDeferredPullChatUrl = "";
+      preparePullChat(url, true);
+    });
+  }
+  // #endif
+
+  function applyBackgroundDeferredPullChat(allowDuringResume: boolean = false): boolean {
+    const url = backgroundDeferredPullChatUrl;
+    if (url.length == 0 || isAppInBackground()) return false;
+    if (Date.now() < resumePrepareGuardUntil && !allowDuringResume) return false;
+    // #ifdef APP-HARMONY
+    if (hasPendingDetachedDomReleases()) {
+      waitForDeferredPullChatReleases();
+      return false;
+    }
+    // #endif
+    backgroundDeferredPullChatUrl = "";
+    preparePullChat(url, allowDuringResume || Date.now() >= resumePrepareGuardUntil);
+    return true;
+  }
+
+  function preparePullChat(url: string, ignoreResumeGuard: boolean = false): void {
     if (url.length == 0) return;
+    if (isAppInBackground()) {
+      backgroundDeferredPullChatUrl = url;
+      return;
+    }
     // #ifdef APP-HARMONY
     if (!harmonyPullCanOpenChat && (pullGestureActive || stageAnimating)) {
       harmonyDeferredPullChatUrl = url;
+      backgroundDeferredPullChatUrl = "";
       return;
     }
     // #endif
     if (url == pullChatUrl && pullChatPrepared.value) {
+      backgroundDeferredPullChatUrl = "";
       samplePullChatReuse("reuse", 0, pullChatKey.value, 0);
       return;
     }
@@ -1875,6 +1923,7 @@
     if (stageAnimating || pullGestureActive || pullChatActive.value || closeGestureActive) return;
     if (pullTargetChange(url) == "presentation") {
       // 名称、头像变更只更新展示字段，保留已加载的消息、滚动位置和订阅。
+      backgroundDeferredPullChatUrl = "";
       pullChatUrl = url;
       const name = chatUrlParam(url, "name");
       const avatar = chatUrlParam(url, "avatar");
@@ -1888,6 +1937,19 @@
       tracePullTarget("reuse", "presentation", pullChatKey.value);
       return;
     }
+    if (!ignoreResumeGuard && Date.now() < resumePrepareGuardUntil) {
+      backgroundDeferredPullChatUrl = url;
+      return;
+    }
+    // 回前台先等后台期间滞留的离屏节点释放完，再挂载/替换聊天页。
+    // #ifdef APP-HARMONY
+    if (hasPendingDetachedDomReleases()) {
+      backgroundDeferredPullChatUrl = url;
+      waitForDeferredPullChatReleases();
+      return;
+    }
+    // #endif
+    backgroundDeferredPullChatUrl = "";
     mountPullChat(url);
   }
 
@@ -1897,7 +1959,8 @@
       pullDiagnostics.reject(activeIndex.value != 0 ? "inactive_tab" : "stage_busy");
       return;
     }
-    const canOpenChat = entryReady && pullChatUrl.length > 0;
+    if (backgroundDeferredPullChatUrl.length > 0) applyBackgroundDeferredPullChat(true);
+    const canOpenChat = entryReady && backgroundDeferredPullChatUrl.length == 0 && pullChatUrl.length > 0;
     const preparedAtStart = pullChatPrepared.value;
     const readyAtStart = pullChatReady;
     // #ifdef APP-HARMONY
@@ -2209,7 +2272,15 @@
     if (!contentMounted) return;
     if (visible) showContent(); else hideContent();
   });
+  watch((): number => appBackgroundRevision.value, (): void => {
+    if (!contentMounted) return;
+    backgroundDeferredPullChatUrl = "";
+    // 三端一致：退后台时卸掉仅用于下拉预览的预载聊天页，避免后台替换/新挂载；
+    // 已展开的会话保持原样，回前台继续使用。
+    if (pullChatPrepared.value && !pullChatActive.value) discardPreparedChat();
+  });
   watch((): number => appForegroundRevision.value, (): void => {
+    if (contentMounted) resumePrepareGuardUntil = Date.now() + RESUME_PREPARE_GUARD_MS;
     if (!contentMounted || !props.visible) return;
     // 显隐状态可能因页面 onShow 丢失停在隐藏：回前台时若主容器已可见则补跑 showContent。
     if (!mainTabPageVisible.value) {

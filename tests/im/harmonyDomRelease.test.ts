@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { loadUtsClass } from "./runtimeHarness";
 
 // 鸿蒙运行时把 <image> / 可点击 <text> 的回调交给原生持有，闭包又捕获元素自身；已移除节点的原生
@@ -95,7 +95,7 @@ function tracking(disposed: FakeNode[]): { dispose: (node: FakeNode) => void } {
 
 const Core = loadUtsClass(
   source,
-  "({ DetachedDomReleaser, ReleaseQueue, collectElements, collectSubtreeElements, disposeElement })",
+  "({ DetachedDomReleaser, ReleaseQueue, collectElements, collectSubtreeElements, disposeElement, hasPendingDetachedDomReleases, whenDetachedDomReleasesSettled })",
   {},
 );
 
@@ -150,6 +150,23 @@ describe("Harmony release queue", () => {
     expect(disposed).toEqual([]);
     runAll(wait.tasks);
     expect(labelled(disposed)).toEqual(["a", "b"]);
+  });
+
+  it("tracks queued releases and notifies waiters only after they settle", () => {
+    const wait = holder();
+    const queue = new Core.ReleaseQueue(tracking([]).dispose, wait.defer, null, true);
+    const immediate = vi.fn();
+    const settled = vi.fn();
+    expect(Core.hasPendingDetachedDomReleases()).toBe(false);
+    Core.whenDetachedDomReleasesSettled(immediate);
+    expect(immediate).toHaveBeenCalledOnce();
+    queue.add(detached("a", "b"));
+    expect(Core.hasPendingDetachedDomReleases()).toBe(true);
+    Core.whenDetachedDomReleasesSettled(settled);
+    expect(settled).not.toHaveBeenCalled();
+    runAll(wait.tasks);
+    expect(Core.hasPendingDetachedDomReleases()).toBe(false);
+    expect(settled).toHaveBeenCalledOnce();
   });
 
   it("keeps one deferred task while more nodes are queued", () => {

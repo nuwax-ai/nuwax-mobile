@@ -256,7 +256,7 @@
   import { resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
   import { ConversationAvatarThumbnails } from "@/utils/im/conversationAvatarThumbnails";
   // #endif
-  import { isAppInBackground } from "@/utils/appLifecycle";
+  import { appBackgroundRevision, appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { CUSTOM_TAB_BAR_ENABLED } from "@/constants/customTabBar.constants";
   import { emptyI18nParams, getCurrentLanguage, t as translateFn, toI18nParams } from "@/utils/i18n";
@@ -2151,27 +2151,46 @@
   // 刷新会话列表时云助理可能短暂消失，再由缓存或下一批数据补齐。
   // 鸿蒙只合并后续变更。首次预热、用户实际下拉均立即使用当前目标。
   let pullTargetTimer = 0;
+  let pendingPullChatUrl = "";
   function cancelPullTargetTimer(): void {
     if (pullTargetTimer != 0) clearTimeout(pullTargetTimer);
     pullTargetTimer = 0;
   }
+  function emitPullChatTarget(url: string): void {
+    if (url.length == 0 || messagePageDisposed) return;
+    if (isAppInBackground()) {
+      pendingPullChatUrl = url;
+      return;
+    }
+    pendingPullChatUrl = "";
+    emit("prepare-pull-chat", url);
+  }
+  function flushPendingPullChatTarget(): void {
+    if (messagePageDisposed || isAppInBackground()) return;
+    const url = pendingPullChatUrl;
+    if (url.length == 0) return;
+    pendingPullChatUrl = "";
+    if (url == pullChatTargetUrl.value) emit("prepare-pull-chat", url);
+  }
   watch(pullChatTargetUrl, (url: string, previous: string): void => {
     cancelPullTargetTimer();
+    if (url != pendingPullChatUrl) pendingPullChatUrl = "";
     if (url.length == 0 || messagePageDisposed) return;
     // #ifdef APP-HARMONY
     if (previous.length > 0) {
       pullTargetTimer = setTimeout((): void => {
         pullTargetTimer = 0;
-        if (!messagePageDisposed && pullChatTargetUrl.value == url) emit("prepare-pull-chat", url);
+        if (!messagePageDisposed && pullChatTargetUrl.value == url) emitPullChatTarget(url);
       }, 250);
       return;
     }
     // #endif
-    emit("prepare-pull-chat", url);
+    emitPullChatTarget(url);
   });
 
   function handlePullGestureStart(): void {
     cancelPullTargetTimer();
+    pendingPullChatUrl = "";
     const url = pullChatTargetUrl.value;
     // 目标可能在上一轮手势或会话打开期间更新，起手前同步给会话层。
     if (url.length > 0) emit("prepare-pull-chat", url);
@@ -2186,6 +2205,14 @@
       (peerUserId.length > 0 ? "&peerId=" + encodeURIComponent(peerUserId) : "") +
       "&pullEntry=1";
   }
+
+  watch((): number => appBackgroundRevision.value, (): void => {
+    cancelPullTargetTimer();
+    if (pullChatTargetUrl.value.length > 0) pendingPullChatUrl = pullChatTargetUrl.value;
+  });
+  watch((): number => appForegroundRevision.value, (): void => {
+    flushPendingPullChatTarget();
+  });
 
   function rememberPrefetchedConversation(agentId: number, data: UTSJSONObject): void {
     const convId = readString(data, "convId");

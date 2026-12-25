@@ -260,7 +260,7 @@ function createNativeReleaseQueue(document: NativeDocument | null, anchorId: str
     },
   } as ReleaseTelemetry;
   return new ReleaseQueue((node: ReleaseCandidate): void => { disposeElement(node, anchorId); },
-    (task: () => void): void => { afterNativeRender(document, RELEASE_FRAMES, task); }, telemetry);
+    (task: () => void): void => { afterNativeRender(document, RELEASE_FRAMES, task); }, telemetry, true);
 }
 
 function enqueueNativeRelease(root: ReleaseCandidate | null, anchorId: string, nodes: ReleaseCandidate[]): void {
@@ -284,6 +284,42 @@ function enqueueNativeRelease(root: ReleaseCandidate | null, anchorId: string, n
 }
 // #endif
 
+let pendingDetachedDomReleaseCount = 0;
+let detachedDomReleaseWaiters: (() => void)[] = [];
+
+/** 后台或切页积压的离屏节点还没释放完。 */
+export function hasPendingDetachedDomReleases(): boolean {
+  return pendingDetachedDomReleaseCount > 0;
+}
+
+/** 等积压的离屏节点释放完；已经清空时同步执行。 */
+export function whenDetachedDomReleasesSettled(task: () => void): void {
+  if (pendingDetachedDomReleaseCount == 0) {
+    task();
+    return;
+  }
+  detachedDomReleaseWaiters.push(task);
+}
+
+function markDetachedDomReleasesQueued(count: number): void {
+  pendingDetachedDomReleaseCount += count;
+}
+
+function markDetachedDomReleasesSettled(count: number): void {
+  pendingDetachedDomReleaseCount -= count;
+  if (pendingDetachedDomReleaseCount > 0) return;
+  pendingDetachedDomReleaseCount = 0;
+  const waiters = detachedDomReleaseWaiters;
+  detachedDomReleaseWaiters = [];
+  for (let i = 0; i < waiters.length; i++) {
+    try {
+      waiters[i]();
+    } catch (e) {
+      // 单个等待方失败不影响其它任务。
+    }
+  }
+}
+
 /**
  * 离屏节点的释放队列：入队的节点交给延迟任务，到点后释放其中已离屏的。
  * 多少节点在等都不当场释放，原因见文件头。
@@ -294,12 +330,14 @@ export class ReleaseQueue {
   private readonly dispose: Dispose;
   private readonly defer: Defer;
   private readonly telemetry: ReleaseTelemetry | null;
+  private readonly tracked: boolean;
   private queuedAt: number = 0;
 
-  constructor(dispose: Dispose, defer: Defer, telemetry: ReleaseTelemetry | null = null) {
+  constructor(dispose: Dispose, defer: Defer, telemetry: ReleaseTelemetry | null = null, tracked: boolean = false) {
     this.dispose = dispose;
     this.defer = defer;
     this.telemetry = telemetry;
+    this.tracked = tracked;
   }
 
   private telemetryEnabled(): boolean {
@@ -316,6 +354,7 @@ export class ReleaseQueue {
     for (let i = 0; i < nodes.length; i++) {
       this.pending.push(nodes[i]);
     }
+    if (this.tracked) markDetachedDomReleasesQueued(nodes.length);
     if (this.telemetryEnabled()) {
       const now = Date.now();
       if (!this.flushScheduled) this.queuedAt = now;
@@ -358,6 +397,7 @@ export class ReleaseQueue {
       this.report("flushed", nodes.length, processed, skipped, failed,
         queuedAt > 0 ? Math.max(0, started - queuedAt) : 0, Math.max(0, Date.now() - started));
     }
+    if (this.tracked) markDetachedDomReleasesSettled(nodes.length);
   }
 }
 

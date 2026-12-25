@@ -314,7 +314,7 @@ it("鸿蒙合并会话刷新期间的短暂切换，下拉时立即使用最新�
     function watch(_target, fn) { change = fn; }
     ${source.slice(source.indexOf("  let pullTargetTimer"), source.indexOf("  function buildAgentChatUrl"))}
     return { change, start: handlePullGestureStart };
-  `, { emit, pullChatTargetUrl: target });
+  `, { emit, pullChatTargetUrl: target, isAppInBackground: () => false });
   pull.change("first", "");
   expect(emit).toHaveBeenCalledWith("prepare-pull-chat", "first");
   emit.mockClear();
@@ -333,6 +333,121 @@ it("鸿蒙合并会话刷新期间的短暂切换，下拉时立即使用最新�
   expect(emit.mock.calls).toEqual([["prepare-pull-chat", "third"], ["pull-gesture-start", true]]);
 });
 
+it("鸿蒙切后台不派发预载聊天目标，回前台只派发最新目标", () => {
+  vi.useFakeTimers();
+  const source = forPlatform(messageList, "APP-HARMONY");
+  const emit = vi.fn();
+  const target = { value: "first" };
+  let background = false;
+  const watchers: ((...args: any[]) => void)[] = [];
+  execute(`
+    let messagePageDisposed = false;
+    function watch(_target, fn) { watchers.push(fn); }
+    ${source.slice(source.indexOf("  let pullTargetTimer"), source.indexOf("  function rememberPrefetchedConversation"))}
+  `, { emit, pullChatTargetUrl: target, isAppInBackground: () => background, watchers });
+  const change = watchers[0];
+  const onBackground = watchers[1];
+  const onForeground = watchers[2];
+  change("first", "");
+  expect(emit).toHaveBeenCalledWith("prepare-pull-chat", "first");
+  emit.mockClear();
+  background = true;
+  target.value = "peer-1";
+  onBackground();
+  change("peer-1", "first");
+  vi.advanceTimersByTime(250);
+  expect(emit).not.toHaveBeenCalled();
+  target.value = "peer-2";
+  change("peer-2", "peer-1");
+  vi.advanceTimersByTime(250);
+  expect(emit).not.toHaveBeenCalled();
+  background = false;
+  onForeground();
+  expect(emit.mock.calls).toEqual([["prepare-pull-chat", "peer-2"]]);
+  emit.mockClear();
+  target.value = "peer-3";
+  change("peer-3", "peer-2");
+  onBackground();
+  vi.advanceTimersByTime(300);
+  expect(emit).not.toHaveBeenCalled();
+  background = false;
+  onForeground();
+  expect(emit.mock.calls).toEqual([["prepare-pull-chat", "peer-3"]]);
+});
+
+it("background and resume defer prepared chat mounting until a pull or releases settle", () => {
+  vi.useFakeTimers();
+  const initialize = vi.fn();
+  const unload = vi.fn();
+  const update = vi.fn();
+  let background = true;
+  let pendingReleases = false;
+  let releaseTask: (() => void) | null = null;
+  const api = execute(`
+    const harmonyPullCanOpenChat = true;
+    const pullChatRef = { value: null }, pullChatReady = false;
+    let pullChatUrl = "", pullChatOptions = null, pullChatShown = false, stageChatEl = null;
+    const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
+    let backgroundDeferredPullChatUrl = "", resumePrepareGuardUntil = 0, deferredPullChatSettling = false;
+    const RESUME_PREPARE_GUARD_MS = 3000;
+    const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
+    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChat",
+      "applyBackgroundDeferredPullChat", "waitForDeferredPullChatReleases"].map((name) => body(tabs, name)).join("\n")}
+    return { preparePullChat, apply: applyBackgroundDeferredPullChat,
+      setGuard: (until: number) => { resumePrepareGuardUntil = until; },
+      deferred: () => backgroundDeferredPullChatUrl };
+  `, {
+    props: { visible: true }, isAppInBackground: () => background,
+    hasPendingDetachedDomReleases: () => pendingReleases,
+    whenDetachedDomReleasesSettled: (task: () => void) => { releaseTask = task; },
+    nextTick: (callback: () => void) => callback(),
+    initPreparedChat: initialize, unloadPreparedChat: unload, update,
+    recordDiagnosticMeasurements() {}, samplePullChatPrepare() {}, samplePullChatReuse() {},
+  });
+  const url = "/pages/message/chat?convId=42&pullType=1&agentId=10&peerId=20&pullEntry=1";
+  api.preparePullChat(url);
+  expect(initialize).not.toHaveBeenCalled();
+  expect(api.deferred()).toBe(url);
+  background = false;
+  api.setGuard(Date.now() + 3000);
+  api.preparePullChat(url);
+  expect(initialize).not.toHaveBeenCalled();
+  expect(api.apply(false)).toBe(false);
+  expect(api.apply(true)).toBe(true);
+  expect(initialize).toHaveBeenCalledOnce();
+  expect(api.deferred()).toBe("");
+
+  // 鸿蒙离屏节点还没释放完时，不立即替换预载页，等释放完成后再挂载。
+  const second = execute(`
+    const harmonyPullCanOpenChat = true;
+    const pullChatRef = { value: null }, pullChatReady = false;
+    let pullChatUrl = "", pullChatOptions = null, pullChatShown = false, stageChatEl = null;
+    const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
+    let backgroundDeferredPullChatUrl = "", resumePrepareGuardUntil = 0, deferredPullChatSettling = false;
+    const RESUME_PREPARE_GUARD_MS = 3000;
+    const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
+    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChat",
+      "applyBackgroundDeferredPullChat", "waitForDeferredPullChatReleases"].map((name) => body(tabs, name)).join("\n")}
+    return { preparePullChat };
+  `, {
+    props: { visible: true }, isAppInBackground: () => false,
+    hasPendingDetachedDomReleases: () => pendingReleases,
+    whenDetachedDomReleasesSettled: (task: () => void) => { releaseTask = task; },
+    nextTick: (callback: () => void) => callback(),
+    initPreparedChat: initialize, unloadPreparedChat: unload, update,
+    recordDiagnosticMeasurements() {}, samplePullChatPrepare() {}, samplePullChatReuse() {},
+  });
+  pendingReleases = true;
+  releaseTask = null;
+  initialize.mockClear();
+  second.preparePullChat(url);
+  expect(initialize).not.toHaveBeenCalled();
+  expect(releaseTask).not.toBeNull();
+  pendingReleases = false;
+  releaseTask!();
+  expect(initialize).toHaveBeenCalledOnce();
+});
+
 it("reuses the prepared chat when the message list returns to the same target", () => {
   const initialize = vi.fn();
   const unload = vi.fn();
@@ -343,6 +458,8 @@ it("reuses the prepared chat when the message list returns to the same target", 
     const harmonyPullCanOpenChat = true;
     const pullChatRef = {value: { $callMethod: update }}, pullChatReady = true;
     let pullChatUrl = "", pullChatOptions = null, pullChatShown = false, stageChatEl = null;
+    let backgroundDeferredPullChatUrl = "", resumePrepareGuardUntil = 0, deferredPullChatSettling = false;
+    const RESUME_PREPARE_GUARD_MS = 3000;
     const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
     const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
     ${body(messageList, "buildAgentChatUrl")}
@@ -354,6 +471,9 @@ it("reuses the prepared chat when the message list returns to the same target", 
     preparePullChat(buildAgentChatUrl(10, "another-chat", 1, "Agent", "21"));
   `, {
     update,
+    isAppInBackground: () => false,
+    hasPendingDetachedDomReleases: () => false,
+    whenDetachedDomReleasesSettled: (task: () => void) => task(),
     guidePromptQuery: () => `&guidePrompt=prompt-${++promptSelection}`,
     nextTick: (callback: () => void) => callback(),
     initPreparedChat: initialize,
@@ -395,13 +515,16 @@ it.each([
     const methods = ["clearStageNodes", "resolveStageNodes", "resetPullStage",
       "discardPreparedChat", "preparePullChat", "mountPullChat", "pullTargetChange", "tracePullTarget", "chatUrlParam",
       "isPreparedChatCurrent", "initPreparedChat", "showPreparedChat", "handlePullGestureStart",
-      "handlePullGestureMove", "applyPullFrame", "handlePullGestureEnd", "handlePullGestureCancel"];
+      "handlePullGestureMove", "applyPullFrame", "handlePullGestureEnd", "handlePullGestureCancel",
+      "applyBackgroundDeferredPullChat"];
     if (platform === "APP-HARMONY") methods.push("finishHarmonyPullFeedback", "clearHarmonyPullSettleTimer",
-      "waitForHarmonyPullEntry", "handlePullEntrySettled");
+      "waitForHarmonyPullEntry", "handlePullEntrySettled", "waitForDeferredPullChatReleases");
     else methods.push("translatePullShell", "clearShellTransform");
     const stage = execute(`
       let pullChatUrl = "", pullChatOptions = null, stageChatEl = null, pullChatShown = false;
       let pullChatReady = false, pullFrameDistance = 0, pullCommitPending = false;
+      let backgroundDeferredPullChatUrl = "", resumePrepareGuardUntil = 0, deferredPullChatSettling = false;
+      const RESUME_PREPARE_GUARD_MS = 3000;
       const harmonyPullChatSettled = { value: false };
       let harmonyPullSettleTimer = 0;
       let pullChatLayoutPending = false, pullChatLayoutTimer = 0, pullChatInitTimer = 0;
@@ -422,6 +545,8 @@ it.each([
         end: handlePullGestureEnd, cancel: handlePullGestureCancel, reset: resetPullStage, pullChatRef, pullChatPrepared };
     `, {
       props: { visible: true }, showCommercialTabs: { value: true }, isAppInBackground: () => false,
+      hasPendingDetachedDomReleases: () => false,
+      whenDetachedDomReleasesSettled: (task: () => void) => task(),
       nextTick: (fn: () => void) => ticks.push(fn),
       makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare: mount, recordDiagnosticMeasurements() {},
       samplePullChatReuse() {},

@@ -1,0 +1,112 @@
+import { apiImMessages } from "@/servers/im";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import type { RequestResponse } from "@/types/interfaces/request";
+import { CHAT_ENTRY_PAGE_SIZE, chatDeleteVersion, getCachedChatHasMore, getCachedChatRecords, invalidateCachedChatRecords, setCachedChatRecords } from "@/utils/im/imChatCache";
+import { invalidateCachedConvMembers } from "@/utils/im/convMembersCache";
+import { readBool, readNumber } from "../chat-view-model/message-record";
+import { t } from "./chat-text";
+
+/** 每个聊天实例独立持有一页预取。群聊与私聊共享读取、游标推进、撤回版本和缓存规则。
+ *  不持有页面或行对象，视口、滚动和已读由调用方负责。 */
+export class ChatHistorySource {
+  private readonly OLDER_PAGE_SIZE = 80;
+  readEntry(convId: string): UTSJSONObject[] | null {
+    return getCachedChatRecords(convId);
+  }
+
+  entryHasMore(convId: string): boolean {
+    return getCachedChatHasMore(convId) ?? true;
+  }
+
+  saveEntry(convId: string, records: UTSJSONObject[], more: boolean): void {
+    setCachedChatRecords(convId, records, more);
+  }
+
+  rejectAccess(convId: string, code: string | null): boolean {
+    if (code != "IM_20103" && code != "IM_20104" && code != "403") return false;
+    this.reset();
+    invalidateCachedChatRecords(convId);
+    invalidateCachedConvMembers(convId);
+    return true;
+  }
+
+  // 只预取一页数据，不提前改变列表；触顶后才按当前视口安装锚点并合并。
+  private olderPrefetch: Promise<RequestResponse<any> | null> | null = null;
+  private olderPrefetchConvId = "";
+  private olderPrefetchBefore = 0;
+  private olderPrefetchGeneration = 0;
+  private olderPrefetchDeleteVersion = 0;
+
+  reset(): void {
+    this.olderPrefetch = null;
+  }
+
+  prefetch(convId: string, before: number, generation: number): void {
+    const deleteVersion = chatDeleteVersion(convId);
+    if (this.olderPrefetch != null && this.olderPrefetchConvId == convId &&
+        this.olderPrefetchBefore == before && this.olderPrefetchGeneration == generation &&
+        this.olderPrefetchDeleteVersion == deleteVersion) return;
+    this.olderPrefetchConvId = convId;
+    this.olderPrefetchBefore = before;
+    this.olderPrefetchGeneration = generation;
+    this.olderPrefetchDeleteVersion = deleteVersion;
+    this.olderPrefetch = apiImMessages(convId, before, this.OLDER_PAGE_SIZE).then((response): RequestResponse<any> | null => {
+      return apiResCode(response) == SUCCESS_CODE ? response : null;
+    }).catch((_error): RequestResponse<any> | null => null);
+  }
+
+  private takeOlderPrefetch(convId: string, before: number, generation: number): Promise<RequestResponse<any> | null> | null {
+    if (this.olderPrefetch == null || this.olderPrefetchConvId != convId || this.olderPrefetchBefore != before ||
+        this.olderPrefetchGeneration != generation ||
+        this.olderPrefetchDeleteVersion != chatDeleteVersion(convId)) return null;
+    const pending = this.olderPrefetch;
+    this.olderPrefetch = null;
+    return pending;
+  }
+
+  // 单人删除可能过滤整页。只有游标严格前移才能继续，过期响应不交给时间线。
+  async readPage(convId: string, beforeSeq: number, generation: number,
+    current: () => boolean, onFiltered: (next: number) => void): Promise<RequestResponse<any> | null> {
+    let retries = 0;
+    let cursor = beforeSeq;
+    let res: RequestResponse<any>;
+    while (true) {
+      const deleteVersion = chatDeleteVersion(convId);
+      const prefetched = beforeSeq > 0 && cursor == beforeSeq ? this.takeOlderPrefetch(convId, cursor, generation) : null;
+      const prepared = prefetched != null ? await prefetched : null;
+      res = prepared != null ? prepared : await apiImMessages(convId, cursor, beforeSeq > 0 ? this.OLDER_PAGE_SIZE : CHAT_ENTRY_PAGE_SIZE);
+      if (!current()) return null;
+      if (deleteVersion != chatDeleteVersion(convId)) {
+        retries++;
+        if (retries > 2) throw new Error(t("Mobile.Message.loadFailed"));
+        continue;
+      }
+      if (apiResCode(res) != SUCCESS_CODE) break;
+      const page = apiResData<UTSJSONObject>(res) as UTSJSONObject | null;
+      if (page == null || page["records"] == null || (page["records"] as UTSJSONObject[]).length > 0 || !readBool(page, "hasMore")) break;
+      const next = readNumber(page, "nextCursor", 0);
+      if (next <= 0 || (cursor > 0 && next >= cursor)) throw new Error(t("Mobile.Message.loadFailed"));
+      onFiltered(next);
+      cursor = next;
+    }
+    return res;
+  }
+
+  /** 定位直达取页器（fetchJumpWindow 用）：apiImMessages 封装，非成功码/异常 → null。 */
+  readAround(convIdArg: string, beforeSeq: number, limit: number, current: () => boolean): Promise<UTSJSONObject | null> {
+    const deleteVersion = chatDeleteVersion(convIdArg);
+    return new Promise<UTSJSONObject | null>((resolve) => {
+      apiImMessages(convIdArg, beforeSeq, limit).then((res): void => {
+        if (deleteVersion != chatDeleteVersion(convIdArg) || !current() || apiResCode(res) != SUCCESS_CODE) {
+          resolve(null);
+          return;
+        }
+        const dataRaw = apiResData<any>(res);
+        resolve(dataRaw != null ? (dataRaw as UTSJSONObject) : null);
+      }).catch((_e): void => {
+        resolve(null);
+      });
+    });
+  }
+}

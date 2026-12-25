@@ -41,6 +41,7 @@ import { CalendarIdReq, CalendarParticipantOpReq } from "@/types/interfaces/cale
 import { apiResData, apiResMessage, isApiSuccess } from "@/utils/apiResponse";
 import { validateImVoteId } from "@/servers/imVote/imVote";
 import { ensureMyUserIdReady, resolveMyUserId } from "@/utils/im/currentUserId";
+import { dropChatSnapshot, readChatSnapshot, saveChatSnapshot } from "@/utils/im/chatSnapshots";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { ImCalendarCardMember, ImCalendarCardView, imCalendarClock, imCalendarDayOffset, imCalendarSameDay, parseImCalendarCard } from "@/utils/im/imCalendarCard";
 import { fetchImCalendarConflicts } from "@/utils/im/imCalendarConflict";
@@ -64,6 +65,15 @@ const conflicts = ref<number | null>(null);
 let disposed = false;
 let generation = 0;
 const stamp = getImSessionStamp();
+let showingSnapshot = false;
+if (props.preview == null && validateImVoteId(props.dataId)) {
+  const cached = readChatSnapshot("calendar", props.dataId);
+  if (cached != null && `${cached["id"]}` == props.dataId) {
+    view.value = parseImCalendarCard(cached, resolveMyUserId());
+    loading.value = false;
+    showingSnapshot = true;
+  }
+}
 
 function textWithNumber(key: string, name: string, value: string | number): string {
   const params = new Map<string, string | number>();
@@ -176,24 +186,29 @@ async function load(): Promise<void> {
     if (disposed || seq != generation || stamp != getImSessionStamp()) return;
     const data = apiResData<any>(res);
     if (!isApiSuccess(res)) {
+      dropChatSnapshot("calendar", props.dataId);
       const message = apiResMessage(res);
       failureMessage.value = message.length > 0 ? message : t("Mobile.Message.cardLoadFailed");
       failed.value = true; return;
     }
     if (data == null) {
+      dropChatSnapshot("calendar", props.dataId);
       failureMessage.value = t(props.wireKind == "schedule" ? "Mobile.Message.scheduleMissing" : "Mobile.Message.todoMissing");
       failed.value = true; return;
     }
-    if (typeof data != "object" || Array.isArray(data) || (data as UTSJSONObject)["id"] == null) {
+    if (typeof data != "object" || Array.isArray(data) || `${(data as UTSJSONObject)["id"]}` != props.dataId) {
+      dropChatSnapshot("calendar", props.dataId);
       failureMessage.value = t("Mobile.Message.cardLoadFailed"); failed.value = true; return;
     }
     const userId = resolveMyUserId();
     const item = parseImCalendarCard(data as UTSJSONObject, userId);
+    showingSnapshot = false;
+    saveChatSnapshot("calendar", props.dataId, data as UTSJSONObject);
     view.value = item;
     failed.value = false;
     void refreshConflicts(item, userId, seq);
   } catch (_error) {
-    if (!disposed && seq == generation && stamp == getImSessionStamp()) {
+    if (!showingSnapshot && !disposed && seq == generation && stamp == getImSessionStamp()) {
       failureMessage.value = t("Mobile.Message.cardLoadFailed"); failed.value = true;
     }
   } finally {
@@ -209,6 +224,7 @@ async function activate(): Promise<void> {
   if (!props.canActivate() || busy.value || loading.value || failed.value) return;
   if (view.value.kind == "todo") { emit("openTodo"); return; }
   if (!view.value.canAccept) { expanded.value = !expanded.value; return; }
+  if (showingSnapshot) { void load(); return; }
   if (props.preview != null) { view.value.canAccept = false; view.value.myReply = "ACCEPTED"; expanded.value = true; return; }
   const userId = resolveMyUserId();
   if (!validateImVoteId(props.dataId) || !validateImVoteId(userId)) return;

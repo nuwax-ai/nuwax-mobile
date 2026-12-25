@@ -1030,3 +1030,69 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("separates warm admission, co
     vi.useRealTimers();
   }
 });
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("行高估算前只补缺失的图片和附件尺寸 %s", (platform) => {
+  const lookup = vi.fn((url: string) => url.endsWith("?w=448") ? [448, 896] : null);
+  const Presentation = loadUtsClass("pages/message/components/chat-view-runtime/chat-presentation.uts", "ChatPresentation", {
+    decodeMessageRecord: (row: ImMsgRow) => row, imageWidthVariant, IMAGE_CHAT_WIDTH, peekLocalChatImageSize: lookup,
+    computed: (fn: () => unknown) => ({ get value() { return fn(); } }),
+  }, platform);
+  const presentation = new Presentation({ session: { members: { value: [] } }, media: { chatAsrTextCache: new Map() } });
+  const known = Object.assign(new ImMsgAtt(), { url: "/api/f/s3/known", width: 1920, height: 1080 });
+  const missing = Object.assign(new ImMsgAtt(), { url: "/api/f/s3/attachment" });
+  const row = presentation.readMsgRow(Object.assign(new ImMsgRow(), {
+    imageUrl: "/api/f/s3/legacy", imageAtts: [known, missing],
+  }));
+  expect([row.imageNaturalWidth, row.imageNaturalHeight]).toEqual([448, 896]);
+  expect([known.width, known.height]).toEqual([1920, 1080]);
+  expect([missing.width, missing.height]).toEqual([448, 896]);
+  expect(lookup).toHaveBeenCalledTimes(2);
+});
+
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("头像统一走 192 规格，重复行共享请求，清理后可重新加载 %s", async platform => {
+  const load = vi.fn(async () => "/cache/avatar.jpg");
+  const Avatar = loadUtsClass("pages/message/components/chat-view-runtime/chat-avatar-source.uts", "ChatAvatarSource", {
+    imageWidthVariant, IMAGE_AVATAR_WIDTH, resolveDisplayImageUrl: load,
+  }, platform);
+  const avatar = new Avatar();
+  const url = "/api/f/s3/face.jpg?w=1280";
+  expect(avatar.display(url)).toBe("");
+  expect(avatar.begin(url)).toBe(true);
+  expect(avatar.begin(url)).toBe(false);
+  const local = await avatar.load(url, "chat");
+  expect(load).toHaveBeenCalledWith("/api/f/s3/face.jpg?w=192", 38, 38, "avatar", "chat");
+  avatar.displayCache.set(url, local);
+  expect(avatar.display(url)).toBe(local);
+  avatar.clear();
+  expect(avatar.display(url)).toBe("");
+  expect(avatar.begin(url)).toBe(true);
+});
+
+it("鸿蒙用户头像先下载，内置资源直接显示，群头像不会覆盖无头像的成员", async () => {
+  const fetch = vi.fn(async () => "/data/cache/1.jpg");
+  const scope = { imageWidthVariant, IMAGE_AVATAR_WIDTH, fetchAuthProtectedFileDisplayUrl: fetch };
+  const Avatar = loadUtsClass("pages/message/components/chat-view-runtime/chat-avatar-source.uts", "ChatAvatarSource", scope, "APP-HARMONY");
+  const avatar = new Avatar();
+  const url = "/api/user/avatar/1/key";
+  expect(avatar.begin(url)).toBe(true);
+  expect(avatar.display(url)).toBe("");
+  expect(await avatar.load(url, "room")).toBe("/data/cache/1.jpg");
+  expect(fetch).toHaveBeenCalledWith(url, "avatar", "room");
+  expect(avatar.begin("/static/bot.jpg")).toBe(false);
+  expect(avatar.display("/static/bot.jpg")).toBe("/static/bot.jpg");
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ...scope, ref: (value: unknown) => ({ value }), ChatAudioPlayback: class {}, chatVideoFullscreen: { value: false },
+    createImWorkSampler: () => () => {}, ChatThumbnailCache, IMAGE_CHAT_WIDTH,
+  }, "APP-HARMONY");
+  const session = { peerAvatar: { value: "peer" }, isGroupLike: { value: true }, myAvatar: { value: "mine" } };
+  const media = new Media({ session, presentation: { isMine: (r: ImMsgRow) => r.senderId === "me" },
+    timeline: { historyDiagnostics: { listInstance: "test" } } });
+  const row = new ImMsgRow();
+  expect(media.avatarRawOfRow(row)).toBe("");
+  session.isGroupLike.value = false;
+  expect(media.avatarRawOfRow(row)).toBe("peer");
+  row.senderId = "me";
+  expect(media.avatarRawOfRow(row)).toBe("mine");
+  row.senderAvatar = "record";
+  expect(media.avatarRawOfRow(row)).toBe("record");
+});

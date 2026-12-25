@@ -1,0 +1,107 @@
+import { readStorageString } from "@/utils/readStorageString";
+import { getPersistentAuthSessionId } from "@/utils/authSessionIdentity";
+
+// 仅限已校验的聊天展示数据。每条快照单独读写，不扫描全部聊天、不保存鉴权头。
+const PREFIX = "IM_CHAT_V1_";
+const INDEX = PREFIX + "index";
+const MAX_AGE = 24 * 60 * 60 * 1000;
+const queued = new Map<string, number>();
+
+function snapshotKey(kind: string, id: string): string {
+  return PREFIX + kind + "_" + encodeURIComponent(id);
+}
+
+function savedKeys(): string[] {
+  const text = readStorageString(INDEX);
+  let keys: string[] | null = null;
+  if (text.length > 0) {
+    try { keys = JSON.parse<string[]>(text); } catch (_error) {}
+  }
+  // 仅首次写入或索引异常时重建，避免损坏的索引阻止之后所有写入。
+  const items = keys != null && Array.isArray(keys) ? keys : uni.getStorageInfoSync().keys;
+  return items.filter((key: string): boolean => typeof key == "string" && key.startsWith(PREFIX) && key != INDEX);
+}
+
+export function clearChatSnapshots(): void {
+  queued.forEach((timer: number, _key: string): void => { clearTimeout(timer); });
+  queued.clear();
+  try {
+    // 同时清理索引损坏或中途被系统终止遗留的键。仅在登出/切换会话时执行。
+    const keys = uni.getStorageInfoSync().keys;
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].startsWith(PREFIX)) uni.removeStorageSync(keys[i]);
+    }
+  } catch (_error) {}
+}
+
+function cancelWrite(key: string): void {
+  const timer = queued.get(key);
+  if (timer != null) clearTimeout(timer);
+  queued.delete(key);
+}
+
+export function dropChatSnapshot(kind: string, id: string): void {
+  const key = snapshotKey(kind, id);
+  cancelWrite(key);
+  try { uni.removeStorageSync(key); } catch (_error) {}
+}
+
+export function readChatSnapshot(kind: string, id: string): UTSJSONObject | null {
+  if (id.length == 0) return null;
+  try {
+    const owner = getPersistentAuthSessionId();
+    if (owner.length == 0) return null;
+    const key = snapshotKey(kind, id);
+    const text = readStorageString(key);
+    if (text.length == 0) return null;
+    const entry = JSON.parse<UTSJSONObject>(text);
+    if (entry == null || entry["owner"] != owner || entry["key"] != key) return null;
+    const age = Date.now() - parseFloat(`${entry["at"]}`);
+    if (!Number.isFinite(age) || age < -300000 || age > MAX_AGE) return null;
+    const data = entry["data"];
+    if (data == null || typeof data != "object" || Array.isArray(data)) return null;
+    return data as UTSJSONObject;
+  } catch (_error) {
+    return null;
+  }
+}
+
+// 延后序列化和落盘，同一项只写最后一份。页和卡片分别限量，避免卡片挤掉首屏。
+export function saveChatSnapshot(kind: string, id: string, data: UTSJSONObject): void {
+  if (id.length == 0) return;
+  const owner = getPersistentAuthSessionId();
+  if (owner.length == 0) return;
+  const key = snapshotKey(kind, id);
+  cancelWrite(key);
+  const timer = setTimeout((): void => {
+    queued.delete(key);
+    try {
+      if (owner != getPersistentAuthSessionId()) return;
+      const large = kind == "page" || kind == "members";
+      const text = JSON.stringify({ owner: owner, key: key, at: Date.now(), data: data } as UTSJSONObject);
+      if (text == null || text.length > (large ? 180000 : 24000)) {
+        uni.removeStorageSync(key);
+        return;
+      }
+      const keys = savedKeys();
+      const group = PREFIX + kind + "_";
+      let remaining = (large ? 6 : 32) - 1;
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const old = keys[i];
+        if (old == key) keys.splice(i, 1);
+        else if (old.startsWith(group)) {
+          if (remaining <= 0) {
+            uni.removeStorageSync(old);
+            keys.splice(i, 1);
+          } else remaining--;
+        }
+      }
+      keys.push(key);
+      uni.setStorageSync(INDEX, JSON.stringify(keys) ?? "[]");
+      uni.setStorageSync(key, text);
+    } catch (_error) {
+      try { uni.removeStorageSync(key); } catch (_ignored) {}
+    }
+  }, 240) as number;
+  queued.set(key, timer);
+}

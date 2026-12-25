@@ -5,7 +5,11 @@ import eventBus from "@/utils/eventBus";
 import { EVENT_TYPE } from "@/constants/event.constants";
 
 const mock = vi.hoisted(() => ({
+  read: vi.fn(), save: vi.fn(), drop: vi.fn(),
   stamp: "secret-session", request: vi.fn(), trace: vi.fn(), toast: vi.fn(),
+}));
+vi.mock("@/utils/im/chatSnapshots", () => ({
+  readChatSnapshot: mock.read, saveChatSnapshot: mock.save, dropChatSnapshot: mock.drop,
 }));
 vi.mock("vue", () => ({ ref: (value: unknown) => ({ value }), nextTick: (fn: () => void) => queueMicrotask(fn) }));
 vi.mock("@/utils/i18n", () => ({ emptyI18nParams: () => ({}), t: (key: string) => key }));
@@ -50,6 +54,25 @@ afterEach(() => {
   while (mounted.length) unmount();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it("本地投票立即展示，静默刷新前不提交，服务端拒绝时废弃旧内容", async () => {
+  mock.read.mockReturnValueOnce(detail([1]).data);
+  const finish = hold();
+  const card = mount();
+  expect(card.selected.value).toEqual([1]);
+  expect(card.loading.value).toBe(false);
+  card.cast(2);
+  expect(submissions()).toEqual([]);
+  finish(detail([3]));
+  await tick();
+  expect(card.selected.value).toEqual([3]);
+  expect(mock.save).toHaveBeenCalledWith("vote", id, detail([3]).data);
+  mock.request.mockResolvedValueOnce({ code: "403" });
+  push();
+  await tick();
+  expect(card.failed.value).toBe(true);
+  expect(mock.drop).toHaveBeenCalledWith("vote", id);
 });
 
 it("快速滑过的投票不发请求，停稳时仍在窗口的同一投票只查一次", async () => {

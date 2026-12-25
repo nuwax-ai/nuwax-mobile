@@ -35,6 +35,7 @@ it('opens cached chats at the latest message, then follows fresh sync', async ()
   await f.initHistory();
   expect(f.bottom).toHaveBeenCalledTimes(1);
   expect(f.history).not.toHaveBeenCalled();
+  f.timeline.messages.value = [new ImMsgRow()];
   f.finish(); await Promise.resolve();
   expect(f.bottom).toHaveBeenCalledTimes(2);
 });
@@ -53,7 +54,7 @@ it('stops a pending sync jump after the user starts reading history, but still a
     }, 'APP-ANDROID');
     const timeline = new Timeline({ session: { isChatCurrent: () => true, isChatActive: () => true } });
     timeline.listSettled.value = true;
-    timeline.silentSyncLatest = vi.fn(async () => {});
+    timeline.silentSyncLatest = vi.fn(async () => { timeline.messages.value = [new ImMsgRow()]; });
     timeline.resetNewMsgTipForEntry = vi.fn();
     timeline.putChatAnchorInWindow = vi.fn();
     timeline.scheduleJumpLatestCheck = vi.fn();
@@ -99,15 +100,50 @@ function entryLayout(platform: string, bottomTop: () => number | null, session: 
   return timeline;
 }
 
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('does not move a settled text page on late sync or redundant size notifications on %s', async platform => {
+  vi.useFakeTimers();
+  try {
+    let top = 698;
+    const timeline = entryLayout(platform, () => top, { isChatCurrent: () => true }, () => ({ top: 642, height: 56 }));
+    timeline.resetNewMsgTipForEntry = vi.fn();
+    timeline.scheduleChatWindowMeasure = vi.fn();
+    timeline.silentSyncLatest = async () => {};
+    let anchor = '';
+    const writes: string[] = [];
+    Object.defineProperty(timeline.scrollAnchor, 'value', {
+      get: () => anchor, set: (value: string) => { anchor = value; writes.push(value); },
+    });
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(80);
+    expect(timeline.listSettled.value).toBe(true);
+    await timeline.settleAfterSync(true);
+    timeline.handleChatContentResize();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(writes).toEqual(['', 'chat-bottom']);
+    top = 800;
+    timeline.handleChatContentResize();
+    timeline.handleChatContentResize();
+    await vi.advanceTimersByTimeAsync(30);
+    top = 698;
+    await vi.advanceTimersByTimeAsync(400);
+    expect(writes).toEqual(['', 'chat-bottom', '', 'chat-bottom']);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('follows asynchronous message height changes only while the entry still targets the bottom on %s', platform => {
-  const timeline = entryLayout(platform, () => 698);
+  let top = 698;
+  const timeline = entryLayout(platform, () => top);
   timeline.listSettled.value = true;
   timeline.scrollAnchor.value = 'chat-bottom';
   timeline.scrollToBottom = vi.fn();
   timeline.scheduleChatWindowMeasure = vi.fn();
   timeline.handleChatContentResize();
+  expect(timeline.scrollToBottom).not.toHaveBeenCalled();
+  top = 810;
   timeline.handleChatContentResize();
-  expect(timeline.scrollToBottom).toHaveBeenCalledTimes(2);
+  expect(timeline.scrollToBottom).toHaveBeenCalledTimes(1);
   expect(timeline.scrollToBottom).toHaveBeenCalledWith(true);
   timeline.entryFollowLatest = false;
   timeline.handleChatContentResize();
@@ -123,12 +159,12 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('follows asynchronous message
   timeline.historyLock.value = false;
   timeline.view.session.isChatActive = () => false;
   timeline.handleChatContentResize();
-  expect(timeline.scrollToBottom).toHaveBeenCalledTimes(2);
+  expect(timeline.scrollToBottom).toHaveBeenCalledTimes(1);
   expect(timeline.scheduleChatWindowMeasure).toHaveBeenCalledTimes(7);
 });
 
 it('resumes following resized content after the user explicitly returns to the latest message', () => {
-  const timeline = entryLayout('APP-ANDROID', () => 698);
+  const timeline = entryLayout('APP-ANDROID', () => 780);
   timeline.view.gestures = { pageTapSwallowed: () => false };
   timeline.listSettled.value = true;
   timeline.entryFollowLatest = false;
@@ -462,10 +498,11 @@ it('opens uncached chats at the latest page', async () => {
 });
 
 it("allows retrying failed older history pages without resetting the chat", async () => {
+  const invalidateCachedChatRecords = vi.fn(), invalidateCachedConvMembers = vi.fn();
   const apiImMessages = vi.fn(async () => ({ code: "503" }));
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports,
-    apiImMessages,
+    apiImMessages, invalidateCachedChatRecords, invalidateCachedConvMembers,
     apiResCode: (response: { code: string }) => response.code,
     SUCCESS_CODE: "0000",
     canRecordLocalDiagnosticLogs: () => false,
@@ -489,6 +526,12 @@ it("allows retrying failed older history pages without resetting the chat", asyn
 
   await timeline.loadHistory(0);
   expect(timeline.loadFailed.value).toBe(true);
+  expect(invalidateCachedChatRecords).not.toHaveBeenCalled();
+  apiImMessages.mockResolvedValueOnce({ code: "IM_20104" });
+  await timeline.loadHistory(0, "", true);
+  expect(invalidateCachedChatRecords).toHaveBeenCalledWith("a");
+  expect(invalidateCachedConvMembers).toHaveBeenCalledWith("a");
+  expect(timeline.messages.value).toEqual([]);
 });
 
 function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0) {
@@ -1034,4 +1077,71 @@ it.each(['APP-IOS', 'APP-ANDROID', 'APP-HARMONY'])('%s 在页面先于 App 恢�
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("鸿蒙慢布局在揭幕前后分别限一次纠偏，已触摸或末端可见时不抢位置", () => {
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => ({
+      getBoundingClientRect: () => ({ top: id === "im-chat-body" ? 100 : 40, height: 600 }),
+    }) },
+  }, "APP-HARMONY");
+  const timeline = new Timeline({ session: { isChatActive: () => true } });
+  timeline.messages.value = [new ImMsgRow()];
+  timeline.scrollAnchor.value = "chat-bottom";
+  expect(timeline.correctMissedEntryBottom(0)).toBe(false);
+  timeline.entryUserTouched = true;
+  expect(timeline.correctMissedEntryBottom(240)).toBe(false);
+  timeline.entryUserTouched = false;
+  expect(timeline.correctMissedEntryBottom(240)).toBe(true);
+  expect(timeline.resumeScrollTop.value).toBeGreaterThanOrEqual(300);
+  expect(timeline.correctMissedEntryBottom(500)).toBe(false);
+  const oldTop = timeline.resumeScrollTop.value;
+  timeline.listSettled.value = true;
+  expect(timeline.correctMissedEntryBottom(0)).toBe(false);
+  expect(timeline.correctMissedEntryBottom(240)).toBe(true);
+  expect(timeline.resumeScrollTop.value).not.toBe(oldTop);
+  expect(timeline.correctMissedEntryBottom(240)).toBe(false);
+});
+
+it("预取仅可被同一会话、同一轮历史和同一删除版本使用", async () => {
+  let revision = 0;
+  const api = vi.fn(async (convId, before, limit) => ({ code: "0000", data: { records: [{ convId, before, limit }] } }));
+  const Source = loadUtsClass("pages/message/components/chat-view-runtime/chat-history-source.uts", "ChatHistorySource", {
+    ...chatTimelineImports, apiImMessages: api, chatDeleteVersion: () => revision,
+    apiResCode: (r: { code: string }) => r.code, apiResData: (r: { data: unknown }) => r.data, SUCCESS_CODE: "0000",
+  });
+  const source = new Source();
+  const read = (convId: string, generation: number) => source.readPage(convId, 99, generation, () => true, vi.fn());
+  source.prefetch("a", 99, 0);
+  source.prefetch("a", 99, 0);
+  await read("a", 0);
+  expect(api.mock.calls).toEqual([["a", 99, 80]]);
+  source.prefetch("a", 99, 0);
+  expect((await read("b", 0)).data.records[0].convId).toBe("b");
+  await read("a", 1);
+  revision++;
+  await read("a", 0);
+  expect(api).toHaveBeenCalledTimes(5);
+});
+
+it("鸿蒙首屏过慢且没有 scroll 回调时保留尾部窗口，手指接管即允许上翻", () => {
+  const { timeline } = firstPageFixture("APP-HARMONY");
+  timeline.putChatAnchorInWindow("chat-bottom");
+  timeline.scrollAnchor.value = "chat-bottom";
+  const start = timeline.chatRenderWindow.value.start;
+  timeline.listSettled.value = true;
+  timeline.chatWindowAnchorUntil = Date.now() - 1000;
+  timeline.settlingAnchor = "chat-bottom";
+  timeline.scrollAnchor.value = "";
+  timeline.updateChatWindow(true);
+  expect(timeline.chatRenderWindow.value.start).toBe(start);
+  timeline.scrollAnchor.value = "chat-bottom";
+  timeline.settlingAnchor = "";
+  timeline.chatLastScrollTop = 0;
+  timeline.updateChatWindow(true);
+  expect(timeline.chatRenderWindow.value.start).toBe(start);
+  timeline.shouldPullHistoryFromTop();
+  timeline.updateChatWindow(true);
+  expect(timeline.chatRenderWindow.value.start).toBe(0);
 });

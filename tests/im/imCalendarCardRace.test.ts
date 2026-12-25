@@ -1,3 +1,4 @@
+import { noChatSnapshots } from "./runtimeHarness";
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { expect, it, vi } from "vitest";
@@ -17,6 +18,9 @@ it("日程详情为空时说明内容不存在，重试中显示加载并恢复�
     .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "");
   const code = transformSync(source, { loader: "ts" }).code;
   const scope = {
+    ...noChatSnapshots,
+    readChatSnapshot: () => ({ id: "2", category: "WORK", title: "上次日程" }),
+    dropChatSnapshot: vi.fn(),
     computed: (fn: () => unknown) => ({ get value() { return fn(); } }), ref: (value: unknown) => ({ value }), onUnmounted: () => {},
     defineProps: () => ({ dataId: "2", wireKind: "schedule", preview: null, canActivate: () => true }), defineEmits: () => () => {},
     ImCalendarCardView, parseImCalendarCard, fetchImCalendarConflicts: async () => null,
@@ -27,7 +31,10 @@ it("日程详情为空时说明内容不存在，重试中显示加载并恢复�
     eventBus: { on: () => {}, off: () => {} }, EVENT_TYPE: { ImCustomEvent: "custom" }, t: (key: string) => key,
   };
   const state = new Function(...Object.keys(scope), `${code}; return { load, retry, loading, failed, failureMessage, view };`)(...Object.values(scope));
+  expect(state.view.value.title).toBe("上次日程");
+  expect(state.loading.value).toBe(false);
   await vi.waitFor(() => expect(state.failed.value).toBe(true));
+  expect(scope.dropChatSnapshot).toHaveBeenCalledWith("calendar", "2");
   expect(state.failureMessage.value).toBe("Mobile.Message.scheduleMissing");
   state.retry(); state.retry();
   expect(state.loading.value).toBe(true);
@@ -55,6 +62,7 @@ it("旧忙闲响应及卸载后的响应不能覆盖更新后的卡片", async (
     .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "");
   const code = transformSync(source, { loader: "ts" }).code;
   const scope = {
+    ...noChatSnapshots,
     computed: (fn: () => unknown) => ({ get value() { return fn(); } }),
     ref: (value: unknown) => ({ value }), onUnmounted: (fn: () => void) => { unmount = fn; },
     defineProps: () => ({ dataId: "2", wireKind: "schedule", preview: null, canActivate: () => true }), defineEmits: () => () => {},
@@ -98,6 +106,7 @@ it("演示日程展示全天、本人待定、参与人数和冲突文案", asyn
     "Mobile.ImVote.dayTomorrow": "明天", "Mobile.Discover.scheduleAllDay": "全天",
   };
   const scope = {
+    ...noChatSnapshots,
     computed: (fn: () => unknown) => ({ get value() { return fn(); } }), ref: (value: unknown) => ({ value }), onUnmounted: () => {},
     defineProps: () => ({ dataId: "demo", wireKind: "schedule", preview: data, previewConflicts: 2, canActivate: () => true }), defineEmits: () => () => {},
     ImCalendarCardView, parseImCalendarCard, imCalendarClock, imCalendarDayOffset, imCalendarSameDay,

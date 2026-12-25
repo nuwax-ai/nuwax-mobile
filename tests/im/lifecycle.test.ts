@@ -91,9 +91,14 @@ describe("IM cache account boundaries", () => {
   });
   it("limits message windows and discards old-account data", () => {
     let stamp = "a";
-    const api = loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, getCachedChatScroll, setCachedChatScroll})", { getImSessionStamp: () => stamp });
-    api.setCachedChatRecords("1", Array.from({ length: 100 }, (_, i) => ({ msgId: String(i) })));
-    expect(api.getCachedChatRecords("1")).toHaveLength(20);
+    const api = loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, getCachedChatScroll, setCachedChatScroll, getCachedChatHasMore})", { getImSessionStamp: () => stamp });
+    const page = Array.from({ length: 40 }, (_, i) => ({ msgId: String(40 - i) }));
+    api.setCachedChatRecords("1", page, false);
+    expect(api.getCachedChatRecords("1")).toEqual(page);
+    expect(api.getCachedChatHasMore("1")).toBe(false);
+    api.setCachedChatRecords("1", [...page, { msgId: "older" }], false);
+    expect(api.getCachedChatRecords("1")).toEqual(page);
+    expect(api.getCachedChatHasMore("1")).toBe(true);
     api.setCachedChatScroll("1", { anchorId: "10", distBottom: 1000 });
     stamp = "b";
     expect(api.getCachedChatRecords("1")).toBeNull();

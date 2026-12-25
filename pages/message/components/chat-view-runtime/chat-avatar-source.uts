@@ -1,0 +1,166 @@
+import { isAuthProtectedFileUrl, fetchAuthProtectedFileDisplayUrl, releaseDisplayImageUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+import { isBundledStaticPath, isRemoteSvgUrl, resolveBundledStaticUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+import { IMAGE_AVATAR_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
+// #ifdef APP-ANDROID || APP-IOS
+import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+import { getApiBaseUrl } from "@/constants/config";
+// #endif
+
+/** 每个聊天窗口一份头像状态。这里决定地址、鉴权、重试与资源释放，窗口调度只决定何时取图和发布。 */
+export class ChatAvatarSource {
+  /** .chat-ava 展示尺寸（px，与 .chat-ava 宽高样式同步），App 端 SVG 按此出物理像素图 */
+  private readonly AVATAR_DISPLAY_PX = 38;
+
+  /** 原始地址 → 已解析展示地址（avatarSrcOf 渲染时查表） */
+  readonly displayCache = new Map<string, string>();
+  // #ifdef APP-ANDROID || APP-IOS
+  readonly directFallbacks = new Set<string>();
+  // #endif
+
+  /** 已发起过解析的原始地址（含失败回退原地址的：不重试，对齐 SVG 负缓存语义） */
+  readonly attempted = new Set<string>();
+
+  /** H5 blob 地址登记：releaseChatImages 统一 revoke */
+  readonly blobUrls = new Set<string>();
+
+  /** 在途去重：同地址并发触发共享同一次解析 */
+  readonly requests = new Set<string>();
+
+  /** 解析失败退避重试计数（原始地址 → 已重试次数；成功即清）。鸿蒙进页会并发出十几
+   *  个头像下载，个别失败很常见，一次抖动不该让该发送者整场会话停在字母兜底。 */
+  readonly retries = new Map<string, number>();
+
+  /** 鸿蒙「换新地址重挂」计数（渲染阶段 @error 用，见 handleAvatarError）。 */
+  readonly remounts = new Map<string, number>();
+
+  /** 鸿蒙重挂窗口内临时抑制（先卸载旧节点，再换新地址挂新节点）。 */
+  readonly suppressed = new Set<string>();
+
+  /** 鸿蒙重挂次数用尽：该地址不再挂 <image>（挂了也画不出来，只会反复 @error）。 */
+  readonly failedUrls = new Set<string>();
+
+  // #ifdef APP-HARMONY
+  /**
+   * 鸿蒙头像是否走「下载成 temp 文件」而不是 <image> 直连。
+   *
+   * ①受保护 /api/f/（带不上 Bearer）。
+   * ②同源 /api/ 路径（实测用户头像 /api/user/avatar/1/<hash>，匿名 curl 就是 200
+   *   image/jpeg，不涉鉴权）：2026-10-27 真机 `direct=20` 全是它，部分行的 <image>
+   *   节点迟迟不绘制（无 @error、无日志），而同一人 /api/f/ 那份下载成 temp 就正常。
+   *   落到本地文件后与已验证可渲染的链路一致，也顺带把挂载挪进「停稳后再挂」的拍子。
+   */
+  needsHarmonyDownload(url: string): boolean {
+    if (isAuthProtectedFileUrl(url)) return true;
+    if (url.indexOf("/api/") < 0) return false;
+    // 取 pathname（去掉 scheme+host 与 query），只认根路径开头的 /api/，避免误伤
+    // 第三方 CDN 里恰好含 /api/ 的地址
+    let path = url;
+    const schemeIdx = path.indexOf("://");
+    if (schemeIdx >= 0) {
+      const afterProto = path.substring(schemeIdx + 3);
+      const slashIdx = afterProto.indexOf("/");
+      path = slashIdx >= 0 ? afterProto.substring(slashIdx) : "/";
+    }
+    const q = path.indexOf("?");
+    if (q >= 0) path = path.substring(0, q);
+    return path.indexOf("/api/") == 0;
+  }
+
+  private harmonyAvatarNeedsThumbnail(url: string): boolean {
+    // 包内静态资源（/static/...）是 App 打包文件，不是站内 HTTP 路径：补成 API origin
+    // 只会取到 SPA 的 index.html（200 text/html），<image> 解码失败落字母兜底。
+    // 典型来源：云助理/个人智能体内置头像 /static/images/bot-avatars/*.jpg。
+    if (isBundledStaticPath(url)) return false;
+    if (this.needsHarmonyDownload(url)) return true;
+    if (isRemoteSvgUrl(url)) return false;
+    return url.startsWith("https://") || url.startsWith("http://")
+      || url.startsWith("/data/") || url.startsWith("file://");
+  }
+
+  // #endif
+
+  begin(url: string): boolean {
+    if (url.length == 0 || this.displayCache.has(url) || this.attempted.has(url) || this.requests.has(url)) return false;
+    // #ifdef APP-ANDROID || APP-IOS
+    if (isRemoteSvgUrl(url) || localMediaResourceKey(url, getApiBaseUrl()).length == 0 || this.directFallbacks.has(url)) return false;
+    // #endif
+    // #ifdef APP-HARMONY
+    if (!this.harmonyAvatarNeedsThumbnail(url)) return false;
+    // #endif
+    this.attempted.add(url);
+    this.requests.add(url);
+    return true;
+  }
+
+  load(url: string, conversation: string): Promise<string> {
+    const request = imageWidthVariant(url, IMAGE_AVATAR_WIDTH);
+    // #ifdef APP-HARMONY
+    // 鸿蒙必须先拿到可解码的本地文件，之后由窗口共享的缩略图队列处理。
+    if (!isAuthProtectedFileUrl(url) && !isRemoteSvgUrl(url)) {
+      if (this.needsHarmonyDownload(url)) return fetchAuthProtectedFileDisplayUrl(request, "avatar", conversation);
+      return Promise.resolve(isBundledStaticPath(url) ? resolveBundledStaticUrl(url) : request);
+    }
+    // #endif
+    return resolveDisplayImageUrl(request, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX, "avatar", conversation);
+  }
+
+  failed(url: string, resolved: string): boolean {
+    // #ifdef APP-HARMONY
+    return resolved.length == 0;
+    // #endif
+    // #ifndef APP-HARMONY
+    return resolved.length == 0 || resolved == url || resolved == imageWidthVariant(url, IMAGE_AVATAR_WIDTH);
+    // #endif
+  }
+
+  /** Wait for supported cached avatars before mounting a remote image. */
+  private directUrl(url: string): string {
+    // #ifdef APP-ANDROID || APP-IOS
+    if (!isRemoteSvgUrl(url) && localMediaResourceKey(url, getApiBaseUrl()).length > 0 && !this.directFallbacks.has(url)) return "";
+    // #endif
+    // #ifdef H5 || WEB
+    // 包内静态资源（/static/...）：H5 部署在 /m/ 下，补前缀才能落到真实文件。
+    if (isBundledStaticPath(url)) return resolveBundledStaticUrl(url);
+    // #endif
+    // #ifdef H5 || WEB || APP-HARMONY
+    if (isAuthProtectedFileUrl(url)) return "";
+    // #endif
+    // #ifdef APP-HARMONY
+    // 包内静态资源（/static/...）：直接绑包内路径，不能补成 API origin
+    //（服务端回 SPA index.html，<image> 解码失败；云助理内置头像即此路径）。
+    if (isBundledStaticPath(url)) return resolveBundledStaticUrl(url);
+    // 重挂窗口内（旧节点先卸载）与重挂次数用尽（再挂也画不出，只会反复 @error）都不挂。
+    if (this.suppressed.has(url) || this.failedUrls.has(url)) return "";
+    // 同源 /api/ 路径（用户头像 /api/user/avatar/…）鸿蒙直连不上鉴权：未解析前不挂节点，
+    // 等 Bearer 下载换 temp 回填（挂着必失败，还会把字母兜底标死）。
+    if (this.harmonyAvatarNeedsThumbnail(url)) return "";
+    // 站点根相对 /api/ 地址在 App <image> 里按「本地文件」解析必失败，补全再绑。
+    // 沙箱绝对路径（/data/storage/…）本身就是可展示地址，不能动。
+    if (url.indexOf("/api/") == 0) {
+      return resolveAuthProtectedFileFetchUrl(url);
+    }
+    // #endif
+    return url;
+  }
+
+  display(raw: string): string {
+    if (raw.length == 0) return "";
+    const hit = this.displayCache.get(raw);
+    return hit != null ? hit : imageWidthVariant(this.directUrl(raw), IMAGE_AVATAR_WIDTH);
+  }
+
+  clear(): void {
+    this.blobUrls.forEach((url: string) => { releaseDisplayImageUrl(url); });
+    this.blobUrls.clear();
+    this.displayCache.clear();
+    // #ifdef APP-ANDROID || APP-IOS
+    this.directFallbacks.clear();
+    // #endif
+    this.attempted.clear();
+    this.requests.clear();
+    this.retries.clear();
+    this.remounts.clear();
+    this.suppressed.clear();
+    this.failedUrls.clear();
+  }
+}

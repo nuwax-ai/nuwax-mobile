@@ -22,7 +22,20 @@ export function utsForPlatform(source: string, platform: string): string {
   }).join("\n");
 }
 
+export const noChatSnapshots = {
+  readChatSnapshot: () => null, saveChatSnapshot: () => {}, dropChatSnapshot: () => {},
+};
+
 export function loadUtsClass(path: string, className: string, scope: Record<string, unknown>, platform?: string) {
+  if (path === "utils/im/imChatCache.uts") scope = { ...noChatSnapshots, ...scope };
+  if (path.endsWith("/chat-media.uts")) {
+    const avatarPath = path.replace("chat-media.uts", "chat-avatar-source.uts");
+    scope = { ...scope, ChatAvatarSource: loadUtsClass(avatarPath, "ChatAvatarSource", scope, platform) };
+  }
+  if (path.endsWith("/chat-timeline.uts")) {
+    const sourcePath = path.replace("chat-timeline.uts", "chat-history-source.uts");
+    scope = { ...scope, ChatHistorySource: loadUtsClass(sourcePath, "ChatHistorySource", scope, platform) };
+  }
   const source = readFileSync(path, "utf8")
     .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
     .replace(/^export\s+\{[^}]+\}\s+from\s+["'][^"']+["'];\s*$/gm, "")
@@ -36,6 +49,7 @@ export const chatOrder = loadUtsClass("pages/message/components/chat-view-model/
 
 export const chatTimelineImports = {
   ...chatOrder,
+  ...loadUtsClass("utils/im/imChatCache.uts", "({ CHAT_ENTRY_PAGE_SIZE })", {}),
   chatDeleteVersion: () => 0,
   getCachedChatHasMore: () => null,
   ...loadUtsClass("utils/im/rowWindow.uts", "({ ImRowOffsets, ImRowSlots, ImRowWindow })", {}),

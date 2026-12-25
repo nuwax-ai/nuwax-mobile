@@ -99,6 +99,31 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the video cover separa
   expect(await restarted.lookupLocalMediaFile(url, "video", "g", coverVariant)).toBe("");
 });
 
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("旧图尺寸按 w 规格缓存，停滚后落盘且重启可用 %s", async platform => {
+  vi.useFakeTimers();
+  try {
+    const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+    const api = h.open();
+    const url = "/api/f/s3/b/legacy.jpg?w=448";
+    await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/source");
+    expect(api.peekLocalChatImageSize(url)).toBeNull();
+    api.noteLocalMediaScroll();
+    api.rememberLocalChatImageSize(url, 448, 1344);
+    expect(api.peekLocalChatImageSize(url)).toEqual([448, 1344]);
+    await vi.advanceTimersByTimeAsync(150);
+    const early = h.open();
+    early.getLocalMediaSummary();
+    expect(early.peekLocalChatImageSize(url)).toBeNull();
+    await vi.advanceTimersByTimeAsync(200);
+    const next = h.open();
+    next.getLocalMediaSummary();
+    expect(next.peekLocalChatImageSize(url + "&ak=renewed")).toEqual([448, 1344]);
+    expect(next.peekLocalChatImageSize(url.replace("448", "1280"))).toBeNull();
+    next.invalidateLocalMediaFile(url);
+    expect(next.peekLocalChatImageSize(url)).toBeNull();
+  } finally { vi.useRealTimers(); }
+});
+
 function latestEntries(storage: Map<string, string>, dir: string) {
   const slots = [storage.get(dir + "index-v2-a.json"), storage.get(dir + "index-v2-b.json")]
     .filter((raw): raw is string => raw != null).map((raw) => JSON.parse(raw));
@@ -132,7 +157,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   const open = () => loadUtsClass("utils/im/localMediaCache.uts", `({
     readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
     recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
-    flushVideoBlockIndex, resolveLocalMediaFile, peekLocalChatImage, peekVerifiedLocalChatImage, peekLocalVideoAspect, peekLocalVideoDuration, rememberLocalVideoMetadata, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia, noteLocalMediaScroll
+    flushVideoBlockIndex, resolveLocalMediaFile, peekLocalChatImageSize, rememberLocalChatImageSize, peekLocalChatImage, peekVerifiedLocalChatImage, peekLocalVideoAspect, peekLocalVideoDuration, rememberLocalVideoMetadata, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia, noteLocalMediaScroll
   })`, {
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs,
       getStorageSync: key => settings.get(key), setStorageSync: (key, value) => settings.set(key, value),

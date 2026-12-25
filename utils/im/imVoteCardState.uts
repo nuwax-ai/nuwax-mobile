@@ -1,3 +1,4 @@
+import { dropChatSnapshot, readChatSnapshot, saveChatSnapshot } from "./chatSnapshots";
 import { nextTick, ref } from "vue";
 import { apiImVoteDetail, apiImVoteSubmit, buildImVoteIdBody, buildImVoteSubmitBody, validateImVoteId } from "@/servers/imVote/imVote";
 import { apiResData, apiResMessage, isApiSuccess } from "@/utils/apiResponse";
@@ -33,6 +34,7 @@ export class ImVoteCardState {
   private readonly instance: number;
   private cards = 0;
   private started = false;
+  private showingSnapshot = false;
   private running = false;
   private submitting = false;
   private pending: number[] = [];
@@ -75,6 +77,15 @@ export class ImVoteCardState {
       this.failed.value = true;
       this.trace("detail", "invalid_id");
       return;
+    }
+    // 快速滚动跳过的投票不读盘。命中时先按上次的选项数排版，照常拉取最新票数。
+    const cached = readChatSnapshot("vote", this.id);
+    if (cached != null && `${cached["id"]}` == this.id && Array.isArray(cached["options"])) {
+      const model = parseImVoteCard(cached, Date.now());
+      this.view.value = model;
+      this.selected.value = model.myVotes.slice();
+      this.showingSnapshot = true;
+      this.loading.value = false;
     }
     eventBus.on(`${EVENT_TYPE.ImCustomEvent}`, this.onPush);
     this.refreshPending = true;
@@ -119,6 +130,10 @@ export class ImVoteCardState {
 
   cast(no: number): void {
     if (this.loading.value || this.failed.value || !this.current()) return;
+    if (this.showingSnapshot) {
+      if (!this.running) this.retry();
+      return;
+    }
     const model = this.view.value;
     if (model.ended) { this.trace("tap", "ended"); return; }
     if (model.deadline > 0 && model.deadline <= Date.now()) {
@@ -177,10 +192,13 @@ export class ImVoteCardState {
         const key = isApiSuccess(res) && raw == null ? "Mobile.Message.voteMissing" : "Mobile.Message.cardLoadFailed";
         this.failureMessage.value = message.length > 0 ? message : t(key, emptyI18nParams(), "");
         this.failed.value = true;
+        dropChatSnapshot("vote", this.id);
         this.trace("detail", "rejected", started);
         return;
       }
       const model = parseImVoteCard(data, Date.now());
+      this.showingSnapshot = false;
+      saveChatSnapshot("vote", this.id, data);
       this.trace("detail", "ok", started);
       const applied = Date.now();
       this.view.value = model;
@@ -190,7 +208,7 @@ export class ImVoteCardState {
         if (this.cards > 0) this.trace("flush", "done", applied);
       });
     } catch (_error) {
-      if (this.current() && this.pending.length == 0) {
+      if (this.current() && this.pending.length == 0 && !this.showingSnapshot) {
         this.failureMessage.value = t("Mobile.Message.cardLoadFailed", emptyI18nParams(), "");
         this.failed.value = true;
       }

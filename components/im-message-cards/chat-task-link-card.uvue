@@ -24,6 +24,8 @@
 <script setup lang="uts">
 import { computed, onUnmounted, ref } from "vue";
 import ChatStagedSpinner from "@/components/chat-staged-spinner/chat-staged-spinner.uvue";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { readChatSnapshot, saveChatSnapshot, dropChatSnapshot } from "@/utils/im/chatSnapshots";
 import { ImTaskLink, ImTaskMeta, loadImTaskCard, taskStatusFromEvent } from "@/utils/im/imTaskCard";
 import { EVENT_TYPE } from "@/constants/event.constants";
 import eventBus from "@/utils/eventBus";
@@ -71,6 +73,13 @@ function timeLabel(ms: number): string {
   return translate(date.getFullYear() == now.getFullYear() ? "Mobile.Time.monthDay" : "Mobile.Time.yearMonthDay", toI18nParams(fields));
 }
 
+const stamp = getImSessionStamp();
+const snapshotId = link.agentId + "|" + link.convId;
+let cachedTime = 0;
+function saveTask(): void {
+  if (props.preview != null || stamp != getImSessionStamp()) return;
+  saveChatSnapshot("task", snapshotId, { title: title.value, status: status.value, time: cachedTime } as UTSJSONObject);
+}
 function tap(): void {
   if (loading.value) return;
   if (failed.value) emit("fallback");
@@ -86,12 +95,14 @@ async function refreshTask(): Promise<void> {
   const revision = statusRevision;
   try {
     const meta = await loadImTaskCard(link, true);
-    if (disposed) return;
+    if (disposed || stamp != getImSessionStamp()) return;
     // 暂时无法刷新时保留上一次结果，并在下个周期重试。
     if (meta != null) {
       title.value = meta.title.length > 0 ? meta.title : t("Mobile.TaskCenter.untitled");
       if (revision == statusRevision) status.value = meta.status;
       time.value = timeLabel(meta.time);
+      cachedTime = meta.time;
+      saveTask();
     }
     if (status.value != "CREATE" && status.value != "EXECUTING") stopRefresh();
   } finally {
@@ -110,9 +121,20 @@ async function load(): Promise<void> {
   // 演示页传入本地样例，不访问任务接口。
   const preview = props.preview as ImTaskMeta | null;
   const revision = statusRevision;
+  if (preview == null && retryCount == 0) {
+    const cached = readChatSnapshot("task", snapshotId);
+    if (cached != null && typeof cached["title"] == "string" && typeof cached["status"] == "string" && typeof cached["time"] == "number") {
+      title.value = cached["title"] as string;
+      status.value = cached["status"] as string;
+      cachedTime = cached["time"] as number;
+      time.value = timeLabel(cachedTime);
+      loading.value = false;
+    }
+  }
   const meta = preview != null ? preview : await loadImTaskCard(link);
-  if (disposed) return;
+  if (disposed || stamp != getImSessionStamp()) return;
   if (meta == null) {
+    dropChatSnapshot("task", snapshotId);
     failed.value = true;
     // 任务刚创建时列表可能尚未更新，保留链接的同时有限重试。
     if (preview == null && retryCount < 3) {
@@ -124,16 +146,19 @@ async function load(): Promise<void> {
     title.value = meta.title.length > 0 ? meta.title : t("Mobile.TaskCenter.untitled");
     if (revision == statusRevision) status.value = meta.status;
     time.value = timeLabel(meta.time);
+    cachedTime = meta.time;
+    saveTask();
   }
   loading.value = false;
   scheduleRefresh();
 }
 function onCustomEvent(raw: any): void {
-  if (props.preview != null || disposed) return;
+  if (props.preview != null || disposed || stamp != getImSessionStamp()) return;
   const next = taskStatusFromEvent(raw, link.convId);
   if (next.length == 0) return;
   statusRevision++;
   status.value = next;
+  if (!loading.value && !failed.value) saveTask();
   scheduleRefresh();
 }
 eventBus.on(`${EVENT_TYPE.ImCustomEvent}`, onCustomEvent);

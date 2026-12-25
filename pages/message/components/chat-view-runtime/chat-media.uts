@@ -8,7 +8,8 @@ import { ChatAudioPlayback } from "../chat-view-model/audio-playback";
 import { AudioFile, AudioUploader } from "@/servers/audioUploader";
 import { buildAuthProtectedFileHeaders, downloadAuthProtectedFileToTemp, fetchAuthProtectedFileAkUrl, fetchAuthProtectedFileDisplayUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
 import { previewImageCompat } from "@/utils/appWebViewImagePreview";
-import { isBundledStaticPath, isRemoteSvgUrl, resolveBundledStaticUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+import { ChatAvatarSource } from "./chat-avatar-source";
+import { isRemoteSvgUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
 import { IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
 // #ifdef APP
 import { ChatVideoRangeServer } from "@/utils/im/chatVideoRange";
@@ -30,7 +31,7 @@ import { defaultAvatarInitial, defaultAvatarTone } from "@/utils/im/defaultAvata
 import { hasCompleteVideoBlocks } from "@/utils/im/localMediaCache";
 // #endif
 import { cacheTallChatImage } from "@/utils/im/chatTallImage";
-import { CHAT_TALL_VARIANT, flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, peekLocalVideoCover, peekLocalVideoDuration, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
+import { CHAT_TALL_VARIANT, flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, rememberLocalChatImageSize, peekLocalVideoAspect, peekLocalVideoCover, peekLocalVideoDuration, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { getApiBaseUrl } from "@/constants/config";
@@ -210,7 +211,6 @@ export class ChatMedia {
   // #ifdef APP-HARMONY
   private readonly chatThumbnails = new ChatThumbnailCache();
   private readonly CHAT_ATTACHMENT_THUMBNAIL_EDGE = IMAGE_CHAT_WIDTH;
-  private readonly CHAT_AVATAR_THUMBNAIL_EDGE = IMAGE_AVATAR_WIDTH;
   private readonly CHAT_THUMBNAIL_MAX_ENTRIES = 48;
   private readonly CHAT_THUMBNAIL_MAX_BYTES = 24 * 1024 * 1024;
   private chatThumbnailTrimTimer = 0;
@@ -275,7 +275,7 @@ export class ChatMedia {
   }
 
   isChatMediaBelowLowWater(): boolean {
-    if (this.chatImageWorkers > 0 || this.avatarRequests.size > 0 || this.chatVideoPreloadBusy) return false;
+    if (this.chatImageWorkers > 0 || this.avatars.requests.size > 0 || this.chatVideoPreloadBusy) return false;
     // #ifdef APP
     if (this.videoCoverBusy) return false;
     // #endif
@@ -1105,15 +1105,9 @@ export class ChatMedia {
   // net::ERR_BLOCKED_BY_ORB），经 resolveDisplayImageUrl 带 Bearer 拉取换可展示地址
   // （H5 blob / App 临时文件 / SVG 按尺寸 data URL），avatarSrcOf 渲染时查缓存替换；
   // 普通地址原样保留（真机直连可出图，不产生额外请求）。
-  /** .chat-ava 展示尺寸（px，与 .chat-ava 宽高样式同步），App 端 SVG 按此出物理像素图 */
-  private readonly AVATAR_DISPLAY_PX = 38;
-
-  /** 原始地址 → 已解析展示地址（avatarSrcOf 渲染时查表） */
-  private readonly avatarDisplayCache = new Map<string, string>();
-  // #ifdef APP-ANDROID || APP-IOS
-  private readonly avatarDirectFallbackUrls = new Set<string>();
-  // #endif
-
+  private readonly AVATAR_RESOLVE_MAX_RETRIES = 3;
+  private readonly AVATAR_REMOUNT_MAX = 2;
+  private readonly avatars = new ChatAvatarSource();
   private readonly avatarPaintedSources = new Set<string>();
   private avatarPaintTimer = 0;
 
@@ -1137,9 +1131,6 @@ export class ChatMedia {
     }, 60);
   }
 
-  /** 已发起过解析的原始地址（含失败回退原地址的：不重试，对齐 SVG 负缓存语义） */
-  private readonly avatarAttemptedUrls = new Set<string>();
-
   // #ifdef APP-HARMONY
   private trimChatThumbnailCache(reserveEntries: number = 0, reserveBytes: number = 0, next: ImRowWindow | null = null): void {
     const pinned = new Set<string>();
@@ -1155,7 +1146,7 @@ export class ChatMedia {
         if (path.length > 0) pinned.add(path);
       }
       const url = this.avatarRawOfRow(row);
-      const path = this.avatarDisplayCache.get(url);
+      const path = this.avatars.displayCache.get(url);
       if (path != null) pinned.add(path);
     }
     this.pendingAvatarThumbnails.forEach((path: string): void => { pinned.add(path); });
@@ -1165,10 +1156,10 @@ export class ChatMedia {
     this.chatThumbnailEvictions += this.chatThumbnails.trim(pinned, maxEntries, maxBytes,
       (path: string): void => { released.add(path); });
     if (released.size > 0) {
-      this.avatarDisplayCache.forEach((path: string, raw: string): void => {
+      this.avatars.displayCache.forEach((path: string, raw: string): void => {
         if (!released.has(path)) return;
-        this.avatarDisplayCache.delete(raw);
-        this.avatarAttemptedUrls.delete(raw);
+        this.avatars.displayCache.delete(raw);
+        this.avatars.attempted.delete(raw);
       });
       released.forEach((path: string): void => {
         this.avatarPaintedSources.delete(path);
@@ -1181,38 +1172,15 @@ export class ChatMedia {
       recordDiagnosticMeasurements("chat_media_trim", "/pages/message/chat",
         `list_instance=${timeline.historyDiagnostics.listInstance} thumbnail_entries=${this.chatThumbnails.size()}` +
         ` thumbnail_est_bytes=${this.chatThumbnails.estimatedBytes()} pinned=${pinned.size} evicted=${this.chatThumbnailEvictions}` +
-        ` image_workers=${this.chatImageWorkers} avatar_requests=${this.avatarRequests.size}`);
+        ` image_workers=${this.chatImageWorkers} avatar_requests=${this.avatars.requests.size}`);
       this.chatThumbnailEvictions = 0;
     }
   }
   // #endif
 
-  /** H5 blob 地址登记：releaseChatImages 统一 revoke */
-  private readonly avatarBlobUrls = new Set<string>();
-
-  /** 在途去重：同地址并发触发共享同一次解析 */
-  private readonly avatarRequests = new Set<string>();
-
   /** 头像解析版本号：App-Android 方法调用绑定不收集方法体内依赖（readInfoTick 先例），
    * 解析完成 bump 一次强制模板重算 avatarSrcOf。 */
   readonly avatarResolveTick = ref<number>(0);
-
-  /** 解析失败退避重试计数（原始地址 → 已重试次数；成功即清）。鸿蒙进页会并发出十几
-   *  个头像下载，个别失败很常见，一次抖动不该让该发送者整场会话停在字母兜底。 */
-  private readonly avatarResolveRetries = new Map<string, number>();
-
-  private readonly AVATAR_RESOLVE_MAX_RETRIES = 3;
-
-  /** 鸿蒙「换新地址重挂」计数（渲染阶段 @error 用，见 handleAvatarError）。 */
-  private readonly avatarRemountCounts = new Map<string, number>();
-
-  private readonly AVATAR_REMOUNT_MAX = 2;
-
-  /** 鸿蒙重挂窗口内临时抑制（先卸载旧节点，再换新地址挂新节点）。 */
-  private readonly avatarSuppressedUrls = new Set<string>();
-
-  /** 鸿蒙重挂次数用尽：该地址不再挂 <image>（挂了也画不出来，只会反复 @error）。 */
-  private readonly avatarDeadUrls = new Set<string>();
 
   /** 该行头像原始地址：行内快照优先；我方=我的头像，单聊对方=对端头像。
    *  ★群聊里其他成员没有快照头像时**不回落群头像**（回落会让整群消息都顶着群头像，
@@ -1227,55 +1195,6 @@ export class ChatMedia {
   }
 
   // #ifdef APP-HARMONY
-  /**
-   * 鸿蒙头像是否走「下载成 temp 文件」而不是 <image> 直连。
-   *
-   * ①受保护 /api/f/（带不上 Bearer）。
-   * ②同源 /api/ 路径（实测用户头像 /api/user/avatar/1/<hash>，匿名 curl 就是 200
-   *   image/jpeg，不涉鉴权）：2026-10-27 真机 `direct=20` 全是它，部分行的 <image>
-   *   节点迟迟不绘制（无 @error、无日志），而同一人 /api/f/ 那份下载成 temp 就正常。
-   *   落到本地文件后与已验证可渲染的链路一致，也顺带把挂载挪进「停稳后再挂」的拍子。
-   */
-  private isHarmonyAvatarNeedsFetch(url: string): boolean {
-    if (isAuthProtectedFileUrl(url)) return true;
-    if (url.indexOf("/api/") < 0) return false;
-    // 取 pathname（去掉 scheme+host 与 query），只认根路径开头的 /api/，避免误伤
-    // 第三方 CDN 里恰好含 /api/ 的地址
-    let path = url;
-    const schemeIdx = path.indexOf("://");
-    if (schemeIdx >= 0) {
-      const afterProto = path.substring(schemeIdx + 3);
-      const slashIdx = afterProto.indexOf("/");
-      path = slashIdx >= 0 ? afterProto.substring(slashIdx) : "/";
-    }
-    const q = path.indexOf("?");
-    if (q >= 0) path = path.substring(0, q);
-    return path.indexOf("/api/") == 0;
-  }
-
-  private harmonyAvatarNeedsThumbnail(url: string): boolean {
-    // 包内静态资源（/static/...）是 App 打包文件，不是站内 HTTP 路径：补成 API origin
-    // 只会取到 SPA 的 index.html（200 text/html），<image> 解码失败落字母兜底。
-    // 典型来源：云助理/个人智能体内置头像 /static/images/bot-avatars/*.jpg。
-    if (isBundledStaticPath(url)) return false;
-    if (this.isHarmonyAvatarNeedsFetch(url)) return true;
-    if (isRemoteSvgUrl(url)) return false;
-    return url.startsWith("https://") || url.startsWith("http://")
-      || url.startsWith("/data/") || url.startsWith("file://");
-  }
-
-  private resolveHarmonyAvatarThumbnail(url: string): Promise<string> {
-    const retry = this.avatarRemountCounts.get(url) ?? 0;
-    const requestUrl = imageWidthVariant(url, this.CHAT_AVATAR_THUMBNAIL_EDGE);
-    return this.resolveChatThumbnail(url, this.CHAT_AVATAR_THUMBNAIL_EDGE, retry, (): Promise<string> => {
-      if (isAuthProtectedFileUrl(url) || isRemoteSvgUrl(url)) {
-        return resolveDisplayImageUrl(requestUrl, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX, "avatar", this.view.session.convId.value);
-      }
-      if (this.isHarmonyAvatarNeedsFetch(url)) return fetchAuthProtectedFileDisplayUrl(url, "avatar", this.view.session.convId.value);
-      return Promise.resolve(isBundledStaticPath(url) ? resolveBundledStaticUrl(url) : requestUrl);
-    });
-  }
-
   /** 该行头像本轮是否仍被按住（tick 尾参驱动重算）；集合与版本号声明见 chatScrolling 处 */
   harmonyAvaHoldOf(msg: ImMsgRow, _tick: number = 0): boolean {
     return this.harmonyAvaHeldIds.has(msg.msgId) && !this.avatarLoadedOf(this.avatarSrcOf(msg));
@@ -1304,11 +1223,11 @@ export class ChatMedia {
     if (!this.view.session.isChatCurrent()) return;
     if (epoch != this.chatWindowMediaEpoch) {
       this.pendingAvatarThumbnails.delete(url);
-      this.avatarAttemptedUrls.delete(url);
+      this.avatars.attempted.delete(url);
       this.scheduleChatMediaTrim();
       return;
     }
-    if (this.avatarDisplayCache.has(url)) {
+    if (this.avatars.displayCache.has(url)) {
       this.pendingAvatarThumbnails.delete(url);
       return;
     }
@@ -1318,7 +1237,7 @@ export class ChatMedia {
       }, 120);
       return;
     }
-    this.avatarDisplayCache.set(url, resolved);
+    this.avatars.displayCache.set(url, resolved);
     this.pendingAvatarThumbnails.delete(url);
     this.scheduleChatMediaTrim();
     this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
@@ -1329,52 +1248,45 @@ export class ChatMedia {
     // Native cacheable bitmaps are resolved locally; other Android/iOS sources keep their direct path.
     // #ifdef H5 || WEB || APP
     if (!this.view.session.isChatCurrent() || url.length == 0) return;
-    // #ifdef APP-ANDROID || APP-IOS
-    if (isRemoteSvgUrl(url) || localMediaResourceKey(url, getApiBaseUrl()).length == 0 || this.avatarDirectFallbackUrls.has(url)) return;
-    // #endif
     // Under pressure, keep only one avatar request in flight and do not load for a hidden chat.
     if (this.view.timeline.chatRenderProtected.value &&
-        (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value || this.avatarRequests.size > 0)) return;
+        (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value || this.avatars.requests.size > 0)) return;
     const epoch = this.chatWindowMediaEpoch;
-    // #ifdef APP-HARMONY
-    if (!this.harmonyAvatarNeedsThumbnail(url)) return;
-    // #endif
-    if (this.avatarDisplayCache.has(url) || this.avatarAttemptedUrls.has(url)) return;
-    if (this.avatarRequests.has(url)) return;
-    this.avatarAttemptedUrls.add(url);
-    this.avatarRequests.add(url);
+    if (!this.avatars.begin(url)) return;
     // #ifdef APP-HARMONY
     // 看门狗：鸿蒙 downloadFile 偶发 success/fail 都不回调，promise 悬挂会让该地址永久
     // 空白（无缓存、无 @load 也无 @error，2026-10-27 探针实锤）：
     // 3s 未回调按失败处理，走同一套退避重试。
     const avatarWatchdogTimer = this.view.session.scheduleChatUiTimeout((): void => {
-      if (!this.view.session.isChatCurrent() || !this.avatarRequests.has(url)) return;
-      this.avatarRequests.delete(url);
+      if (!this.view.session.isChatCurrent() || !this.avatars.requests.has(url)) return;
+      this.avatars.requests.delete(url);
       if (epoch != this.chatWindowMediaEpoch) {
-        this.avatarAttemptedUrls.delete(url);
+        this.avatars.attempted.delete(url);
         return;
       }
-      const wPrev = this.avatarResolveRetries.get(url);
+      const wPrev = this.avatars.retries.get(url);
       const wTries: number = wPrev == null ? 0 : wPrev;
       if (wTries < this.AVATAR_RESOLVE_MAX_RETRIES) {
-        this.avatarResolveRetries.set(url, wTries + 1);
-        this.avatarAttemptedUrls.delete(url);
+        this.avatars.retries.set(url, wTries + 1);
+        this.avatars.attempted.delete(url);
         this.view.session.scheduleChatUiTimeout((): void => {
-          if (!this.view.session.isChatCurrent() || this.avatarDisplayCache.has(url)) return;
+          if (!this.view.session.isChatCurrent() || this.avatars.displayCache.has(url)) return;
           this.resolveChatAvatarUrl(url);
         }, 400 * (wTries + 1));
       } else {
-        this.avatarDeadUrls.add(url);
+        this.avatars.failedUrls.add(url);
         this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
       }
     }, 3000);
     // #endif
+    const conversation = this.view.session.convId.value;
     // #ifdef APP-HARMONY
-    const avatarResolveTask = this.resolveHarmonyAvatarThumbnail(url);
+    const retry = this.avatars.remounts.get(url) ?? 0;
+    const avatarResolveTask = this.resolveChatThumbnail(url, IMAGE_AVATAR_WIDTH, retry,
+      (): Promise<string> => this.avatars.load(url, conversation));
     // #endif
     // #ifndef APP-HARMONY
-    const avatarRequestUrl = imageWidthVariant(url, IMAGE_AVATAR_WIDTH);
-    const avatarResolveTask = resolveDisplayImageUrl(avatarRequestUrl, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX, "avatar", this.view.session.convId.value);
+    const avatarResolveTask = this.avatars.load(url, conversation);
     // #endif
     avatarResolveTask
       .then((resolved: string) => {
@@ -1385,9 +1297,9 @@ export class ChatMedia {
           if (resolved.startsWith("blob:")) releaseDisplayImageUrl(resolved);
           return;
         }
-        this.avatarRequests.delete(url);
+        this.avatars.requests.delete(url);
         if (epoch != this.chatWindowMediaEpoch) {
-          this.avatarAttemptedUrls.delete(url);
+          this.avatars.attempted.delete(url);
           if (resolved.startsWith("blob:")) releaseDisplayImageUrl(resolved);
           this.scheduleChatMediaTrim();
           return;
@@ -1395,37 +1307,32 @@ export class ChatMedia {
         // 普通地址 / 解析失败回退：保持原地址直连（真机可用，H5 交 @error 兜底字母头像）。
         // 受保护地址回退原址＝本轮解析失败（鸿蒙原址绑不上），退避重试——鸿蒙进页/滑动
         // 会并发出十几个头像下载，个别失败很常见，一次抖动不该整场停在字母兜底。
-        // #ifdef APP-HARMONY
-        const failed = resolved.length == 0;
-        // #endif
-        // #ifndef APP-HARMONY
-        const failed = resolved == url || resolved == avatarRequestUrl;
-        // #endif
+        const failed = this.avatars.failed(url, resolved);
         if (failed) {
-          const prevTries = this.avatarResolveRetries.get(url);
+          const prevTries = this.avatars.retries.get(url);
           const tries: number = prevTries == null ? 0 : prevTries;
           if (tries < this.AVATAR_RESOLVE_MAX_RETRIES) {
-            this.avatarResolveRetries.set(url, tries + 1);
-            this.avatarAttemptedUrls.delete(url);
+            this.avatars.retries.set(url, tries + 1);
+            this.avatars.attempted.delete(url);
             this.view.session.scheduleChatUiTimeout((): void => {
-              if (!this.view.session.isChatCurrent() || this.avatarDisplayCache.has(url)) return;
+              if (!this.view.session.isChatCurrent() || this.avatars.displayCache.has(url)) return;
               this.resolveChatAvatarUrl(url);
             }, 400 * (tries + 1));
           } else {
             // #ifdef APP-ANDROID || APP-IOS
-            this.avatarDirectFallbackUrls.add(url);
+            this.avatars.directFallbacks.add(url);
             this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
             // #endif
             // #ifdef APP-HARMONY
             // 一直解析不出来＝这张头像永远不会出：收口默认头像（留白不能永久空着）
-            this.avatarDeadUrls.add(url);
+            this.avatars.failedUrls.add(url);
             this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
             // #endif
           }
           return;
         }
-        if (resolved.startsWith("blob:")) this.avatarBlobUrls.add(resolved);
-        this.avatarResolveRetries.delete(url);
+        if (resolved.startsWith("blob:")) this.avatars.blobUrls.add(resolved);
+        this.avatars.retries.delete(url);
         // #ifdef APP-HARMONY
         this.pendingAvatarThumbnails.set(url, resolved);
         // 鸿蒙挂节点时机见 commitHarmonyAvatarBackfill：独立定时器帧起手 + 滚动停稳。
@@ -1434,7 +1341,7 @@ export class ChatMedia {
         }, 60);
         // #endif
         // #ifndef APP-HARMONY
-        this.avatarDisplayCache.set(url, resolved);
+        this.avatars.displayCache.set(url, resolved);
         this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
         // #endif
       })
@@ -1443,35 +1350,35 @@ export class ChatMedia {
         this.view.session.cancelChatUiTimeout(avatarWatchdogTimer);
         // #endif
         if (!this.view.session.isChatCurrent()) return;
-        this.avatarRequests.delete(url);
+        this.avatars.requests.delete(url);
         if (epoch != this.chatWindowMediaEpoch) {
-          this.avatarAttemptedUrls.delete(url);
+          this.avatars.attempted.delete(url);
           return;
         }
         // resolveDisplayImageUrl 内部已兜底回退原地址；异常路径同样按失败退避重试
-        const prevTries = this.avatarResolveRetries.get(url);
+        const prevTries = this.avatars.retries.get(url);
         const tries: number = prevTries == null ? 0 : prevTries;
         if (tries < this.AVATAR_RESOLVE_MAX_RETRIES) {
-          this.avatarResolveRetries.set(url, tries + 1);
-          this.avatarAttemptedUrls.delete(url);
+          this.avatars.retries.set(url, tries + 1);
+          this.avatars.attempted.delete(url);
           this.view.session.scheduleChatUiTimeout((): void => {
-            if (!this.view.session.isChatCurrent() || this.avatarDisplayCache.has(url)) return;
+            if (!this.view.session.isChatCurrent() || this.avatars.displayCache.has(url)) return;
             this.resolveChatAvatarUrl(url);
           }, 400 * (tries + 1));
         } else {
           // #ifdef APP-ANDROID || APP-IOS
-          this.avatarDirectFallbackUrls.add(url);
+          this.avatars.directFallbacks.add(url);
           this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
           // #endif
           // #ifdef APP-HARMONY
-          this.avatarDeadUrls.add(url);
+          this.avatars.failedUrls.add(url);
           this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
           // #endif
         }
       }).finally((): void => {
         // Continue the bounded visible-window queue after an avatar completes.
         // A failed request awaiting its backoff must not be retried immediately by the pump.
-        if (this.view.timeline.chatRenderProtected.value && this.avatarAttemptedUrls.has(url)) this.refreshChatWindowMedia();
+        if (this.view.timeline.chatRenderProtected.value && this.avatars.attempted.has(url)) this.refreshChatWindowMedia();
       });
     // #endif
   }
@@ -1495,18 +1402,7 @@ export class ChatMedia {
     this.chatImageAkRetried.clear();
     this.chatMediaOrigins.clear();
     // 头像解析产物一并回收：会话切换/页面卸载后 blob 已失效，缓存须清空防悬挂引用
-    this.avatarBlobUrls.forEach((url: string) => { releaseDisplayImageUrl(url); });
-    this.avatarBlobUrls.clear();
-    this.avatarDisplayCache.clear();
-    // #ifdef APP-ANDROID || APP-IOS
-    this.avatarDirectFallbackUrls.clear();
-    // #endif
-    this.avatarAttemptedUrls.clear();
-    this.avatarRequests.clear();
-    this.avatarResolveRetries.clear();
-    this.avatarRemountCounts.clear();
-    this.avatarSuppressedUrls.clear();
-    this.avatarDeadUrls.clear();
+    this.avatars.clear();
     this.avatarPaintedSources.clear();
     this.view.session.cancelChatUiTimeout(this.avatarPaintTimer);
     this.avatarPaintTimer = 0;
@@ -2993,6 +2889,11 @@ export class ChatMedia {
     this.backfillPictureNaturalSize(msg.imageNaturalWidth, msg.imageNaturalHeight, eventValue, (w: number, h: number): void => {
       msg.imageNaturalWidth = w;
       msg.imageNaturalHeight = h;
+      // #ifdef APP
+      if (!msg.local && this.view.session.isChatCurrent()) {
+        rememberLocalChatImageSize(imageWidthVariant(this.chatMediaOrigins.get(msg.imageUrl) ?? msg.imageUrl, IMAGE_CHAT_WIDTH), w, h);
+      }
+      // #endif
     });
     if (!msg.imageLoaded && !msg.imageFailed && this.chatPictureIsCurrent(msg, null)) {
       this.setChatPictureResult(msg, null, false);
@@ -3010,6 +2911,11 @@ export class ChatMedia {
     this.backfillPictureNaturalSize(att.width, att.height, eventValue, (w: number, h: number): void => {
       att.width = w;
       att.height = h;
+      // #ifdef APP
+      if (!msg.local && this.view.session.isChatCurrent()) {
+        rememberLocalChatImageSize(imageWidthVariant(this.chatMediaOrigins.get(att.url) ?? att.url, IMAGE_CHAT_WIDTH), w, h);
+      }
+      // #endif
     });
     if (!att.loaded && !att.imageFailed && this.chatPictureIsCurrent(msg, att)) {
       this.setChatPictureResult(msg, att, false);
@@ -3051,57 +2957,18 @@ export class ChatMedia {
   }
 
   // ===== 头像 =====
-  /** Wait for supported cached avatars before mounting a remote image. */
-  private h5HideUnresolvedProtected(url: string): string {
-    // #ifdef APP-ANDROID || APP-IOS
-    if (!isRemoteSvgUrl(url) && localMediaResourceKey(url, getApiBaseUrl()).length > 0 && !this.avatarDirectFallbackUrls.has(url)) return "";
-    // #endif
-    // #ifdef H5 || WEB
-    // 包内静态资源（/static/...）：H5 部署在 /m/ 下，补前缀才能落到真实文件。
-    if (isBundledStaticPath(url)) return resolveBundledStaticUrl(url);
-    // #endif
-    // #ifdef H5 || WEB || APP-HARMONY
-    if (isAuthProtectedFileUrl(url)) return "";
-    // #endif
-    // #ifdef APP-HARMONY
-    // 包内静态资源（/static/...）：直接绑包内路径，不能补成 API origin
-    //（服务端回 SPA index.html，<image> 解码失败；云助理内置头像即此路径）。
-    if (isBundledStaticPath(url)) return resolveBundledStaticUrl(url);
-    // 重挂窗口内（旧节点先卸载）与重挂次数用尽（再挂也画不出，只会反复 @error）都不挂。
-    if (this.avatarSuppressedUrls.has(url) || this.avatarDeadUrls.has(url)) return "";
-    // 同源 /api/ 路径（用户头像 /api/user/avatar/…）鸿蒙直连不上鉴权：未解析前不挂节点，
-    // 等 Bearer 下载换 temp 回填（挂着必失败，还会把字母兜底标死）。
-    if (this.harmonyAvatarNeedsThumbnail(url)) return "";
-    // 站点根相对 /api/ 地址在 App <image> 里按「本地文件」解析必失败，补全再绑。
-    // 沙箱绝对路径（/data/storage/…）本身就是可展示地址，不能动。
-    if (url.indexOf("/api/") == 0) {
-      return resolveAuthProtectedFileFetchUrl(url);
-    }
-    // #endif
-    return url;
-  }
-
   /** ★尾参 tick（App-Android 方法调用绑定不收集方法体内依赖，readInfoTick 先例）：
    * 头像异步解析完成后 bump avatarResolveTick 强制本绑定重算，换上可展示地址。 */
   avatarSrcOf(msg: ImMsgRow, _tick: number = 0): string {
-    const raw = this.avatarRawOfRow(msg);
-    if (raw.length > 0) {
-      const hit = this.avatarDisplayCache.get(raw);
-      if (hit != null) return hit;
-      return imageWidthVariant(this.h5HideUnresolvedProtected(raw), IMAGE_AVATAR_WIDTH);
-    }
-    return raw;
+    return this.avatars.display(this.avatarRawOfRow(msg));
   }
 
-  /** 是否落字母兜底：我方看真实加载失败；对方行原先恒 false —— 加载失败的
-   *  <image> 节点会一直留在空渲染上（群聊智能体这类无可用头像的发送者=永远空白），
-   *  现在对方行也认 @error 标记，解析成功（缓存命中）时优先让真图回来。 */
   avatarFailedOf(msg: ImMsgRow, _tick: number = 0): boolean {
     if (this.view.presentation.isMine(msg)) return this.view.session.myAvatarFailed.value;
     const raw = this.avatarRawOfRow(msg);
     if (raw.length > 0) {
-      if (this.avatarDisplayCache.has(raw)) return false;
-      if (this.avatarDeadUrls.has(raw)) return true;
+      if (this.avatars.displayCache.has(raw)) return false;
+      if (this.avatars.failedUrls.has(raw)) return true;
     }
     return msg.avatarFailed;
   }
@@ -3119,32 +2986,32 @@ export class ChatMedia {
     if (raw.length > 0) {
       // 同一发送者的多个头像行共用同一地址：本轮已在重挂（抑制期）就直接返回，
       // 否则每行的重复 @error 会各计一次，两次就把重挂次数耗尽。
-      if (this.avatarSuppressedUrls.has(raw)) return;
-      const prev = this.avatarRemountCounts.get(raw);
+      if (this.avatars.suppressed.has(raw)) return;
+      const prev = this.avatars.remounts.get(raw);
       const tries: number = prev == null ? 0 : prev;
       if (tries < this.AVATAR_REMOUNT_MAX) {
-        this.avatarRemountCounts.set(raw, tries + 1);
-        this.avatarDisplayCache.delete(raw);
-        this.avatarAttemptedUrls.delete(raw);
-        this.avatarSuppressedUrls.add(raw);
+        this.avatars.remounts.set(raw, tries + 1);
+        this.avatars.displayCache.delete(raw);
+        this.avatars.attempted.delete(raw);
+        this.avatars.suppressed.add(raw);
         // 先重渲一次让旧 <image> 卸载（鸿蒙不重绘已存在节点）；此拍 v-if 因抑制而为假
         this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
         setTimeout((): void => {
           if (!this.view.session.isChatCurrent()) return;
-          this.avatarSuppressedUrls.delete(raw);
-          if (this.isHarmonyAvatarNeedsFetch(raw)) {
+          this.avatars.suppressed.delete(raw);
+          if (this.avatars.needsHarmonyDownload(raw)) {
             this.resolveChatAvatarUrl(raw);
             return;
           }
           const sep = raw.indexOf("?") >= 0 ? "&" : "?";
           // 站点根相对路径先补成绝对地址（App <image> 把它当本地文件，必失败）
           const absRaw = (raw.indexOf("/") == 0 && raw.indexOf("//") != 0) ? resolveAuthProtectedFileFetchUrl(raw) : raw;
-          this.avatarDisplayCache.set(raw, `${absRaw}${sep}_r=${Date.now()}`);
+          this.avatars.displayCache.set(raw, `${absRaw}${sep}_r=${Date.now()}`);
           this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
         }, 260);
         return;
       }
-      this.avatarDeadUrls.add(raw);
+      this.avatars.failedUrls.add(raw);
     }
     // #endif
     if (this.view.presentation.isMine(msg)) {

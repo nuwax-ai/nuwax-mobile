@@ -1,0 +1,1 @@
+import{U as r,cN as s}from"./index-CwBwIyYC.js";function e(e=!1){return r(this,void 0,void 0,(function*(){return yield s(new UTSJSONObject({url:"/api/space/list",method:"GET",suppressErrorToast:e,suppressAuthRedirect:e}))}))}export{e as a};

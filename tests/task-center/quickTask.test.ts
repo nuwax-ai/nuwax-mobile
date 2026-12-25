@@ -30,6 +30,7 @@ function harness() {
   const runtime = "pages/message/components/chat-view-runtime/";
   const Composer = loadUtsClass(runtime + "chat-composer.uts", "ChatComposer", scope, "APP-ANDROID");
   const Delivery = loadUtsClass(runtime + "chat-delivery.uts", "ChatDelivery", scope, "APP-ANDROID");
+  const messages = ref([] as any[]);
   const view: any = {
     session: {
       convType: ref(1), convId: ref("42"), peerTag: ref("CloudAssistant"), isAgentPeerConversation: () => true,
@@ -39,7 +40,11 @@ function harness() {
     },
     gestures: { pageTapSwallowed: () => false }, presentation: { applyRichToRow: vi.fn() },
     attachments: { stagedImages: ref([]) }, keyboard: { focusChatInput: focus },
-    timeline: { messages: ref([]), maxSeq: () => 42, scrollToBottom: vi.fn() },
+    timeline: {
+      messages, maxSeq: () => 42,
+      appendOutgoingMessage: (row: unknown) => { messages.value.push(row); },
+      scrollToBottom: vi.fn(),
+    },
     realtime: { reportReadIfNeeded: vi.fn(), refreshReadStatus: vi.fn() },
   };
   const composer = new Composer(view);

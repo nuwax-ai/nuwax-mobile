@@ -35,6 +35,8 @@ function setup() {
     rowTapGuard: { clickFallback: () => true }, addDrawerTouchSwallowed: false, rowMenuTouchSwallowed: false,
     addDrawerVisible: { value: false }, suppressNextSwipeClick: false, rowMenuVisible: { value: false },
     openConversation, flashRowPressed,
+    // 触摸落在本页即页面可见，可见性恢复函数在首个条件处返回
+    messagePageVisible: { value: true },
   });
   const api = module.exports as any;
   const row = { convId: "row" };

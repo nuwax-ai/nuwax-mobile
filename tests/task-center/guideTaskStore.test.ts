@@ -29,6 +29,7 @@ it("预取和首次打开共享慢请求，浮层直接展示后台结果，刷�
     defineProps: () => props, defineEmits: () => vi.fn(),
     ref: (value: unknown) => ({ value }),
     computed: (read: () => unknown) => ({ get value() { return read(); } }),
+    getCurrentInstance: () => null, onUnmounted: vi.fn(),
     watch: (read: () => unknown, run: (value: unknown) => void, options?: { immediate: boolean }) => {
       let last = read();
       if (options?.immediate) run(last);

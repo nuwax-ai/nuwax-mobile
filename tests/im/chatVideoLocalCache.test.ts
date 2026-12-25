@@ -30,6 +30,9 @@ function setup(platform: string, complete = false, overrides: Record<string, unk
   const lookup = vi.fn(async () => "");
   const resolve = vi.fn((_url, _kind, _conv, fetch) => fetch());
   const sign = vi.fn(async (url: string, _forDownload?: boolean) => `https://example.com${url}?ak=stream`);
+  const iosControl = platform === "APP-IOS" ? loadUtsClass("utils/chatVideoControl.uts",
+    "({ openIosChatVideoOverlay, confirmChatVideoFullscreen, isChatVideoFullscreen, chatVideoFullscreen, startChatVideoBackSwipe, finishChatVideoBackSwipe, exitChatVideoFullscreenOnBack })",
+    { ref, getCurrentPages: () => [page], uni: { getWindowInfo: () => ({ windowHeight: 800 }) } }, platform) : {};
   const Media = loadVideoMedia({
     recordDiagnosticMeasurements: trace, flushVideoBlockIndex: vi.fn(),
     ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
@@ -49,7 +52,7 @@ function setup(platform: string, complete = false, overrides: Record<string, unk
     updateChatVideoProgress: progress,
     finishAndroidVideoProgress: control.finishAndroidVideoProgress,
     keepAndroidChatVideoAwake: keepAwake, releaseAndroidChatVideoAwake: releaseAwake,
-    ...overrides,
+    ...iosControl, ...overrides,
   }, platform);
   const timer = vi.fn((_fn: () => void, _delay: number) => 1);
   const playing = new Set<string>();
@@ -63,7 +66,7 @@ function setup(platform: string, complete = false, overrides: Record<string, unk
   media.stopChatAudio = vi.fn();
   const row = Object.assign(new ImMsgRow(), { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024 });
   Object.assign(media.view.timeline, { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), setChatVideoPinned: vi.fn() });
-  return { media, row, control, showToast, trace, lookup, resolve, sign, downloadFile, address, play, pause, seek, requestFullScreen, element, timer, progress, keepAwake, releaseAwake, setKeepScreenOn, player, page, switchAccount: () => { stamp = "account-b"; } };
+  return { media, row, control, iosControl, showToast, trace, lookup, resolve, sign, downloadFile, address, play, pause, seek, requestFullScreen, element, timer, progress, keepAwake, releaseAwake, setKeepScreenOn, player, page, switchAccount: () => { stamp = "account-b"; } };
 }
 
 it("holds the active Android video view awake only while playing", () => {
@@ -88,10 +91,69 @@ it.each(["APP-IOS", "APP-HARMONY"])("releases %s screen wake state on pause and 
   expect(s.setKeepScreenOn).toHaveBeenLastCalledWith({ keepScreenOn: false });
 });
 
-it.each(["APP-IOS", "APP-HARMONY"])("handles %s container fullscreen controls and restores its poster on exit", platform => {
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 点播进入全屏，退出停播并还原同一张封面，允许再次点播", async platform => {
+  const s = setup(platform);
+  const id = s.row.msgId;
+  s.row.videoCoverUrl = "/cover.jpg";
+  s.media.handleVideoMsgTap(s.row);
+  await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+  if (platform === "APP-IOS") {
+    expect(s.media.iosVideoId.value).toBe(id);
+    expect(s.media.iosVideoSrc.value).toBe("stream");
+    expect(s.requestFullScreen).not.toHaveBeenCalled();
+  } else if (platform === "APP-HARMONY") {
+    s.page.fullscreenElement = s.player;
+    s.media.handleContainerVideoShellChange(id);
+  } else {
+    s.media.handleVideoFullscreenChange(id, { detail: { fullScreen: true } });
+  }
+  s.media.handleVideoPlaying(id);
+  if (platform === "APP-IOS") {
+    s.iosControl.startChatVideoBackSwipe({ touches: [{ clientX: 100, clientY: 140 }] });
+    s.iosControl.finishChatVideoBackSwipe({ type: "touchend", changedTouches: [{ clientX: 102, clientY: 370 }] });
+    expect(s.media.iosVideoId.value).toBe("");
+    expect(s.iosControl.exitChatVideoFullscreenOnBack()).toBe(false);
+  } else if (platform === "APP-HARMONY") {
+    s.page.fullscreenElement = null;
+    s.media.handleContainerVideoShellChange(id);
+  } else {
+    s.media.handleVideoFullscreenChange(id, { detail: { fullScreen: false } });
+  }
+  expect(s.pause).toHaveBeenCalledOnce();
+  if (platform === "APP-ANDROID") expect(s.releaseAwake).toHaveBeenCalledWith("chatVideoPlayer-v");
+  else expect(s.setKeepScreenOn).toHaveBeenLastCalledWith({ keepScreenOn: false });
+  // 原生播放器在退出动画后卸载，页面覆盖层可同步卸载。
+  if (platform !== "APP-IOS") expect(s.row.videoPlayUrl).toBe("stream");
+  await vi.waitFor(() => expect(s.row.videoPlayUrl).toBe(""));
+  expect(s.row.videoCoverUrl).toBe("/cover.jpg");
+  expect(s.media.videoStartId.value).toBe("");
+  s.media.handleVideoMsgTap(s.row);
+  await vi.waitFor(() => expect(s.play).toHaveBeenCalledTimes(2));
+  s.media.pauseChatVideos();
+  if (platform === "APP-IOS") {
+    expect(s.iosControl.isChatVideoFullscreen()).toBe(false);
+    expect(s.row.videoPlayUrl).toBe("");
+  }
+});
+
+it("iOS 缓冲时关闭后，迟到的 waiting、挂载重试和播放事件不会重开视频或常亮", async () => {
+  const s = setup("APP-IOS");
+  s.media.handleVideoMsgTap(s.row);
+  expect(s.iosControl.exitChatVideoFullscreenOnBack()).toBe(true);
+  await Promise.resolve();
+  s.media.handleVideoWaiting(s.row.msgId);
+  for (const [fn] of s.timer.mock.calls) fn();
+  s.media.handleVideoPlaying(s.row.msgId);
+  expect(s.play).not.toHaveBeenCalled();
+  expect(s.setKeepScreenOn).not.toHaveBeenCalledWith({ keepScreenOn: true });
+  expect(s.media.iosVideoSrc.value).toBe("");
+  expect(s.media.videoStartId.value).toBe("");
+});
+
+it("handles Harmony container fullscreen controls and restores its poster on exit", () => {
   vi.useFakeTimers();
   try {
-    const s = setup(platform);
+    const s = setup("APP-HARMONY");
     s.page.fullscreenElement = s.player;
     s.media.handleContainerVideoShellChange(s.row.msgId);
     s.media.handleVideoPlaying(s.row.msgId);
@@ -416,7 +478,8 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     // 微信式点按即全屏：挂载行直接 requestFullScreen + 起播（nextTick 异步）。
     s.media.handleVideoMsgTap(s.row);
     await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
-    expect(s.requestFullScreen).toHaveBeenCalledWith(platform !== "APP-ANDROID"
+    if (platform === "APP-IOS") expect(s.iosControl.isChatVideoFullscreen()).toBe(true);
+    else expect(s.requestFullScreen).toHaveBeenCalledWith(platform !== "APP-ANDROID"
       ? { orientation: "portrait", navigationUI: "hide" } : { direction: 0 });
     s.media.handleVideoPlaying(s.row.msgId);
     expect(s.sign).not.toHaveBeenCalled();
@@ -441,8 +504,8 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     }
     s.media.handleVideoPlaying(s.row.msgId);
     expect(s.media.videoStartId.value).toBe("");
-    // pending 点击在首次 play 后接管全屏（requestFullScreen 经 nextTick 异步）。
-    await vi.waitFor(() => expect(s.requestFullScreen).toHaveBeenCalledOnce());
+    if (platform === "APP-IOS") expect(s.iosControl.isChatVideoFullscreen()).toBe(true);
+    else await vi.waitFor(() => expect(s.requestFullScreen).toHaveBeenCalledOnce());
     s.media.chatVideoFullscreenSettleTimer = setTimeout(s.play, 300);
     s.media.handleVideoEnded(s.row.msgId);
     if (platform === "APP-IOS") s.media.handleVideoWaiting(s.row.msgId);
@@ -451,6 +514,7 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(s.seek).not.toHaveBeenCalled();
     expect(s.play).not.toHaveBeenCalled();
     // 微信式再点：已结束的行重新全屏起播（iOS/Android 挂载时序不同，用相对计数）。
+    if (platform === "APP-IOS") s.iosControl.exitChatVideoFullscreenOnBack();
     const replays = s.play.mock.calls.length;
     s.media.handleVideoMsgTap(s.row);
     await vi.waitFor(() => expect(s.play.mock.calls.length).toBeGreaterThan(replays));
@@ -587,24 +651,6 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(s.address).not.toHaveBeenCalled();
     expect(s.downloadFile).not.toHaveBeenCalled();
   });
-});
-
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("pauses immediately on exit and restores the poster after native layout on %s", platform => {
-  vi.useFakeTimers();
-  try {
-    const s = setup(platform);
-    s.media.handleVideoPlaying(s.row.msgId);
-    s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: false } });
-    expect(s.pause).toHaveBeenCalledOnce();
-    expect(s.row.videoPlayUrl).toBe("stream");
-    if (platform == "APP-ANDROID") expect(s.releaseAwake).toHaveBeenCalledWith("chatVideoPlayer-v");
-    else expect(s.setKeepScreenOn).toHaveBeenLastCalledWith({ keepScreenOn: false });
-    vi.advanceTimersByTime(250);
-    expect(s.row.videoPlayUrl).toBe("");
-    expect(s.pause).toHaveBeenCalledOnce();
-  } finally {
-    vi.useRealTimers();
-  }
 });
 
 it("keeps the player mounted while ending fullscreen and restores the poster after exit", async () => {

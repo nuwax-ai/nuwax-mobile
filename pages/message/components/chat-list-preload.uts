@@ -1,0 +1,177 @@
+// #ifdef APP
+import { ImConvRow } from "./im-row-models.uts";
+import { isSystemConv } from "./im-row-helpers";
+import { ChatHistorySource } from "./chat-view-runtime/chat-history-source";
+import { loadVideoCover } from "./chat-view-runtime/chat-video-cover";
+import { decodeMessageRecord } from "./chat-view-model/message-record";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { chatDeleteVersion } from "@/utils/im/imChatCache";
+import { IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
+import { resolveCachedDisplayImageUrl } from "@/utils/remoteSvgImage";
+import { getApiBaseUrl } from "@/constants/config";
+import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+import { peekLocalVideoCover, getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
+import { ChatVideoRangeServer } from "@/utils/im/chatVideoRange";
+import { deleteVideoCover } from "@/uni_modules/nuwax-video-cover";
+import { isVoipAudioOccupied } from "@/features/voip/audioFocus";
+import { acquireImVoteCard, ImVoteCardState } from "@/utils/im/imVoteCardState";
+import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+
+class EntryPreview {
+  readonly images: string[] = [];
+  readonly avatars: string[] = [];
+  video = "";
+  vote = "";
+
+  private add(list: string[], url: string): void {
+    if (list.length < 2 && url.length > 0 && !list.includes(url) && localMediaResourceKey(url, getApiBaseUrl()).length > 0) list.push(url);
+  }
+
+  // 与气泡共用消息解码器，兼容 file 视频和 rich_text 附件。只查看最近一屏，不解析富文本片段。
+  collect(records: UTSJSONObject[]): void {
+    for (let i = records.length - 1; i >= Math.max(0, records.length - 8); i--) {
+      const item = records[i];
+      if (item["body"] == null) continue;
+      const row = decodeMessageRecord(item, [], (_type: string, _text: string): string => "", true);
+      if (row.revoked) continue;
+      this.add(this.avatars, row.senderAvatar);
+      this.add(this.images, row.imageUrl);
+      for (let j = 0; j < row.imageAtts.length && this.images.length < 2; j++) this.add(this.images, row.imageAtts[j].url);
+      const card = row.dataCard;
+      if (this.vote.length == 0 && card != null && card.kind == "vote") this.vote = card.dataId;
+      if (this.video.length == 0 && row.videoUrl.length > 0 && localMediaResourceKey(row.videoUrl, getApiBaseUrl()).length > 0) {
+        this.video = row.videoUrl;
+      }
+    }
+  }
+}
+
+class EntryCandidate {
+  readonly version: number;
+  readonly preview = new EntryPreview();
+  constructor(readonly id: string, readonly seq: number, readonly kind: number) {
+    this.version = chatDeleteVersion(id);
+  }
+}
+
+/** 只在消息列表前台空闲期执行。先准备两个会话的详情，再串行准备末屏资源。 */
+export class ChatListPreload {
+  private readonly source = new ChatHistorySource();
+  private readonly stamp = getImSessionStamp();
+  private readonly recent = new Map<string, number>();
+  private readonly votes = new Map<string, ImVoteCardState>();
+  private timer = 0;
+  private generation = 0;
+  private running = false;
+
+  stop(): void {
+    this.generation++;
+    if (this.timer != 0) clearTimeout(this.timer);
+    this.timer = 0;
+    this.votes.forEach((vote: ImVoteCardState): void => { vote.release(); });
+    this.votes.clear();
+  }
+
+  schedule(rows: () => ImConvRow[], visible: () => boolean, idle: () => boolean): void {
+    if (this.timer != 0 || !visible()) return;
+    const generation = this.generation;
+    this.timer = setTimeout((): void => {
+      this.timer = 0;
+      if (this.generation != generation || !visible() || this.stamp != getImSessionStamp()) return;
+      if (this.running || !idle()) {
+        this.schedule(rows, visible, idle);
+        return;
+      }
+      const revision = getLocalMediaCacheRevision();
+      const current = (): boolean => this.generation == generation && visible() && idle() &&
+        this.stamp == getImSessionStamp() && revision == getLocalMediaCacheRevision() && !isVoipAudioOccupied();
+      void this.run(rows, current);
+    }, 500);
+  }
+
+  private async run(rows: () => ImConvRow[], current: () => boolean): Promise<void> {
+    this.running = true;
+    try {
+      const list = rows();
+      const entries: EntryCandidate[] = [];
+      for (let i = 0; i < Math.min(list.length, 8) && entries.length < 2; i++) {
+        const row = list[i];
+        if (row.convId.length == 0 || row.lastMsgSeq <= 0 || isSystemConv(row) ||
+            (row.convType != 2 && (row.convType != 1 || row.peerAgentId > 0 || row.tag.length > 0))) continue;
+        entries.push(new EntryCandidate(row.convId, row.lastMsgSeq, row.convType));
+      }
+      const valid = (entry: EntryCandidate): boolean => {
+        if (!current() || chatDeleteVersion(entry.id) != entry.version) return false;
+        const live = rows();
+        for (let i = 0; i < Math.min(live.length, 8); i++) {
+          if (live[i].convId == entry.id) return live[i].lastMsgSeq == entry.seq;
+        }
+        return false;
+      };
+      const ready: EntryCandidate[] = [];
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!valid(entry)) continue;
+        const key = entry.id + "|" + entry.seq + "|" + entry.version + "|" + getLocalMediaCacheRevision();
+        if (Date.now() - (this.recent.get(key) ?? 0) < 60000) continue;
+        // 暂时失败也要限频，不能在每次列表静默刷新时连续重试。
+        if (this.recent.size >= 16) this.recent.clear();
+        this.recent.set(key, Date.now() - 50000);
+        try {
+          const records = await this.source.preloadEntry(entry.id, entry.seq, (): boolean => valid(entry));
+          if (records == null || !valid(entry)) continue;
+          this.recent.set(key, Date.now());
+          entry.preview.collect(records);
+          ready.push(entry);
+          recordDiagnosticMeasurements("chat_preload", "/pages/message/message", `stage=entry slot=${i} count=${records.length} type=${entry.kind}`);
+        } catch (_error) { /* 预拉失败仍由聊天页正常首拉。 */ }
+      }
+      for (let i = 0; i < ready.length; i++) {
+        const entry = ready[i];
+        if (!valid(entry)) continue;
+        try {
+          await this.prepareMedia(entry, (): boolean => valid(entry));
+        } catch (_error) { /* 某条资源不可用不影响其它会话。 */ }
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async prepareMedia(entry: EntryCandidate, active: () => boolean): Promise<void> {
+    const preview = entry.preview;
+    if (preview.vote.length > 0 && this.votes.size < 2 && !this.votes.has(preview.vote)) {
+      this.votes.set(preview.vote, acquireImVoteCard(preview.vote));
+    }
+    let images = 0;
+    let avatars = 0;
+    for (let i = 0; i < preview.images.length && active(); i++) {
+      const request = imageWidthVariant(preview.images[i], IMAGE_CHAT_WIDTH);
+      if ((await resolveCachedDisplayImageUrl(request, 300, 300, "image", entry.id)).length > 0) images++;
+    }
+    for (let i = 0; i < preview.avatars.length && active(); i++) {
+      const request = imageWidthVariant(preview.avatars[i], IMAGE_AVATAR_WIDTH);
+      if ((await resolveCachedDisplayImageUrl(request, 96, 96, "avatar", entry.id)).length > 0) avatars++;
+    }
+    if (!active()) return;
+    const video = preview.video;
+    let cover = false;
+    if (video.length > 0) {
+      cover = peekLocalVideoCover(video, entry.id).length > 0;
+      if (!cover) {
+        const server = new ChatVideoRangeServer(active);
+        const temporary = new Set<string>();
+        try {
+          await loadVideoCover(video, entry.id, server, active, temporary, "", "", 0, (_loading: boolean): void => {});
+          if (active()) cover = peekLocalVideoCover(video, entry.id).length > 0;
+        } finally {
+          server.close();
+          temporary.forEach((file: string): void => { deleteVideoCover(file); });
+        }
+      }
+    }
+    if (active()) recordDiagnosticMeasurements("chat_preload", "/pages/message/message",
+      `stage=media images=${images} avatars=${avatars} cover=${cover ? 1 : 0}`);
+  }
+}
+// #endif

@@ -312,7 +312,7 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('resumes the pending first an
     gestures.moreDrawerRef.value = { $callMethod: drawer };
     const session = new Session({
       timeline, composer: { closeGuidePromptSheet: noop, flushChatDraft: noop, toolPressedKey: {} },
-      media: { cancelChatVideoFullscreenSettle: noop, chatAudio: { onHide: noop }, pauseChatVideos: noop },
+      media: { chatAudio: { onHide: noop }, pauseChatVideos: noop },
       voiceInput: { stopVoiceWaveTimer: noop, voiceStage: { value: 'editing' } }, gestures,
       realtime: { readReporter: { clearTimer: noop, flushReadReportOnLeave: noop } },
       keyboard: { stopAndroidImePolling: noop, clearKbWatchdog: noop, cancelIosKbDebounce: noop, cancelIosKbShortHold: noop },

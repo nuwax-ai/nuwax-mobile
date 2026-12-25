@@ -45,17 +45,13 @@
 
 ## 会话视频播放
 
-群聊、私聊的独立视频和气泡内视频都经 ChatMedia.handleVideoMsgTap 点播。消息解析、缓存、封面、播放进度、音频互斥、控制条 [ChatVideoBar](../../components/chat-video-bar/chat-video-bar.uvue) 和返回入口 [chatVideoControl](../../utils/chatVideoControl.uts) 共用。播放层如何显示和退出由各端适配。
+Android、iOS 和鸿蒙的群聊与私聊共用 [ChatVideoPlayer](../../pages/message/components/chat-video-player.uvue)。单独视频和富文本附件的消息行只保留封面与点击入口。[ChatMedia](../../pages/message/components/chat-view-runtime/chat-media.uts) 解析当前点播地址后，聊天页在滚动区域外按消息 ID 挂载一个播放器。视频按原比例显示，加载层和 [ChatVideoBar](../../components/chat-video-bar/chat-video-bar.uvue) 与视频同级。播放时控件默认隐藏，轻触显示，再次轻触或超时隐藏。视频按 contain 居中，触摸层覆盖同一视口，底栏悬浮。暂停按钮与有效画面中心重合，不受底栏和安全区高度影响。
 
-| 平台 | 播放器位置和进入方式 | 退出方式 |
-| --- | --- | --- |
-| Android | 消息行内视频请求原生全屏，未确认时限次补发 | 原生返回或下滑手势退出，等原生布局归位再恢复封面 |
-| 鸿蒙 | 将视频及控制层所在容器整体切到全屏 | 页面退出全屏，等待容器归位后恢复封面 |
-| iOS | [ChatIosVideo](../../pages/message/components/chat-ios-video.uvue) 在聊天页顶层挂载单个播放器，消息行只留封面 | 在页面内关闭播放层并立即恢复封面，避免移动行内视频时收到过早的退出事件 |
+关闭、下滑、系统返回和退后台都经 [chatVideoControl](../../utils/chatVideoControl.uts) 关闭当前播放层，取消待起播请求、暂停、释放常亮并清除播放地址。保留原封面和列表位置，下一次点击从头播放。播放结束仍可在全屏内重播。合并转发详情页、Web 和小程序保留原有行内播放方式。
 
-三端退出都要取消起播、停止声音、释放常亮、恢复同一张封面并支持复播。用 [chatVideoLocalCache.test.ts](../../tests/im/chatVideoLocalCache.test.ts) 的参数化测试检查这些结果。合并转发详情页另有播放器。
+平台适配限于底层能力。Android 使用原生视图保持常亮并校正结束进度，iOS 和鸿蒙使用系统常亮接口。iOS 播放时临时禁用页面侧滑出栈，分段源无回调时缩短等待时间。封面提取与播放源缓存继续由原有媒体层处理。
 
-iOS 真机验收时分别打开横屏和竖屏视频。检查播放时群标题与输入栏不可见，点按才出现控制条，下滑后恢复封面且不改变列表位置，重新点按从头播放。再检查缓冲时下滑退出和切后台。诊断阶段 `fs_overlay` 记录创建播放层的意图，实际画面仍需看真机。
+[参数化测试](../../tests/im/chatVideoLocalCache.test.ts) 在三端执行相同的交互断言。真机分别检查横竖视频、控件显隐、下滑退出、封面位置、复播、缓冲时关闭和切后台。诊断中的 `fs_overlay` 只表示已请求挂载，实际起播还要核对 `play` 和真机画面。
 
 ## 验收
 

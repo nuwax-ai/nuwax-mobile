@@ -1,11 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
 
+function runPython(source: string, directory = 'scripts/packaging/ios') {
+  return execFileSync(/* @test-inputs scripts/packaging/ios scripts/ios-tester/prepare-host.py uni_modules/nuwax-voip/utssdk/app-ios/Resources */ 'python3',
+    ['-c', source, resolve(import.meta.dirname, '../..', directory)],
+    { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+}
+
 it('derives APNs environment from the selected profile and rejects signed-host mismatches', () => {
-  const result = execFileSync('python3', ['-c', `
+  const result = runPython(`
 import os, sys, tempfile, plistlib, zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,24 +51,12 @@ with tempfile.TemporaryDirectory() as directory:
     os.environ['IOS_PROVISIONING_PROFILE_UUID'] = 'different-id'
     rejects(lambda: config.selected_push_configuration('com.nuwax.app'))
 print('APNs signing metadata verified without signing or installing')
-`, resolve(import.meta.dirname, '../../scripts/packaging/ios')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+`);
   expect(result).toContain('APNs signing metadata verified');
 });
 
-// package-ios.sh resolves the provider once and exports it for the Python steps. The script
-// stops at its first python3 call, which the stub turns into a report of what it resolved.
-// The VoIP device-test script always generates the device-test host, so the switches that make
-// prepare-ios.py generate another host must not reach it, whether a caller's shell or the signing
-// file sets them. The script stops at its first python3 call; the stub answers as the host
-// generator would (any non-empty switch counts) and lists what it actually received below that.
-// The entry script, the host generator and the scripts that read the result name the same
-// places; a directory renamed on one side only shows up here instead of mid-build.
-// The uni-app x iOS runtime looks each permission reading up by class name (DCloudPermission<Name>Provider)
-// and answers "config error" when the library defining it is not linked: without the album one an
-// authorized user is still sent to system settings. Cloud packaging links it, so both local host
-// generators have to as well.
 it('links the SDK album permission library in both iOS host generators', () => {
-  const result = execFileSync('python3', ['-c', `
+  const result = runPython(`
 import ast, re, sys, tempfile, types
 from pathlib import Path
 scripts = Path(sys.argv[1])
@@ -97,12 +89,12 @@ with tempfile.TemporaryDirectory() as directory:
         selected = sorted(Path(entry['framework']).name for entry in frameworks)
         assert 'DCloudPermissionAlbum.xcframework' in selected, (label, selected)
 print('Album permission library linked by both iOS host generators')
-`, resolve(import.meta.dirname, '../../scripts')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+`, 'scripts');
   expect(result).toContain('Album permission library linked');
 });
 
 it('rejects a requested development host before copying release resources when HX compilation is incomplete', () => {
-  const result = execFileSync('python3', ['-c', `
+  const result = runPython(`
 import os, sys, tempfile, shutil, subprocess
 from pathlib import Path
 source = Path(sys.argv[1])
@@ -136,12 +128,12 @@ with tempfile.TemporaryDirectory() as directory:
         assert message in run.stderr, (switches, run.stderr[-400:])
     assert [p.name for p in (root/'out').iterdir()] == ['UniAppX-iOS@5.34'], 'host directory created before resources were validated'
 print('Incomplete development resources rejected without copying release resources')
-`, resolve(import.meta.dirname, '../../scripts/packaging/ios')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+`);
   expect(result).toContain('Incomplete development resources rejected');
 });
 
 it('requires a real launch-hook call in AppDelegate, including an Xcode debug companion', () => {
-  const result = execFileSync('python3', ['-c', `
+  const result = runPython(`
 import sys, tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -165,12 +157,12 @@ with tempfile.TemporaryDirectory() as directory:
     config.verify_native_launch_restore(app, {'CFBundleExecutable':'UniAppX'})
     assert seen[-1][-1].endswith('UniAppX.debug.dylib')
 print('Native launch-hook code verified without compilation or signing')
-`, resolve(import.meta.dirname, '../../scripts/packaging/ios')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+`);
   expect(result).toContain('Native launch-hook code verified');
 });
 
 it('checks all IPA binaries and rejects CallKit in the voice-note framework', () => {
-  const result = execFileSync('python3', ['-c', `
+  const result = runPython(`
 import plistlib, sys, tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -212,6 +204,6 @@ with tempfile.TemporaryDirectory() as directory:
     (app/'Info.plist').write_bytes(plistlib.dumps({'UIBackgroundModes':['voip']}))
     rejects('declares the VoIP background mode')
 print('System calling dependencies verified across the App bundle')
-`, resolve(import.meta.dirname, '../../scripts/packaging/ios')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+`);
   expect(result).toContain('System calling dependencies verified');
 });

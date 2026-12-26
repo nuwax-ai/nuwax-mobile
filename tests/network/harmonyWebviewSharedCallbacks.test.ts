@@ -183,10 +183,10 @@ describe('鸿蒙 WebView 共享回调', () => {
       await expect(prepareHarmonyWebview(project)).resolves.toBe(false);
       writeFileSync(file, 'unknown upstream');
       await expect(prepareHarmonyWebview(project)).rejects.toThrow('运行时源码已变化');
-      expect(readFileSync(file, 'utf8')).toBe('unknown upstream');
+      expect(readFileSync(/* @fixture */ file, 'utf8')).toBe('unknown upstream');
       writeFileSync(join(runtime, 'oh-package.json5'), JSON.stringify({ version: 'unreviewed' }));
       await expect(prepareHarmonyWebview(project)).rejects.toThrow('不支持的鸿蒙运行时');
-      expect(readFileSync(file, 'utf8')).toBe('unknown upstream');
+      expect(readFileSync(/* @fixture */ file, 'utf8')).toBe('unknown upstream');
     } finally {
       rmSync(project, { recursive: true, force: true });
     }

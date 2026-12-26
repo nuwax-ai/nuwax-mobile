@@ -86,9 +86,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
       fs.writeFileSync(p, typeof data === "string" ? data : Buffer.from(data));
     },
     readFileSync(p: string, encoding: string | null) {
-      if (encoding === "base64") return fs.readFileSync(p, "base64");
-      if (encoding) return fs.readFileSync(p, "utf8");
-      const bytes = fs.readFileSync(p);
+      const bytes = fs.readFileSync(/* @fixture */ p);
+      if (encoding) return bytes.toString(encoding === "base64" ? "base64" : "utf8");
       // iOS can bridge a 9-byte probe as an ArrayBuffer of the right length filled with zeros.
       if (platform === "APP-IOS" && bytes.length === 9) return new ArrayBuffer(9);
       // Exercise a bridged byte view with a nonzero offset as well as a plain ArrayBuffer.
@@ -150,7 +149,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
       read(cover, 0, 100),
       read(second, 0, 6000, secondVideo),
     ]);
-    expect(fs.readFileSync(image, "utf8")).toBe("test-image");
+    expect(fs.readFileSync(/* @fixture */ image, "utf8")).toBe("test-image");
     const secondBeforeRestart = secondRequests;
     const initial = requested.slice();
     const middle = await fetch(cover, { headers: { Range: "bytes=24500-24599" } });

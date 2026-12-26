@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { expect, it } from "vitest";
 
 it("restores stripped 5.34 players once and preserves other SDK versions", () => {
-  const output = execFileSync("python3", ["-c", `
+  const output = execFileSync(/* @test-inputs scripts/packaging/android/configure_app.py scripts/local_base_paths.py manifest.json */ "python3", ["-c", `
 import json, os, runpy, tempfile
 from pathlib import Path
 with tempfile.TemporaryDirectory() as root:

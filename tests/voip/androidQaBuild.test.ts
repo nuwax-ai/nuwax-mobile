@@ -22,17 +22,17 @@ it('changes the Android login default without merging the push environments', ()
     ].join('\n');
     mkdirSync(sourceDir, { recursive: true });
     writeFileSync(source, generate(production));
-    execFileSync('python3', [script, 'test', directory]);
-    expect(readFileSync(source, 'utf8')).toBe(generate(test));
-    execFileSync('python3', [script, 'production', directory]);
-    expect(readFileSync(source, 'utf8')).toBe(generate(production));
+    for (const [mode, origin] of [['test', test], ['production', production]]) {
+      execFileSync(/* @test-inputs scripts/packaging/android/set_app_resource_api_env.py */ 'python3', [script, mode, directory]);
+      expect(readFileSync(/* @fixture */ source, 'utf8')).toBe(generate(origin));
+    }
   } finally {
     rmSync(directory, { recursive: true });
   }
 });
 
 it('adds a fixed test origin only to the QA host, removes it on a normal rebuild, and rejects a production variant', () => {
-  const result = execFileSync('python3', ['-c', `
+  const result = execFileSync(/* @test-inputs scripts/voip-native/device */ 'python3', ['-c', `
 import importlib.util, json, sys, tempfile
 from pathlib import Path
 import xml.etree.ElementTree as ET

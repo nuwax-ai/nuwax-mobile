@@ -64,6 +64,25 @@ test('共享 UTS 加载器按调用点选测，动态参数与额外未知读取
   } finally { f.clean(); }
 });
 
+test('子进程声明命中文件和目录，临时文件只豁免单次读取，未知或失效输入仍保守纳入', () => {
+  const f = fixture();
+  try {
+    f.put('scripts/build/tool.py', '');
+    f.put('manifest.json', '{}');
+    const script = 'execFileSync(/* @test-inputs scripts/build manifest.json */ "python3", args);';
+    const read = 'readFileSync(/* @fixture */ tmpFile);';
+    f.put('tests/build.test.ts', script + read);
+    f.put('tests/extra.test.ts', read + 'readFileSync(userFile);');
+    f.put('tests/stale.test.ts', 'spawnSync(/* @test-inputs scripts/missing */ cmd);');
+    f.put('tests/unknown.test.ts', 'execFileSync(/* @fixture */ cmd);');
+    const plan = file => planRelated(f.directory, [file]);
+    assert.deepEqual(plan('pages/a.uvue').conservativeTests, ['tests/extra.test.ts', 'tests/stale.test.ts', 'tests/unknown.test.ts']);
+    for (const file of ['scripts/build/tool.py', 'manifest.json']) {
+      assert.deepEqual(plan(file).dynamicTests, ['tests/build.test.ts']);
+    }
+  } finally { f.clean(); }
+});
+
 test('仅独立测试可直跑，存在引用或混合源码变更时保留依赖图', () => {
   const f = fixture();
   try {

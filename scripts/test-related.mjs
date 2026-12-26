@@ -41,6 +41,21 @@ function staticReadArgument(node) {
     base.object.meta.name === 'import' && base.object.property.name === 'meta';
 }
 
+// 只认调用左括号与首参之间的声明。新增的未知读取不会被同文件中已有的声明豁免。
+function declaredInputs(rootDir, code, call, name) {
+  const first = call.arguments[0];
+  if (!first) return null;
+  const prefix = code.slice(call.callee.end, first.start);
+  const hint = prefix.match(/^\s*\(\s*\/\*\s*([^*]+?)\s*\*\/\s*$/)?.[1];
+  if (hint === '@fixture' && (name === 'readFileSync' || name === 'readFile')) return [];
+  if (!hint?.startsWith('@test-inputs ')) return null;
+  const paths = hint.slice('@test-inputs '.length).trim().split(/\s+/);
+  // 声明写错、目录移走或文件被删除时保守回退。
+  return paths.every(file => !path.isAbsolute(file) && !file.includes('\\') &&
+    file.split('/').every(part => part && part !== '.' && part !== '..') &&
+    existsSync(path.join(rootDir, file))) ? paths : null;
+}
+
 function normalized(rootDir, value) {
   const absolute = path.resolve(rootDir, value);
   const relative = path.relative(rootDir, absolute);
@@ -100,7 +115,10 @@ function analyzeFile(rootDir, file, cache) {
     // loadUtsClass 本身是已跟踪的读取入口。仅该函数原样透传首参时由调用点判断。
     if (runtimeHarness && name === 'readFileSync' && fn?.id?.name === 'loadUtsClass' &&
         input?.type === 'Identifier' && input.name === fn.params[0]?.name) return;
-    if (processCalls.has(name) || !staticReadArgument(input)) info.uncertain = true;
+    if (!processCalls.has(name) && staticReadArgument(input)) return;
+    const inputs = declaredInputs(rootDir, code, node, name);
+    if (inputs === null) info.uncertain = true;
+    else info.literals.push(...inputs);
   });
   return info;
 }

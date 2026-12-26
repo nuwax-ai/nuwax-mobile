@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 
 const fn = resolve(import.meta.dirname, '../../scripts/voip-native/huawei-pilot/uniCloud-alipay/cloudfunctions/huawei-call-pilot/index.js')
-const source = readFileSync(fn, 'utf8')
+const source = readFileSync(/* @test-inputs scripts/voip-native/huawei-pilot */ fn, 'utf8')
 const require = createRequire(fn)
 const cid = 'abcdef0123456789abcdef0123456789'
 const sign = 'only-used-by-local-tests-0123456789'

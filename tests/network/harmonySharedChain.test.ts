@@ -99,10 +99,10 @@ describe('Harmony network runtime patch', () => {
       await writeFile(join(runtime, 'oh-package.json5'), JSON.stringify({ version: '5.33.2026102101' }));
       await writeFile(source, 'unknown runtime content');
       await expect(prepareHarmonyNetwork(project)).rejects.toThrow('源码版本或内容已变化');
-      expect(await readFile(source, 'utf8')).toBe('unknown runtime content');
+      expect(await readFile(/* @fixture */ source, 'utf8')).toBe('unknown runtime content');
       await writeFile(join(runtime, 'oh-package.json5'), JSON.stringify({ version: 'future' }));
       await expect(prepareHarmonyNetwork(project)).rejects.toThrow('不支持的鸿蒙运行时');
-      expect(await readFile(source, 'utf8')).toBe('unknown runtime content');
+      expect(await readFile(/* @fixture */ source, 'utf8')).toBe('unknown runtime content');
     } finally {
       await rm(project, { recursive: true, force: true });
     }

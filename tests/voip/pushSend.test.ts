@@ -8,12 +8,10 @@ const latestEntry = resolve(import.meta.dirname, '../../uniCloud-alipay/cloudfun
 const productionEntry = resolve(import.meta.dirname, '../../uniCloud-alipay/cloudfunctions/push-send/index.js');
 const backupEntry = resolve(import.meta.dirname, '../../backups/unicloud/push-send/v1.3.7/index.js');
 const entries = [backupEntry, latestEntry] as const;
-const { prepareVoip } = createRequire(latestEntry)('./voip');
 // Golden send arguments/responses captured from merged feat-2026.11 baseline 32882b4 before the local VoIP patch.
-const ordinaryFixtures = JSON.parse(readFileSync(resolve(import.meta.dirname, 'fixtures/push-send-ordinary.json'), 'utf8'));
+const ordinaryFixtures = JSON.parse(readFileSync(new URL('./fixtures/push-send-ordinary.json', import.meta.url), 'utf8'));
 // 夹具里的长标题经小米模板补上固定片段后的样子；备份版本没有这段改写。
 const templatedFixtureTitle = '标题标题标题标题标题标… 发来一条消息';
-const now = 1_793_000_000_000;
 const locator = { type: 'voip', convId: '245475557381246976', msgId: '9223372036854775807' };
 const senderAvatar = '/api/user/avatar/10001/profile-hash';
 /**
@@ -55,7 +53,10 @@ function load(entry = latestEntry, env: Record<string, string> = {}) {
   const database = vi.fn(() => { throw new Error('push delivery should not query a database'); });
   const log = vi.fn();
   const module = { exports: {} as any };
-  runInNewContext(readFileSync(entry, 'utf8'), { filename: entry, exports: module.exports, require: createRequire(entry), Buffer,
+  const source = readFileSync(
+    /* @test-inputs uniCloud-alipay/cloudfunctions/push-send-test uniCloud-alipay/cloudfunctions/push-send backups/unicloud/push-send/v1.3.7 */
+    entry, 'utf8');
+  runInNewContext(source, { filename: entry, exports: module.exports, require: createRequire(entry), Buffer,
     process: { env: { PUSH_SIGN_KEY: 'fixture-only-sign', ...env } },
     uniCloud: { database, getPushManager: () => manager }, console: { log, error() {} } });
   return { send, request, manager, database, log,
@@ -206,7 +207,6 @@ describe('native call delivery', () => {
     expect(send).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
   });
-
 });
 
 describe('VoIP UniPush notice isolation', () => {
@@ -230,9 +230,6 @@ describe('IM invitation scenes', () => {
   const envelope = { push_clientid: ['fixture-cid-1', 'fixture-cid-2'], title: '张三', content: '邀请你通话', type: 'voip' };
   const callPayload = () => ({ ...locator, scene: 'call', convType: 1, callId: 'fixture-call', calleeId: '10002',
     mediaType: 'video', expiresAt: Date.now() + 30_000, senderName: '张三' });
-  const meetingFields = { ...locator, scene: 'meeting', convType: 2, inviteId: 'fixture-invite', roomName: '123456789',
-    title: '周会', mediaType: 'audio', senderName: '张三', silent: true, groupCall: true, passcode: '1234' };
-
   it('rejects unknown scenes and incomplete calls and skips expired calls before sending', async () => {
     const { call, send } = load();
     const backup = load(backupEntry);
@@ -276,20 +273,6 @@ describe('meeting ringing delivery', () => {
       inviteId: 'mi-ring', roomName: '123456789', title: '周会', mediaType: 'video', displayName: '张三', senderAvatar });
     expect(pushed.expiresAt).toBeLessThanOrEqual(Date.now() + 61_000);
   });
-
-  // ★2026-11-30 真机日志：IM 后端离线推送的事件版会议没有 msgId，旧实现按「消息版」
-  //   校验直接 400 invalid meeting invitation locator，整条邀请被丢弃（三星只收到过一次
-  //   回退通知、之后什么都收不到）。事件版必须按 signal 口径投递。
-  const eventPayload = () => {
-    const sentAt = Date.now();
-    return {
-      type: 'voip', scene: 'meeting', convId: '249419461445025792', convType: 1,
-      callId: 'mc-event', inviteId: 'mc-event', calleeId: '10002', mediaType: 'audio',
-      roomName: 'room-event', title: '周会', senderName: '张三', silent: false, groupCall: false,
-      sendTime: sentAt, expiresAt: sentAt + 60_000,
-    };
-  };
-
 });
 
 describe('VoIP CID validation without a route lookup', () => {
@@ -397,7 +380,6 @@ describe('automatic vendor route resolution', () => {
     expect(request).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledOnce();
   });
-
 });
 
 /** 实际发给个推的参数（JSON 深拷贝，剥掉本次新增的 XM），用于与备份版本或夹具逐项对账。 */
@@ -439,5 +421,4 @@ describe('Xiaomi notification channel and template', () => {
       });
     }
   });
-
 });

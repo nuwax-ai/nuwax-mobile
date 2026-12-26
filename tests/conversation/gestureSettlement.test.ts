@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 async function gestureModule() {
   const source = readFileSync("utils/horizontalGesture.uts", "utf8").replace(/^export /gm, "");
   const { code } = await transformWithOxc(source, "gesture.ts", { lang: "ts" });
-  return runInNewContext(`${code}\n({ HorizontalGestureIntent, resolveHorizontalIntent, resolveDrawerOpen })`);
+  return runInNewContext(`${code}\n({ HorizontalGestureIntent, resolveHorizontalIntent, resolveDrawerOpen, drawerGestureSlop, isDrawerHorizontalSwipe, isDrawerCloseSwipe })`);
 }
 
 async function gesture() {
@@ -70,6 +70,22 @@ describe("按位移主轴判定手势方向", () => {
     const tracker = await gesture();
     expect(tracker.move(10, 2)).toBe(1);
     expect(tracker.move(12, 30)).toBe(1);
+  });
+});
+
+describe("抽屉横滑与点按分流", () => {
+  it("系统容差为 0 时可抬到下限，已有容差保持原值", async () => {
+    const { drawerGestureSlop } = await gestureModule();
+    expect(drawerGestureSlop(0, 8)).toBe(8);
+    expect(drawerGestureSlop(12, 8)).toBe(12);
+    expect(drawerGestureSlop(0, 0)).toBe(0);
+  });
+  it("位移未过容差或纵向更大时不算横滑", async () => {
+    const { isDrawerHorizontalSwipe, isDrawerCloseSwipe } = await gestureModule();
+    expect(isDrawerHorizontalSwipe(3, 1, 8)).toBe(false);
+    expect(isDrawerHorizontalSwipe(-4, 10, 8)).toBe(false);
+    expect(isDrawerCloseSwipe(-40, 6, 8)).toBe(true);
+    expect(isDrawerCloseSwipe(40, 6, 8)).toBe(false);
   });
 });
 

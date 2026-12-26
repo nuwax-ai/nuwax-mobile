@@ -179,6 +179,7 @@
           :is-logged-in="isLoggedIn"
           :is-visible="drawerDataVisible"
           :drawer-dragging="drawerDragging"
+          :drawer-click-suppressed="drawerClickSuppressed"
           :window-top="taskWindowTop"
           :window-bottom="taskWindowBottom"
           :allow-silent-refresh="allowSilentRefresh"
@@ -242,7 +243,7 @@
 </template>
 
 <script setup lang="uts">
-  import { HorizontalGestureIntent, resolveDrawerOpen } from "@/utils/horizontalGesture";
+  import { HorizontalGestureIntent, resolveDrawerOpen, drawerGestureSlop, isDrawerCloseSwipe, isDrawerHorizontalSwipe } from "@/utils/horizontalGesture";
   import { gestureTouchSlop } from "@/utils/gestureTouchSlop";
   import { ref, computed, watch, nextTick, onMounted, onUnmounted, type ComponentPublicInstance } from "vue";
   import {
@@ -413,6 +414,8 @@
   });
   const drawerVisible = ref<boolean>(false);
   const drawerDragging = ref<boolean>(false);
+  /** 本次横滑抬手后紧跟的 click 不是点按。下一次真正按下再恢复。 */
+  const drawerClickSuppressed = ref<boolean>(false);
   const drawerHostVisible = ref<boolean>(false);
   // 抽屉在返回任务页时保留开合态；详情页或 iOS 聊天壳覆盖期间不能据此发起列表查询。
   const drawerDataVisible = computed((): boolean => drawerVisible.value && drawerHostVisible.value && !mainTabBarCovered.value);
@@ -815,7 +818,31 @@
 
   runProjectSilentRefresh = (): void => { silentRefreshProjects(); };
 
+  /** 横滑已经成立：随后补发的 click 不能落到行、入口或分组头上。 */
+  function markDrawerClickSuppressed(): void {
+    drawerClickSuppressed.value = true;
+  }
+
+  function clearDrawerClickSuppressed(): void {
+    drawerClickSuppressed.value = false;
+  }
+
+  /** 拖动中或刚结束的横滑补发 click 一律忽略；遮罩仍走原来的时间窗。 */
+  function shouldIgnoreDrawerClick(): boolean {
+    return drawerClickSuppressed.value == true || drawerDragging.value == true;
+  }
+
+  /** 鸿蒙 gestureTouchSlop 为 0，抬到接近 Android 的 8px，避免点按抖动先锁方向。 */
+  function drawerCloseSwipeSlop(): number {
+    let minimum = 0;
+    // #ifdef APP-HARMONY
+    minimum = 8;
+    // #endif
+    return drawerGestureSlop(gestureTouchSlop(), minimum);
+  }
+
   function toggleProjectExpand(groupKey: string): void {
+    if (shouldIgnoreDrawerClick()) return;
     const group = findProjectGroup(groupKey);
     if (group == null) return;
     group.expanded = group.expanded != true;
@@ -1007,6 +1034,7 @@
   }
 
   function handleQuickNewTask(): void {
+    if (shouldIgnoreDrawerClick()) return;
     // 任务页：只收抽屉（显式 prop 优先，避免路由判定在 tab-shell 下取不到 index 而误跳）；
     // 其他页面：压入独立的新建任务页，返回时恢复原页面。
     if (props.inTaskPage == true || getCurrentPagePath().indexOf("/pages/index/index") >= 0) {
@@ -1020,6 +1048,7 @@
 
   /** 专家：直接开输入框「+」面板同款「召唤专家」选择弹层，不跳任务页。 */
   function handleQuickExperts(): void {
+    if (shouldIgnoreDrawerClick()) return;
     drawerSuppressClickUntil = Date.now() + 600;
     quickSkillSheetVisible.value = false;
     quickExpertSheetVisible.value = true;
@@ -1027,6 +1056,7 @@
 
   /** 技能：直接开输入框「+」面板同款「选择技能」弹层，不跳任务页。 */
   function handleQuickSkills(): void {
+    if (shouldIgnoreDrawerClick()) return;
     drawerSuppressClickUntil = Date.now() + 600;
     quickExpertSheetVisible.value = false;
     quickSkillSheetVisible.value = true;
@@ -1181,21 +1211,25 @@
   }
 
   function onDrawerSwipeTouchStart(e: UniTouchEvent): void {
+    // 下一次真正按下后恢复点击。横滑补发的 click 落在本次抬手之后、下一次按下之前。
+    clearDrawerClickSuppressed();
     if (!drawerVisible.value || drawerSwipeTracking || drawerAnimationTimer != null) return;
     if (e.touches.length != 1) return;
     drawerSwipeTracking = true;
     drawerSwipeLocked = false;
     drawerSwipeStartX = e.touches[0].screenX;
     drawerSwipeStartY = e.touches[0].screenY;
-    drawerSwipeIntent.begin(gestureTouchSlop());
+    drawerSwipeIntent.begin(drawerCloseSwipeSlop());
     drawerLastOffset = 0;
     drawerLastTime = Date.now();
     drawerVelocity = 0;
   }
 
   function onDrawerSwipeTouchCancel(): void {
-    if (drawerSwipeLocked) finishDrawerDrag(true, true);
-    else resetDrawerSwipe();
+    if (drawerSwipeLocked) {
+      markDrawerClickSuppressed();
+      finishDrawerDrag(true, true);
+    } else resetDrawerSwipe();
   }
 
   function onDrawerSwipeTouchMove(e: UniTouchEvent): void {
@@ -1211,6 +1245,7 @@
       drawerSwipeLocked = true;
       drawerDragging.value = true;
       allowSilentRefresh.value = false;
+      markDrawerClickSuppressed();
     }
     e.preventDefault();
     e.stopPropagation();
@@ -1219,17 +1254,40 @@
 
   function onDrawerSwipeTouchEnd(e: UniTouchEvent): void {
     if (!drawerSwipeTracking) return;
+    let dx = 0;
+    let dy = 0;
+    const hasEnd = e.changedTouches.length > 0;
+    if (hasEnd) {
+      dx = e.changedTouches[0].screenX - drawerSwipeStartX;
+      dy = e.changedTouches[0].screenY - drawerSwipeStartY;
+    }
+    const slop = drawerCloseSwipeSlop();
+    // 鸿蒙 move 稀疏时方向可能没锁上；抬手用起终点再判一次左滑收起。
+    // #ifdef APP-HARMONY
+    if (!drawerSwipeLocked && hasEnd && isDrawerCloseSwipe(dx, dy, slop)) {
+      drawerSwipeLocked = true;
+      drawerDragging.value = true;
+      allowSilentRefresh.value = false;
+      updateDrawerOffset(dx);
+    }
+    // #endif
     if (drawerSwipeLocked) {
+      markDrawerClickSuppressed();
       e.preventDefault();
       e.stopPropagation();
-      if (e.changedTouches.length > 0) updateDrawerOffset(e.changedTouches[0].screenX - drawerSwipeStartX);
+      if (hasEnd) updateDrawerOffset(dx);
       finishDrawerDrag(false, true);
-    } else resetDrawerSwipe();
+      return;
+    }
+    // 没锁成收起，但抬手位移已经是横滑：仍吞掉随后的 click。点按抖动和纵滑不吞。
+    if (hasEnd && isDrawerHorizontalSwipe(dx, dy, slop)) markDrawerClickSuppressed();
+    resetDrawerSwipe();
   }
 
 
   /** 项目「＋」新建会话：上框到首页（对齐 PC ProjectPanel pin → /home）；PageApp 不上框。 */
   function handleAddConversation(groupKey: string): void {
+    if (shouldIgnoreDrawerClick()) return;
     const group = findProjectGroup(groupKey);
     if (group == null) return;
     if (group.projectType == "PageApp") {
@@ -1251,6 +1309,7 @@
 
   /** 抽屉搜索（设计稿右上角放大镜）：跳会话搜索页（任务=会话历史）。 */
   function handleSearch(): void {
+    if (shouldIgnoreDrawerClick()) return;
     close();
     uni.navigateTo({
       url:
@@ -1297,6 +1356,7 @@
   }
 
   function handleProjectPinTap(groupKey: string): void {
+    if (shouldIgnoreDrawerClick()) return;
     const group = findProjectGroup(groupKey);
     if (group == null) return;
     performProjectPinToggle(group, t("Mobile.Conversation.pinSuccess"), t("Mobile.Conversation.unpinSuccess"));
@@ -1640,6 +1700,7 @@
   // 点击跳转
   // ============================================================
   function handleProjectChildClick(groupKey: string, childId: number): void {
+    if (shouldIgnoreDrawerClick()) return;
     const group = findProjectGroup(groupKey);
     if (group == null) return;
     let child: ProjectChildView | null = null;
@@ -1683,6 +1744,7 @@
 
   /** 任务列表（子组件）点击透传给页面层跳转 */
   function relayConversationClick(item: any): void {
+    if (shouldIgnoreDrawerClick()) return;
     emit("conversation-click", item);
     scheduleDismissAfterNavigation();
   }
@@ -1824,10 +1886,12 @@
 
   /** 点击分组头折叠/展开整个分组。 */
   function toggleProjectSection(): void {
+    if (shouldIgnoreDrawerClick()) return;
     projectSectionCollapsed.value = projectSectionCollapsed.value != true;
   }
 
   function toggleTaskSection(): void {
+    if (shouldIgnoreDrawerClick()) return;
     taskSectionCollapsed.value = taskSectionCollapsed.value != true;
   }
 
@@ -1852,6 +1916,7 @@
 
   /** 全部展开/收起项目下会话：全展开 → 全收起，否则 → 全展开；项目区被分组折叠时先展开分组 */
   function toggleAllProjectChildren(): void {
+    if (shouldIgnoreDrawerClick()) return;
     if (projectToggleAllVisible.value != true) return;
     const collapse = projectChildrenAllExpanded.value;
     for (let i = 0; i < projectGroupsData.length; i++) {
@@ -1872,6 +1937,7 @@
     }
     drawerVisible.value = visible == true;
     if (visible) {
+      clearDrawerClickSuppressed();
       if (props.isLoggedIn && !projectLoadedOnce && projectRequestPromise == null) requestProjects();
       allowSilentRefresh.value = stickyLastScrollTop <= STICKY_TRIGGER_EPS && !refreshInFlight;
     }
@@ -2017,6 +2083,7 @@
 
   /** 「查看更多」入口点击：复用触底加载下一页逻辑（自带防重入/无更多守卫） */
   function handleProjectLoadMore(): void {
+    if (shouldIgnoreDrawerClick()) return;
     loadMoreProjects();
   }
 

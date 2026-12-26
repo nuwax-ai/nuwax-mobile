@@ -115,21 +115,10 @@ it("keeps a long list of numbered lines with links rich", () => {
   applyChatRichText(row, []);
 
   expect(row.bodyFormatted).toBe(true);
-  expect(row.lines.filter(line => line.segs.some(seg => seg.link)).length).toBeGreaterThan(5);
-});
-
-it("keeps links inside a bounded long preview clickable", () => {
-  const row = Object.assign(new ImMsgRow(), {
-    bodyText: "北京没有你。\nhttps://www.baidu.com\n" + "补充正文。".repeat(200),
-  });
-
-  applyChatRichText(row, []);
-
-  expect(row.bodyPreview.length).toBeGreaterThan(0);
-  expect(row.bodyFormatted).toBe(true);
-  const links = row.lines.reduce<string[]>((all, line) => all.concat(line.segs.filter(seg => seg.link).map(seg => seg.url)), []);
-  expect(links).toEqual(["https://www.baidu.com"]);
-  expect(row.lines[row.lines.length - 1].segs[0].text.endsWith("…")).toBe(true);
+  const links = row.lines.flatMap(line => line.segs.filter(seg => seg.link).map(seg => seg.url));
+  expect(links.length).toBeGreaterThan(5);
+  expect(new Set(links)).toEqual(new Set(["https://www.baidu.com"]));
+  expect(row.lines.at(-1)!.segs.at(-1)!.text.endsWith("…")).toBe(true);
 });
 
 it("extends the preview to the end of a URL it would cut, keeping it clickable", () => {

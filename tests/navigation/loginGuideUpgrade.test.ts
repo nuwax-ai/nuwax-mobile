@@ -23,10 +23,7 @@ beforeEach(() => {
   mock.commercial.mockReset().mockReturnValue(true);
 });
 
-async function setup() {
-  const guide = await import("@/utils/loginGuide.uts");
-  const gate = await import("@/utils/profileSetupGate.uts");
-  const { getAuthSessionIdentity } = await import("@/utils/authSessionIdentity.uts");
+const pageCode = (() => {
   // 执行首页真实的引导判断与跳转函数，接口和 storage 使用上面的测试环境。
   const source = readFileSync("components/main-tab-content/main-tab-content.uvue", "utf8");
   const body = (name: string) => {
@@ -34,6 +31,16 @@ async function setup() {
     if (start < 0) throw new Error(`Missing ${name}`);
     return source.slice(start, source.indexOf("\n  }", start) + 4);
   };
+  const script = `let loginGuidePrompting = false, loginGuideChecking = false;\n${[
+    "resolveGuideCommercialAuthorized", "navigateToLoginGuide", "promptLoginGuide",
+  ].map(body).join("\n")}\nreturn { promptLoginGuide };`;
+  return transformSync(script, { loader: "ts" }).code;
+})();
+
+async function setup() {
+  const guide = await import("@/utils/loginGuide.uts");
+  const gate = await import("@/utils/profileSetupGate.uts");
+  const { getAuthSessionIdentity } = await import("@/utils/authSessionIdentity.uts");
   const navigateTo = vi.fn();
   const context = {
     ...guide, ...gate, getAuthSessionIdentity,
@@ -42,10 +49,7 @@ async function setup() {
     contentMounted: true, props: { visible: true }, isAppInBackground: () => false,
     uni: { ...uni, navigateTo },
   };
-  const script = `let loginGuidePrompting = false, loginGuideChecking = false;\n${[
-    "resolveGuideCommercialAuthorized", "navigateToLoginGuide", "promptLoginGuide",
-  ].map(body).join("\n")}\nreturn { promptLoginGuide };`;
-  const page = new Function(...Object.keys(context), transformSync(script, { loader: "ts" }).code)(...Object.values(context));
+  const page = new Function(...Object.keys(context), pageCode)(...Object.values(context));
   const flush = () => new Promise<void>(resolve => setImmediate(resolve));
   return { guide, gate, page, navigateTo, flush };
 }
@@ -66,21 +70,28 @@ it("覆盖升级保留登录态：无助理时从首页查询接口并进入创�
   expect(f.gate.peekLoginCheckPending()).toBe(true);
 });
 
-it("已有助理时跳过引导，且同一进程的多次首页展示不重复查询", async () => {
+it("已有助理时同进程不重复查询，冷启动后重新核对", async () => {
   signedIn();
   mock.userInfo.mockResolvedValue({ code: "0000", data: { nickName: "" } });
-  mock.assistantList.mockResolvedValue({ code: "0000", data: [{ paType: "assistant" }] });
+  mock.assistantList.mockResolvedValueOnce({ code: "0000", data: [{ paType: "assistant" }] });
   const f = await setup();
   f.page.promptLoginGuide(); await f.flush();
   f.page.promptLoginGuide(); await f.flush();
   expect(mock.assistantList).toHaveBeenCalledOnce();
   expect(f.navigateTo).not.toHaveBeenCalled();
   expect(f.gate.peekLoginCheckPending()).toBe(false);
+
+  vi.resetModules();
+  const restarted = await setup();
+  restarted.page.promptLoginGuide(); await restarted.flush();
+  expect(mock.assistantList).toHaveBeenCalledTimes(2);
+  expect(restarted.navigateTo).toHaveBeenCalledOnce();
 });
 
-it("接口失败不误判为已有助理，返回首页时重试", async () => {
+it.each(["离线", "异常数据"])("助理接口%s时不误触发创建，返回首页时重试", async failure => {
   signedIn();
-  mock.assistantList.mockRejectedValueOnce(new Error("offline"));
+  if (failure === "离线") mock.assistantList.mockRejectedValueOnce(new Error("offline"));
+  else mock.assistantList.mockResolvedValueOnce({ code: "0000", data: null });
   const f = await setup();
   f.page.promptLoginGuide(); await f.flush();
   expect(f.navigateTo).not.toHaveBeenCalled();
@@ -139,31 +150,6 @@ it("正常登录的昵称引导仍按原流程执行", async () => {
   f.page.promptLoginGuide(); await f.flush();
   expect(f.navigateTo.mock.calls[0][0].url).toContain("step=1&assistant=1");
 });
-
-it("下次冷启动重新以接口为准，不把此前检查当成永久完成", async () => {
-  signedIn();
-  mock.assistantList.mockResolvedValueOnce({ code: "0000", data: [{ paType: "assistant" }] });
-  const first = await setup();
-  first.page.promptLoginGuide(); await first.flush();
-  expect(first.navigateTo).not.toHaveBeenCalled();
-  vi.resetModules();
-  const restarted = await setup();
-  restarted.page.promptLoginGuide(); await restarted.flush();
-  expect(mock.assistantList).toHaveBeenCalledTimes(2);
-  expect(restarted.navigateTo).toHaveBeenCalledOnce();
-});
-
-it("助理接口返回异常数据时不误触发创建，等待重试", async () => {
-  signedIn();
-  mock.assistantList.mockResolvedValueOnce({ code: "0000", data: null });
-  const f = await setup();
-  f.page.promptLoginGuide(); await f.flush();
-  expect(f.navigateTo).not.toHaveBeenCalled();
-  expect(f.gate.peekLoginCheckPending()).toBe(true);
-  f.page.promptLoginGuide(); await f.flush();
-  expect(f.navigateTo).toHaveBeenCalledOnce();
-});
-
 
 it("租户关闭助理时跳过所有引导并清除未完成状态，重新开启后恢复", async () => {
   signedIn();

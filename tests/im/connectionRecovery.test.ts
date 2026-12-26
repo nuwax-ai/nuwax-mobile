@@ -45,20 +45,13 @@ function clientFixture(options: { storageToken?: unknown; embedded?: boolean; af
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 describe("IM connection recovery", () => {
-  it("uses only same-origin cookie auth in browser H5, even if storage has a token", () => {
-    const f = clientFixture({ storageToken: "must-not-be-used", embedded: false });
+  it.each(["", "must-not-be-used"])("uses only same-origin cookie auth in browser H5 with stored token %j", storageToken => {
+    const f = clientFixture({ storageToken, embedded: false });
     f.client.start();
     expect(f.adapter.connect).toHaveBeenCalledTimes(1);
     expect((f.adapter.connect.mock.calls[0] as any)[0]).toBe("wss://example.test/ws");
     f.callbacks.open();
     expect(f.adapter.send).toHaveBeenCalledWith(expect.stringContaining('"token":""'));
-  });
-
-  it("connects with the same-origin URL when the ticket cookie is HttpOnly", () => {
-    const f = clientFixture({ storageToken: "", embedded: false });
-    f.client.start();
-    expect(f.adapter.connect).toHaveBeenCalledTimes(1);
-    expect((f.adapter.connect.mock.calls[0] as any)[0]).toBe("wss://example.test/ws");
   });
 
   it("registers the device with the push cid once CONNECT_ACK arrives", async () => {

@@ -426,7 +426,7 @@ it("background and resume defer prepared chat mounting until a pull or releases 
       setGuard: (until: number) => { resumePrepareGuardUntil = until; },
       deferred: () => backgroundDeferredPullChatUrl };
   `, {
-    props: { visible: true }, isAppInBackground: () => background,
+    props: { visible: true }, isAppInBackground: () => background, appBackgroundRevision: { value: 1 },
     hasPendingDetachedDomReleases: () => pendingReleases,
     whenDetachedDomReleasesSettled: (task: () => void) => { releaseTask = task; },
     nextTick: (callback: () => void) => callback(),
@@ -443,7 +443,8 @@ it("background and resume defer prepared chat mounting until a pull or releases 
   expect(initialize).not.toHaveBeenCalled();
   expect(api.apply(false)).toBe(false);
   expect(api.apply(true)).toBe(true);
-  expect(initialize).toHaveBeenCalledOnce();
+  // 起手只准备预览，未松手确认时不挂载。
+  expect(initialize).not.toHaveBeenCalled();
   expect(api.deferred()).toBe("");
 
   // 鸿蒙离屏节点还没释放完时，不立即替换预载页，等释放完成后再挂载。
@@ -459,7 +460,7 @@ it("background and resume defer prepared chat mounting until a pull or releases 
       "applyBackgroundDeferredPullChat", "waitForDeferredPullChatReleases"].map((name) => body(tabs, name)).join("\n")}
     return { preparePullChat };
   `, {
-    props: { visible: true }, isAppInBackground: () => false,
+    props: { visible: true }, isAppInBackground: () => false, appBackgroundRevision: { value: 0 },
     hasPendingDetachedDomReleases: () => pendingReleases,
     whenDetachedDomReleasesSettled: (task: () => void) => { releaseTask = task; },
     nextTick: (callback: () => void) => callback(),
@@ -522,6 +523,7 @@ it("reuses the prepared chat when the message list returns to the same target", 
   `, {
     update,
     isAppInBackground: () => false,
+    appBackgroundRevision: { value: 0 },
     hasPendingDetachedDomReleases: () => false,
     whenDetachedDomReleasesSettled: (task: () => void) => task(),
     guidePromptQuery: () => `&guidePrompt=prompt-${++promptSelection}`,
@@ -548,8 +550,9 @@ it.each([
   { platform: "APP-IOS", distance: 210, velocity: 0 },
   { platform: "APP-HARMONY", distance: 210, velocity: 0 },
   { platform: "APP-HARMONY", distance: 155, velocity: 1600 },
+  { platform: "APP-HARMONY", distance: 210, velocity: 0, resumed: true },
 ])(
-  "opens exactly once after a $distance px pull using the prepared chat on $platform", ({ platform, distance, velocity }) => {
+  "opens once on $platform after a $distance px pull (resumed=$resumed)", ({ platform, distance, velocity, resumed }) => {
     vi.useFakeTimers();
     const ticks: Array<() => void> = [];
     const flush = () => ticks.splice(0).forEach((fn) => fn());
@@ -581,7 +584,7 @@ it.each([
       let stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
       let pullArmed = false, pullReachedTrigger = false, pullHapticFired = false, harmonyPullCanOpenChat = true, harmonyDeferredPullChatUrl = "";
       const contentMounted = true, pullChatKey = { value: 0 }, pullHintReached = { value: false };
-      const pullChatPrepared = { value: true }, pullChatActive = { value: false }, activeIndex = { value: 0 };
+      const pullChatPrepared = { value: !resumed }, pullChatActive = { value: false }, activeIndex = { value: 0 };
       const pullChatRef = { value: null }, PULL_TRIGGER_PX = 182, PULL_FAST_MIN_PX = 142, PULL_FAST_VELOCITY = 900;
       let stageShellEl = null, stageTaskEl = null;
       let stageShellFadeEl = null, stageScrimEl = null, stagePullHintEl = null, stageTabBarEl = null;
@@ -590,10 +593,12 @@ it.each([
       const STAGE_DURATION_MS = 200;
       function unloadPreparedChat() { pullChatReady = false; pullChatRef.value = null; }
       ${methods.map((name) => body(source, name)).join("\n")}
+      if (resumed) resumePrepareGuardUntil = Date.now() + RESUME_PREPARE_GUARD_MS;
       return { preparePullChat, start: handlePullGestureStart, move: handlePullGestureMove,
         settled: typeof handlePullEntrySettled === "function" ? handlePullEntrySettled : null, pullChatKey,
         end: handlePullGestureEnd, cancel: handlePullGestureCancel, reset: resetPullStage, pullChatRef, pullChatPrepared };
     `, {
+      resumed, appBackgroundRevision: { value: resumed ? 1 : 0 },
       props: { visible: true }, showCommercialTabs: { value: true }, isAppInBackground: () => false,
       hasPendingDetachedDomReleases: () => false,
       whenDetachedDomReleasesSettled: (task: () => void) => task(),
@@ -608,6 +613,38 @@ it.each([
       applyHarmonyPullFrame: (distance: number) => paint(`translateY(${distance}px)`),
     });
     const url = "/pages/message/chat?convId=42&pullEntry=1";
+    if (resumed) {
+      // PLA-AL10 在恢复 726ms 和 2107ms 各换了一次目标，第三次特意跨过保护期。
+      vi.advanceTimersByTime(726);
+      stage.preparePullChat(url + "&peerId=1");
+      vi.advanceTimersByTime(1381);
+      stage.preparePullChat(url + "&peerId=2");
+      stage.start();
+      stage.move(12);
+      stage.end(12, 0);
+      vi.advanceTimersByTime(1200);
+      stage.preparePullChat(url);
+      stage.start();
+      stage.move(distance);
+      expect(previewUrl.value).toBe(url);
+      stage.preparePullChat(url + "&peerId=3");
+      stage.end(distance, velocity);
+      vi.advanceTimersByTime(200);
+      expect(mount).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
+      stage.start();
+      stage.move(distance);
+      expect(previewUrl.value).toBe(url + "&peerId=3");
+      expect(mount).not.toHaveBeenCalled();
+      stage.end(distance, velocity);
+      expect(mount).toHaveBeenCalledOnce();
+      stage.pullChatRef.value = { $callMethod: call };
+      flush();
+      expect(commit).not.toHaveBeenCalled();
+      stage.settled(stage.pullChatKey.value);
+      expect(commit).toHaveBeenCalledOnce();
+      return;
+    }
     if (platform === "APP-HARMONY") {
       // The backend target may arrive while the list is already following a pull.
       stage.start(false);

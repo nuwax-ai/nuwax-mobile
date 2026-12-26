@@ -7,14 +7,13 @@ if [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$repo_root/local-signing" ]]; then
   export NUWAX_SIGNING_HOME="$repo_root/local-signing"
 elif [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$repo_root/.local-signing" ]]; then
   export NUWAX_SIGNING_HOME="$repo_root/.local-signing"
+else
+  export NUWAX_SIGNING_HOME="${NUWAX_SIGNING_HOME:-$repo_root/local-signing}"
 fi
 if [[ -z "${NUWAX_SIGNING_ENV:-}" && -f "$repo_root/scripts/local-secrets.env" ]]; then
   NUWAX_SIGNING_ENV="$repo_root/scripts/local-secrets.env"
 fi
-NUWAX_SIGNING_ENV="${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env}"
-if [[ ! -f "$NUWAX_SIGNING_ENV" && ( "$NUWAX_SIGNING_ENV" == "$repo_root/.local-signing/local-secrets.env" || "$NUWAX_SIGNING_ENV" == "$repo_root/local-signing/local-secrets.env" ) ]]; then
-  NUWAX_SIGNING_ENV="$HOME/workspace/nuwax-signing/local-secrets.env"
-fi
+NUWAX_SIGNING_ENV="${NUWAX_SIGNING_ENV:-$repo_root/scripts/local-secrets.env}"
 if [[ -f "$NUWAX_SIGNING_ENV" ]]; then
   set -a
   source "$NUWAX_SIGNING_ENV"
@@ -34,7 +33,7 @@ if [[ "$performance" == 1 ]]; then
 fi
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   [[ -z "${NUWAX_IOS_QA_PROJECT:-}" ]] || { echo '正式包不能使用 QA 源码副本' >&2; exit 1; }
-  signing_home="${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}"
+  signing_home="${NUWAX_SIGNING_HOME:-$repo_root/local-signing}"
   export IOS_PROVISIONING_PROFILE_PATH="${NUWAX_IOS_DISTRIBUTION_PROFILE:-$signing_home/ios-app/NuwaxAppProfileDistribution.mobileprovision}"
   export IOS_PROVISIONING_PROFILE_UUID
   IOS_PROVISIONING_PROFILE_UUID="$(security cms -D -i "$IOS_PROVISIONING_PROFILE_PATH" | plutil -extract UUID raw -)"
@@ -100,7 +99,7 @@ elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; 
   python3 scripts/packaging/ios/embed-ios-share.py "$host_app"
   python3 scripts/packaging/ios/verify-ios-tester.py
 else
-  if [[ -n "${NUWAX_IOS_SHARE_APPEX:-}" || -d "$repo_root/out/ios-share-build/build/Debug-iphoneos/NuwaxShare.appex" || -d "$repo_root/uni_modules/nuwax-share-target/utssdk/app-ios/Plugins/NuwaxShare.appex" || -d "${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/ios-app/NuwaxShare.appex" ]]; then
+  if [[ -n "${NUWAX_IOS_SHARE_APPEX:-}" || -d "$repo_root/out/ios-share-build/build/Debug-iphoneos/NuwaxShare.appex" || -d "$repo_root/uni_modules/nuwax-share-target/utssdk/app-ios/Plugins/NuwaxShare.appex" || -d "${NUWAX_SIGNING_HOME:-$repo_root/local-signing}/ios-app/NuwaxShare.appex" ]]; then
     python3 scripts/packaging/ios/embed-ios-share.py "$host_app"
   fi
   codesign --verify --deep --strict "$host_app"

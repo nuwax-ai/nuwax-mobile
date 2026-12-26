@@ -160,7 +160,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   return { dir, indexPath, files, storage, fs, open, settings, identity };
 }
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复用展示过的大图，重启换签后仍优先原图 %s", async platform => {
+async function chatPictureFixture(platform: string) {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
   const api = h.open();
   const original = "/api/f/s3/b/photo.jpg";
@@ -196,21 +196,92 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复�
     return media;
   };
   const shown = () => [row.imageThumbnailUrl || row.imageUrl, att.thumbnailUrl || att.url];
+  const retained = () => [row.retainedImageUrl, att.retainedImageUrl];
   const media = create(api);
+  return { h, api, original, preview, bubble, small, large, full, other, otherFull, row, att,
+    timeline, session, create, shown, retained, media };
+}
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("首屏图片失败留到显示后回退，不误伤成功或已换绑的节点 %s", async platform => {
+  const { api, original, small, full, row, att, timeline, session, shown, media } = await chatPictureFixture(platform);
+  media.refreshChatWindowMedia.mockRestore();
+  for (const name of ["scheduleTallImages", "preloadChatVideos", "prefetchChatPictures", "warmVote"]) {
+    vi.spyOn(media, name).mockImplementation(() => {});
+  }
+  api.rememberLocalChatPreview(original, original, full);
+  session.isChatActive = () => false;
+  media.restoreCachedChatWindowRow(row);
+  const failBoth = () => {
+    media.handleImageRenderError(row, full);
+    media.handleAttImageRenderError(row, att, full);
+  };
+  failBoth();
+  // 同一节点随后成功，或离窗重新挂载，旧失败都应作废。
+  media.handleImageRenderLoaded(row, null, full);
+  media.handleAttImageRenderLoaded(row, att, null, full);
+  session.isChatActive = () => true;
+  media.refreshChatWindowMedia();
+  await flushPromises();
+  expect(shown()).toEqual([full, full]);
+
+  session.isChatActive = () => false;
+  failBoth();
+  media.releaseChatWindowRow(row);
+  timeline.chatRowBindingOf = () => 2;
+  media.restoreCachedChatWindowRow(row);
+  session.isChatActive = () => true;
+  media.refreshChatWindowMedia();
+  await flushPromises();
+  expect(shown()).toEqual([full, full]);
+
+  session.isChatActive = () => false;
+  failBoth();
+  failBoth();
+  media.refreshChatWindowMedia();
+  expect(api.peekLocalChatPreview(original, "chat")).toBe(full);
+  session.isChatActive = () => true;
+  media.refreshChatWindowMedia();
+  await flushPromises();
+  expect(shown()).toEqual([small, small]);
+  expect(media.resolveChatImage).not.toHaveBeenCalled();
+  expect(row.imageFailed || att.imageFailed).toBe(false);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复用展示过的大图，重启换签后仍优先原图 %s", async platform => {
+  const { h, api, original, preview, bubble, small, large, full, other, otherFull, row, att,
+    timeline, session, create, shown, retained, media } = await chatPictureFixture(platform);
   media.restoreCachedChatWindowRow(row);
   expect(shown()).toEqual([small, small]);
   media.onChatPreviewDisplayed(original, preview, small);
   expect(shown()).toEqual([small, small]);
+  // 进群时，缓存命中的原生 load 可能先于页面 onShow。只能更新仍绑定在窗口内的那条消息。
+  session.isChatActive = () => false;
+  const replaced = Object.assign(new ImMsgRow(), { msgId: row.msgId, imageUrl: small, imageThumbnailUrl: small });
+  media.handleImageRenderLoaded(replaced, null, small);
+  expect(replaced.imageLoaded).toBe(false);
+  media.handleImageRenderLoaded(row, null, small);
+  media.handleAttImageRenderLoaded(row, att, null, small);
+  session.isChatActive = () => true;
+  expect([row.imageLoaded, att.loaded]).toEqual([true, true]);
   media.onChatPreviewDisplayed(original, preview, large);
   expect(shown()).toEqual([large, large]);
+  expect(retained()).toEqual([small, small]);
   media.onChatPreviewDisplayed(original, original, full);
   media.onChatPreviewDisplayed(original, preview, large);
+  // 连续升级只保留实际画出的那张。旧节点晚到的事件不能撤掉底图或误判原图损坏。
+  media.handleImageRenderLoaded(row, null, large);
+  media.handleAttImageRenderError(row, att, small);
   expect(shown()).toEqual([full, full]);
+  expect(retained()).toEqual([small, small]);
+  expect([row.imageLoaded, att.loaded]).toEqual([true, true]);
+  media.handleImageRenderLoaded(row, null, full);
+  expect(retained()).toEqual(["", small]);
   expect(localMediaResourceKey(media.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl, "")).toBe(original);
   expect(media.nextPrefetchPictureUrl(original)).toBe("");
   // 滑动经过已经预览过的消息时，只挂轻量气泡图。已加载的缩略图不能挡住停稳后的升级。
   timeline.chatScrolling.value = true;
   media.releaseChatWindowRow(row);
+  expect(retained()).toEqual(["", ""]);
   media.restoreCachedChatWindowRow(row);
   expect(shown()).toEqual([small, small]);
   media.handleImageRenderLoaded(row, null);
@@ -224,6 +295,13 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复�
   await flushPromises();
   expect(media.activeChatImageWorkers()).toBe(0);
   expect(shown()).toEqual([full, full]);
+  expect(retained()).toEqual([small, small]);
+  media.handleAttImageRenderLoaded(row, att, null, full);
+  media.handleImageRenderError(row, full);
+  expect(shown()).toEqual([small, full]);
+  expect(retained()).toEqual(["", ""]);
+  expect([row.imageLoaded, row.imageFailed]).toEqual([true, false]);
+  media.onChatPreviewDisplayed(original, original, full);
   timeline.chatRenderProtected.value = true;
   media.releaseChatWindowRow(row);
   media.restoreCachedChatWindowRow(row);

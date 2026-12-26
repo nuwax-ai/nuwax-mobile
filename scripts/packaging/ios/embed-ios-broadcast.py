@@ -18,10 +18,9 @@ from signed_extension import copy_signed_extension, signed_entitlements, signing
 GROUP = 'group.com.nuwax.app'
 EXTENSION_ID = 'com.nuwax.app.broadcast'
 app = Path(sys.argv[1]).resolve()
-workspace = Path(os.environ.get('NUWAX_WORKSPACE_ROOT') or Path.home() / 'workspace').expanduser()
 project_root = Path(__file__).resolve().parents[3]
 project_signing = project_root / ('local-signing' if (project_root / 'local-signing').is_dir() else '.local-signing')
-signing_home = Path(os.environ.get('NUWAX_SIGNING_HOME') or (project_signing if project_signing.is_dir() else workspace / 'nuwax-signing')).expanduser()
+signing_home = Path(os.environ.get('NUWAX_SIGNING_HOME') or (project_signing if project_signing.is_dir() else project_root / 'local-signing')).expanduser()
 default_extension = signing_home / 'ios-app/MeetingBroadcast.appex'
 extension = Path(os.environ.get('NUWAX_IOS_BROADCAST_APPEX') or default_extension).expanduser().resolve()
 

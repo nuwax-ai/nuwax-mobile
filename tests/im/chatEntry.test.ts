@@ -76,6 +76,34 @@ it('鸿蒙缓存重进不等首帧放行，未命中缓存的首进仍等待首�
   expect(network.timeline.entryFromCache.value).toBe(false);
   expect(network.timeline.loadHistory).toHaveBeenCalledWith(0);
 });
+it.each([
+  [1, 12, [10, 11, 12], true],
+  [3, 12, [10, 11, 12], true],
+  [4, 12, [9, 10, 11, 12], false],
+  [1, 13, [10, 11, 12], false],
+  [3, 12, [9, 10, 12], false],
+  [1, 0, [10, 11, 12], false],
+] as const)('未读 %i 条，列表最新序号 %i，缓存 %j，提前贴底 %s', async (count, latest, seqs, fast) => {
+  const f = fixture([{ msgId: 'cached' }]);
+  const t = f.timeline;
+  t.entryUnreadSnapshot = count;
+  t.entryLastMsgSeq = latest;
+  t.unreadViewportRead = true;
+  t.mergeSyncedMessages = () => {
+    t.messages.value = seqs.map(seq => Object.assign(new ImMsgRow(), { msgId: String(seq), seq }));
+  };
+  const pending = f.initHistory();
+  await Promise.resolve();
+  expect(f.bottom).toHaveBeenCalledTimes(fast ? 1 : 0);
+  expect(t.view.realtime.reportReadIfNeeded).not.toHaveBeenCalled();
+  f.finish();
+  await pending;
+  expect(t.unreadViewportRead).toBe(!fast);
+  expect(t.entryUnreadSnapshot).toBe(count);
+  expect(t.unreadDividerMsgId.value).toBe('');
+  expect(f.bottom).toHaveBeenCalledTimes(fast ? 1 : 0);
+  expect(t.view.realtime.reportReadIfNeeded).toHaveBeenCalledWith(12);
+});
 it('opens cached chats at the latest message, then follows fresh sync', async () => {
   const f = fixture([{msgId:'cached'}]);
   await f.initHistory();
@@ -731,8 +759,6 @@ function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0, prese
     msgId: String(i + 1), msgType: 'video', videoUrl: '/video/' + i, status: 1, videoAspect: 9 / 16,
   }));
   timeline.messages.value = rows;
-  // Harmony waits for first paint. The other apps may run onPageShow before the rows watcher.
-  if (platform === 'APP-HARMONY') timeline.syncChatWindowRows();
   return { timeline, rows, restore };
 }
 
@@ -816,7 +842,7 @@ it('窄屏切换后，屏外宽图按新气泡宽度估高，首屏仍挂满视�
 it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('mounts the latest viewport first and restores older rows on %s', platform => {
   const { timeline, rows, restore } = firstPageFixture(platform);
   // Cached onPageShow or a network watcher can update the list before the anchor is written.
-  timeline.updateChatWindow(platform === 'APP-HARMONY');
+  timeline.updateChatWindow();
   const { start, end } = timeline.chatRenderWindow.value;
   // 800px viewport plus overscan fits three tall videos. Avoid mounting another screenful.
   expect(end - start).toBe(3);
@@ -912,6 +938,23 @@ it('Android 缓存进群从 40 条补到 43 条，原生未回传位置时保留
   t.shouldPullHistoryFromTop();
   t.updateChatWindow(true);
   expect(t.chatRenderWindow.value.start).toBe(0);
+});
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 缓存进群时按单图和整条多图的实际尺寸挂载尾屏，首屏不提前恢复屏外媒体', platform => {
+  const { timeline, rows, restore } = firstPageFixture(platform, 0);
+  const single = Object.assign(new ImMsgRow(), {
+    msgId: 'single', msgType: 'image', imageUrl: '/last', imageNaturalWidth: 300, imageNaturalHeight: 600,
+  });
+  const gallery = Object.assign(new ImMsgRow(), {
+    msgId: 'gallery', msgType: 'rich_text',
+    imageAtts: ['a', 'b', 'c'].map(url => Object.assign(new ImMsgAtt(), { url, width: 200, height: 400 })),
+  });
+  timeline.messages.value = [...rows, gallery, single];
+  timeline.entryFromCache.value = true;
+  timeline.updateChatWindow();
+  timeline.putChatAnchorInWindow('chat-bottom');
+  expect(timeline.chatRenderWindow.value).toMatchObject({ start: rows.length, end: rows.length + 2 });
+  expect(restore.mock.calls.map(([row]) => row.msgId).sort()).toEqual(['gallery', 'single']);
 });
 
 it('鸿蒙缓存首帧前按整窗预算挂载末屏，不按未测量放大的 1.25 倍预算多挂行', () => {
@@ -1659,6 +1702,60 @@ it('加载提示的显示条件只有一处：网络首屏排版期间显示，�
   timeline.messages.value = [];
   timeline.loading.value = true;
   expect(timeline.entryLoadingVisible.value).toBe(true);
+});
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 重进先挂满可见的两条竖屏视频，首帧不挂屏外视频', platform => {
+  const { timeline, rows, restore } = firstPageFixture(platform, 640);
+  Object.assign(timeline.view.session, {
+    isChatActive: () => false, allowsHiddenEntrySettle: () => false, canLayoutBeforeFirstShow: () => true,
+  });
+  timeline.entryFromCache.value = true;
+  timeline.scrollToBottom();
+  expect(restore.mock.calls.map(([row]) => row.msgId)).toEqual(rows.slice(-2).map(row => row.msgId));
+  expect(timeline.chatRenderWindow.value.end).toBe(rows.length);
+});
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 缓存列表先于 onShow 布局时直接显示末条，onShow 不重复滚动', platform => {
+  let active = false;
+  const pin = vi.fn(() => () => {});
+  const timeline = entryLayout(platform, () => 698, {
+    isChatActive: () => active, canLayoutBeforeFirstShow: () => !active,
+  }, () => ({ top: 600, height: 98 }), { pinChatBottomBeforeDraw: pin });
+  timeline.view.gestures = { pullEntryDialog: false };
+  timeline.entryFromCache.value = true;
+  timeline.scrollToBottom();
+  expect(timeline.scrollAnchor.value).toBe('chat-bottom');
+  expect(timeline.listSettled.value).toBe(false);
+  timeline.noteChatListLaidOut();
+  expect(timeline.listSettled.value).toBe(true);
+  active = true;
+  timeline.resumeDeferredAnchor();
+  expect(timeline.putChatAnchorInWindow).toHaveBeenCalledOnce();
+  expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+  expect(pin).toHaveBeenCalledTimes(platform === 'APP-ANDROID' ? 1 : 0);
+});
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 首次布局还没滚到底时保留定位，转入后台不揭幕', platform => {
+  let top = 920;
+  let background = false;
+  let active = false;
+  const pin = vi.fn(() => top === 698 ? () => {} : null);
+  const timeline = entryLayout(platform, () => top, {
+    isChatActive: () => active, canLayoutBeforeFirstShow: () => !active && !background,
+  }, () => ({ top: 600, height: 98 }), { pinChatBottomBeforeDraw: pin });
+  timeline.view.gestures = { pullEntryDialog: false };
+  timeline.entryFromCache.value = true;
+  timeline.scrollToBottom();
+  timeline.noteChatListLaidOut();
+  expect(timeline.listSettled.value).toBe(false);
+  top = 698;
+  background = true;
+  timeline.noteChatListLaidOut();
+  expect(timeline.listSettled.value).toBe(false);
+  background = false;
+  active = true;
+  timeline.resumeDeferredAnchor();
+  expect(timeline.listSettled.value).toBe(true);
 });
 
 it('安卓缓存贴底进入：原生贴底成功就同步揭幕，守卫生效期间的重排不另起滚动', () => {

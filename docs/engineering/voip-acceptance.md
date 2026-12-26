@@ -250,7 +250,7 @@ APK 为 `out/voip-business-packages/Nuwax-VoIP-Test-20261117-162714.apk`，SHA-2
 
 IPA：`out/voip-business-packages/Nuwax-VoIP-Test-20261117-113500.ipa`，67,616,411 字节（约 64.5 MiB）。SHA-256：`a1a1acf9d356433d54020f5597d3a0c0e155eac81ddda332040ea0960eb7b70d`。同名 `.json` 和 `.sha256` 随包保留；安装及分层测试见 [两台 iPhone 测试包说明](voip-ios-qa-package.md)。
 
-证据在忽略目录 `out/voip-ios-delivery-20261117/`：最终 VoIP/Swift/全仓测试、HEAD 失败案例对照、HBuilderX 导出、iOS 编译/签名日志、实际 IPA 归档 CRC/环境/设备覆盖校验；逐资源和原生来源核对在 `out/voip-ios-audit-20261117/ipa-verification.json`。签名材料只在统一 `nuwax-signing` 目录维护。
+证据在忽略目录 `out/voip-ios-delivery-20261117/`：最终 VoIP/Swift/全仓测试、HEAD 失败案例对照、HBuilderX 导出、iOS 编译/签名日志、实际 IPA 归档 CRC/环境/设备覆盖校验；逐资源和原生来源核对在 `out/voip-ios-audit-20261117/ipa-verification.json`。签名材料只在项目内 `local-signing/` 目录维护。
 
 ### 15:15 iPhone 16 覆盖安装与启动核对
 

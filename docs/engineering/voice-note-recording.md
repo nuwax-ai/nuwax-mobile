@@ -106,7 +106,7 @@ iOS 的本地通知不支持「原地改内容」：对已投递的通知用同�
 云打包材料位置（appex 与描述文件都不入库，由打包准备自动生成）：
 
 - `uni_modules/nuwax-stream-pcm-player/utssdk/app-ios/Plugins/VoiceNoteLiveActivity.appex`：优先使用匹配类型的本地产物，不存在时单独编译扩展；版本不一致时自动对齐并重签。
-- `nativeResources/ios/NuwaxVoiceNoteWidget.mobileprovision`：**固定文件名**，`ios-extension.json` 只认这一个名字，开发/发行切的是文件内容，JSON 不用改。准备时优先读取项目内 `.local-signing/ios-app/` 中按类型命名的描述文件；未准备项目内目录时兼容仓外 `~/workspace/nuwax-signing/ios-app/` 及旧位置：
+- `nativeResources/ios/NuwaxVoiceNoteWidget.mobileprovision`：**固定文件名**，`ios-extension.json` 只认这一个名字，开发/发行切的是文件内容，JSON 不用改。准备时读取项目内 `local-signing/ios-app/` 中按类型命名的描述文件：
   - 开发/自定义基座用 `NuwaxVoiceNoteWidgetDevelopment.mobileprovision`；
   - 上架用 `NuwaxVoiceNoteWidgetDistribution.mobileprovision`（App Store 类型，无设备列表、`get-task-allow=false`）。
 

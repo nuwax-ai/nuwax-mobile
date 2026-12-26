@@ -1545,6 +1545,30 @@ it('离页时撤下贴底守卫', () => {
   expect(cancel).toHaveBeenCalledOnce();
 });
 
+it('安卓缓存列表在首次原生布局时补贴底，成功后不再等待定时探测或重写锚点', async () => {
+  vi.useFakeTimers();
+  try {
+    const cancel = vi.fn();
+    const pin = vi.fn().mockReturnValueOnce(null).mockReturnValue(cancel);
+    const timeline = entryLayout('APP-ANDROID', () => 800, {}, undefined, { pinChatBottomBeforeDraw: pin });
+    timeline.view.gestures = { pullEntryDialog: false };
+    timeline.entryFromCache.value = true;
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(timeline.listSettled.value).toBe(false);
+    timeline.noteChatListLaidOut();
+    expect(timeline.listSettled.value).toBe(true);
+    await vi.advanceTimersByTimeAsync(350);
+    expect(timeline.scrollAnchor.value).toBe('chat-bottom');
+    expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+    expect(cancel).not.toHaveBeenCalled();
+    timeline.releaseEntryBottomPin();
+    expect(cancel).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('安卓初始布局未完成时等两次探测，贴底显示后仍保护后续重排', async () => {
   vi.useFakeTimers();
   try {

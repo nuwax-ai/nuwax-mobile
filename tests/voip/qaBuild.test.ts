@@ -5,6 +5,7 @@ describe('standalone QA build boundaries', () => {
   it('uses test origin even when an existing production installation had stored an origin', () => {
     const source = readFileSync(new URL('../../constants/config.uts', import.meta.url), 'utf8');
     const qa = qaConfig(source);
+    expect(() => qaConfig(qa)).toThrow();
     expect(qa).toContain(`API_BASE_URL = "${testOrigin}";`);
     expect(qa).not.toContain('DEFAULT_API_BASE_URL = "https://agent.nuwax.com";');
     expect(qa).toContain(`if (normalized != "${testOrigin}") return false;`);
@@ -15,6 +16,6 @@ describe('standalone QA build boundaries', () => {
     const qa = qaManager(source);
     expect(qa).toContain(`return supported && getApiBaseUrl() == "${testOrigin}";`);
     expect(source).toContain('return supported && getApiBaseUrl().startsWith("https://");');
-    expect(() => qaManager(qa)).toThrow(); expect(() => qaConfig(qaConfig(readFileSync(new URL('../../constants/config.uts', import.meta.url), 'utf8')))).toThrow();
+    expect(() => qaManager(qa)).toThrow();
   });
 });

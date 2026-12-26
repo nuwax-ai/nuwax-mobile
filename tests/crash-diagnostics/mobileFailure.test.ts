@@ -3,7 +3,10 @@ import { loadUtsClass } from "../im/runtimeHarness";
 
 afterEach(() => vi.useRealTimers());
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("aggregates request volume without URLs on %s", platform => {
+// events.uts 分为 Android 原生写入和 iOS / 鸿蒙共用的便携写入。
+const platforms = ["APP-ANDROID", "APP-HARMONY"];
+
+it.each(platforms)("aggregates request volume without URLs on %s", platform => {
   vi.useFakeTimers();
   vi.setSystemTime(100000);
   const write = vi.fn();
@@ -35,7 +38,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("aggregates request volume wi
   expect(write.mock.lastCall![5]).toBe("group=im_messages completed=1 failed=0 slow=0 max_ms=0");
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("records request context without URL or native error text on %s", platform => {
+it.each(platforms)("records request context without URL or native error text on %s", platform => {
   const write = vi.fn();
   let enabled = true;
   const report = loadUtsClass("utils/diagnostics/events.uts", "recordRequestFailure", {
@@ -80,7 +83,7 @@ it("keeps the Harmony crash report if one attachment fails and recovers safe fra
   expect(details).not.toMatch(/secret|private|denied/);
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("remembers when the top page was shown, with diagnostics off, and never exports it on %s", platform => {
+it.each(platforms)("remembers when the top page was shown, with diagnostics off, and never exports it on %s", platform => {
   vi.useFakeTimers();
   vi.setSystemTime(5000);
   const write = vi.fn();

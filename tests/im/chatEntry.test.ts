@@ -627,6 +627,23 @@ function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0) {
   return { timeline, rows, restore };
 }
 
+it('窄屏切换后，屏外宽图按新气泡宽度估高，首屏仍挂满视口', () => {
+  const { timeline } = firstPageFixture('APP-ANDROID');
+  timeline.messages.value = Array.from({ length: 30 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i), msgType: 'image', imageUrl: '/image/' + i, imageNaturalWidth: 2000, imageNaturalHeight: 1000,
+  }));
+  timeline.entryFromCache.value = true;
+  timeline.putChatAnchorInWindow('chat-bottom');
+  expect(timeline.bubbleWidth.value).toBe(252);
+  timeline.rememberHistoryRowHeight(1, '1');
+  timeline.updateChatListWidth(280);
+  // 280 减去头像及状态列的 80，2:1 图片高 100，行距 18，群昵称 23。
+  expect(timeline.chatRowOffsets.at(2) - timeline.chatRowOffsets.at(1)).toBe(141);
+  const window = timeline.chatRenderWindow.value;
+  expect(window.end).toBe(30);
+  expect((window.end - window.start) * 141).toBeGreaterThanOrEqual(800);
+});
+
 it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('mounts the latest viewport first and restores older rows on %s', platform => {
   const { timeline, rows, restore } = firstPageFixture(platform);
   // Cached onPageShow or a network watcher can update the list before the anchor is written.

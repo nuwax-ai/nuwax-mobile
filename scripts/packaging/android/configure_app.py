@@ -494,7 +494,7 @@ def configure_manifest() -> None:
 
 
 def configure_app_manifest() -> None:
-    """同步离线宿主定位权限及性能包的应用配置。"""
+    """沿用普通基座的定位配置，性能包还要合并项目清单并移除离线 SDK 附加权限。"""
     project_manifest = ET.parse(PROJECT_ROOT / "AndroidManifest.xml").getroot()
     host = PROJ / "app" / "src" / "main" / "AndroidManifest.xml"
     android = "{http://schemas.android.com/apk/res/android}"
@@ -503,21 +503,26 @@ def configure_app_manifest() -> None:
     ET.register_namespace("tools", tools[1:-1])
     tree = ET.parse(host)
     root = tree.getroot()
-    if is_perf_host_534():
+    aligned = is_perf_host_534()
+    permissions = {p.get(android + "name"): p for p in project_manifest.findall("uses-permission")}
+    if aligned:
         application = root.find("application")
         if application is None:
             die("性能宿主 AndroidManifest.xml 缺少 application")
         application.set(android + "largeHeap", "true")
-    for name in ("android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"):
-        source = next((p for p in project_manifest.findall("uses-permission") if p.get(android + "name") == name), None)
-        if source is None:
+        # 5.34 对照云包。显式项目声明优先，其他 SDK AAR 通过 Manifest Merger 排除。
+        for suffix in ("ACCESS_LOCATION_EXTRA_COMMANDS", "BODY_SENSORS", "CHANGE_NETWORK_STATE",
+                       "CHANGE_WIFI_STATE", "READ_CALENDAR", "READ_CONTACTS", "SCHEDULE_EXACT_ALARM",
+                       "USE_BIOMETRIC", "USE_FINGERPRINT", "WRITE_CALENDAR", "WRITE_CONTACTS"):
+            name = "android.permission." + suffix
+            permissions.setdefault(name, ET.Element("uses-permission", {android + "name": name, tools + "node": "remove"}))
+    for name, source in permissions.items():
+        if not aligned and name not in ("android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"):
             continue
-        current = next((p for p in root.findall("uses-permission") if p.get(android + "name") == name), None)
-        if current is None:
-            current = ET.Element("uses-permission", {android + "name": name})
-            root.insert(0, current)
-        current.set(tools + "remove", "android:maxSdkVersion")
-        current.attrib.pop(android + "maxSdkVersion", None)
+        for current in root.findall("uses-permission"):
+            if current.get(android + "name") == name:
+                root.remove(current)
+        root.insert(0, source)
     tree.write(host, encoding="utf-8", xml_declaration=True)
 
 

@@ -27,7 +27,11 @@ with tempfile.TemporaryDirectory() as tmp:
         manifest = host/'app/src/main/AndroidManifest.xml'
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text('<manifest><application /></manifest>')
-        (Path(tmp)/'AndroidManifest.xml').write_text('<manifest />')
+        (Path(tmp)/'AndroidManifest.xml').write_text('''<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+            <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+        </manifest>''')
         ns = runpy.run_path('scripts/packaging/android/configure_app.py')
         ns['configure_app_gradle'].__globals__['PROJECT_ROOT'] = Path(tmp)
         for _ in range(2):
@@ -36,6 +40,11 @@ with tempfile.TemporaryDirectory() as tmp:
         aligned = version=='5.34' and perf=='1'
         heap = ET.parse(manifest).find('application').get('{http://schemas.android.com/apk/res/android}largeHeap')
         assert heap == ('true' if aligned else None)
+        permissions = ET.parse(manifest).findall('uses-permission')
+        enabled = [p.get('{http://schemas.android.com/apk/res/android}name').split('.')[-1] for p in permissions
+                   if p.get('{http://schemas.android.com/tools}node') != 'remove']
+        assert sorted(enabled) == (['READ_MEDIA_AUDIO','RECEIVE_BOOT_COMPLETED','USE_BIOMETRIC'] if aligned else [])
+        assert len(permissions) == (13 if aligned else 0)
         assert 'compileSdk 36' in gradle.read_text()
         assert 'libs.androidx.core.ktx' in gradle.read_text()
         assert ('compose' not in gradle.read_text()) == aligned

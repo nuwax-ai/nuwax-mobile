@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { expect, it, vi } from "vitest";
@@ -52,12 +53,14 @@ it("预取和首次打开共享慢请求，浮层直接展示后台结果，刷�
   expect(sheet.taskLoading.value).toBe(true);
   expect(sheet.shownTasks.value).toEqual([]);
   respond(success([{ name: "日报", prompt: " 汇总昨日进度 " }, { prompt: "汇总昨日进度" }, { name: "空" }]));
-  await vi.waitFor(() => expect(sheet.taskLoading.value).toBe(false));
+  await flushPromises();
+  expect(sheet.taskLoading.value).toBe(false);
   expect(sheet.shownTasks.value).toEqual([{ name: "日报", prompt: "汇总昨日进度" }]);
   expect(api).toHaveBeenCalledOnce();
   expect(JSON.stringify(diagnostic.mock.calls)).not.toMatch(/汇总昨日进度|会话A/);
   sheet.handleRefreshTap();
-  await vi.waitFor(() => expect(sheet.shownTasks.value[0]?.prompt).toBe("后台更新"));
+  await flushPromises();
+  expect(sheet.shownTasks.value[0]?.prompt).toBe("后台更新");
   expect(api).toHaveBeenCalledTimes(2);
 });
 

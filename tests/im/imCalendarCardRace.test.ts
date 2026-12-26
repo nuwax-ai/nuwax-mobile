@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { noChatSnapshots } from "./runtimeHarness";
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
@@ -33,14 +34,17 @@ it("日程详情为空时说明内容不存在，重试中显示加载并恢复�
   const state = new Function(...Object.keys(scope), `${code}; return { load, retry, loading, failed, failureMessage, view };`)(...Object.values(scope));
   expect(state.view.value.title).toBe("上次日程");
   expect(state.loading.value).toBe(false);
-  await vi.waitFor(() => expect(state.failed.value).toBe(true));
+  await flushPromises();
+  expect(state.failed.value).toBe(true);
   expect(scope.dropChatSnapshot).toHaveBeenCalledWith("calendar", "2");
   expect(state.failureMessage.value).toBe("Mobile.Message.scheduleMissing");
   state.retry(); state.retry();
   expect(state.loading.value).toBe(true);
-  await vi.waitFor(() => expect(detail).toHaveBeenCalledTimes(2));
+  await flushPromises();
+  expect(detail).toHaveBeenCalledTimes(2);
   response.resolve({ code: "0000", data: { id: "2", category: "WORK", title: "评审" } });
-  await vi.waitFor(() => expect(state.loading.value).toBe(false));
+  await flushPromises();
+  expect(state.loading.value).toBe(false);
   expect(state.failed.value).toBe(false);
   expect(state.view.value.title).toBe("评审");
   detail.mockRejectedValueOnce(new Error("network"));
@@ -73,11 +77,13 @@ it("旧忙闲响应及卸载后的响应不能覆盖更新后的卡片", async (
     eventBus: { on: () => {}, off: () => {} }, EVENT_TYPE: { ImCustomEvent: "custom" },
   };
   const state = new Function(...Object.keys(scope), `${code}; return { load, conflicts };`)(...Object.values(scope));
-  await vi.waitFor(() => expect(fetchBusy).toHaveBeenCalledTimes(1));
+  await flushPromises();
+  expect(fetchBusy).toHaveBeenCalledTimes(1);
   await state.load();
   expect(fetchBusy).toHaveBeenCalledTimes(2);
   second.resolve(0);
-  await vi.waitFor(() => expect(state.conflicts.value).toBe(0));
+  await flushPromises();
+  expect(state.conflicts.value).toBe(0);
   first.resolve(2);
   await Promise.resolve();
   expect(state.conflicts.value).toBe(0);

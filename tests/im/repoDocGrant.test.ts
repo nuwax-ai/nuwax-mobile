@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const api = vi.hoisted(() => ({
@@ -35,14 +36,6 @@ import {
 const slug = "xcCBum7Kqz4TVJYU";
 const docText = `看看 /repo/doc/${slug}`;
 
-async function flushGrant(): Promise<void> {
-  await vi.waitFor(() => {
-    expect(api.pageBySlug.mock.calls.length + api.grantUser.mock.calls.length + api.shareSpaces.mock.calls.length).toBeGreaterThan(0);
-  });
-  await Promise.resolve();
-  await Promise.resolve();
-}
-
 beforeEach(() => {
   api.pageBySlug.mockReset();
   api.grantUser.mockReset();
@@ -68,7 +61,7 @@ describe("extractRepoDocSlugs", () => {
 describe("grantRepoDocAccessAfterSend", () => {
   it("真人单聊：先按 slug 查文档 id，再给对端用户授权", async () => {
     grantRepoDocAccessAfterSend(docText, "7001", 1, "", "39", false, false);
-    await flushGrant();
+    await flushPromises();
     expect(api.pageBySlug).toHaveBeenCalledWith(slug, "", true);
     expect(api.grantUser).toHaveBeenCalledWith("1886", "39");
     expect(api.shareSpaces).not.toHaveBeenCalled();
@@ -76,7 +69,7 @@ describe("grantRepoDocAccessAfterSend", () => {
 
   it("群聊：shares/spaces 使用会话空间 id，不用文档接口返回的 spaceId", async () => {
     grantRepoDocAccessAfterSend(docText, "7100", 2, "53269189", "", false, false);
-    await flushGrant();
+    await flushPromises();
     expect(api.pageBySlug).toHaveBeenCalledWith(slug, "", true);
     expect(api.shareSpaces).toHaveBeenCalledWith("1886", "53269189", REPO_DOC_GROUP_PERM_BITS);
     expect(api.grantUser).not.toHaveBeenCalled();
@@ -88,21 +81,21 @@ describe("grantRepoDocAccessAfterSend", () => {
       data: { records: [{ convId: "7100", convType: 2, spaceId: "53269189" }] },
     });
     grantRepoDocAccessAfterSend(docText, "7100", 2, "", "", false, false);
-    await vi.waitFor(() => expect(api.shareSpaces).toHaveBeenCalled());
+    await flushPromises();
     expect(api.conversations).toHaveBeenCalledWith("", 50, true, true);
     expect(api.shareSpaces).toHaveBeenCalledWith("1886", "53269189", 17);
   });
 
   it("文档空间与群空间相同则只查不分享", async () => {
     grantRepoDocAccessAfterSend(docText, "7100", 2, "42", "", false, false);
-    await flushGrant();
+    await flushPromises();
+    expect(api.pageBySlug).toHaveBeenCalledWith(slug, "", true);
     expect(api.shareSpaces).not.toHaveBeenCalled();
   });
 
   it("智能体单聊不授权", async () => {
     grantRepoDocAccessAfterSend(docText, "7001", 1, "", "39", true, false);
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushPromises();
     expect(api.pageBySlug).not.toHaveBeenCalled();
     expect(api.grantUser).not.toHaveBeenCalled();
   });
@@ -113,10 +106,12 @@ describe("grantRepoDocAccessAfterSend", () => {
       releaseLookup = resolve;
     }));
     grantRepoDocAccessAfterSend(docText, "7001", 1, "", "39", false, false);
-    await vi.waitFor(() => expect(api.pageBySlug).toHaveBeenCalled());
+    await flushPromises();
+    expect(api.pageBySlug).toHaveBeenCalled();
     expect(api.grantUser).not.toHaveBeenCalled();
     expect(api.shareSpaces).not.toHaveBeenCalled();
     releaseLookup!({ code: "0000", data: { id: 1886, spaceId: 42 } });
-    await vi.waitFor(() => expect(api.grantUser).toHaveBeenCalledWith("1886", "39"));
+    await flushPromises();
+    expect(api.grantUser).toHaveBeenCalledWith("1886", "39");
   });
 });

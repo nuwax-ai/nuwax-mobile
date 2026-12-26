@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { expect, it, vi } from "vitest";
@@ -40,7 +41,8 @@ it("refetches the same keyword after clearing, rejects a stale response, and ret
   expect(scope.msgRows.value).toEqual(["fresh"]);
   page.handleClear();
   page.submitKeyword("same");
-  await vi.waitFor(() => expect(message.failed.value).toBe(true));
+  await flushPromises();
+  expect(message.failed.value).toBe(true);
   page.runSearch();
   await Promise.resolve();
   expect(scope.msgRows.value).toEqual(["recovered"]);
@@ -74,7 +76,8 @@ it("retains the group-member cursor after a rejected request and resumes without
   expect(chainRunning.value).toBe(false);
   expect(saved).not.toHaveBeenCalled();
   page.handleChainRetry();
-  await vi.waitFor(() => expect(saved).toHaveBeenCalledOnce());
+  await flushPromises();
+  expect(saved).toHaveBeenCalledOnce();
   expect(members.value).toEqual([{userId:"1"}, {userId:"2"}]);
   expect(fetch.mock.calls).toEqual([["g", "page2"], ["g", "page2"]]);
   expect(chainFailed.value).toBe(false);

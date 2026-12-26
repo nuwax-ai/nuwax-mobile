@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -65,7 +66,8 @@ describe('鸿蒙 WebView 共享回调', () => {
     const handler = h.api.createTelSchemeHandler();
     expect(handler.start({ getRequestUrl: () => 'tel:10086' })).toBe(true);
     expect(handler.start({ getRequestUrl: () => 'tel:10010' })).toBe(true);
-    await vi.waitFor(() => expect(h.warn).toHaveBeenCalledTimes(2));
+    await flushPromises();
+    expect(h.warn).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(h.warn.mock.calls)).not.toMatch(/10086|10010/);
   });
 
@@ -76,7 +78,8 @@ describe('鸿蒙 WebView 共享回调', () => {
     const ia = { getSuggestedFileName: () => 'a.txt', getGuid: () => 'a', start: vi.fn(), cancel: vi.fn() };
     const ib = { getSuggestedFileName: () => 'b.txt', getGuid: () => 'b', start: vi.fn(), cancel: vi.fn() };
     a.before(ia); b.before(ib);
-    await vi.waitFor(() => expect(ib.start).toHaveBeenCalled());
+    await flushPromises();
+    expect(ib.start).toHaveBeenCalled();
     expect(ia.start).toHaveBeenCalledWith('/tmp/download/a.txt.0');
     expect(ib.start).toHaveBeenCalledWith('/tmp/download/b.txt.1');
     await Promise.all([b.finish(ib), a.finish(ia)]);
@@ -97,7 +100,8 @@ describe('鸿蒙 WebView 共享回调', () => {
     b.before(ib);
     a.failed(ia);
     completeFirst(['uri-a']);
-    await vi.waitFor(() => expect(ib.start).toHaveBeenCalledOnce());
+    await flushPromises();
+    expect(ib.start).toHaveBeenCalledOnce();
     expect(ia.start).not.toHaveBeenCalled();
     expect(ia.cancel).not.toHaveBeenCalled();
     await a.finish(ia);
@@ -121,7 +125,8 @@ describe('鸿蒙 WebView 共享回调', () => {
     const delegate = h.api.createDownloadDelegate();
     const item = { getSuggestedFileName: () => 'x', getGuid: () => 'x', start: vi.fn(), cancel: vi.fn() };
     delegate.before(item);
-    await vi.waitFor(() => expect(item.cancel).toHaveBeenCalledOnce());
+    await flushPromises();
+    expect(item.cancel).toHaveBeenCalledOnce();
     delegate.failed(item);
     await delegate.finish(item);
     expect(h.copyFile).not.toHaveBeenCalled();
@@ -135,7 +140,9 @@ describe('鸿蒙 WebView 共享回调', () => {
     const failed = { getSuggestedFileName: () => 'failed', getGuid: () => 'failed', start: vi.fn(() => { throw new Error('start'); }), cancel: vi.fn() };
     delegate.before(empty);
     delegate.before(failed);
-    await vi.waitFor(() => { expect(empty.cancel).toHaveBeenCalledOnce(); expect(failed.cancel).toHaveBeenCalledOnce(); });
+    await flushPromises();
+    expect(empty.cancel).toHaveBeenCalledOnce();
+    expect(failed.cancel).toHaveBeenCalledOnce();
     expect(empty.start).not.toHaveBeenCalled();
     await delegate.finish(failed);
     expect(h.copyFile).not.toHaveBeenCalled();
@@ -149,7 +156,8 @@ describe('鸿蒙 WebView 共享回调', () => {
     const delegate = h.api.createDownloadDelegate();
     const item = { getSuggestedFileName: () => 'x', getGuid: () => 'x', start: vi.fn(), cancel: vi.fn() };
     delegate.before(item);
-    await vi.waitFor(() => expect(item.start).toHaveBeenCalledOnce());
+    await flushPromises();
+    expect(item.start).toHaveBeenCalledOnce();
     await expect(delegate.finish(item)).rejects.toThrow(failure);
     if (failure === 'open') expect(h.close).toHaveBeenCalledWith({ fd: 'source' });
     else {

@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import { loadUtsClass } from "../im/runtimeHarness";
 import { buildImQuickCreateDraft, ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
@@ -95,7 +96,8 @@ it("投递失败按原客户端消息 ID 重发 Task 文本，后续草稿不受
   h.request.mockRejectedValueOnce(new Error("offline"));
   h.view.delivery.handleSend();
   h.composer.inputText.value = "下一条消息";
-  await vi.waitFor(() => expect(h.failed).toHaveBeenCalledWith("key"));
+  await flushPromises();
+  expect(h.failed).toHaveBeenCalledWith("key");
   await h.view.delivery.sendWithRow(h.journal.mock.calls[0][0]);
   expect(h.request).toHaveBeenCalledTimes(2);
   expect(h.request.mock.calls[1]).toEqual(h.request.mock.calls[0]);
@@ -107,7 +109,8 @@ it("切换快速创建直接替换原草稿，已有回复和附件不会被示�
   h.composer.inputText.value = "已有草稿";
   h.composer.openGuidePromptSheet("Task", "title");
   h.composer.handleGuidePromptSelected("工作汇总");
-  await vi.waitFor(() => expect(h.composer.inputText.value).toBe("工作汇总"));
+  await flushPromises();
+  expect(h.composer.inputText.value).toBe("工作汇总");
   expect(h.uni.showModal).not.toHaveBeenCalled();
   h.composer.quoteTarget.value = { msgId: "reply" };
   h.view.attachments.stagedImages.value = ["local-image"];

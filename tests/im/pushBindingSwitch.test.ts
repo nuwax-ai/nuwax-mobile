@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getApiBaseUrl, setApiBaseUrl } from '@/constants/config.uts';
 import { apiImDeviceRegister, apiImDeviceUnregister, getImDeviceId, revokeManagedImPushBinding } from '@/servers/im.uts';
@@ -76,7 +77,8 @@ describe('App push binding handoff', () => {
       data: { registrationId: releaseId, environment: 'test', active: false } });
     runAuthKickSideEffect();
     expect(clearNotificationsOnAppOpen).toHaveBeenCalledOnce();
-    await vi.waitFor(() => expect(storage.get(IM_PUSH_BINDING_KEY)).toBe([origin, releaseId, '0'].join('\t')));
+    await flushPromises();
+    expect(storage.get(IM_PUSH_BINDING_KEY)).toBe([origin, releaseId, '0'].join('\t'));
     expect(request.mock.calls.map(([options]) => options.method)).toEqual(['DELETE']);
     expect(request.mock.calls[0][0].url).toContain(`/push-binding?registrationId=${activeId}`);
   });

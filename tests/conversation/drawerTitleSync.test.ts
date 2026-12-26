@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { transformWithOxc } from "vite";
@@ -35,7 +36,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 beforeEach(() => { clearDrawerTitles(); vi.clearAllMocks(); });
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe("标题写回保护", () => {
   it("写回前的旧请求、写回后尚未同步的读副本都不能覆盖；确认后接受其它端改名", () => {
@@ -105,7 +106,8 @@ describe("滚动与请求时序", () => {
     children[2].name = "刚手动改名";
     children[2].titlePending = false;
     response.resolve({ code: "0000", data: { topic: "刚落库的标题" } });
-    await vi.waitFor(() => expect(state.pendingProjectTitleIds.size).toBe(0));
+    await flushPromises();
+    expect(state.pendingProjectTitleIds.size).toBe(0);
     expect(state.publishDrawerTitleChange).toHaveBeenCalledExactlyOnceWith(
       "conversation", 11, "刚落库的标题", "", { session: "current" },
     );
@@ -113,6 +115,7 @@ describe("滚动与请求时序", () => {
   });
 
   it("忙碌时多个刷新合并为一次补刷，旧回包不能回滚刚写入的标题", async () => {
+    vi.useFakeTimers();
     const first = deferred<any>();
     const second = deferred<any>();
     const request = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
@@ -126,9 +129,11 @@ describe("滚动与请求时序", () => {
     first.resolve({ code: 0, data: [{ id: 11, topic: "旧标题" }] });
     await pending;
     expect(state.conversationList.value[0].topic).toBe("新标题");
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(request).toHaveBeenCalledTimes(2);
     second.resolve({ code: 0, data: [{ id: 11, topic: "新标题" }] });
-    await vi.waitFor(() => expect(state.conversationRequestPromise).toBeNull());
+    await flushPromises();
+    expect(state.conversationRequestPromise).toBeNull();
     expect(request).toHaveBeenCalledTimes(2);
   });
 

@@ -79,7 +79,7 @@ it('鸿蒙缓存重进不等首帧放行，未命中缓存的首进仍等待首�
 it.each([
   [1, 12, [10, 11, 12], true],
   [3, 12, [10, 11, 12], true],
-  [4, 12, [9, 10, 11, 12], false],
+  [4, 13, [9, 10, 11, 12], false],
   [1, 13, [10, 11, 12], false],
   [3, 12, [9, 10, 12], false],
   [1, 0, [10, 11, 12], false],
@@ -104,6 +104,28 @@ it.each([
   expect(f.bottom).toHaveBeenCalledTimes(fast ? 1 : 0);
   expect(t.view.realtime.reportReadIfNeeded).toHaveBeenCalledWith(12);
 });
+it('缓存尾部完整时先钉住首条未读，同步新增消息不挪动分隔线', async () => {
+  const f = fixture([{msgId: 'cached'}]);
+  const t = f.timeline;
+  Object.assign(t, { entryUnreadSnapshot: 4, entryLastMsgSeq: 12, unreadViewportRead: true });
+  const place = t.scrollToAnchorWithSettle = vi.fn();
+  t.mergeSyncedMessages = () => {
+    t.messages.value = [8, 9, 10, 11, 12].map(seq => Object.assign(new ImMsgRow(), {msgId: String(seq), seq}));
+  };
+  const pending = f.initHistory();
+  await Promise.resolve();
+  expect(place).toHaveBeenCalledWith('msg-9');
+  expect(t.unreadDividerMsgId.value).toBe('9');
+  expect(t.view.realtime.reportReadIfNeeded).not.toHaveBeenCalled();
+  t.messages.value.push(Object.assign(new ImMsgRow(), {msgId: '13', seq: 13}));
+  f.finish();
+  await pending;
+  await t.locateFirstUnread();
+  expect(place).toHaveBeenCalledOnce();
+  expect(t.unreadDividerMsgId.value).toBe('9');
+  expect(f.bottom).not.toHaveBeenCalled();
+});
+
 it('opens cached chats at the latest message, then follows fresh sync', async () => {
   const f = fixture([{msgId:'cached'}]);
   await f.initHistory();
@@ -1001,6 +1023,21 @@ it('expands the first window when measured rows are shorter than cached video es
   expect(timeline.chatRowOffsets.at(end) - timeline.chatRowOffsets.at(expanded)).toBeGreaterThanOrEqual(1000);
 });
 
+it.each(['APP-ANDROID', 'APP-IOS'])('%s 缓存未读首屏只挂足够贴底或定位的消息，分隔线目标行不得被占位替换', platform => {
+  for (const unread of [3, 4]) {
+    const { timeline: t, rows } = firstPageFixture(platform, 640);
+    t.entryFromCache.value = true;
+    t.entryUnreadSnapshot = unread;
+    t.unreadViewportRead = true;
+    t.syncChatWindowRows();
+    t.updateChatWindow(true);
+    const range = t.chatRenderWindow.value;
+    expect(range.start).toBeGreaterThan(0);
+    expect(range.end).toBe(rows.length);
+    expect(range.start).toBeLessThanOrEqual(rows.length - unread);
+  }
+});
+
 it('leaves short conversations and unread or search entry targets fully addressable', () => {
   for (const scenario of ['short', 'unread', 'search', 'collapsed']) {
     const { timeline, rows } = firstPageFixture('APP-ANDROID');
@@ -1733,6 +1770,34 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 缓存列表先于 onShow
   expect(timeline.putChatAnchorInWindow).toHaveBeenCalledOnce();
   expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
   expect(pin).toHaveBeenCalledTimes(platform === 'APP-ANDROID' ? 1 : 0);
+});
+
+it.each(['首条未读贴顶', '不足一屏贴底', '用户已接管'])('缓存未读只在目标就位时提前显示，恢复页面不重复定位（%s）', scenario => {
+  let top = 280, end = 870, active = false;
+  const t = entryLayout('APP-ANDROID', () => end, {
+    isChatActive: () => active, canLayoutBeforeFirstShow: () => !active,
+  }, () => ({ top, height: 78 }));
+  t.view.gestures = { pullEntryDialog: false };
+  t.entryFromCache.value = true;
+  t.unreadViewportRead = true;
+  t.unreadDividerMsgId.value = '10';
+  t.scrollToAnchorWithSettle('msg-10');
+  t.noteChatListLaidOut();
+  expect(t.listSettled.value).toBe(false);
+  if (scenario === '不足一屏贴底') end = 698;
+  else top = 100;
+  t.entryUserTouched = scenario === '用户已接管';
+  t.noteChatListLaidOut();
+  if (t.entryUserTouched) {
+    expect(t.listSettled.value).toBe(false);
+    expect(t.scheduleJumpLatestCheck).not.toHaveBeenCalled();
+    return;
+  }
+  expect(t.listSettled.value).toBe(true);
+  active = true;
+  t.resumeDeferredAnchor();
+  expect(t.putChatAnchorInWindow).toHaveBeenCalledOnce();
+  expect(t.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
 });
 
 it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 首次布局还没滚到底时保留定位，转入后台不揭幕', platform => {

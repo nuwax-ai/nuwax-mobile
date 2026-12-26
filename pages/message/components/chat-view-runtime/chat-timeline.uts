@@ -26,7 +26,7 @@ import { mergeAgentStatusItems, parseAgentStatusDetail } from "@/utils/im/imAgen
 import { pinChatBottomBeforeDraw, preserveImPrependAnchor, forceScrollToElement } from "@/utils/im/imPrependAnchor";
 import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
 import { noteImLocalSeq } from "@/utils/im/imSeqWatermarks";
-import { CHAT_ENTRY_PAGE_SIZE, ChatScrollMemo, setCachedChatScroll } from "@/utils/im/imChatCache";
+import { CHAT_ENTRY_PAGE_SIZE, ChatScrollMemo, isRecentServerChatPage, setCachedChatScroll } from "@/utils/im/imChatCache";
 import { ChatHistorySource } from "./chat-history-source";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
 import { setChatLocateLoadingVisible, setChatLocateLoadingInline } from "@/utils/chatLocateLoading.uts";
@@ -376,20 +376,28 @@ export class ChatTimeline {
       // #endif
     }
     // #ifdef APP
-    if (!this.tryRevealCachedBottom()) this.tryRevealUnreadAnchor();
+    if (this.tryRevealCachedBottom()) return;
+    // #ifdef APP-ANDROID
+    this.pinUnreadBeforeDraw();
+    // #endif
+    this.tryRevealUnreadAnchor();
     // #endif
   }
 
   // #ifdef APP
   private isUnreadEntryAnchor(anchor: string): boolean {
+    return !this.listSettled.value && this.hasUnreadTarget(anchor);
+  }
+
+  private hasUnreadTarget(anchor: string): boolean {
     const id = this.unreadDividerMsgId.value;
-    return id.length > 0 && anchor == "msg-" + id && !this.listSettled.value &&
+    return id.length > 0 && anchor == "msg-" + id &&
       this.entryFromCache.value && this.unreadViewportRead && !this.entryUserTouched &&
       this.pendingJumpId.length == 0 && !this.jumpLocating && !this.view.gestures.pullEntryDialog;
   }
 
   /** 仅当首条未读已贴顶，或剩余内容不足一屏且已经贴底时，略过定时重定位。 */
-  private tryRevealUnreadAnchor(): boolean {
+  private tryRevealUnreadAnchor(reason: string = "anchor"): boolean {
     const anchor = this.settlingAnchor;
     if (!this.isUnreadEntryAnchor(anchor) || this.scrollAnchor.value != anchor || !this.canMeasureEntry()) return false;
     const body = uni.getElementById("im-chat-body");
@@ -405,10 +413,38 @@ export class ChatTimeline {
       const tail = end.getBoundingClientRect();
       if (tail.height <= 0 || tail.top < rect.top || tail.top + tail.height > viewport.top + viewport.height + 1) return false;
     }
-    this.finishSettle("anchor");
+    this.finishSettle(reason);
     this.cancelSettle();
     return true;
   }
+
+  // #ifdef APP-ANDROID
+  // 安卓首个布局回调里的滚动位置可能在绘制前被原生列表重置。
+  // 和贴底共用一次性守卫，用户触摸、换目标或离页即撤销；仍须实测落位才能显示。
+  private pinUnreadBeforeDraw(): void {
+    const anchor = this.settlingAnchor;
+    if (this.cancelEntryBottomPin != null || !this.isUnreadEntryAnchor(anchor) ||
+        this.scrollAnchor.value != anchor || !this.canMeasureEntry()) return;
+    this.cancelEntryBottomPin = pinChatBottomBeforeDraw("im-chat-body", anchor,
+      (): boolean => this.scrollAnchor.value == anchor && this.hasUnreadTarget(anchor) && this.canMeasureEntry(),
+      (): void => { this.cancelEntryBottomPin = null; }, false, true);
+  }
+
+  // 原生滚动偶尔不派发 @scroll，只在原 150ms 重试窗口内复核落点。
+  private probeUnreadAnchor(version: number, anchor: string, deadline: number, retry: () => void): void {
+    this.settleTimer = setTimeout((): void => {
+      this.settleTimer = 0;
+      if (version != this.settleVersion || !this.canSettleEntry() || this.listSettled.value) return;
+      if (this.entryLaidOutAt > 0 && this.tryRevealUnreadAnchor("probe")) return;
+      const remaining = Math.max(0, deadline - Date.now());
+      if (remaining < 20 || !this.isUnreadEntryAnchor(anchor) || this.scrollAnchor.value != anchor) {
+        this.settleTimer = setTimeout(retry, remaining);
+        return;
+      }
+      this.probeUnreadAnchor(version, anchor, deadline, retry);
+    }, 20);
+  }
+  // #endif
 
   // 消息、锚点、页面显示回调的先后顺序因平台而异。只消费已经落位的缓存首屏，
   // 未测到末行时保留原来的定位重试。
@@ -1793,6 +1829,12 @@ export class ChatTimeline {
         return;
       }
       // #endif
+      // #ifdef APP-ANDROID
+      if (this.isUnreadEntryAnchor(anchorId) && this.view.session.isChatActive()) {
+        this.probeUnreadAnchor(version, anchorId, Date.now() + 150, retry);
+        return;
+      }
+      // #endif
       this.settleTimer = setTimeout(retry, 150);
     });
   }
@@ -3137,17 +3179,34 @@ export class ChatTimeline {
   }
 
   /** 逐条核对缓存尾部与列表快照。缺条、顺序变化或本地占位仍需先同步再定位。 */
-  private cachedUnreadTailReady(): boolean {
+  private cachedUnreadTailReady(cached: UTSJSONObject[]): boolean {
     const n = this.entryUnreadSnapshot;
     const end = this.entryLastMsgSeq;
     if (n < 1 || n > this.MSG_PAGE_SIZE || end < n || this.pendingJumpId.length > 0 || this.entryUserTouched ||
         !this.entryFollowLatest || this.view.gestures.pullEntryDialog) return false;
     const rows = this.messages.value;
     if (rows.length < n) return false;
+    let contiguous = true;
     for (let i = 0; i < n; i++) {
       const row = rows[rows.length - 1 - i];
-      // Android 服务端序号和下标计算结果可能使用不同的 Number 子类型。
-      if (row.local || row.msgId.length == 0 || !(row.seq > 0) || Math.abs(row.seq - (end - i)) > 0) return false;
+      if (row.local || row.msgId.length == 0 || !(row.seq > 0)) return false;
+      if (i == 0 && Math.abs(row.seq - end) > 0) return false;
+      if (i > 0 && row.seq >= rows[rows.length - i].seq) return false;
+      if (Math.abs(row.seq - (end - i)) > 0) contiguous = false;
+    }
+    if (contiguous) return true;
+    // 单人删除或不可见消息可让最新一页的 seq 天然跳号。仅对近期服务端原页，
+    // 核对倒数 N 条的会话、消息标识和顺序；缺行、占位或旧快照仍先同步。
+    const convId = this.view.session.convId.value;
+    if (cached.length < n || !isRecentServerChatPage(convId, cached)) return false;
+    const first = cached[0];
+    if (first == null) return false;
+    const newestFirst = Math.abs(readNumber(first, "seq", 0) - end) == 0;
+    for (let i = 0; i < n; i++) {
+      const raw = cached[newestFirst ? i : cached.length - 1 - i];
+      const row = rows[rows.length - 1 - i];
+      if (raw == null || readString(raw, "convId") != convId || readString(raw, "msgId") != row.msgId ||
+          Math.abs(readNumber(raw, "seq", 0) - row.seq) > 0) return false;
     }
     return true;
   }
@@ -3318,7 +3377,7 @@ export class ChatTimeline {
       if (this.unreadViewportRead) {
         // 缓存尾部不完整时，先同步再倒数；已齐时按原规则贴底或钉分隔线。
         // 保持同步完成后报读，用户上滑后不再跟随。
-        const ready = this.cachedUnreadTailReady();
+        const ready = this.cachedUnreadTailReady(cached);
         const showCachedTail = ready && this.entryUnreadSnapshot <= 3;
         if (showCachedTail) {
           this.unreadViewportRead = false;

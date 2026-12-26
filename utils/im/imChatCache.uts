@@ -18,7 +18,25 @@ import { getImSessionStamp } from "./imSessionScope";
  * 同会话同淘汰（没有 records 窗口的位置记忆无意义）。
  */
 
-const chatRecordsCache = new Map<string, UTSJSONObject[]>();
+class CachedEntryPage {
+  records: UTSJSONObject[];
+  receivedAt: number;
+  constructor(records: UTSJSONObject[], receivedAt: number) {
+    this.records = records;
+    this.receivedAt = receivedAt;
+  }
+}
+const chatRecordsCache = new Map<string, CachedEntryPage>();
+
+/** 仅限刚取回的同一批服务端数据，不给磁盘回填、旧账号或失效页面提供跳号依据。 */
+export function isRecentServerChatPage(convId: string, records: UTSJSONObject[]): boolean {
+  ensureCacheSession();
+  const page = chatRecordsCache.get(convId);
+  if (page == null || page.records !== records || page.receivedAt <= 0) return false;
+  const age = Date.now() - page.receivedAt;
+  return age >= 0 && age <= 60000;
+}
+
 const chatDeleteVersions = new Map<string, number>();
 // 只在请求在途期间记录删除和表情快照，回包时按消息合并。
 export class ChatReadChanges {
@@ -130,7 +148,7 @@ export function getCachedChatRecords(convId: string): UTSJSONObject[] | null {
     return null;
   }
   const cached = chatRecordsCache.get(convId);
-  if (cached != null && cached.length > 0) return cached;
+  if (cached != null && cached.records.length > 0) return cached.records;
   const page = readChatSnapshot("page", convId);
   if (page == null || !Array.isArray(page["records"])) return null;
   const records = page["records"] as UTSJSONObject[];
@@ -160,17 +178,17 @@ export function setCachedChatRecords(convId: string, records: UTSJSONObject[], h
   }
   const page = records.slice(0, CHAT_ENTRY_PAGE_SIZE);
   const more = records.length > CHAT_ENTRY_PAGE_SIZE ? true : hasMore;
-  rememberPage(convId, page, more);
+  rememberPage(convId, page, more, Date.now());
   saveChatSnapshot("page", convId, { records: page, hasMore: more } as UTSJSONObject);
 }
 
-function rememberPage(convId: string, records: UTSJSONObject[], hasMore: boolean | null): void {
+function rememberPage(convId: string, records: UTSJSONObject[], hasMore: boolean | null, receivedAt: number = 0): void {
   const existedIdx = chatCacheOrder.indexOf(convId);
   if (existedIdx >= 0) {
     chatCacheOrder.splice(existedIdx, 1);
   }
   chatCacheOrder.push(convId);
-  chatRecordsCache.set(convId, records);
+  chatRecordsCache.set(convId, new CachedEntryPage(records, receivedAt));
   if (hasMore == null) chatHasMoreCache.delete(convId);
   else chatHasMoreCache.set(convId, hasMore);
   while (chatCacheOrder.length > CHAT_CACHE_MAX_CONVS) {

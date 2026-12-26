@@ -110,6 +110,25 @@ function pinFixture(pixelRatio = 1) {
     unlaid: () => { body.height = 0; },
   };
 }
+it('未读行在首屏排版后被重置时，绘制前恢复行顶，短尾部停在底部且不阻止绘制', () => {
+  const f = pinFixture(2);
+  let active = true;
+  expect(f.pin('body', 'end', () => active, null, false, true)).toBeTypeOf('function');
+  expect(f.scrollY).toBe(2996);
+  f.view.scrollTo(0, 0);
+  expect(f.draw()).toBe(false);
+  expect(f.scrollY).toBe(2996);
+  f.clampScroll(2400);
+  f.view.scrollTo(0, 0);
+  expect(f.draw()).toBe(false);
+  expect(f.scrollY).toBe(2400);
+  expect(f.draw()).toBe(true);
+  active = false;
+  f.view.scrollTo(0, 20);
+  expect(f.draw()).toBe(true);
+  expect(f.scrollY).toBe(20);
+  expect(f.observer.removeOnPreDrawListener).toHaveBeenCalledOnce();
+});
 it('缓存进群转场多帧稳定后才重排，仍在错位画面绘制前贴底', () => {
   const f = pinFixture();
   expect(f.install()).toBeTypeOf('function');

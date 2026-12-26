@@ -104,6 +104,81 @@ it.each([
   expect(f.bottom).toHaveBeenCalledTimes(fast ? 1 : 0);
   expect(t.view.realtime.reportReadIfNeeded).toHaveBeenCalledWith(12);
 });
+it.each([3, 4])('最新服务端页本身跳号时，重进按 %i 条真实可见消息定位，不等再次同步', async n => {
+  const cache = loadUtsClass('utils/im/imChatCache.uts',
+    '({ getCachedChatRecords, setCachedChatRecords, isRecentServerChatPage })',
+    { getImSessionStamp: () => 'me' });
+  const records = [16, 14, 13, 12, 11].map(seq => ({ convId: 'a', seq, msgId: String(seq) }));
+  cache.setCachedChatRecords('a', n === 3 ? records : records.slice().reverse(), true);
+  const f = fixture(cache.getCachedChatRecords('a'), true, {
+    isRecentServerChatPage: cache.isRecentServerChatPage,
+    ...loadUtsClass('pages/message/components/chat-view-model/message-record.uts', '({readNumber, readString})', {}),
+  });
+  const t = f.timeline;
+  Object.assign(t, { entryUnreadSnapshot: n, entryLastMsgSeq: 16, unreadViewportRead: true });
+  const place = t.scrollToAnchorWithSettle = vi.fn();
+  t.mergeSyncedMessages = () => {
+    t.messages.value = records.slice().reverse().map(r => Object.assign(new ImMsgRow(), r));
+  };
+  const pending = f.initHistory();
+  await Promise.resolve();
+  if (n === 3) expect(f.bottom).toHaveBeenCalledOnce();
+  else expect(place).toHaveBeenCalledWith('msg-12');
+  expect(t.view.realtime.reportReadIfNeeded).not.toHaveBeenCalled();
+  f.finish();
+  await pending;
+  expect(t.unreadDividerMsgId.value).toBe(n === 4 ? '12' : '');
+  expect(t.view.realtime.reportReadIfNeeded).toHaveBeenCalledWith(16);
+});
+
+it('原页仍有中间消息而渲染行缺失时，不能把本地缺条当作服务端跳号', async () => {
+  const records = [16, 15, 14, 13].map(seq => ({ convId: 'a', seq, msgId: String(seq) }));
+  const f = fixture(records, true, {
+    isRecentServerChatPage: () => true,
+    ...loadUtsClass('pages/message/components/chat-view-model/message-record.uts', '({readNumber, readString})', {}),
+  });
+  const t = f.timeline;
+  Object.assign(t, { entryUnreadSnapshot: 3, entryLastMsgSeq: 16, unreadViewportRead: true });
+  t.mergeSyncedMessages = () => {
+    t.messages.value = [13, 14, 16].map(seq => Object.assign(new ImMsgRow(), { msgId: String(seq), seq }));
+  };
+  const pending = f.initHistory();
+  await Promise.resolve();
+  expect(f.bottom).not.toHaveBeenCalled();
+  expect(t.unreadViewportRead).toBe(true);
+  f.finish();
+  await pending;
+});
+
+it('跳号页只信当前账号最近拉取的同一份缓存，不信磁盘、已失效、已过期或被替换的页', () => {
+  const records = [{ convId: 'a', seq: 16, msgId: '16' }];
+  let account = 'one';
+  const cache = loadUtsClass('utils/im/imChatCache.uts',
+    '({getCachedChatRecords, setCachedChatRecords, invalidateCachedChatRecords, isRecentServerChatPage})',
+    { getImSessionStamp: () => account, readChatSnapshot: () => ({ records, hasMore: true }) });
+  const valid = (page: unknown) => cache.isRecentServerChatPage('a', page);
+  const fresh = () => {
+    cache.setCachedChatRecords('a', records, true);
+    return cache.getCachedChatRecords('a');
+  };
+  vi.useFakeTimers();
+  try {
+    expect(valid(cache.getCachedChatRecords('a'))).toBe(false);
+    const page = fresh();
+    expect(valid(page)).toBe(true);
+    vi.advanceTimersByTime(61000);
+    expect(valid(page)).toBe(false);
+    const replaced = fresh();
+    const removed = fresh();
+    expect(valid(replaced)).toBe(false);
+    cache.invalidateCachedChatRecords('a');
+    expect(valid(removed)).toBe(false);
+    const old = fresh();
+    account = 'two';
+    expect(valid(old)).toBe(false);
+  } finally { vi.useRealTimers(); }
+});
+
 it('缓存尾部完整时先钉住首条未读，同步新增消息不挪动分隔线', async () => {
   const f = fixture([{msgId: 'cached'}]);
   const t = f.timeline;
@@ -1770,6 +1845,53 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 缓存列表先于 onShow
   expect(timeline.putChatAnchorInWindow).toHaveBeenCalledOnce();
   expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
   expect(pin).toHaveBeenCalledTimes(platform === 'APP-ANDROID' ? 1 : 0);
+});
+
+it('安卓首条未读转场后保留绘制前保护，用户一触摸就停止校正', () => {
+  let top = 920;
+  const pin = vi.fn(() => { top = 100; return vi.fn(); });
+  const t = entryLayout('APP-ANDROID', () => 1200, {
+    isChatActive: () => false, canLayoutBeforeFirstShow: () => true,
+  }, () => ({ top, height: 70 }), { pinChatBottomBeforeDraw: pin });
+  t.view.gestures = { pullEntryDialog: false };
+  t.entryFromCache.value = true;
+  t.unreadViewportRead = true;
+  t.unreadDividerMsgId.value = '10';
+  t.scrollToAnchorWithSettle('msg-10');
+  t.noteChatListLaidOut();
+  expect(t.listSettled.value).toBe(true);
+  const keep = (pin.mock.calls[0] as any)[2];
+  expect(keep()).toBe(true);
+  t.entryUserTouched = true;
+  expect(keep()).toBe(false);
+  t.releaseEntryBottomPin();
+});
+
+it.each(['原生滚动没有回调', '页面离开', '用户已接管'])('安卓缓存分隔线在首帧之后才落位时复核位置（%s）', async scenario => {
+  vi.useFakeTimers();
+  try {
+    let top = 930;
+    const t = entryLayout('APP-ANDROID', () => 1200, {}, () => ({ top, height: 78 }));
+    t.view.gestures = { pullEntryDialog: false };
+    t.entryFromCache.value = true;
+    t.unreadViewportRead = true;
+    t.unreadDividerMsgId.value = '10';
+    t.scrollToAnchorWithSettle('msg-10');
+    await vi.advanceTimersByTimeAsync(1);
+    t.noteChatListLaidOut();
+    expect(t.listSettled.value).toBe(false);
+    if (scenario === '页面离开') t.cancelSettle();
+    if (scenario === '用户已接管') t.entryUserTouched = true;
+    await vi.advanceTimersByTimeAsync(28);
+    top = 100;
+    await vi.advanceTimersByTimeAsync(36);
+    expect(t.listSettled.value).toBe(scenario === '原生滚动没有回调');
+    if (t.listSettled.value) {
+      await vi.advanceTimersByTimeAsync(200);
+      expect(t.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+    }
+    t.cancelSettle();
+  } finally { vi.useRealTimers(); }
 });
 
 it.each(['首条未读贴顶', '不足一屏贴底', '用户已接管'])('缓存未读只在目标就位时提前显示，恢复页面不重复定位（%s）', scenario => {

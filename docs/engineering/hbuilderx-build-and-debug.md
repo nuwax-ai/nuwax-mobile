@@ -4,79 +4,107 @@
 
 ## 构建工具链（重要）
 
-**本项目没有 `uni` CLI / vite 的 npm scripts，所有平台的编译、运行、打包都必须通过 HBuilderX 完成**（本机安装版本 5.34，路径 `/Applications/HBuilderX.app`）。uni-app x 的 uts/uvue 编译依赖 HBuilderX 内置的编译器，不要尝试 `npx vite build` 或 `npm run dev` 来跑 App 端。
+本项目用 HBuilderX 编译 uni-app x 的 UTS / UVue 源码。已有安装包可直接用原生工具调试。
 
 - HBuilderX CLI：`/Applications/HBuilderX.app/Contents/MacOS/cli`（建议软链或加入 PATH：`ln -sf /Applications/HBuilderX.app/Contents/MacOS/cli /usr/local/bin/hx-cli`）
-- 内置 node：`/Applications/HBuilderX.app/Contents/HBuilderX/plugins/node/node`（v22.22.2）与 `plugins/node18/node`（v18.20.0）
-- 内置 adb：`/Applications/HBuilderX.app/Contents/HBuilderX/plugins/launcher-tools/tools/adbs/adb`（35.0.2），系统未单独安装 adb 时用它
+- 内置 node：`/Applications/HBuilderX.app/Contents/HBuilderX/plugins/node/node`与 `plugins/node18/node`（v18.20.0）
+- 内置 adb：`/Applications/HBuilderX.app/Contents/HBuilderX/plugins/launcher-tools/tools/adbs/adb`，系统未单独安装 adb 时用它
 - 使用 CLI 前先启动 HBuilderX 主程序，项目需已导入 HBuilderX（本项目导入名称为 `nuwax-mobile`，可用 `cli project list` 确认）
 
-## Android 调试（HBuilderX CLI）
+## 真机调试
 
-日常 Android 调试优先使用 HBuilderX CLI 完成，无需打开 HBuilderX 界面点按钮。
+从仓库根目录执行。先确认用户指定的平台、设备和验证范围，替换命令中的尖括号占位符。多台在线时按标识选机。只查已装应用时跳过安装和重启步骤，保留问题现场。日志只截取复现时段，分享前脱敏。
 
-```bash
-CLI=/Applications/HBuilderX.app/Contents/MacOS/cli
+- **验证当前源码**时，先启动 HBuilderX 并导入主工作区，按下方对应平台的 [HBuilderX 命令](#同步当前源码)编译运行。修改了 Android 或 iOS 原生插件时需使用包含改动的自定义基座。
+- **验证已有安装包**时，用对应平台的原生工具。调试基座可能仍需由 HBuilderX 下发业务资源。仅启动成功无法证明设备上运行的是当前提交。
+- 默认包名见 [manifest.json](../../manifest.json)。标准基座、其他产品线和独立测试包可能不同，以实际产物为准。
 
-# 1. 查看已连接设备（模拟器或真机）
-$CLI devices list
-# 输出示例：Pixel_10_Pro_XL【emulator-5554】
-# 真机需开启 USB 调试；也可用内置 adb 检查：
-# .../launcher-tools/tools/adbs/adb devices
+### iPhone 真机 · xcrun devicectl
 
-# 2. 编译并运行到 Android（默认第一台设备，标准基座）
-$CLI launch app-android --project nuwax-mobile
-
-# 常用选项：
-#   --deviceId emulator-5554     指定设备
-#   --cleanCache true            清理 uni-app x 构建缓存（编译异常/缓存不一致时用）
-#   --compile true               只编译不安装运行（快速验证编译是否通过）
-#   --continue-on-error true     编译出错后继续运行
-#   --pagePath pages/index/index --pageQuery "a=1&b=2"   指定启动页与参数
-#   --playground custom          自定义基座（需云打包基座）
-
-# 3. 查看运行日志（uni-app x 应用日志）
-$CLI logcat app-android --project nuwax-mobile
-#   --mode lastBuild   最近一次运行的日志（默认 prevBuild）
-#   --deviceId ...     指定设备
-
-# 4. 更底层的原生日志可用内置 adb：
-ADB=/Applications/HBuilderX.app/Contents/HBuilderX/plugins/launcher-tools/tools/adbs/adb
-$ADB -s emulator-5554 logcat | grep -iE "uts|uniapp|console"
-```
-
-## iOS 调试（HBuilderX CLI）
+Mac 需安装完整 Xcode。首次用 USB 连接，解锁并信任电脑，在 Xcode 的 Devices and Simulators 中完成配对。运行开发签名包时按 [Apple 开发者模式说明](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)在「设置 → 隐私与安全」中启用开发者模式，重启后确认。
 
 ```bash
-CLI=/Applications/HBuilderX.app/Contents/MacOS/cli
+xcrun --find devicectl
+xcrun devicectl list devices
+IOS_DEVICE='<目标 iPhone 的 Identifier>'
+IOS_BUNDLE=com.nuwax.app
 
-# 查看设备（真机 + 模拟器）
-$CLI devices list --platform ios-iPhone
-$CLI devices list --platform ios-simulator
+# 可选。安装已签名的真机 IPA 或 .app，脚本会检查签名、包名并回读版本
+bash scripts/packaging/ios/install-nuwax-ios.sh "$IOS_DEVICE" unpackage/debug/iOS_debug.ipa
 
-# 跑模拟器（无需签名，先验证编译/UI 用这条）
-$CLI launch app-ios --project nuwax-mobile --iosTarget simulator --deviceId <UDID>
-
-# 跑真机
-$CLI launch app-ios --project nuwax-mobile --iosTarget device --deviceId <设备序列号>
-
-# 看日志
-$CLI logcat app-ios --project nuwax-mobile
+# 核对已装版本。需要抓冷启动输出时才执行最后一条，它会结束已有进程
+xcrun devicectl device info apps --device "$IOS_DEVICE" --include-default-apps --bundle-id "$IOS_BUNDLE"
+xcrun devicectl device process launch --device "$IOS_DEVICE" --terminate-existing --console "$IOS_BUNDLE"
 ```
 
-**iOS 真机签名（重要）**：iOS 真机无法运行未签名的标准基座，三条路：
+- [安装脚本](../../scripts/packaging/ios/install-nuwax-ios.sh)只接受 `com.nuwax.app`。其他包名的已签名真机 `.app` 用 `xcrun devicectl device install app --device "$IOS_DEVICE" "<路径.app>"`。安装被拒先核对签名、Profile 是否覆盖设备以及包类型，模拟器包无法装到 iPhone。
+- `--console` 跟随新进程的标准输出和错误流。查看已有进程的系统日志用 macOS「控制台」选中 iPhone，按进程过滤。应用内 UTS 日志见下方 `logcat app-ios`。
+- 原生断点需要允许调试的开发签名和匹配符号。用 `xcrun devicectl device info processes --device "$IOS_DEVICE"` 查目标 PID，运行 `xcrun lldb`，依次输入 `device select <Identifier>`、`device process attach -p <PID>`、`breakpoint set -n <函数名>`、`continue`。调启动阶段可将上面的 `--console` 换为 `--start-stopped` 再附加。
 
-1. **模拟器** —— 无需签名，但不能装微信/支付宝，支付链路只能验证到 `app-native` 请求
-2. **重签名标准基座** —— 用自己的 Apple 证书签 `plugins/uniappx-launcher/base/iPhone_base.ipa`（bundle id `io.dcloud.uniappx`），替换后跑真机。iPhone 需开启开发者模式
-3. **自定义基座** —— 调试支付/推送/ESP 配网等原生插件时必需（标准基座不含这些 UTS 原生模块）。基座从 S3 同步，见下一节。
+### Android 真机 · adb
 
-排障要点：
+开启 USB 调试并确认手机上的授权提示。优先沿用已连接的 [adb](https://developer.android.com/tools/adb)，避免不同版本反复重启服务。无线首次配对用 `"$ADB" pair '<IP:配对端口>'`，再用 `"$ADB" connect '<IP:连接端口>'`。两个端口分别从手机读取。
 
-- 编译产物输出到 `unpackage/dist/dev/app-android/`，该目录已 gitignore，不要提交
-- 编译报错与代码状态不一致时，先加 `--cleanCache true` 重试
-- 快速检查编译是否通过（不跑设备）可参考现成脚本 [scripts/run-uni-build.sh](../../scripts/run-uni-build.sh)，它直接调起 HBuilderX 内置的 uni 编译器并把错误摘要到终端
-- 三星手机开着「安全文件夹」时，HX 会在打印「编译成功 / ready」后**静默卡死**（`pm list packages` 被 user 150 权限拦截）。处置与补丁见 [docs/engineering/hbuilderx-secure-folder-launcher-patch.md](../../docs/engineering/hbuilderx-secure-folder-launcher-patch.md)；一键修复：`node scripts/patch-hx-launcher-secure-folder.mjs --apply`（HBuilderX 升级后需重打）
-- H5/微信小程序同样走 HBuilderX（菜单 运行/发行），CLI 侧重 App 端
+```bash
+ADB=$(command -v adb || echo /Applications/HBuilderX.app/Contents/HBuilderX/plugins/launcher-tools/tools/adbs/adb)
+"$ADB" devices -l
+ANDROID_DEVICE='<状态为 device 的序列号或 IP:端口>'
+ANDROID_PACKAGE=com.nuwax.app
+
+# 可选。覆盖安装已签名 APK
+"$ADB" -s "$ANDROID_DEVICE" install -r unpackage/debug/android_debug.apk
+"$ADB" -s "$ANDROID_DEVICE" shell dumpsys package "$ANDROID_PACKAGE" | grep -E 'versionName=|versionCode='
+"$ADB" -s "$ANDROID_DEVICE" shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$ANDROID_PACKAGE"
+
+# 进程重启后重新取 PID
+APP_PID=$("$ADB" -s "$ANDROID_DEVICE" shell pidof -s "$ANDROID_PACKAGE")
+[ -n "$APP_PID" ] && "$ADB" -s "$ANDROID_DEVICE" logcat --pid="$APP_PID" -T 100
+```
+
+若启动即退，查 `"$ADB" -s "$ANDROID_DEVICE" logcat -b crash -d -t 100`。遇到签名冲突先检查基座和签名，勿直接卸载清数据。三星设备编译成功后卡住可查[安全文件夹排障](hbuilderx-secure-folder-launcher-patch.md)。
+
+### 鸿蒙真机 · hdc
+
+开启开发者选项和 USB 或无线调试，确认电脑已获授权。使用 DevEco Studio SDK 的 [hdc](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/hdc)，无线调试可用 `"$HDC" tconn '<IP:端口>'` 连接，再查设备列表。
+
+```bash
+HDC=$(command -v hdc || echo /Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc)
+"$HDC" list targets -v
+HARMONY_DEVICE='<状态为 Connected 的第一列 connect key>'
+HARMONY_BUNDLE=com.nuwax.apphm
+
+# 可选。安装本次签名的真机 HAP，先确认调试 Profile 已包含该设备的 UDID
+"$HDC" -t "$HARMONY_DEVICE" install -r "<实际路径/entry-default-signed.hap>"
+"$HDC" -t "$HARMONY_DEVICE" shell bm dump -n "$HARMONY_BUNDLE" | grep -E 'versionName|versionCode|mainElement'
+"$HDC" -t "$HARMONY_DEVICE" shell aa start -b "$HARMONY_BUNDLE" -a EntryAbility
+
+# 取主进程 PID，再持续观察它的日志
+"$HDC" -t "$HARMONY_DEVICE" shell ps -A | grep -F "$HARMONY_BUNDLE"
+"$HDC" -t "$HARMONY_DEVICE" shell hilog -P '<主进程 PID>'
+```
+
+启动即退时可用 `"$HDC" -t "$HARMONY_DEVICE" shell hilog -x -z 300` 查最近日志。若找不到入口，核对生成工程的 `AppScope/app.json5` 中的 `bundleName` 和 `entry/src/main/module.json5` 中的 `mainElement`。签名使用的 UDID 与连接用的 connect key 用途不同。
+
+### 同步当前源码
+
+使用仓库封装的 [HBuilderX CLI](../../scripts/hx-cli.sh) 准备离线资源。按平台选一组执行，`--deviceId` 填 [HBuilderX 识别的设备序列号](https://hx.dcloud.net.cn/cli/launch-app)，iPhone 单独查，勿直接套用 CoreDevice Identifier。
+
+```bash
+# iPhone 自定义基座
+pnpm hx:ios:devices
+bash scripts/hx-cli.sh launch app-ios --iosTarget device --deviceId '<iPhone 序列号>' --playground custom
+bash scripts/hx-cli.sh logcat app-ios --deviceId '<iPhone 序列号>'
+
+# Android 自定义基座
+pnpm hx:devices
+bash scripts/hx-cli.sh launch app-android --deviceId '<Android 序列号>' --playground custom
+bash scripts/hx-cli.sh logcat app-android --deviceId '<Android 序列号>'
+
+# 鸿蒙，设备连接与原生日志见上方 hdc
+bash scripts/hx-cli.sh launch app-harmony --deviceId '<鸿蒙设备序列号>'
+```
+
+编译结果与源码不一致时可加 `--cleanCache true`。需指定页面可加 `--pagePath pages/index/index --pageQuery "a=1&b=2"`。只验证 Android 编译可运行 `pnpm hx:android:compile`。iOS 模拟器单独用 `pnpm hx:ios:simulators` 查询 UDID，运行 `bash scripts/hx-cli.sh launch app-ios --iosTarget simulator --deviceId '<模拟器 UDID>'`。
 
 ## 本地自定义基座打包流程（含离线 SDK）
 
@@ -173,8 +201,6 @@ pnpm hx:android:clean      # 清缓存后运行
 pnpm hx:android:log        # Android 应用日志
 pnpm hx:ios:devices        # iOS 真机列表
 pnpm hx:ios:simulators     # iOS 模拟器列表
-pnpm hx:ios:sim -- --deviceId <UDID>      # 跑模拟器（须指定 UDID）
-pnpm hx:ios:device -- --deviceId <序列号>  # 跑真机
 pnpm hx:ios:log            # iOS 应用日志
 pnpm publish:h5            # 发行/打包 H5（Web 产物输出至 unpackage/dist/build/web/）
 ```

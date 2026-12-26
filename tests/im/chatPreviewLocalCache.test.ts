@@ -1,5 +1,6 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
-import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
+import { ImMsgAtt, ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
 import { loadUtsClass } from "./runtimeHarness";
 
 function setup(platform: string) {
@@ -51,13 +52,16 @@ it("Android 相邻页预取不更新气泡，展示后复用缓存并收录原�
   const other = "/api/f/s3/neighbour.jpg";
   const ready = vi.fn();
   fetch(other, ready, vi.fn());
-  await vi.waitFor(() => expect(ready).toHaveBeenCalledOnce());
+  await flushPromises();
+  expect(ready).toHaveBeenCalledOnce();
   expect(s.displayed).not.toHaveBeenCalled();
   show(s.origin, "/cache/fresco");
-  await vi.waitFor(() => expect(s.displayed).toHaveBeenCalledWith(s.origin, s.origin, "/cache/fresco"));
+  await flushPromises();
+  expect(s.displayed).toHaveBeenCalledWith(s.origin, s.origin, "/cache/fresco");
   expect(s.entries.get(`alice|${s.origin}`)).toBe("/cache/fresco");
   show(other, "/cache/viewer-copy");
-  await vi.waitFor(() => expect(s.displayed).toHaveBeenCalledWith(other, other, "/tmp/original.jpg"));
+  await flushPromises();
+  expect(s.displayed).toHaveBeenCalledWith(other, other, "/tmp/original.jpg");
   expect(s.nativeDownload).toHaveBeenCalledOnce();
   s.switchAccount();
   show(s.origin, "/cache/old");
@@ -72,7 +76,8 @@ it.each(["gif", "jpg"])("Android 系统预览只缓存点开的 %s，成功打�
   const selected = Object.assign(new ImMsgRow(), { msgType: "image", imageUrl: url });
   s.view.view.timeline.messages.value.push(selected);
   s.view.handleImageMsgTap(selected);
-  await vi.waitFor(() => expect(s.preview).toHaveBeenCalledOnce());
+  await flushPromises();
+  expect(s.preview).toHaveBeenCalledOnce();
   const [urls, current, , originals, opened] = s.preview.mock.calls[0];
   expect(urls).toEqual([s.origin, "/tmp/original.jpg"]);
   expect(current).toBe("/tmp/original.jpg");
@@ -81,20 +86,26 @@ it.each(["gif", "jpg"])("Android 系统预览只缓存点开的 %s，成功打�
   opened();
   expect(s.displayed).toHaveBeenCalledExactlyOnceWith(url, url, current);
   s.view.handleImageMsgTap(selected);
-  await vi.waitFor(() => expect(s.preview).toHaveBeenCalledTimes(2));
+  await flushPromises();
+  expect(s.preview).toHaveBeenCalledTimes(2);
   expect(s.nativeDownload).toHaveBeenCalledOnce();
 });
 
 it("uses the Android original cache without changing native viewer or local files", async () => {
   const s = setup("APP-ANDROID");
+  const attachment = Object.assign(new ImMsgAtt(), { url: "/api/f/s3/b.png?ak=y&w=448" });
+  s.view.view.timeline.messages.value.push(Object.assign(new ImMsgRow(), { msgType: "text", imageAtts: [attachment] }));
+  s.view.view.media.chatMediaOrigins.set(attachment.url, "/api/f/s3/b.png");
   s.view.handleImageMsgTap(s.row);
-  expect(s.native.mock.calls[0][0]).toEqual([s.origin]);
+  expect(s.native.mock.calls[0][0]).toEqual([s.origin, "/api/f/s3/b.png"]);
   const fetch = s.native.mock.calls[0][6] as (url: string, ok: (path: string) => void, fail: (message: string) => void) => void;
   const ok = vi.fn(); const fail = vi.fn();
   fetch(s.origin, ok, fail);
-  await vi.waitFor(() => expect(ok).toHaveBeenCalledTimes(1));
+  await flushPromises();
+  expect(ok).toHaveBeenCalledTimes(1);
   fetch(s.origin, ok, fail);
-  await vi.waitFor(() => expect(ok).toHaveBeenCalledTimes(2));
+  await flushPromises();
+  expect(ok).toHaveBeenCalledTimes(2);
   expect(s.nativeDownload).toHaveBeenCalledTimes(1);
   expect(s.cache).toHaveBeenCalledWith(s.origin, "image", "conversation", expect.any(Function));
   fetch("/storage/user/photo.jpg", ok, fail);
@@ -114,7 +125,8 @@ it("does not deliver an Android download after the account changes", async () =>
   const ok = vi.fn(); const fail = vi.fn();
   fetch(s.origin, ok, fail);
   s.switchAccount(); finish("/tmp/old.jpg");
-  await vi.waitFor(() => expect(fail).toHaveBeenCalledOnce());
+  await flushPromises();
+  expect(fail).toHaveBeenCalledOnce();
   expect(ok).not.toHaveBeenCalled();
 });
 
@@ -132,7 +144,8 @@ it.each(["APP-HARMONY", "APP-IOS"])("shows the cached bubble immediately and upg
   s.view.onHarmonyPreviewDisplayed("/cache/bubble.jpg");
   expect(s.displayed).not.toHaveBeenCalled();
   finish("/cache/preview.jpg");
-  await vi.waitFor(() => expect(s.view.harmonyPreviewUpgrade.value).toBe("/cache/preview.jpg"));
+  await flushPromises();
+  expect(s.view.harmonyPreviewUpgrade.value).toBe("/cache/preview.jpg");
   expect(s.view.harmonyPreviewBase.value).toBe("/cache/bubble.jpg");
   s.view.onHarmonyPreviewDisplayed("/cache/bubble.jpg");
   expect(s.displayed).not.toHaveBeenCalled();
@@ -170,7 +183,7 @@ it.each(["account", "conversation", "close", "change image"])("does not show a s
   if (change === "close") s.view.closeHarmonyPreview();
   if (change === "change image") s.view.showHarmonyPreviewImage(1);
   finish("/cache/stale.jpg");
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await flushPromises();
   expect(s.view.harmonyPreviewUpgrade.value).toBe("");
   s.view.onHarmonyPreviewDisplayed("/cache/stale.jpg");
   expect(s.displayed).not.toHaveBeenCalled();
@@ -188,9 +201,10 @@ it("loads the original on zoom and never replaces it with a late preview", async
   s.view.loadHarmonyPreviewOriginal();
   expect(s.download).toHaveBeenLastCalledWith(s.origin);
   finishOriginal("/cache/original.jpg");
-  await vi.waitFor(() => expect(s.view.harmonyPreviewUpgrade.value).toBe("/cache/original.jpg"));
+  await flushPromises();
+  expect(s.view.harmonyPreviewUpgrade.value).toBe("/cache/original.jpg");
   finishPreview("/cache/preview.jpg");
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await flushPromises();
   expect(s.view.harmonyPreviewUpgrade.value).toBe("/cache/original.jpg");
   s.view.onHarmonyPreviewDisplayed("/cache/preview.jpg");
   s.view.onHarmonyPreviewDisplayed("/cache/original.jpg");
@@ -245,7 +259,8 @@ it("uses the native action sheet on iOS and ignores a save after changing accoun
 it.each(["APP-HARMONY", "APP-IOS"])("retains an already displayed preview without a persistent index on %s", async (platform) => {
   const s = setup(platform);
   s.view.handleImageMsgTap(s.row);
-  await vi.waitFor(() => expect(s.view.harmonyPreviewUpgrade.value).toBe("/tmp/original.jpg"));
+  await flushPromises();
+  expect(s.view.harmonyPreviewUpgrade.value).toBe("/tmp/original.jpg");
   s.entries.clear(); // Simulate an unavailable or read-only persistent index.
   const other = Object.assign(new ImMsgRow(), { msgType: "image", imageUrl: "/local/other.jpg" });
   s.view.view.timeline.messages.value.push(other);

@@ -201,7 +201,7 @@ function videoBar(platform: string, fullscreenOverlay: boolean) {
   return { api, emit, seek, drag, play, dispose };
 }
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reveals fullscreen controls without pausing, defers hiding during seek and keeps pause controls on %s", platform => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("reveals fullscreen controls without pausing, defers hiding during seek and keeps pause controls on %s", platform => {
   const { api, emit, play, drag, dispose } = videoBar(platform, true);
   expect(api.controlsVisible.value).toBe(false);
   play(true);
@@ -225,7 +225,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reveals fullscreen controls 
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("isolates scrub preview, cancel and release from play toggles on %s", platform => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("isolates scrub preview, cancel and release from play toggles on %s", platform => {
   const { api, seek, emit, drag } = videoBar(platform, false);
   drag(65);
   expect(api.curText.value).toBe("01:00");

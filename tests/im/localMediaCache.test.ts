@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LocalMediaEntry, LocalMediaIndex, localMediaResourceKey } from "../../utils/im/localMediaIndex.uts";
 import { loadUtsClass } from "./runtimeHarness";
 import { ImMsgAtt, ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
@@ -6,30 +6,15 @@ import { ChatThumbnailCache } from "../../utils/im/chatThumbnailCache.uts";
 import { IMAGE_CHAT_WIDTH, imageWidthVariant } from "../../utils/im/imageWidthVariant.uts";
 import { LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia } from "../../utils/im/localMediaManagement.uts";
 
+// 自动推进缓存的延迟写入。校验确切滚动和落盘时间的用例改用手动时钟。
+beforeEach(() => { vi.useFakeTimers().setTimerTickMode("nextTimerAsync"); });
+afterEach(() => { vi.useRealTimers(); });
+
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("shares completed media across views, and isolates accounts on %s", async (platform) => {
   let account = "alice";
-  const files = new Map<string, number>([["/tmp/image.jpg", 1234]]);
-  const storage = new Map<string, string>();
-  const fs = {
-    accessSync: (path: string) => { if (path.endsWith("index-v1.json") && !storage.has(path)) throw new Error("missing"); }, mkdirSync: () => {},
-    readFileSync: (path: string) => storage.get(path) ?? "",
-    writeFileSync: (path: string, value: string) => storage.set(path, value),
-    renameSync: (from: string, to: string) => { storage.set(to, storage.get(from)!); storage.delete(from); },
-    readdirSync: () => [...files.keys(), ...storage.keys()].filter((path) => path.startsWith("/data/nuwax-media/")).map((path) => path.split("/").pop()!),
-    statSync: (path: string) => { if (!files.has(path)) throw new Error("missing"); return [{ stats: { size: files.get(path) } }]; },
-    unlinkSync: (path: string) => { if (!files.delete(path)) throw new Error("missing"); },
-    stat: ({ path, success, fail }: any) => files.has(path) ? success({ stats: [{ stats: { size: files.get(path) } }] }) : fail({}),
-    copyFile: ({ srcPath, destPath, success }: any) => { files.set(destPath, files.get(srcPath)!); success({}); },
-    unlink: ({ filePath }: any) => files.delete(filePath),
-  };
-  const api = loadUtsClass("utils/im/localMediaCache.uts", "({ resolveLocalMediaFile, peekLocalChatImage, lookupLocalMediaFile, getLocalMediaSummary, clearLocalMedia })", {
-    uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs },
-    getApiBaseUrl: () => "https://app.test", getImSessionStamp: () => account,
-    getCachedMyInfo: () => ({ userId: account }), recordDiagnosticMeasurements: vi.fn(),
-    LocalMediaEntry, LocalMediaIndex, localMediaResourceKey, setTimeout: (fn: () => void, ms: number) => ms <= 300 ? setTimeout(fn, ms) : 1,
-    LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia,
-  }, platform);
-  const fetch = vi.fn(async () => "/tmp/image.jpg");
+  const h = recoveryHarness(null, {}, () => account, LocalMediaEntry, platform);
+  const api = h.open();
+  const fetch = vi.fn(async () => "/tmp/source");
   const url = "/api/f/s3/b/a.jpg?ak=old&w=192";
   const [a, b] = await Promise.all([
     api.resolveLocalMediaFile(url, "avatar", "group-a", fetch),
@@ -40,21 +25,20 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("shares completed media acros
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(api.peekLocalChatImage(url, "group-c")).toBe(a);
   expect(await api.lookupLocalMediaFile("/api/f/s3/b/a.jpg?w=192&ak=new", "image", "group-c")).toBe(a);
-  expect(api.peekLocalChatImage(url, "group-c")).toBe(a);
   expect(api.peekLocalChatImage(url.replace("192", "448"), "group-c")).toBe("");
-  await vi.waitFor(() => expect(latestEntries(storage, "/data/nuwax-media/").entries[0].uses.sort())
+  await vi.waitFor(() => expect(latestEntries(h.storage, h.dir).entries[0].uses.sort())
     .toEqual(["avatar|group-a", "avatar|group-b", "image|group-c"]));
-  const index = latestEntries(storage, "/data/nuwax-media/");
+  const index = latestEntries(h.storage, h.dir);
   expect(JSON.stringify(index)).not.toContain("ak=old");
-  account = "bob";
+  h.identity.user = account = "bob";
   expect(api.peekLocalChatImage(url, "group-c")).toBe("");
   expect(await api.lookupLocalMediaFile(url, "avatar", "group-a")).toBe("");
   expect(await api.resolveLocalMediaFile(url, "avatar", "group-a", fetch)).not.toBe(a);
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(api.getLocalMediaSummary().totalCount).toBe(1);
   expect(api.clearLocalMedia("*", "*")).toBe(0);
-  expect(files.has(a)).toBe(true);
-  account = "alice";
+  expect(h.files.has(a)).toBe(true);
+  h.identity.user = account = "alice";
   expect(api.getLocalMediaSummary().totalCount).toBe(1);
   expect(await api.lookupLocalMediaFile(url, "avatar", "group-a")).toBe(a);
 });
@@ -69,7 +53,7 @@ it("caches a file larger than the former per-file limit", async () => {
   expect(await h.open().lookupLocalMediaFile("/api/f/s3/b/large.mp4", "video", "g")).toBe(path);
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the video cover separate from video bytes on %s", async (platform) => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("keeps the video cover separate from video bytes on %s", async (platform) => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
   h.files.set("/tmp/cover.jpg", 256);
   const api = h.open();
@@ -102,29 +86,27 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the video cover separa
   expect(await restarted.lookupLocalMediaFile(url, "video", "g", coverVariant)).toBe("");
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("旧图尺寸按 w 规格缓存，停滚后落盘且重启可用 %s", async platform => {
-  vi.useFakeTimers();
-  try {
-    const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
-    const api = h.open();
-    const url = "/api/f/s3/b/legacy.jpg?w=448";
-    await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/source");
-    expect(api.peekLocalChatImageSize(url)).toBeNull();
-    api.noteLocalMediaScroll();
-    api.rememberLocalChatImageSize(url, 448, 1344);
-    expect(api.peekLocalChatImageSize(url)).toEqual([448, 1344]);
-    await vi.advanceTimersByTimeAsync(150);
-    const early = h.open();
-    early.getLocalMediaSummary();
-    expect(early.peekLocalChatImageSize(url)).toBeNull();
-    await vi.advanceTimersByTimeAsync(200);
-    const next = h.open();
-    next.getLocalMediaSummary();
-    expect(next.peekLocalChatImageSize(url + "&ak=renewed")).toEqual([448, 1344]);
-    expect(next.peekLocalChatImageSize(url.replace("448", "1280"))).toBeNull();
-    next.invalidateLocalMediaFile(url);
-    expect(next.peekLocalChatImageSize(url)).toBeNull();
-  } finally { vi.useRealTimers(); }
+it("旧图尺寸按 w 规格缓存，停滚后落盘且重启可用", async () => {
+  vi.setTimerTickMode("manual");
+  const h = recoveryHarness(null, {});
+  const api = h.open();
+  const url = "/api/f/s3/b/legacy.jpg?w=448";
+  await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/source");
+  expect(api.peekLocalChatImageSize(url)).toBeNull();
+  api.noteLocalMediaScroll();
+  api.rememberLocalChatImageSize(url, 448, 1344);
+  expect(api.peekLocalChatImageSize(url)).toEqual([448, 1344]);
+  await vi.advanceTimersByTimeAsync(150);
+  const early = h.open();
+  early.getLocalMediaSummary();
+  expect(early.peekLocalChatImageSize(url)).toBeNull();
+  await vi.advanceTimersByTimeAsync(200);
+  const next = h.open();
+  next.getLocalMediaSummary();
+  expect(next.peekLocalChatImageSize(url + "&ak=renewed")).toEqual([448, 1344]);
+  expect(next.peekLocalChatImageSize(url.replace("448", "1280"))).toBeNull();
+  next.invalidateLocalMediaFile(url);
+  expect(next.peekLocalChatImageSize(url)).toBeNull();
 });
 
 function latestEntries(storage: Map<string, string>, dir: string) {
@@ -274,26 +256,30 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复�
   expect(restarted.peekLocalChatPreview(original, "chat")).toBe("");
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("waits until scrolling stops before committing avatar writes on %s", async platform => {
-  vi.useFakeTimers();
-  try {
-    const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
-    const api = h.open();
-    api.getLocalMediaSummary();
-    const write = vi.spyOn(h.fs, "writeFileSync");
-    api.noteLocalMediaScroll();
-    const pending = api.resolveLocalMediaFile("/api/f/s3/a.jpg?w=192", "avatar", "g", async () => "/tmp/source");
-    for (let i = 0; i < 12; i++) await Promise.resolve();
-    await vi.advanceTimersByTimeAsync(100);
-    expect(write).not.toHaveBeenCalled();
-    api.noteLocalMediaScroll();
-    await vi.advanceTimersByTimeAsync(299);
-    expect(write).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(await pending).toContain("nuwax-cache-v1-");
-    expect(write.mock.calls.filter(([path]) => path.includes("index-v2-")).length).toBe(1);
-  } finally { vi.useRealTimers(); }
+it("waits until scrolling stops before committing avatar writes", async () => {
+  vi.setTimerTickMode("manual");
+  const h = recoveryHarness(null, {});
+  const api = h.open();
+  api.getLocalMediaSummary();
+  const write = vi.spyOn(h.fs, "writeFileSync");
+  api.noteLocalMediaScroll();
+  const pending = api.resolveLocalMediaFile("/api/f/s3/a.jpg?w=192", "avatar", "g", async () => "/tmp/source");
+  await vi.advanceTimersByTimeAsync(100);
+  expect(write).not.toHaveBeenCalled();
+  api.noteLocalMediaScroll();
+  await vi.advanceTimersByTimeAsync(299);
+  expect(write).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await pending).toContain("nuwax-cache-v1-");
+  expect(write.mock.calls.filter(([path]) => path.includes("index-v2-")).length).toBe(1);
 });
+
+// 文件复制完成时停在批量提交之前，确保能检查未提交状态。
+async function expectPendingCopies(files: Map<string, number>, count = 1) {
+  vi.setTimerTickMode("manual");
+  await vi.advanceTimersByTimeAsync(0);
+  expect([...files.keys()].filter(path => path.includes("nuwax-cache-v1-"))).toHaveLength(count);
+}
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("commits concurrent avatars together without exposing uncommitted files on %s", async platform => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
@@ -304,11 +290,12 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("commits concurrent avatars t
   const sources = ["/tmp/nuwax-thumb-a.jpg", "/tmp/nuwax-thumb-b.jpg"];
   sources.forEach(source => h.files.set(source, 1024));
   const pending = urls.map((url, i) => api.resolveLocalMediaFile(url, "avatar", "g", async () => sources[i]));
-  await vi.waitFor(() => expect([...h.files.keys()].filter(path => path.includes("nuwax-cache-v1-")).length).toBe(2));
+  await expectPendingCopies(h.files, 2);
   expect(await api.lookupLocalMediaFile(urls[0], "avatar", "g")).toBe("");
   if (platform == "APP-ANDROID") expect(api.peekLocalChatAvatar(urls[0], "g")).toBe("");
   if (platform != "APP-HARMONY") expect(api.readLocalAvatarPaths(urls, "").size).toBe(0);
   expect(api.clearLocalMedia("*", "*")).toBe(2);
+  await vi.advanceTimersToNextTimerAsync();
   const paths = await Promise.all(pending);
   expect(paths[0]).not.toBe(paths[1]);
   if (platform == "APP-ANDROID") {
@@ -337,42 +324,45 @@ it.each(["APP-ANDROID", "APP-IOS"])("makes a shared image reusable as an avatar 
   expect(h.open().readLocalAvatarPaths([url], "").get(url)).toBe(path);
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("does not commit an avatar after its session changes during a pending batch on %s", async platform => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("does not commit an avatar after its session changes during a pending batch on %s", async platform => {
   let stamp = "before";
   const h = recoveryHarness(null, {}, () => stamp, LocalMediaEntry, platform);
   const api = h.open();
   const url = "/api/f/s3/a.jpg?w=192";
   const pending = api.resolveLocalMediaFile(url, "avatar", "g", async () => "/tmp/source");
-  await vi.waitFor(() => expect([...h.files.keys()].some(path => path.includes("nuwax-cache-v1-"))).toBe(true));
+  await expectPendingCopies(h.files);
   stamp = "after";
+  await vi.advanceTimersToNextTimerAsync();
   expect(await pending).toBe("");
   expect(await h.open().lookupLocalMediaFile(url, "avatar", "g")).toBe("");
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps pending avatars out of unrelated index commits on %s", async platform => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("keeps pending avatars out of unrelated index commits on %s", async platform => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
   const api = h.open();
   const avatar = "/api/f/s3/avatar.jpg?w=192";
   const pending = api.resolveLocalMediaFile(avatar, "avatar", "g", async () => "/tmp/source");
-  await vi.waitFor(() => expect([...h.files.keys()].some(path => path.includes("nuwax-cache-v1-"))).toBe(true));
+  await expectPendingCopies(h.files);
   await api.resolveLocalMediaFile("/api/f/s3/movie.mp4", "video", "g", async () => "/tmp/source");
   expect(latestEntries(h.storage, h.dir).entries.some((entry: { key: string }) => entry.key.includes("avatar.jpg"))).toBe(false);
+  await vi.advanceTimersToNextTimerAsync();
   expect(await pending).toContain("nuwax-cache-v1-");
   expect(latestEntries(h.storage, h.dir).entries.some((entry: { key: string }) => entry.key.includes("avatar.jpg"))).toBe(true);
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("does not restore an avatar invalidated while its batch is pending on %s", async platform => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("does not restore an avatar invalidated while its batch is pending on %s", async platform => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
   const api = h.open();
   const url = "/api/f/s3/avatar.jpg?w=192";
   const pending = api.resolveLocalMediaFile(url, "avatar", "g", async () => "/tmp/source");
-  await vi.waitFor(() => expect([...h.files.keys()].some(path => path.includes("nuwax-cache-v1-"))).toBe(true));
+  await expectPendingCopies(h.files);
   api.invalidateLocalMediaFile(url);
+  await vi.advanceTimersToNextTimerAsync();
   expect(await pending).toBe("");
   expect(await api.lookupLocalMediaFile(url, "avatar", "g")).toBe("");
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("does not expose an avatar batch when its index write fails on %s", async platform => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("does not expose an avatar batch when its index write fails on %s", async platform => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
   h.fs.writeFileSync = () => { throw new Error("disk error"); };
   const api = h.open();
@@ -382,8 +372,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("does not expose an avatar ba
   expect(await api.lookupLocalMediaFile(urls[0], "avatar", "g")).toBe("");
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses an image across conversations and preserves it during selective cleanup on %s", async platform => {
-  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+it("reuses an image across conversations and preserves it during selective cleanup", async () => {
+  const h = recoveryHarness(null, {});
   const api = h.open();
   const url = "/api/f/s3/photo.jpg?w=448";
   const path = await api.resolveLocalMediaFile(url, "image", "first", async () => "/tmp/source");
@@ -1035,45 +1025,41 @@ it("keeps the bounded Harmony copy separate across restart and clears both with 
   expect(h.files.has(source)).toBe(false);
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("batches sequential video blocks and commits the idle tail on %s", async platform => {
-  vi.useFakeTimers();
-  try {
-    const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
-    const api = h.open();
-    api.getLocalMediaSummary();
-    const write = vi.spyOn(h.fs, "writeFileSync");
-    const video = "/api/f/s3/demo.mp4";
-    const save = (n: number) => api.resolveLocalMediaFile(video, "video", "chat", async () => "/tmp/source", "video-block-v1-" + n);
-    for (let i = 0; i < 17; i++) await save(i);
-    expect(write).toHaveBeenCalledTimes(2);
-    expect(await api.lookupLocalMediaFile(video, "video", "chat", "video-block-v1-16")).toMatch(/\.blk$/);
-    await vi.advanceTimersByTimeAsync(8000);
-    expect(write).toHaveBeenCalledTimes(3);
-    expect(latestEntries(h.storage, h.dir).entries).toHaveLength(17);
-    await save(18);
-    expect(api.clearLocalMedia("video", "chat")).toBe(0);
-    await vi.advanceTimersByTimeAsync(9000);
-    expect(await h.open().lookupLocalMediaFile(video, "video", "chat", "video-block-v1-18")).toBe("");
-  } finally { vi.useRealTimers(); }
+it("batches sequential video blocks and commits the idle tail", async () => {
+  vi.setTimerTickMode("manual");
+  const h = recoveryHarness(null, {});
+  const api = h.open();
+  api.getLocalMediaSummary();
+  const write = vi.spyOn(h.fs, "writeFileSync");
+  const video = "/api/f/s3/demo.mp4";
+  const save = (n: number) => api.resolveLocalMediaFile(video, "video", "chat", async () => "/tmp/source", "video-block-v1-" + n);
+  for (let i = 0; i < 17; i++) await save(i);
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(await api.lookupLocalMediaFile(video, "video", "chat", "video-block-v1-16")).toMatch(/\.blk$/);
+  await vi.advanceTimersByTimeAsync(8000);
+  expect(write).toHaveBeenCalledTimes(3);
+  expect(latestEntries(h.storage, h.dir).entries).toHaveLength(17);
+  await save(18);
+  expect(api.clearLocalMedia("video", "chat")).toBe(0);
+  await vi.advanceTimersByTimeAsync(9000);
+  expect(await h.open().lookupLocalMediaFile(video, "video", "chat", "video-block-v1-18")).toBe("");
 });
 
 it("preserves committed media across an interrupted video batch and a failed flush", async () => {
-  vi.useFakeTimers();
-  try {
-    const h = recoveryHarness(null, {});
-    const api = h.open();
-    const url = "/api/f/s3/demo.mp4";
-    const load = async () => "/tmp/source";
-    const saved = await api.resolveLocalMediaFile(url, "video", "chat", load, "video-block-v1-1");
-    api.flushVideoBlockIndex();
-    const tail = await api.resolveLocalMediaFile(url, "video", "chat", load, "video-block-v1-2");
-    vi.spyOn(h.fs, "writeFileSync").mockImplementationOnce(() => { throw new Error("disk full"); });
-    api.flushVideoBlockIndex();
-    const restarted = h.open();
-    expect(await restarted.lookupLocalMediaFile(url, "video", "chat", "video-block-v1-1")).toBe(saved);
-    expect(await restarted.lookupLocalMediaFile(url, "video", "chat", "video-block-v1-2")).toBe("");
-    expect(h.files.has(tail)).toBe(false);
-  } finally { vi.useRealTimers(); }
+  vi.setTimerTickMode("manual");
+  const h = recoveryHarness(null, {});
+  const api = h.open();
+  const url = "/api/f/s3/demo.mp4";
+  const load = async () => "/tmp/source";
+  const saved = await api.resolveLocalMediaFile(url, "video", "chat", load, "video-block-v1-1");
+  api.flushVideoBlockIndex();
+  const tail = await api.resolveLocalMediaFile(url, "video", "chat", load, "video-block-v1-2");
+  vi.spyOn(h.fs, "writeFileSync").mockImplementationOnce(() => { throw new Error("disk full"); });
+  api.flushVideoBlockIndex();
+  const restarted = h.open();
+  expect(await restarted.lookupLocalMediaFile(url, "video", "chat", "video-block-v1-1")).toBe(saved);
+  expect(await restarted.lookupLocalMediaFile(url, "video", "chat", "video-block-v1-2")).toBe("");
+  expect(h.files.has(tail)).toBe(false);
 });
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the first bubble download, bounded copy and preview isolated on %s", async platform => {

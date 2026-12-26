@@ -5,11 +5,9 @@ import { loadUtsClass } from "./runtimeHarness";
 
 const ref = (value: unknown) => ({ value });
 const api = { apiResCode: response => response.code, apiResData: response => response.data, SUCCESS_CODE: 0 };
-const service = "servers/im.uts";
 
 // Execute the page and service functions with controlled transport and UI dependencies.
-function handlers(path: string, names: string[], scope: Record<string, unknown>) {
-  const source = readFileSync(path, "utf8");
+function handlers(source: string, names: string[], scope: Record<string, unknown>) {
   const declarations = names.map(name => {
     const match = new RegExp("^([ ]*)(?:export )?((?:async )?function " + name + "\\()", "m").exec(source);
     if (!match) throw new Error("Missing handler " + name);
@@ -32,7 +30,7 @@ it("refetches the same keyword after clearing, rejects a stale response, and ret
     searchSeq: 0, debounceTimer: 0, msgSearch: message, contactsSearch: new State(), convsSearch: new State(), msgAllSearch: new State(),
     msgRows: ref([]), msgAllRows: ref([]), contactRows: ref([]), convRows: ref([]), contactsDegraded: ref(false),
     ensureConvBriefs: vi.fn(), apiImSearchMessages: search, parseMsgItems: response => response.rows, MSG_PAGE_SIZE: 50 };
-  const page = handlers("subpackages/pages/im-search/im-search.uvue", ["submitKeyword","handleClear","runSearch","fetchMessages"], scope);
+  const page = handlers(readFileSync("subpackages/pages/im-search/im-search.uvue", "utf8"), ["submitKeyword","handleClear","runSearch","fetchMessages"], scope);
   page.submitKeyword("same");
   page.handleClear();
   page.submitKeyword("same");
@@ -53,7 +51,7 @@ it("finds the 101st group, deduplicates overlaps and rejects a repeating cursor"
   const first = Array.from({length: 100}, (_, i) => ({convId: String(i + 1)}));
   const fetch = vi.fn(async cursor => ({code: 0, data: cursor === "" ? {records: first, nextCursor: "p2"} :
     {records: [first[99], {convId: "101"}], nextCursor: ""}}));
-  const {loadImGroupDirectory} = handlers("servers/imGroupDirectory.uts", ["loadImGroupDirectory"], {...api, getImSessionStamp: () => "s", apiImMyGroups: fetch});
+  const {loadImGroupDirectory} = handlers(readFileSync("servers/imGroupDirectory.uts", "utf8"), ["loadImGroupDirectory"], {...api, getImSessionStamp: () => "s", apiImMyGroups: fetch});
   const ids: string[] = [];
   expect(await loadImGroupDirectory(() => true, rows => ids.push(...rows.map(row => row.convId)))).toBe(true);
   expect(ids).toEqual([...first.map(row => row.convId), "101"]);
@@ -63,14 +61,14 @@ it("finds the 101st group, deduplicates overlaps and rejects a repeating cursor"
 
 it("retains the group-member cursor after a rejected request and resumes without duplicates", async () => {
   const fetch = vi.fn().mockRejectedValueOnce(new Error("timeout")).mockResolvedValueOnce({code: 0, data: {records: [{userId: "1"}, {userId: "2"}], nextCursor: ""}});
-  const {apiImConvMembersPage} = handlers(service, ["apiImConvMembersPage"], {...api, apiImConvMembers: fetch, ImConvMembersPage: class { records = []; nextCursor = ""; }});
+  const {apiImConvMembersPage} = handlers(readFileSync("servers/im.uts", "utf8"), ["apiImConvMembersPage"], {...api, apiImConvMembers: fetch, ImConvMembersPage: class { records = []; nextCursor = ""; }});
   const saved = vi.fn();
   const members = ref([{userId: "1"}]);
   const chainFailed = ref(false), chainRunning = ref(false);
   const scope = {apiImConvMembersPage, members, chainFailed, chainRunning, membersSession: 1, convId: ref("g"),
     chainCursor: "", chainRawRecords: [], copyMembers: rows => rows.slice(), parseMemberRow: row => row,
     applyContactStates: vi.fn(), resolveRowAvatars: vi.fn(), writeMembersCache: saved};
-  const page = handlers("subpackages/pages/im-group-members/im-group-members.uvue", ["chainMembers", "handleChainRetry"], scope);
+  const page = handlers(readFileSync("subpackages/pages/im-group-members/im-group-members.uvue", "utf8"), ["chainMembers", "handleChainRetry"], scope);
   await page.chainMembers(1, "page2");
   expect(chainFailed.value).toBe(true);
   expect(chainRunning.value).toBe(false);

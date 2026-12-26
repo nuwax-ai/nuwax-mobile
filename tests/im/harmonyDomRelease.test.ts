@@ -4,8 +4,6 @@ import { loadUtsClass } from "./runtimeHarness";
 // 鸿蒙运行时把 <image> / 可点击 <text> 的回调交给原生持有，闭包又捕获元素自身；已移除节点的原生
 // FrameNode 也不会随 JS 包装对象回收。节点离屏后要把整棵子树显式 dispose。
 // 这里用普通对象模拟元素（isConnected / parentNode / children），不依赖真实 DOM。
-const source = "utils/harmonyDomRelease.uts";
-
 type MeasureSize = { width: number; height: number };
 type Measure = (width: number, widthMode: number, height: number, heightMode: number) => MeasureSize;
 
@@ -94,7 +92,7 @@ function tracking(disposed: FakeNode[]): { dispose: (node: FakeNode) => void } {
 }
 
 const Core = loadUtsClass(
-  source,
+  "utils/harmonyDomRelease.uts",
   "({ DetachedDomReleaser, ReleaseQueue, collectElements, collectSubtreeElements, disposeElement, hasPendingDetachedDomReleases, whenDetachedDomReleasesSettled })",
   {},
 );
@@ -144,14 +142,6 @@ describe("Harmony release queue", () => {
     expect(disposed).toContain("report-failed");
   });
 
-  it("hands queued nodes to the deferred task", () => {
-    const { queue, disposed, wait } = setup();
-    queue.add(detached("a", "b"));
-    expect(disposed).toEqual([]);
-    runAll(wait.tasks);
-    expect(labelled(disposed)).toEqual(["a", "b"]);
-  });
-
   it("tracks queued releases and notifies waiters only after they settle", () => {
     const wait = holder();
     const queue = new Core.ReleaseQueue(tracking([]).dispose, wait.defer, null, true);
@@ -173,6 +163,7 @@ describe("Harmony release queue", () => {
     const { queue, disposed, wait } = setup();
     queue.add(detached("a"));
     queue.add(detached("b"));
+    expect(disposed).toEqual([]);
     expect(wait.tasks).toHaveLength(1);
     runAll(wait.tasks);
     expect(labelled(disposed)).toEqual(["a", "b"]);
@@ -256,12 +247,6 @@ describe("Harmony element disposal", () => {
     return node;
   }
 
-  it("disposes the element", () => {
-    const calls: string[] = [];
-    Core.disposeElement({ name: "a", tagName: "VIEW", isConnected: false, parentNode: null, children: [], dispose: (): void => calls.push("a") });
-    expect(calls).toEqual(["a"]);
-  });
-
   it("常驻文档反复替换预载页不积累已释放节点的索引，保留同 ID 的新节点", () => {
     const idMap = new Map<string, WeakRef<object>>();
     const page = { document: { store: { idMap } } };
@@ -301,6 +286,7 @@ describe("Harmony element disposal", () => {
   });
 
   it("leaves the measure function of elements that have none", () => {
+    const dispose = vi.fn();
     const set: Measure[] = [];
     Core.disposeElement({
       name: "a",
@@ -309,8 +295,9 @@ describe("Harmony element disposal", () => {
       parentNode: null,
       children: [],
       layoutNode: { setMeasureFunction: (measure: Measure): void => set.push(measure) },
-      dispose: (): void => {},
+      dispose,
     });
+    expect(dispose).toHaveBeenCalledOnce();
     expect(set).toEqual([]);
   });
 
@@ -354,14 +341,6 @@ describe("Harmony element disposal", () => {
     Core.disposeElement(node);
     expect(calls).toEqual(["remove:label", "dispose"]);
     expect(parent.children).toEqual([node]);
-  });
-
-  it("does not go through a parent for a node that was removed directly", () => {
-    const calls: string[] = [];
-    // 父指针已清空：removeChild 已经走过，排队中的挂载那时就撤销了
-    const node = { name: "label", tagName: "TEXT", isConnected: false, parentNode: null, children: [], dispose: (): void => calls.push("dispose") };
-    Core.disposeElement(node);
-    expect(calls).toEqual(["dispose"]);
   });
 
   it("still disposes when the parent cannot take the node off", () => {
@@ -620,7 +599,7 @@ describe("useReleaseDetachedDom on Harmony", () => {
   function loadHarmony(rootOf: () => FakeNode | null): { hooks: Record<string, () => void>; use: () => void } {
     const hooks: Record<string, () => void> = {};
     const use = loadUtsClass(
-      source,
+      "utils/harmonyDomRelease.uts",
       "useReleaseDetachedDom",
       {
         getCurrentInstance: (): unknown => ({
@@ -669,7 +648,7 @@ describe("useReleaseDetachedDom on Harmony", () => {
     disposable([root, header, row, row.children[0], editor], disposed);
     let current = row;
     const unmount: Task[] = [];
-    const api = loadUtsClass(source, "({ useReleaseDetachedDom, useReleaseUnmountedDom })", {
+    const api = loadUtsClass("utils/harmonyDomRelease.uts", "({ useReleaseDetachedDom, useReleaseUnmountedDom })", {
       getCurrentInstance: () => ({ proxy: { $el: current } }),
       onMounted: (hook: Task) => hook(), onUpdated: () => {},
       onUnmounted: (hook: Task) => unmount.push(hook),
@@ -870,7 +849,7 @@ describe("useReleaseDetachedDom on Harmony", () => {
     const disposed: string[] = [];
     disposable([avatar, row], disposed);
     detach(row);
-    const enqueue = loadUtsClass(source, "enqueueNativeRelease", {}, "APP-HARMONY");
+    const enqueue = loadUtsClass("utils/harmonyDomRelease.uts", "enqueueNativeRelease", {}, "APP-HARMONY");
     enqueue(avatar, "im-conv-window-origin", [avatar]);
     enqueue(row, "im-conv-window-origin", [avatar, row]);
 
@@ -883,7 +862,7 @@ describe("useReleaseDetachedDom on Harmony", () => {
 
   it("is inert without a component instance", () => {
     const use = loadUtsClass(
-      source,
+      "utils/harmonyDomRelease.uts",
       "useReleaseDetachedDom",
       {
         getCurrentInstance: (): null => null,

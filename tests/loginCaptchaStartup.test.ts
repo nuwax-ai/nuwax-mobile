@@ -8,15 +8,15 @@ import { apiResCode, apiResData, apiResMessage } from '@/utils/apiResponse.uts';
 import { LoginFieldType, SendCode, CodeLogin } from '@/types/interfaces/login.uts';
 
 // 运行 App 父子组件的实际点击、回调和配置请求逻辑。只替代 Vue 生命周期与外部接口。
-function script(path: string, expose: string) {
-  const source = readFileSync('subpackages/pages/login/' + path + '.uvue', 'utf8')
+function script(page: string, expose: string) {
+  const source = page
     .split('<script setup lang="uts">')[1].split('</script>')[0]
     .replace(/\/\/ #(?:ifdef (?:H5 \|\| WEB|MP-WEIXIN)|ifndef APP)\n[\s\S]*?\/\/ #endif/g, '')
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '');
   return transformSync(source + '\n;({' + expose + '})', { loader: 'ts' }).code;
 }
-const content = script('login-content', 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
-const form = script('components/login-form/login-form',
+const content = script(readFileSync('subpackages/pages/login/login-content.uvue', 'utf8'), 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
+const form = script(readFileSync('subpackages/pages/login/components/login-form/login-form.uvue', 'utf8'),
   'showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
 const enabled = { openCaptcha: 1, captchaPrefix: 'a+b', captchaSceneId: 'scene', authType: 1 };

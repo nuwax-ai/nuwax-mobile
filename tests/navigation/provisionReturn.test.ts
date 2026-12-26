@@ -5,9 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EspProvisioningPhaseEnum } from "@/types/enums/espProvisioning.uts";
 import { PROVISION_TERMINAL_PAGE, ReprovisionTarget } from "@/utils/provisionSession.uts";
 
+const entrySource = readFileSync("subpackages/pages/provision/provision-entry/provision-entry.uvue", "utf8");
 const terminalPath = "/subpackages/pages/terminal/terminal";
 const progressPath = "subpackages/pages/provision/provision-progress/provision-progress";
-const progressSource = readFileSync(`${progressPath}.uvue`, "utf8");
+const progressSource = readFileSync("subpackages/pages/provision/provision-progress/provision-progress.uvue", "utf8");
 
 function setup(source: string, context: Record<string, unknown>, expose: string) {
   const script = source.match(/<script setup lang="uts">([\s\S]*?)<\/script>/)![1]
@@ -18,7 +19,7 @@ function setup(source: string, context: Record<string, unknown>, expose: string)
 function entry(options: Record<string, string>) {
   let returnUrl = "";
   let target: ReprovisionTarget | null = null;
-  setup(readFileSync("subpackages/pages/provision/provision-entry/provision-entry.uvue", "utf8"), {
+  setup(entrySource, {
     ref: (value: unknown) => ({ value }), useEspProvisioning: () => ({}),
     onLoad: (fn: (options: unknown) => void) => fn(options), onReady: vi.fn(),
     PROVISION_TERMINAL_PAGE, ReprovisionTarget, orEmpty: (value: string | null) => value ?? "",
@@ -76,7 +77,7 @@ describe("配网完成返回终端", () => {
     expect(registered).toContain(PROVISION_TERMINAL_PAGE);
     expect(config.tabBar.list.map((tab: any) => `/${tab.pagePath}`)).not.toContain(PROVISION_TERMINAL_PAGE);
     const setProvisionReturnUrl = vi.fn();
-    setup(readFileSync("subpackages/pages/provision/provision-entry/provision-entry.uvue", "utf8"), {
+    setup(entrySource, {
       ref: (value: unknown) => ({ value }), useEspProvisioning: () => ({}),
       onLoad: (fn: (options: unknown) => void) => fn({}), onReady: vi.fn(),
       setCurrentPageNavigationBarTitle: vi.fn(),

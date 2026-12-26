@@ -3,10 +3,10 @@ import { ImMsgAtt, ImMsgRow } from "../../pages/message/components/chat-view-mod
 import { ChatThumbnailCache } from "../../utils/im/chatThumbnailCache.uts";
 import { IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, imageWidthVariant } from "../../utils/im/imageWidthVariant.uts";
 import { localMediaResourceKey } from "../../utils/im/localMediaIndex.uts";
-import { loadUtsClass as loadRuntimeClass } from "./runtimeHarness";
+import { loadUtsClass } from "./runtimeHarness";
 
-function loadUtsClass(path: string, name: string, scope: Record<string, unknown>, platform?: string) {
-  return loadRuntimeClass(path, name, {
+function mediaScope(scope: Record<string, unknown>) {
+  return {
     getImSessionStamp: () => "session", getApiBaseUrl: () => "", localMediaResourceKey, CHAT_THUMBNAIL_VARIANT: "chat-thumb-v1-448",
     peekLocalChatImage: () => "", peekLocalChatPreview: () => "", lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
@@ -14,12 +14,16 @@ function loadUtsClass(path: string, name: string, scope: Record<string, unknown>
     isBundledStaticPath: (url: string) => url.startsWith("/static/"),
     resolveBundledStaticUrl: (url: string) => url,
     invalidateLocalMediaFile: vi.fn(), releaseDisplayImageUrl: vi.fn(), ...scope,
-  }, platform);
+  };
+}
+
+function loadChatMedia(scope: Record<string, unknown>, platform: string) {
+  return loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", mediaScope(scope), platform);
 }
 
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("keeps sent local previews when remote resolution returns no address on %s", async (platform) => {
   const ref = <T>(value: T) => ({ value });
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
   }, platform);
@@ -42,7 +46,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("keeps sent local previews wh
 
 it("keeps bundled static avatars local in Harmony chat instead of prefixing the API origin", () => {
   const ref = <T>(value: T) => ({ value });
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
     getApiBaseUrl: () => "https://api.test",
@@ -69,7 +73,7 @@ it("keeps bundled static avatars local in Harmony chat instead of prefixing the 
 
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("uses a sent image width variant while preserving its original on %s", async (platform) => {
   const ref = <T>(value: T) => ({ value });
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
   }, platform);
@@ -88,7 +92,7 @@ it.each([true, false])("prepares a sent Harmony preview locally with remote fall
   const original = "/api/f/s3/b/qr.png";
   const local = "/tmp/qr.png";
   const row = Object.assign(new ImMsgRow(), { msgId: "sent", local: true, imageUrl: local });
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {},
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {}, ChatThumbnailCache,
   }, "APP-HARMONY");
@@ -118,7 +122,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("finishes cached image paints
     const attachment = Object.assign(new ImMsgAtt(), { url: "/cache/image.jpg", imageLoading: true });
     const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/main.jpg", imageAtts: [attachment], imageLoading: true });
     const updateChatWindow = vi.fn();
-    const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    const Media = loadChatMedia({
       ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
       createImWorkSampler: () => () => {}, ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
     }, platform);
@@ -156,7 +160,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("restores original media path
   const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/photo", imageThumbnailUrl: "/thumb2",
     imageAtts: [attachment], videoPlayUrl: "/data/nuwax-media/video", imageLoaded: true });
   const local = Object.assign(new ImMsgRow(), { msgId: "local", local: true, imageUrl: "/local/upload" });
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, chatVideoFullscreen: ref(false), IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH,
     createImWorkSampler: () => () => {}, isChatVideoPlaying: () => false,
   }, platform);
@@ -180,7 +184,7 @@ it.each(["APP-ANDROID", "APP-IOS"])("waits for the cached image before mounting 
   let finish!: (value: string) => void;
   const cached = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
   const sign = vi.fn(async (url: string) => `${url}?ak=fresh`);
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"), isRemoteSvgUrl: () => false,
     resolveCachedDisplayImageUrl: cached, fetchAuthProtectedFileAkUrl: sign,
@@ -209,7 +213,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("binds cached picture variant
   let finishLookup!: (path: string) => void;
   const lookup = vi.fn(async (url: string) => `/cache/${url}`)
     .mockImplementationOnce(() => new Promise((resolve) => { finishLookup = resolve; }));
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {},
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"), isRemoteSvgUrl: () => false,
@@ -257,7 +261,7 @@ it("restores visible avatars one at a time during pressure without preloading ou
   }));
   const finish: Array<(path: string) => void> = [];
   const prepare = vi.fn(() => new Promise<string>(resolve => { finish.push(resolve); }));
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     isAuthProtectedFileUrl: () => false, isRemoteSvgUrl: () => false,
     prepareChatImageThumbnail: prepare, releaseChatImageThumbnail: vi.fn(), ChatThumbnailCache,
@@ -288,7 +292,7 @@ it("loads only one visible message image at a time after a memory warning", asyn
   const rows = ["a", "b"].map(id => Object.assign(new ImMsgRow(), { msgId: id, imageUrl: `/api/f/${id}.png` }));
   const finish: Array<(path: string) => void> = [];
   const prepare = vi.fn(() => new Promise<string>(resolve => { finish.push(resolve); }));
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"), isRemoteSvgUrl: () => false,
     resolveDisplayImageUrl: async (url: string) => `/tmp${url}`, prepareChatImageThumbnail: prepare,
@@ -326,7 +330,7 @@ it("shows a cached Harmony thumbnail during scroll but defers the next decode un
   const prepare = vi.fn()
     .mockImplementationOnce(() => new Promise<string>(resolve => { finish = resolve; }))
     .mockResolvedValueOnce("/tmp/second-thumb.png");
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     resolveDisplayImageUrl: async (url: string) => `/tmp${url}`, prepareChatImageThumbnail: prepare,
@@ -366,7 +370,7 @@ it("skips Harmony decoding when a download finishes after its row leaves the win
   const rows = ["old", "visible"].map(msgId => Object.assign(new ImMsgRow(), { msgId, imageUrl: url }));
   const range = ref({ start: 0, end: 1 });
   const prepare = vi.fn(async () => "/tmp/thumbnail.png");
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, prepareChatImageThumbnail: prepare, releaseChatImageThumbnail: vi.fn(), ChatThumbnailCache,
   }, "APP-HARMONY");
@@ -409,9 +413,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
   const resolveDisplayImageUrl = vi.fn(async (url: string) => `/tmp${url}`);
   const fetchAuthProtectedFileAkUrl = vi.fn(async (url: string) => `${url}?ak=test`);
   const prepareChatImageThumbnail = vi.fn(async (url: string, _edge: number) => `${url}.thumbnail.png`);
-  const ChatMedia = loadUtsClass(
-    "pages/message/components/chat-view-runtime/chat-media.uts",
-    "ChatMedia",
+  const ChatMedia = loadChatMedia(
     {
       ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH,
       ChatAudioPlayback: class {},
@@ -507,7 +509,7 @@ it.each(["pressure", "leave and re-enter"])("drops a late image result after %s"
   let finish!: (value: string) => void;
   let finishCurrent!: (value: string) => void;
   const waiting = new Promise<string>(resolve => { finish = resolve; });
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {},
   }, "APP-ANDROID");
@@ -628,7 +630,7 @@ it("shows a terminal picture failure and retries only the clicked attachment", a
   row.imageAtts.push(attachment);
   const ref = <T>(value: T) => ({ value });
   const pressure = ref(false);
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {},
     isAuthProtectedFileUrl: () => false,
@@ -663,7 +665,7 @@ it("retries a failed Harmony thumbnail and renders the recovered attachment", as
   const attachment = Object.assign(new ImMsgAtt(), { url: "https://example.com/attachment.png" });
   const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageAtts: [attachment] });
   const ref = <T>(value: T) => ({ value });
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, isAuthProtectedFileUrl: () => false, ChatThumbnailCache,
   }, "APP-HARMONY");
@@ -697,7 +699,7 @@ it.each(["APP-ANDROID", "APP-IOS"])("binds cached pictures before the first rend
   const hit = Object.assign(new ImMsgAtt(), { url: other });
   const row = Object.assign(new ImMsgRow(), { imageUrl: main, imageAtts: [miss, hit] });
   const paths = new Map([[main + "?w=448", "/cache/one"], [other + "?w=448", "/cache/two"]]);
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {},
     peekLocalChatImage: (url: string, conv: string) => conv === "chat" ? paths.get(url) ?? "" : "",
@@ -717,7 +719,7 @@ it.each(["APP-ANDROID", "APP-IOS"])("invalidates one broken cached image before 
   const ref = <T>(value: T) => ({ value });
   const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/broken.jpg" });
   const invalidate = vi.fn();
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, invalidateLocalMediaFile: invalidate,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
@@ -751,7 +753,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("invalidates only the clicked
   const display = vi.fn(async (url: string) => stored.get(url) ?? "/cache/recovered.jpg");
   const attachment = Object.assign(new ImMsgAtt(), { url: "/cache/broken.jpg", imageFailed: true, loaded: true });
   const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/other.jpg", imageLoaded: true, imageAtts: [attachment] });
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, ChatThumbnailCache, invalidateLocalMediaFile: invalidate,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"), isRemoteSvgUrl: () => false,
@@ -782,7 +784,7 @@ it("does not invalidate for a healthy picture, an out-of-window row, or an exter
   const ref = <T>(value: T) => ({ value });
   const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/api/f/s3/photo.jpg" });
   const invalidate = vi.fn();
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, invalidateLocalMediaFile: invalidate,
   }, "APP-ANDROID");
@@ -806,7 +808,7 @@ it("invalidates the main picture variant rather than its mounted local path", ()
   const ref = <T>(value: T) => ({ value });
   const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/mounted.jpg", imageFailed: true });
   const invalidate = vi.fn();
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, invalidateLocalMediaFile: invalidate, ChatThumbnailCache,
   }, "APP-HARMONY");
@@ -826,7 +828,7 @@ it("stops Harmony image retries when the account changes during a failed downloa
   let stamp = "old-session";
   let finish!: (value: string) => void;
   const display = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, ChatThumbnailCache, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     getImSessionStamp: () => stamp, isAuthProtectedFileUrl: () => true, resolveDisplayImageUrl: display,
   }, "APP-HARMONY");
@@ -844,7 +846,7 @@ it.each(["account", "conversation", "release"])("does not reuse or publish an im
   const ref = <T>(value: T) => ({ value });
   let stamp = "old-session";
   const pending: Array<(path: string) => void> = [];
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     getImSessionStamp: () => stamp, isAuthProtectedFileUrl: () => false,
   }, "APP-ANDROID");
@@ -875,7 +877,7 @@ it("does not reuse an image task started before a user retry", async () => {
   const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: original, imageFailed: true });
   const pending: Array<(path: string) => void> = [];
   const invalidate = vi.fn();
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, invalidateLocalMediaFile: invalidate, isAuthProtectedFileUrl: () => false,
   }, "APP-ANDROID");
@@ -905,7 +907,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("晚到的缩略图不能覆�
     historyDiagnostics: { listInstance: "test" } };
   let preview = "";
   let finish!: (path: string) => void;
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_CHAT_WIDTH, ChatThumbnailCache, ChatAudioPlayback: class {},
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     peekLocalChatPreview: () => preview,
@@ -928,7 +930,7 @@ it("restores a cached width variant without creating a thumbnail", () => {
   const source = "unifile://usr/nuwax-media/photo.jpg";
   const peekLocalChatImage = vi.fn((url: string, conversation: string) =>
     url === original + "?w=448" && conversation === "conv" ? source : "");
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, ChatThumbnailCache, peekLocalChatImage,
   }, "APP-HARMONY");
@@ -949,7 +951,7 @@ it("restores a cached width variant without creating a thumbnail", () => {
 it("reclaims cold entries for local Harmony hits while keeping the incoming window pinned", () => {
   const ref = <T>(value: T) => ({ value });
   const release = vi.fn();
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, ChatThumbnailCache, peekLocalChatImage: (url: string) => "/cache" + url,
     recordDiagnosticMeasurements: vi.fn(), releaseChatImageThumbnail: release,
@@ -971,7 +973,7 @@ it("reclaims cold entries for local Harmony hits while keeping the incoming wind
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("limits moving-window file fetches to one and leaves recycled rows unchanged on %s", async platform => {
   const ref = <T>(value: T) => ({ value });
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, ChatThumbnailCache,
   }, platform);
@@ -1011,7 +1013,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("separates warm admission, co
     let derivative = "";
     const cacheTallChatImage = vi.fn(async () => { derivative = small; return small; });
     const invalidate = vi.fn(() => { derivative = ""; });
-    const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    const Media = loadChatMedia({
       ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
       createImWorkSampler: () => () => {}, ChatThumbnailCache, cacheTallChatImage, CHAT_TALL_VARIANT: "chat-tall-v1-1152",
       invalidateLocalMediaFile: invalidate,
@@ -1061,10 +1063,10 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("separates warm admission, co
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("行高估算前只补缺失的图片和附件尺寸 %s", (platform) => {
   const lookup = vi.fn((url: string) => url.endsWith("?w=448") ? [448, 896] : null);
-  const Presentation = loadUtsClass("pages/message/components/chat-view-runtime/chat-presentation.uts", "ChatPresentation", {
+  const Presentation = loadUtsClass("pages/message/components/chat-view-runtime/chat-presentation.uts", "ChatPresentation", mediaScope({
     decodeMessageRecord: (row: ImMsgRow) => row, imageWidthVariant, IMAGE_CHAT_WIDTH, peekLocalChatImageSize: lookup,
     computed: (fn: () => unknown) => ({ get value() { return fn(); } }),
-  }, platform);
+  }), platform);
   const presentation = new Presentation({ session: { members: { value: [] } }, media: { chatAsrTextCache: new Map() } });
   const known = Object.assign(new ImMsgAtt(), { url: "/api/f/s3/known", width: 1920, height: 1080 });
   const missing = Object.assign(new ImMsgAtt(), { url: "/api/f/s3/attachment" });
@@ -1085,7 +1087,7 @@ it("Android 滚动保护期间直接绑定已缓存头像，文件失效后停�
   const peek = vi.fn(() => "/cached");
   const invalidate = vi.fn();
   const load = vi.fn(async () => "/repaired");
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, peekLocalChatAvatar: peek, invalidateLocalMediaFile: invalidate,
     resolveDisplayImageUrl: load,
@@ -1112,9 +1114,9 @@ it("Android 滚动保护期间直接绑定已缓存头像，文件失效后停�
 
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("头像统一走 192 规格，重复行共享请求，清理后可重新加载 %s", async platform => {
   const load = vi.fn(async () => "/cache/avatar.jpg");
-  const Avatar = loadUtsClass("pages/message/components/chat-view-runtime/chat-avatar-source.uts", "ChatAvatarSource", {
+  const Avatar = loadUtsClass("pages/message/components/chat-view-runtime/chat-avatar-source.uts", "ChatAvatarSource", mediaScope({
     imageWidthVariant, IMAGE_AVATAR_WIDTH, resolveDisplayImageUrl: load,
-  }, platform);
+  }), platform);
   const avatar = new Avatar();
   const url = "/api/f/s3/face.jpg?w=1280";
   expect(avatar.display(url)).toBe("");
@@ -1132,7 +1134,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("头像统一走 192 规格�
 it("鸿蒙用户头像先下载，内置资源直接显示，群头像不会覆盖无头像的成员", async () => {
   const fetch = vi.fn(async () => "/data/cache/1.jpg");
   const scope = { imageWidthVariant, IMAGE_AVATAR_WIDTH, fetchAuthProtectedFileDisplayUrl: fetch };
-  const Avatar = loadUtsClass("pages/message/components/chat-view-runtime/chat-avatar-source.uts", "ChatAvatarSource", scope, "APP-HARMONY");
+  const Avatar = loadUtsClass("pages/message/components/chat-view-runtime/chat-avatar-source.uts", "ChatAvatarSource", mediaScope(scope), "APP-HARMONY");
   const avatar = new Avatar();
   const url = "/api/user/avatar/1/key";
   expect(avatar.begin(url)).toBe(true);
@@ -1141,7 +1143,7 @@ it("鸿蒙用户头像先下载，内置资源直接显示，群头像不会覆�
   expect(fetch).toHaveBeenCalledWith(url, "avatar", "room");
   expect(avatar.begin("/static/bot.jpg")).toBe(false);
   expect(avatar.display("/static/bot.jpg")).toBe("/static/bot.jpg");
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ...scope, ref: (value: unknown) => ({ value }), ChatAudioPlayback: class {}, chatVideoFullscreen: { value: false },
     createImWorkSampler: () => () => {}, ChatThumbnailCache, IMAGE_CHAT_WIDTH,
   }, "APP-HARMONY");
@@ -1163,7 +1165,7 @@ it("停稳后仅预取上方最近的有效投票，进入窗口后再交还引�
   const release = vi.fn();
   const acquireImVoteCard = vi.fn(() => ({ release }));
   const pending: (() => void)[] = [];
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+  const Media = loadChatMedia({
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, ChatThumbnailCache, acquireImVoteCard, nextTick: (cb: () => void) => pending.push(cb),
   }, "APP-HARMONY");

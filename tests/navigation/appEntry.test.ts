@@ -16,9 +16,7 @@ function platformSource(source: string, platforms = ['APP', 'APP-ANDROID']) {
     return active[active.length - 1];
   }).join('\n');
 }
-function evaluate(file: string, names: string[], context: object, platforms?: string[]) {
-  let source = readFileSync(file, 'utf8');
-  if (file.endsWith('.uvue')) source = source.split('<script setup lang="uts">')[1].split('</script>')[0];
+function evaluate(source: string, names: string[], context: object, platforms?: string[]) {
   source = platformSource(source, platforms)
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '')
     .replace(/^export /gm, '');
@@ -53,7 +51,7 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
       removeStorageSync: (name: string) => { delete storage[name]; },
     },
   };
-  Object.assign(context, evaluate('utils/profileSetupGate.uts', [
+  Object.assign(context, evaluate(readFileSync('utils/profileSetupGate.uts', 'utf8'), [
     'markLoginCheckPending', 'peekLoginCheckPending', 'clearLoginCheckPending',
     'saveLoginGuideResumeUrl', 'peekLoginGuideResumeUrl',
   ], context, platforms));
@@ -63,14 +61,14 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
   context.resolveLoginGuideStep = vi.fn(() => Promise.resolve(0));
   context.loginGuideUrlForStep = (step: number) =>
     step == 1 ? '/pages/login-guide/login-guide?step=1&assistant=0' : '';
-  Object.assign(context, evaluate('utils/appEntryState.uts', [
+  Object.assign(context, evaluate(readFileSync('utils/appEntryState.uts', 'utf8'), [
     'appEntryStage', 'appEntryLoginReturn', 'attachAppEntry', 'detachAppEntry',
     'resolveAppEntryStage', 'activateAppEntryMain', 'hasAppEntryToken',
     'isAppEntryLogin', 'showAppEntryLogin', 'takeAppEntryColdStart', 'markAppEntryReady', 'isAppEntryMainReady',
   ], context, platforms));
   // 底栏版本在模块加载时读租户配置缓存（applyCachedMainTabEdition），缓存读取用真实实现。
-  Object.assign(context, evaluate('utils/workCommercial.uts', ['readCachedWorkCommercialEdition'], context, platforms));
-  Object.assign(context, evaluate('utils/mainTabNavigation.uts', [
+  Object.assign(context, evaluate(readFileSync('utils/workCommercial.uts', 'utf8'), ['readCachedWorkCommercialEdition'], context, platforms));
+  Object.assign(context, evaluate(readFileSync('utils/mainTabNavigation.uts', 'utf8'), [
     'MAIN_TAB_PATHS', 'isMainTabPath', 'mainTabPathOnly', 'selectMainTab', 'selectMainTabPath',
     'switchMainTab', 'resolveMainTabPagePath', 'mainTabActivePath',
   ], context, platforms));
@@ -78,10 +76,10 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
   context.mobileLoginDestination = (url: string, back: string) => url.includes('?redirect=')
     ? url : `${url}?redirect=${encodeURIComponent(back || '/pages/message/message')}`;
   // 登录链路诊断的事件名与记录函数用真实实现，最底层的 trackDiagnostic 是上面的桩。
-  Object.assign(context, evaluate('utils/diagnostics/authTrace.uts', [
+  Object.assign(context, evaluate(readFileSync('utils/diagnostics/authTrace.uts', 'utf8'), [
     'AUTH_TRACE_LOGIN_REDIRECT', 'AUTH_TRACE_LOGIN_REDIRECT_SKIPPED', 'trackAuthLifecycle',
   ], context, platforms));
-  Object.assign(context, evaluate('utils/authNavigation.uts', [
+  Object.assign(context, evaluate(readFileSync('utils/authNavigation.uts', 'utf8'), [
     'redirectToLoginOnce', 'isOnLoginPage',
   ], context, platforms));
   return {
@@ -136,7 +134,8 @@ describe('根页面冷启动生命周期', () => {
     api.routeIncomingQrLogin = vi.fn(() => false);
     api.scheduleImPushAfterLogin = vi.fn();
     api.schedulePushBackgroundGuideAfterLogin = vi.fn();
-    const page = evaluate('pages/tab-shell/tab-shell.uvue', ['acceptPrivacy', 'pageVisible'], api);
+    const shell = readFileSync('pages/tab-shell/tab-shell.uvue', 'utf8').split('<script setup lang="uts">')[1].split('</script>')[0];
+    const page = evaluate(shell, ['acceptPrivacy', 'pageVisible'], api);
     return { ...f, hooks, callbacks, page };
   }
   it('推送只在当前根页实际就绪且已经进入主界面时放行', () => {

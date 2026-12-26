@@ -4,8 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { fixedImRowWindow } from "@/utils/im/rowWindow.uts";
 import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
 
-const file = "pages/message/components/conv-list-pane.uvue";
-const source = readFileSync(file, "utf8");
+const source = readFileSync("pages/message/components/conv-list-pane.uvue", "utf8");
 afterEach(() => vi.useRealTimers());
 
 function fixture(platform: string, enabled = true) {

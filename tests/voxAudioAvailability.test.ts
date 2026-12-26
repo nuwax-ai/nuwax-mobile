@@ -37,7 +37,9 @@ function condition(source: string, tag: string, state: Record<string, unknown>) 
 }
 
 async function detail(type: string, metadata: Record<string, unknown> = {}) {
-  const source = readFileSync(`subpackages/pages/terminal/terminal-${type}-detail.uvue`, 'utf8');
+  const source = type === 'meeting'
+    ? readFileSync('subpackages/pages/terminal/terminal-meeting-detail.uvue', 'utf8')
+    : readFileSync('subpackages/pages/terminal/terminal-monitor-detail.uvue', 'utf8');
   const request = vi.fn().mockResolvedValue({ code: '0000', data: { id: 42, segments: [], ...metadata } });
   const page = executeSetup(source, {
     apiVoxMeetingDetail: request, apiVoxMonitoringDetail: request,

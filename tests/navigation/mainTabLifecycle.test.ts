@@ -3,9 +3,9 @@ import { runInNewContext } from "node:vm";
 import { transformSync } from "esbuild";
 import { describe, expect, it, vi } from "vitest";
 
-function compile(path: string, exports: string[], ios = false) {
+function compile(input: string, exports: string[], ios = false) {
   // Windows 检出多为 CRLF：剥 import / 条件编译块的正则须容忍 \r，否则 import 残留进 runInNewContext 报 ESM 语法错
-  let source = readFileSync(path, "utf8").replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
+  let source = input.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
   if (ios) source = source.replace(/\s*\/\/ #ifndef APP-IOS\r?\n[\s\S]*?\/\/ #endif/g, "");
   return transformSync(`${source}\n({ ${exports.join(",")} });`, { loader: "ts" }).code;
 }
@@ -26,8 +26,8 @@ function navigation(custom = true, routes = ["pages/tab-shell/tab-shell"], ios =
     uni: { switchTab: vi.fn(), navigateBack: vi.fn(success), reLaunch: vi.fn(success), getStorageSync: (name: string) => storage[name] },
   };
   // 底栏版本在模块加载时读租户配置缓存（applyCachedMainTabEdition），缓存读取用真实实现。
-  Object.assign(context, runInNewContext(compile("utils/workCommercial.uts", ["readCachedWorkCommercialEdition"]), context));
-  const api = runInNewContext(compile("utils/mainTabNavigation.uts", [
+  Object.assign(context, runInNewContext(compile(readFileSync("utils/workCommercial.uts", "utf8"), ["readCachedWorkCommercialEdition"]), context));
+  const api = runInNewContext(compile(readFileSync("utils/mainTabNavigation.uts", "utf8"), [
     "MAIN_TAB_PATHS", "PERSONAL_MAIN_TAB_PATHS", "mainTabEdition", "mainTabActivePath", "mainTabPageVisible",
     "mainTabShellVisible", "recoverMainTabShellVisibility",
     "visibleMainTabPaths", "isMainTabPath", "switchMainTab", "resolveMainTabPagePath",
@@ -117,7 +117,7 @@ function lifecycle() {
     watch: (getter: () => unknown, callback: (value: any, old: any) => void) => watches.push({ getter, callback, last: getter() }),
     onPageShow: fallbackShow, onPageHide: fallbackHide, onPageUnload: fallbackUnload,
   };
-  const api = runInNewContext(compile("hooks/useMainTabLifecycle.uts", [
+  const api = runInNewContext(compile(readFileSync("hooks/useMainTabLifecycle.uts", "utf8"), [
     "useMainTabLifecycle", "onTabPageShow", "onTabPageHide", "dispatchMainTabBack", "dispatchMainTabResize", "dispatchMainTabRetap",
   ]), context);
   return {

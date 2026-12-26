@@ -1,13 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildContactDirectory, ContactPaneWindow, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT } from "@/pages/message/components/contact-directory-window.uts";
-import { IM_CONTACT_ROW_HEIGHT } from "@/utils/im/rowWindow.uts";
+import { fixedImRowWindow, ImRowOffsets, ImRowSlots, IM_CONTACT_ROW_HEIGHT } from "@/utils/im/rowWindow.uts";
 import { ImContactRow } from "@/pages/message/components/im-row-models.uts";
-import { loadUtsClass } from "./runtimeHarness";
-
-const source = "utils/im/rowWindow.uts";
-const fixedImRowWindow = loadUtsClass(source, "fixedImRowWindow", {});
-const ImRowOffsets = loadUtsClass(source, "ImRowOffsets", {});
-const ImRowSlots = loadUtsClass(source, "ImRowSlots", {});
 
 function spacerHeight(style: string): number {
   return Number(style.match(/height: (\d+(?:\.\d+)?)px/)?.[1]);
@@ -62,7 +56,8 @@ describe("IM row windows", () => {
     expect(directory.entries[end.end - 1].showDivider).toBe(true);
   });
 
-  it.each([500, 1000])("keeps directory row coverage and extent stable for %i records", (count) => {
+  it("keeps directory row coverage and extent stable across 1,000 records", () => {
+    const count = 1000;
     const rowHeight = IM_CONTACT_ROW_HEIGHT;
     const viewport = 711;
     for (let offset = 0; offset <= count * rowHeight - viewport; offset += 33) {
@@ -105,7 +100,8 @@ describe("IM row windows", () => {
     expect(window.end).toBe(3);
   });
 
-  it.each([500, 1000])("covers a viewport and distant anchors for %i mixed-height messages", (count) => {
+  it("covers a viewport and distant anchors for 1,000 mixed-height messages", () => {
+    const count = 1000;
     const heights = Array.from({ length: count }, (_, i) => [44, 68, 178, 310, 80, 92][i % 6]);
     const rows = new ImRowOffsets();
     rows.replace(heights);

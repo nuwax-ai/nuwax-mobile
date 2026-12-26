@@ -8,6 +8,8 @@ if [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$ROOT/local-signing" ]]; then
   export NUWAX_SIGNING_HOME="$ROOT/local-signing"
 elif [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$ROOT/.local-signing" ]]; then
   export NUWAX_SIGNING_HOME="$ROOT/.local-signing"
+else
+  export NUWAX_SIGNING_HOME="${NUWAX_SIGNING_HOME:-$ROOT/local-signing}"
 fi
 export HX_CLI="${HX_CLI:-/Applications/HBuilderX.app/Contents/MacOS/cli}"
 [[ -x "$HX_CLI" ]] || { echo "找不到 HBuilderX CLI：$HX_CLI" >&2; exit 1; }
@@ -20,12 +22,6 @@ done
 SIGNING_ENV="${NUWAX_SIGNING_ENV:-}"
 if [[ -z "$SIGNING_ENV" ]]; then
   SIGNING_ENV="$ROOT/scripts/local-secrets.env"
-  if [[ ! -f "$SIGNING_ENV" ]]; then
-    SIGNING_ENV="${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env"
-    if [[ ! -f "$SIGNING_ENV" && ( "$SIGNING_ENV" == "$ROOT/.local-signing/local-secrets.env" || "$SIGNING_ENV" == "$ROOT/local-signing/local-secrets.env" ) ]]; then
-      SIGNING_ENV="$HOME/workspace/nuwax-signing/local-secrets.env"
-    fi
-  fi
 fi
 if [[ -f "$SIGNING_ENV" ]]; then
   set -a

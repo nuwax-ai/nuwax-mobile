@@ -59,7 +59,7 @@ ios-tester:
 	@HX_CLI="$(HX_CLI)" bash "$(ROOT)scripts/packaging/ios/package-ios-tester.sh"
 
 ios-cloud-release-prepare:
-	@signing_home="$${NUWAX_SIGNING_HOME:-}"; if [ -z "$$signing_home" ]; then if [ -d "$(ROOT)local-signing" ]; then signing_home="$(ROOT)local-signing"; elif [ -d "$(ROOT).local-signing" ]; then signing_home="$(ROOT).local-signing"; else signing_home="$$HOME/workspace/nuwax-signing"; fi; fi; \
+	@signing_home="$${NUWAX_SIGNING_HOME:-}"; if [ -z "$$signing_home" ]; then if [ -d "$(ROOT)local-signing" ]; then signing_home="$(ROOT)local-signing"; elif [ -d "$(ROOT).local-signing" ]; then signing_home="$(ROOT).local-signing"; else signing_home="$(ROOT)local-signing"; fi; fi; \
 	signing_dir="$$signing_home/ios-app"; \
 	python3 "$(ROOT)scripts/ios-broadcast/prepare_cloud.py" \
 	  --app-store --bundle-id com.nuwax.app --app-group group.com.nuwax.app \

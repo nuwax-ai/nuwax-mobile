@@ -54,10 +54,10 @@ open MeetingBroadcast.xcworkspace
 
 ## 3. 接入 HBuilderX 云打包
 
-把已签名的 `MeetingBroadcast.appex`、主 App 和广播扩展的 `.mobileprovision`，以及对应的开发证书集中放在 `nuwax-signing/ios-app`。在仓库根目录运行：
+把已签名的 `MeetingBroadcast.appex`、主 App 和广播扩展的 `.mobileprovision`，以及对应的开发证书集中放在 `local-signing/ios-app`。在仓库根目录运行：
 
 ```bash
-signing_dir="${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/ios-app"
+signing_dir="${NUWAX_SIGNING_HOME:-$PWD/local-signing}/ios-app"
 python3 scripts/ios-broadcast/prepare_cloud.py \
   --appex "$signing_dir/MeetingBroadcast.appex" \
   --bundle-id com.nuwax.app \
@@ -67,9 +67,9 @@ python3 scripts/ios-broadcast/prepare_cloud.py \
 pnpm meeting:ios:check
 ```
 
-仓库包含 `Info.plist`、`UTS.entitlements` 和 `nativeResources/ios/ios-extension.json`，记录扩展 ID、App Group 和描述文件名。准备脚本校验签名材料，把扩展和扩展描述文件复制到 HBuilderX 读取的项目路径，同时同步配置。项目内的签名副本由 Git 忽略，换打包机器时从受控渠道同步 `nuwax-signing/ios-app` 中适用于该次构建的材料。
+仓库包含 `Info.plist`、`UTS.entitlements` 和 `nativeResources/ios/ios-extension.json`，记录扩展 ID、App Group 和描述文件名。准备脚本校验签名材料，把扩展和扩展描述文件复制到 HBuilderX 读取的项目路径，同时同步配置。项目内的签名副本由 Git 忽略，换打包机器时从受控渠道同步 `local-signing/ios-app` 中适用于该次构建的材料。
 
-HBuilderX 云打包选择与扩展匹配的主 App 描述文件和证书。App Store 发行前在该次发行的 checkout 执行 `make ios-cloud-release-prepare`，再在 HBuilderX 选择 App Store，使用 Distribution 证书和主 App 的 Distribution Profile。该命令默认读取 `nuwax-signing/ios-app/AppStore/MeetingBroadcast.appex` 和同级 `ios-app` 下的主 App 与广播扩展 Distribution Profile。
+HBuilderX 云打包选择与扩展匹配的主 App 描述文件和证书。App Store 发行前在该次发行的 checkout 执行 `make ios-cloud-release-prepare`，再在 HBuilderX 选择 App Store，使用 Distribution 证书和主 App 的 Distribution Profile。该命令默认读取 `local-signing/ios-app/AppStore/MeetingBroadcast.appex` 和同级 `ios-app` 下的主 App 与广播扩展 Distribution Profile。
 
 云打包准备脚本和本地正式打包脚本共用扩展处理逻辑。旧扩展上的 `RPBroadcastProcessMode` 如果误写在 `NSExtensionAttributes` 内，脚本会在打包副本移到 `NSExtension` 直属层级，用原签名身份重签，并验证原 entitlements。此时打包 Mac 的钥匙串需要已有匹配的证书和私钥。新生成的扩展直接使用正确层级。
 

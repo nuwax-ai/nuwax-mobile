@@ -54,7 +54,7 @@ RELEASE_APPEX_CANDIDATES = [
     ROOT / 'out/ios-host-production-derived/Build/Products/Release-iphoneos/UniAppX.app/PlugIns' / APPEX_NAME,
     ROOT / 'out/ios-host-derived/Build/Products/Release-iphoneos/UniAppX.app/PlugIns' / APPEX_NAME,
 ]
-SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or (ROOT / 'local-signing' if (ROOT / 'local-signing').is_dir() else ROOT / '.local-signing' if (ROOT / '.local-signing').is_dir() else Path.home() / 'workspace/nuwax-signing'))
+SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or (ROOT / 'local-signing' if (ROOT / 'local-signing').is_dir() else ROOT / '.local-signing' if (ROOT / '.local-signing').is_dir() else ROOT / 'local-signing'))
 
 
 def fail(message):

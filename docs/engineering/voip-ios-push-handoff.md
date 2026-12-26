@@ -34,13 +34,13 @@ DCloud 当前应用 P8 配置存在，不能据此证明 VoIP topic 和私钥使
 按用户要求，新 profile 已覆盖统一签名目录的 `ios-app/NuwaxAppProfile.mobileprovision`；权威 `local-secrets.env` 与旧业务仓本地环境副本的 profile UUID/路径已同步。旧 profile 仅在签名目录内归档，Xcode 保留运行所需的系统安装副本。后续打包直接引用统一配置：
 
 ```bash
-NUWAX_SIGNING_ENV="${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env" \
+NUWAX_SIGNING_ENV="$PWD/scripts/local-secrets.env" \
   bash scripts/packaging/ios/package-ios.sh
 ```
 
 此命令仅说明后续构建如何选中新 profile，仍须先准备本次完整 App 的测试环境资源。尚未据此生成新的 IPA；不能将签名准备等同于客户端产品缺口已补齐或冷启动来电已通过。
 
-临时 `out/voip-apple-signing-20261117/` 中本次生成的 profile 与签名覆盖文件已清理，签名材料统一保存在 `nuwax-signing`，不入业务 Git、不上传。选择 profile 的现有构建函数已用统一目录的新文件验证，签名后仍需回读 App entitlement。通话后台模式由插件 `Info.plist` 与本地宿主生成器合入 `audio/voip/remote-notification`，麦克风/相机隐私声明在 App 资源中管理，不是 Apple Developer 网页上的单独 VoIP 开关。
+临时 `out/voip-apple-signing-20261117/` 中本次生成的 profile 与签名覆盖文件已清理，签名材料统一保存在项目内 `local-signing/`，不入业务 Git、不上传。选择 profile 的现有构建函数已用统一目录的新文件验证，签名后仍需回读 App entitlement。通话后台模式由插件 `Info.plist` 与本地宿主生成器合入 `audio/voip/remote-notification`，麦克风/相机隐私声明在 App 资源中管理，不是 Apple Developer 网页上的单独 VoIP 开关。
 
 ## 通话设备注册
 

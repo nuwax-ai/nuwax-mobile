@@ -98,10 +98,15 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `custom.perf.chat_history_page` | 历史翻页的请求等待 `source_ms`、本地插入与定位准备耗时 `apply_ms`，以及返回条数和结果。正常页每 8 秒抽样。失败或本地准备至少 500ms 时立即记录。 |
 | `custom.perf.im_add_buddy` | 添加伙伴页记录搜索与提交，包含用户或智能体页签、结果类型、结果条数、耗时和回前台轮次。 |
 | `app_memory_warning` | 系统交付的 App 内存告警。平台提供告警级别时用 `status` 记录。 |
+| `custom.perf.app_memory` | Android、iOS、鸿蒙前台采样。页面显示、聊天创建、销毁、窗口活动共用 10 秒节流，回前台、系统内存告警或 1.5 秒内重复初始化预加载聊天可提前采样。连续重建额外采样每 10 秒最多一次。没有常驻定时器。 |
 | `custom.perf.tab_response` | 记录已提交的底栏切换或双击定位未读。`from` 为来源路由，`queue_ms` 为合并密集点击时的等待，`handler_ms` 为切换处理时间，`ui_commit_ms` 为被采样输入到 Vue 更新提交的总时间，`coalesced` 为本次切换合并的其他待处理输入数。 |
 | `custom.perf.conversation_list_tap` | 消息会话行的按下、抬手、取消、后备点击、激活与拦截。抬手的 `pressed=1` 表示已触发行点击态，`reason` 说明手势判定或拦截原因。用本地 `interaction` 序号关联后续跳转。日志不包含会话 ID、触摸坐标或聊天内容。 |
 | `custom.perf.conversation_navigation` | `entry` 区分会话、联系人和团队。`stage` 区分发起跳转、拦截重复操作、重试、跳转成功、失败和取消。消息会话行通过 `interaction` 关联点击日志。`duration_ms` 从接收操作起算；日志不包含会话 ID 或目标 URL。 |
 | `custom.diagnostics.export.finished` | `status=1` 保存成功，`2` 用户取消，`3` 保存失败。`files` 为选中的原日志数量。 |
+
+排查 OOM 时先按 `run`（本轮诊断首次观察时间，开关切换后重置）分组。结合路由和 `trigger` 对照 `resume`、`init`、`dispose`、`preload_burst`、`warning` 前后的变化。记录时间是触发时间，`read_ms` 包括异步读取等待。对照两次样本间的 `foregrounds`、`chat_init`、`chat_dispose`、`preloads` 累计增量和相邻 `chat_lifecycle` 判断期间做过什么。计数从采集开始，创建与销毁之差不能直接当作泄漏对象数。
+
+内存字段按 KiB 记录。Android 采 Java 堆已用量和上限、原生堆分配量及可用时的 PSS，iOS 采物理占用 `footprint_kb` 和 RSS，鸿蒙复用 `chat_memory` 的 VM、原生分配与进程指标。不同口径不能相加或跨平台比较。iOS 与鸿蒙收到内存告警、告警样本或重复重建样本时提前提交日志批次，异常退出仍可能丢失最后几条。建议同机对照一次正常退出和一次重复进出后的内存回落，并保留故障前的运行日志和重启后导出的崩溃文件。
 
 头像汇总在显示或回前台时立即记录一次，约 750 ms 后再汇报首轮活动。后续头像活动按 4 秒合并，列表隐藏时结算，静置期间不持续写日志。`layers` 只统计已绑定头像地址的图片层，`load_max_ms` 从绑定图片到收到加载结果，包含网络、解码及派发等待。`image_max_px` 是期间加载事件上报的最大像素数，用于识别大图。进程 RSS/PSS 和 ArkTS 堆趋势需与同一时段的设备采样对齐。
 

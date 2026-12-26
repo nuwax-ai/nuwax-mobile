@@ -4,7 +4,7 @@
 
 | 任务 | 入口 |
 | --- | --- |
-| 开发与测试 | [分支规范](engineering/mobile-branch-policy.md) · [定向验证](engineering/targeted-validation.md) · [真机调试与 HBuilderX](engineering/hbuilderx-build-and-debug.md) · [三星安全文件夹](engineering/hbuilderx-secure-folder-launcher-patch.md) |
+| 开发与测试 | [分支规范](engineering/mobile-branch-policy.md) · [定向验证](engineering/targeted-validation.md) · [本地打包、真机与模拟器调试](engineering/hbuilderx-build-and-debug.md) · [三星安全文件夹](engineering/hbuilderx-secure-folder-launcher-patch.md) |
 | 性能与排障 | [诊断日志](engineering/local-diagnostics.md) · [响应耗时](engineering/performance-acceptance.md) · [长列表内存](engineering/im-performance-acceptance.md) · [语音诊断](engineering/asr-voice-diagnostics-runbook.md) |
 | IM | [消息加载与缓存](engineering/chat-loading-cache-flow.md) · [源码职责](engineering/chat-message-loading.md) · [鸿蒙输入框](engineering/harmony-chat-editor.md) · [离线推送](engineering/im-offline-push.md) · [位置地图](engineering/im-location-webview.md) |
 | 会议与通话 | [权限与兼容](engineering/im-meeting-permissions-and-compat.md) · [整屏共享](engineering/meeting-whole-screen-sharing.md) · [邀请响铃](engineering/meeting-invite-offline-ring.md) · [VoIP 生命周期](engineering/voip-call-lifecycle.md) · [真机记录](engineering/voip-acceptance.md) |

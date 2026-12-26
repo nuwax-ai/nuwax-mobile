@@ -18,7 +18,7 @@ uni-app x（Vue 3 + UTS），入口为 `main.uts`、`App.uvue`、`pages.json`。
 - 提交前跑 `git diff --check`、`pnpm test:i18n-audit`、`pnpm i18n:audit` 和相关 Vitest。已知文件用 `pnpm exec vitest run tests/…test.ts`，按 Git 变更用 `pnpm test:related`。共享逻辑和动态依赖按调用方补测，见[定向验证](docs/engineering/targeted-validation.md)。
 - 仅在用户要求完整回归、修改测试基础设施或确需评估全局影响时跑全量，避免重复。保留关键业务、安全和数据边界场景，合并等价用例，避免对样式、源码字符串和实现细节重复断言。
 - **未经用户明确要求，不运行 HBuilderX、`pnpm uni:build`、平台编译、真机或云打包。** App、H5 和微信小程序都用 [HBuilderX](docs/engineering/hbuilderx-build-and-debug.md)，勿用 Vite 或 npm run dev。含原生插件时先查自定义基座，区分 iOS 真机和模拟器。
-- [真机调试](docs/engineering/hbuilderx-build-and-debug.md#真机调试)先按平台查设备。iPhone 用 `xcrun devicectl list devices`，Android 用 `adb devices -l`，鸿蒙用 `hdc list targets -v`。指定目标设备，区分已装包和当前源码。
+- [真机调试](docs/engineering/hbuilderx-build-and-debug.md#真机调试)先按平台查设备。iPhone 用 `xcrun devicectl list devices`，Android 用 `adb devices -l`，鸿蒙用 `hdc list targets -v`。指定目标设备，区分已装包和当前源码。[本地打包与模拟器](docs/engineering/hbuilderx-build-and-debug.md#本地打包与模拟器调试)按目标选包，iOS 模拟器用 `xcrun simctl`。
 
 ## 按改动范围执行
 

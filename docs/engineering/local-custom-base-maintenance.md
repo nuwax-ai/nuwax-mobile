@@ -87,7 +87,7 @@ make base-all              # 三份一起打（不装设备、不上 S3）
 
 | 文件 | 用途 |
 |------|------|
-| `android_debug.apk` | Android 真机 / 模拟器（同一包；默认含 HX `debug-server`，见 `ENABLE_HX_DEBUG`） |
+| `android_debug.apk` | 支持 arm64-v8a 的 Android 真机或模拟器，默认含 HX `debug-server`，见 `ENABLE_HX_DEBUG` |
 | `android_release.apk` | `make android-tester` 生成的完整可安装测试 APK，使用团队 Android 签名 |
 | `iOS_debug.ipa` | **iOS 真机** HX 自定义基座，含 VoIP 和其他原生插件。见 [iOS 本地调试与测试包](voip-ios-qa-package.md) |
 | `Pandora_simulator_debug.app` | **iOS 模拟器**（官方命名；**Release + 默认 x86_64/Rosetta**，对齐 ExtAPI 仅有的 x86_64-sim；与真机包勿混用） |
@@ -138,6 +138,6 @@ rm -rf "$NUWAX_OFFLINE_SDK_HOME/work/ios"
 # 再按 iOS 文档跑 A→D
 ```
 
-## 8. 鸿蒙预留
+## 8. 鸿蒙本地打包
 
-`sdk/harmony/`、`work/harmony/`、`scripts/harmony-esp/`、`docs/engineering/harmony-esp-provisioning-local-base.md` 已占位；官方 SDK 就绪后按 Android/iOS 同构补齐。
+鸿蒙独立基座脚本尚未实现。当前使用 HBuilderX 生成工程、DevEco 工具链组装 HAP，见[本地打包与模拟器调试](hbuilderx-build-and-debug.md#本地打包与模拟器调试)。

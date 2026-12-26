@@ -1,14 +1,12 @@
 # HBuilderX 构建、调试与基座
 
-以下命令从仓库根目录执行。未经用户明确要求，不主动运行 HBuilderX 或平台编译。
+以下命令从仓库根目录执行。未经用户明确要求，不主动运行 HBuilderX 或平台编译。已有安装包看[真机调试](#真机调试)，需要出包或运行模拟器看[本地打包与模拟器调试](#本地打包与模拟器调试)。
 
-## 构建工具链（重要）
+## 构建工具链
 
 本项目用 HBuilderX 编译 uni-app x 的 UTS / UVue 源码。已有安装包可直接用原生工具调试。
 
-- HBuilderX CLI：`/Applications/HBuilderX.app/Contents/MacOS/cli`（建议软链或加入 PATH：`ln -sf /Applications/HBuilderX.app/Contents/MacOS/cli /usr/local/bin/hx-cli`）
-- 内置 node：`/Applications/HBuilderX.app/Contents/HBuilderX/plugins/node/node`与 `plugins/node18/node`（v18.20.0）
-- 内置 adb：`/Applications/HBuilderX.app/Contents/HBuilderX/plugins/launcher-tools/tools/adbs/adb`，系统未单独安装 adb 时用它
+- 仓库脚本默认使用 `/Applications/HBuilderX.app/Contents/MacOS/cli`，可用 `HX_CLI` 指定其他安装路径。
 - 使用 CLI 前先启动 HBuilderX 主程序，项目需已导入 HBuilderX（本项目导入名称为 `nuwax-mobile`，可用 `cli project list` 确认）
 
 ## 真机调试
@@ -106,43 +104,89 @@ bash scripts/hx-cli.sh launch app-harmony --deviceId '<鸿蒙设备序列号>'
 
 编译结果与源码不一致时可加 `--cleanCache true`。需指定页面可加 `--pagePath pages/index/index --pageQuery "a=1&b=2"`。只验证 Android 编译可运行 `pnpm hx:android:compile`。iOS 模拟器单独用 `pnpm hx:ios:simulators` 查询 UDID，运行 `bash scripts/hx-cli.sh launch app-ios --iosTarget simulator --deviceId '<模拟器 UDID>'`。
 
-## 本地自定义基座打包流程（含离线 SDK）
+## 本地打包与模拟器调试
 
-含原生插件（ESP 配网 / 支付 / 推送 等）联调时必须用**自定义基座**（标准基座不含这些 UTS 模块）。两种得到方式：
+在仓库根目录按目标选一条路径。只做本地验证时无需发布或上传。先确认 HBuilderX 已启动并导入本仓，记录当前提交、工作区改动、目标和本次输出路径。Android / iOS 需要匹配的[离线 SDK](#离线-sdk-同步)，首次缺少依赖可用 `make sdk-fetch`。真机签名材料按平台配置，详情见[本地打包脚本](../../scripts/packaging/README.md)。签名材料和日志留在本机。
 
-- **A. 直接拉现成基座**（最快，无需 SDK/证书）：`make base-fetch`（见下文「自定义基座同步更新」）
-- **B. 本机从源码打**（改了原生插件 / 需重签 iOS 真机包时）：按下面完整流程
+| 目标 | 本地打包命令 | 默认产物 | 安装和调试 |
+| --- | --- | --- | --- |
+| iPhone 调试基座 | `make app-resource && make base-ios-device` | `unpackage/debug/iOS_debug.ipa` | 真机安装脚本、`devicectl` |
+| iPhone 独立测试包 | `make ios-tester` | `out/ios-packages/Nuwax-iOS-Test-latest.ipa` | 同上，替换 IPA 路径 |
+| iOS 模拟器 | `make app-resource && make base-ios-simulator` | `unpackage/debug/Pandora_simulator_debug.app` | `xcrun simctl` |
+| Android 调试基座 | `make app-resource && make base-android` | `unpackage/debug/android_debug.apk` | `adb -s`，需支持 arm64-v8a |
+| Android 独立测试包 | `make android-tester` | `unpackage/debug/android_release.apk` | 同上，替换 APK 路径 |
+| 鸿蒙真机或模拟器 | 生成当前原生工程，执行下方 HAP 组装命令 | 工程内 `entry/build/default/outputs/default/` | `hdc -t` |
 
-### B. 完整流程
+**如何选择** 业务页面改动可复用匹配的基座，[同步当前源码](#同步当前源码)即可。修改原生插件后重新导出资源并打基座。同一次导出的 `make app-resource` 可供多个 Android / iOS 基座目标共用。两个 `*-tester` 目标自带资源导出，适合脱离 HBuilderX 独立复现。iPhone 测试包还要确认分享扩展的开发描述文件覆盖目标设备。
+
+**真机安装** 构建成功后核对本次输出的时间和路径，尤其是 `latest` 软链。按[真机调试](#真机调试)选设备，把示例的安装包换为本次产物，再回读版本、启动、看日志和复现。构建失败时不要沿用上次留下的同名包。
+
+### iOS 模拟器
+
+先按表格构建模拟器包。在 Xcode 中安装对应的 iOS Simulator runtime，选择明确的模拟器 UDID。[simctl](https://developer.apple.com/documentation/xcode/interacting-with-devices-using-the-command-line) 负责启动、安装和采集标准输出。
 
 ```bash
-# Step 0  拉离线 SDK（仅首次 / 换机器 / 升级 HX；本机已有则跳过）
-make sdk-fetch                       # → NUWAX_OFFLINE_SDK_HOME（sdk/ + archives/，不含 work/ 与证书）
-
-# Step 1  派生各平台路径（UNIAPPX_*_SDK_ROOT / *_ESP_WORK 等）
-source scripts/local-base-env.sh     # 若提示缺 SDK，回到 Step 0
-
-# Step 2  生成本地打包 App 资源（HX CLI，iOS+Android 一起出；需 HBuilderX 已启动 + 项目已导入）
-make app-resource                 # = cli publish app --type appResource --project <本仓绝对路径>
-#   产物：unpackage/resources/app-ios、app-android
-
-# Step 3  出基座（按目标选一个）
-make base-android                    # → unpackage/debug/android_debug.apk
-make base-ios-device                 # → unpackage/debug/iOS_debug.ipa（真机，需证书）
-make base-ios-simulator              # → Pandora_simulator_debug.app（模拟器，免签）
-
-# Step 4  iOS 真机另需自备 Apple 证书 / Profile / DCloud AppKey（不随 SDK 分发）
-
-# Step 5  用 / 发
-#   HX：运行 → 使用自定义基座运行 → 选 unpackage/debug 下对应包
-#   或发给同事：显式设置 NUWAX_BASE_VERSION 后执行 make base-publish / make base-ship
+xcrun simctl list devices available
+IOS_SIM='<iPhone 模拟器 UDID>'
+SIM_APP=unpackage/debug/Pandora_simulator_debug.app
+SIM_BUNDLE=$(plutil -extract CFBundleIdentifier raw -o - "$SIM_APP/Info.plist")
+xcrun simctl bootstatus "$IOS_SIM" -b
+xcrun simctl install "$IOS_SIM" "$SIM_APP"
+xcrun simctl get_app_container "$IOS_SIM" "$SIM_BUNDLE" app
+xcrun simctl launch --terminate-running-process --console "$IOS_SIM" "$SIM_BUNDLE"
 ```
 
-要点：
-- iOS 真机与模拟器是**两套包**，勿混用；模拟器包免签但不能验支付/推送等原生链路。
-- **改了 UTS 原生插件** → Step 0/1 免（SDK 不变），从 Step 2 重跑（重新生成本地资源 + Step 3 重打基座）。
-- **仅改 uvue/uts 业务代码** → 直接 HX「使用自定义基座运行」热更，不必重打基座。
-- 详细：[docs/engineering/local-custom-base-maintenance.md](../../docs/engineering/local-custom-base-maintenance.md)、[offline-sdk-distribution-s3.md](../../docs/engineering/offline-sdk-distribution-s3.md)、各平台 [android](../../docs/engineering/android-esp-provisioning-local-base.md) / [ios](../../docs/engineering/ios-esp-provisioning-local-base.md)。
+需要看界面时打开 Xcode 的 Simulator，选同一个已启动设备。要查系统日志可另开终端，用 `xcrun simctl spawn '<模拟器 UDID>' log stream --level debug --predicate 'process == "UniAppX"'`，进程名以 `Info.plist` 的 `CFBundleExecutable` 为准。[打包脚本](../../scripts/ios-esp/package_simulator_base.sh) 默认 Release、x86_64。Apple Silicon 上需要支持 Rosetta 的 runtime。只有宿主及依赖都含 arm64 模拟器切片时才用 `SIM_FORCE_X86_64=0 make base-ios-simulator`。支付、推送等设备链路另做真机验证。
+
+### Android 模拟器
+
+在 Android Studio 的 Device Manager 创建支持 arm64-v8a 的 AVD。可直接从 Device Manager 启动，或用 [Android Emulator CLI](https://developer.android.com/studio/run/emulator-commandline)。若找不到 `emulator`，用 SDK Manager 安装 Android Emulator 并核对 SDK 路径。
+
+```bash
+ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+"$ANDROID_SDK/emulator/emulator" -list-avds
+"$ANDROID_SDK/emulator/emulator" -avd '<AVD 名称>' &
+ADB="$ANDROID_SDK/platform-tools/adb"
+"$ADB" devices -l
+ANDROID_DEVICE='<目标 emulator-序列号>'
+"$ADB" -s "$ANDROID_DEVICE" shell getprop ro.product.cpu.abilist
+APK=unpackage/debug/android_debug.apk
+unzip -Z1 "$APK" | awk -F/ '/^lib\/.*\.so$/ {print $2}' | sort -u
+```
+
+等系统启动完成并确认 ABI 列表有交集，再用 `"$ADB" -s "$ANDROID_DEVICE" install -r "$APK"`。启动和按 PID 抓日志复用上方 Android 命令，保留模拟器序列号。当前 [Android 宿主配置](../../scripts/packaging/android/configure_app.py) 只打 arm64-v8a。出现 `INSTALL_FAILED_NO_MATCHING_ABIS` 时换兼容的 AVD 或真机。
+
+### 鸿蒙真机与模拟器
+
+本仓通过 HBuilderX 生成鸿蒙原生工程，再由 DevEco Studio 工具链本地组装 HAP。`make base-harmony` 仍为占位目标。先按[鸿蒙签名配置](voip-development.md#鸿蒙可重复生成)备好调试材料。HBuilderX 可在 `.hbuilderx/launch.json` 的 `distPathDev` 指向其他输出目录，以本次编译日志和该配置为准。脚本 `hx-cli.sh` 的离线资源校验目前只查默认目录，外置工程需另核对实际目录下的资源，不能用旧目录的校验结果代替。
+
+```bash
+# 只生成调试工程。确认以下目录是本次输出后再组装
+bash scripts/hx-cli.sh launch app-harmony --compile true &&
+HM_PROJECT=$(node -e '
+  const fs = require("node:fs"), file = ".hbuilderx/launch.json"
+  const cfg = fs.existsSync(file) ? require("json5").parse(fs.readFileSync(file, "utf8")) : {}
+  const app = cfg.configurations?.find(c => c.type === "uni-app:app-harmony")
+  console.log(require("node:path").resolve(app?.distPathDev || "unpackage/dist/dev/app-harmony"))
+') &&
+echo "$HM_PROJECT" &&
+test -f "$HM_PROJECT/entry/src/main/module.json5" &&
+  pnpm voip:harmony:assemble "$HM_PROJECT" &&
+  find "$HM_PROJECT/entry/build" -name '*.hap' -print
+```
+
+- **真机**选本次 `*-signed.hap`。若只有 `*-unsigned.hap`，检查生成工程使用的调试签名及设备授权，重新生成并组装。不要把未签名文件改名当作已签名包。
+- **模拟器**在 DevEco Studio 的 Device Manager 创建并启动与目标 API 和原生库架构匹配的设备。也可用[模拟器命令行](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/ide-emulator-command-line/)启动已有实例。首次使用按 IDE 提示完成初始化。
+
+```bash
+DEVECO="${DEVECO_HOME:-/Applications/DevEco-Studio.app/Contents}"
+"$DEVECO/tools/emulator/Emulator" -list
+"$DEVECO/tools/emulator/Emulator" -hvd '<模拟器名称>' &
+HDC="$DEVECO/sdk/default/openharmony/toolchains/hdc"
+"$HDC" list targets -v
+```
+
+从列表中确认目标真机或模拟器的 connect key，按上方鸿蒙步骤安装匹配的 HAP、启动 `EntryAbility` 并看 `hilog`。若同时有无线真机和模拟器在线，不能仅凭 TCP 连接类型判断目标。也可显式指定目标走 HBuilderX 的 `launch app-harmony --deviceId` 一步编译运行。
 
 ## 自定义基座同步更新
 
@@ -158,7 +202,7 @@ pnpm base:fetch    # 自动按映射下载
 # 跟随独立通道：NUWAX_BASE_CHANNEL=vapor pnpm base:fetch
 ```
 
-HX：运行 → **使用自定义基座运行** → 选下载命令输出目录下的 apk / ipa / 模拟器 `.app`（真机与模拟器勿混用）。仅同步使用**不需要**本机打基座，也不需要 iOS 开发证书。
+HX：运行 → **使用自定义基座运行** → 选下载命令输出目录下的 apk / ipa / 模拟器 `.app`（真机与模拟器勿混用）。仅同步使用无需本机打基座。安装 iPhone 基座仍需签名有效且设备在授权范围内。
 
 ## 离线 SDK 同步
 
@@ -172,7 +216,7 @@ make sdk-fetch
 # 维护者发布：make sdk-publish
 ```
 
-拉取后 `source scripts/local-base-env.sh` 派生各平台路径，再 `make base-*` 出基座。**iOS 真机基座另需自备 Apple 证书 / Profile / AppKey**（不随 SDK 分发，各端通过受控渠道配置）。
+拉取后用 `make base-env` 核对 SDK 路径，再按[目标表](#本地打包与模拟器调试)出包。**iOS 真机基座另需自备 Apple 证书 / Profile / AppKey**（不随 SDK 分发，各端通过受控渠道配置）。
 
 ## 其他可用脚本
 

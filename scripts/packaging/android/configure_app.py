@@ -392,6 +392,24 @@ def configure_app_gradle() -> None:
         text, count = re.subn(r"(?m)^android\s*\{", r"\g<0>" + "\n" + target_lint, text, count=1)
         if not count:
             die("app/build.gradle 缺少 android 配置块")
+    # 由 AGP 同时设置 ZIP 压缩和 Manifest 的 extractNativeLibs，避免仅改清单。
+    if perf and "useLegacyPackaging" not in text:
+        text, count = re.subn(
+            r"(?m)^[ \t]*packaging\s*\{",
+            r"\g<0>" + "\n        jniLibs { useLegacyPackaging = true }",
+            text, count=1,
+        )
+        if not count:
+            die("app/build.gradle 缺少 packaging 配置块")
+    if perf and not re.search(r"\buseLegacyPackaging\s*=\s*true\b", text):
+        die("请核对性能宿主的 jniLibs.useLegacyPackaging 配置")
+    if perf:
+        # 示例 Activity 已换成 AppCompat 跳板，删除示例的 Compose 依赖。保留普通 Material 和 activity-ktx。
+        text = re.sub(
+            r"(?m)^[ \t]*implementation[ \t]+(?:platform\(libs\.androidx\.compose\.bom\)|"
+            r"libs\.androidx\.(?:activity\.compose|material3|ui(?:\.graphics|\.tooling\.preview)?))[ \t]*\n",
+            "", text,
+        )
     # 仅打 arm64-v8a：真机唯一需要的目标 ABI；去掉 armeabi-v7a/x86/x86_64 等约 127MB 死重量原生库。
     if "abiFilters 'arm64-v8a'" not in text and 'abiFilters "arm64-v8a"' not in text:
         text = re.sub(

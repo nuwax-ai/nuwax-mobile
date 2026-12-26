@@ -10,7 +10,19 @@ with tempfile.TemporaryDirectory() as tmp:
         host = Path(tmp)/'out/perf-packages/work/android'/('SDK-'+version)/'project'
         gradle = host/'app/build.gradle'
         gradle.parent.mkdir(parents=True, exist_ok=True)
-        gradle.write_text('android { compileSdk 36\\n targetSdk 36\\n buildTypes { release { } } }')
+        gradle.write_text("""android { compileSdk 36
+            targetSdk 36
+            packaging { }
+            buildTypes { release { } }
+        }
+        dependencies {
+            implementation platform(libs.androidx.compose.bom)
+            implementation libs.androidx.ui
+            implementation libs.androidx.activity.compose
+            implementation libs.androidx.material3
+            implementation libs.androidx.core.ktx
+        }
+        """)
         os.environ.update(NUWAX_ANDROID_PERF=perf, ANDROID_ESP_PROJECT=str(host), ANDROID_TARGET_SDK='36')
         manifest = host/'app/src/main/AndroidManifest.xml'
         manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -25,6 +37,9 @@ with tempfile.TemporaryDirectory() as tmp:
         heap = ET.parse(manifest).find('application').get('{http://schemas.android.com/apk/res/android}largeHeap')
         assert heap == ('true' if aligned else None)
         assert 'compileSdk 36' in gradle.read_text()
+        assert 'libs.androidx.core.ktx' in gradle.read_text()
+        assert ('compose' not in gradle.read_text()) == aligned
+        assert gradle.read_text().count('useLegacyPackaging = true') == int(aligned)
         assert ('targetSdk 32' if aligned else 'targetSdk 36') in gradle.read_text()
         assert gradle.read_text().count("warning 'ExpiredTargetSdkVersion'")==int(aligned)
 `], { env: { ...process.env, DCLOUD_APPKEY: 'fixture', ANDROID_SIGNING_MODE: 'debug' } });

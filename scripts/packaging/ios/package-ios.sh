@@ -107,6 +107,9 @@ else
   python3 scripts/packaging/ios/ios_push_config.py "$host_app"
 fi
 package_dir="$repo_root/out/ios-packages"
+if [[ "$performance" == 1 ]]; then
+  package_dir="${NUWAX_IOS_PERF_OUTPUT_DIR:-$package_dir}"
+fi
 mkdir -p "$package_dir"
 stage_dir="$(mktemp -d "$package_dir/.ios-package.XXXXXXXX")"
 trap 'rm -rf "$stage_dir"' EXIT

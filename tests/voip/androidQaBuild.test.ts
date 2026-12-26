@@ -22,6 +22,9 @@ it('changes the Android login default without merging the push environments', ()
     ].join('\n');
     mkdirSync(sourceDir, { recursive: true });
     writeFileSync(source, generate(production));
+    expect(() => execFileSync(/* @test-inputs scripts/packaging/android/set_app_resource_api_env.py */
+      'python3', [script, 'test', directory, '--check'], { stdio: 'pipe' })).toThrow();
+    expect(readFileSync(/* @fixture */ source, 'utf8')).toBe(generate(production));
     for (const [mode, origin] of [['test', test], ['production', production]]) {
       execFileSync(/* @test-inputs scripts/packaging/android/set_app_resource_api_env.py */ 'python3', [script, mode, directory]);
       expect(readFileSync(/* @fixture */ source, 'utf8')).toBe(generate(origin));

@@ -18,6 +18,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("environment", choices=ENDPOINTS)
     parser.add_argument("resources_dir", type=Path)
+    parser.add_argument("--check", action="store_true", help="仅确认默认接口，禁止改写资源")
     args = parser.parse_args()
 
     source = (
@@ -37,7 +38,10 @@ def main() -> None:
     expected = ENDPOINTS[args.environment]
     # 仅替换登录默认地址，推送环境识别和云函数路由仍需要两个业务域名。
     start, end = assignments[0].span(2)
-    source.write_text(text[:start] + expected + text[end:])
+    if text[start:end] != expected:
+        if args.check:
+            raise SystemExit(f"✗ 导出资源的默认 API 与 {args.environment} 不一致")
+        source.write_text(text[:start] + expected + text[end:])
     print(f"✓ Android appResource API 环境={args.environment}: {expected}")
 
 

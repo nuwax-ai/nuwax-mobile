@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work="$PWD/out/perf-packages/work/hx"
-platform="${1:?请指定 android 或 ios}"
+platform="${1:?请指定 android、ios 或 harmony}"
 case "$platform" in
   android)
     source scripts/packaging/android/ensure_env.sh
@@ -14,6 +14,11 @@ case "$platform" in
       done
     fi
     res="$work/resources/app-android"
+    ;;
+  harmony)
+    export NUWAX_CI_HARMONY_EXPORT=1
+    [[ "$PWD" == "${NUWAX_CI_HOME:?}/source" ]] || exit 1
+    res="$work/resources/app-harmony"
     ;;
   ios)
     # iOS 宿主从 unpackage 读取，只能写入 CI 独立 checkout。
@@ -52,9 +57,26 @@ if [[ "$platform" == android ]]; then
   mkdir -p "$res/uniappx"
   mv "$UNI_OUTPUT_DIR/.uniappx/android" "$res/uniappx/app-android"
   rmdir "$UNI_OUTPUT_DIR/.uniappx"
-else
+elif [[ "$platform" == ios ]]; then
   test -s "$UNI_OUTPUT_DIR/app-service.js"
   test -s "$UNI_OUTPUT_DIR/uni_modules/nuwax-voip/utssdk/app-ios/src/index.swift"
+else
+  # 同一个插件可能同时有 ArkTS 和 www 静态资源，保留后者的相对路径。
+  modules="$UNI_OUTPUT_DIR/uni_modules"
+  test -s "$modules/nuwax-voip/nuwax-build-source.json"
+  mkdir -p "$res/uni_modules"
+  mv "$modules"/{index.generated.ets,build-profile.json5,oh-package.json5} "$res/uni_modules/"
+  mkdir -p "$res/uni_modules/nuwax-voip"
+  mv "$modules/nuwax-voip/nuwax-build-source.json" "$res/uni_modules/nuwax-voip/"
+  for spec in "$modules"/*/oh-package.json5; do
+    module="${spec%/*}"
+    dest="$res/uni_modules/${module##*/}"
+    mkdir -p "$dest"
+    mv "$module"/{build-profile.json5,hvigorfile.ts,oh-package.json5,src,utssdk} "$dest/"
+    rmdir "$module" 2>/dev/null || true
+  done
+  mv "$UNI_OUTPUT_DIR" "$www"
+  exit 0
 fi
 mv "$UNI_OUTPUT_DIR" "$www"
 for module in "$www"/uni_modules/*/utssdk/app-"$platform"; do

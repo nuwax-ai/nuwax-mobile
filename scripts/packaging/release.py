@@ -13,6 +13,8 @@ REPO = 'ci/nuwax-mobile'
 
 
 def asset(record):
+    if record['platform'] == 'harmony':
+        return 'Harmony.hap', '鸿蒙指定设备发布 HAP（仅下载归档）'
     if record['kind'] == 'appstore':
         return 'AppStore.ipa', 'App Store 分发签名包（非真机验包）'
     if record['platform'] == 'ios':
@@ -24,14 +26,29 @@ def asset(record):
     return 'Android-base.apk', 'Android 调试基座'
 
 
-def api(method, path, data=None, content_type='application/json'):
+def token():
     home = Path(os.environ['NUWAX_CI_HOME'])
-    token = (home.parent/'keys/release-token').read_text().strip()
+    return (home.parent/'keys/release-token').read_text().strip()
+
+
+def download_digest(tag, filename):
+    server = os.environ['CI_GITEA_BASE'].rstrip('/')
+    url = f'{server}/{REPO}/releases/download/{tag}/{filename}'
+    req = urllib.request.Request(url)
+    req.add_unredirected_header('Authorization', 'token ' + token())
+    sha = hashlib.sha256()
+    with urllib.request.urlopen(req, timeout=240) as response:
+        for chunk in iter(lambda: response.read(1024 * 1024), b''):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def api(method, path, data=None, content_type='application/json'):
     url = os.environ['CI_GITEA_BASE'].rstrip('/') + '/api/v1/repos/' + REPO + path
     if isinstance(data, dict):
         data = json.dumps(data).encode()
     req = urllib.request.Request(url, data=data, method=method, headers={
-        'Authorization': 'token ' + token, 'Content-Type': content_type,
+        'Authorization': 'token ' + token(), 'Content-Type': content_type,
     })
     try:
         with urllib.request.urlopen(req, timeout=240) as response:

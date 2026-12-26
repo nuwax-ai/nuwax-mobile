@@ -24,14 +24,14 @@ ENV = os.environ
 
 def request(env):
     platform, kind, signing, version, code = (env['MOBILE_' + k] for k in ('PLATFORM', 'KIND', 'SIGNING', 'VERSION', 'BUILD'))
-    if (platform not in ('android', 'ios') or kind not in ('base', 'release', 'appstore')
-            or (kind == 'appstore' and platform != 'ios')):
-        raise ValueError('平台与打包类型不匹配，appstore 仅支持 iOS')
+    allowed = {'android': ('base', 'release'), 'ios': ('base', 'release', 'appstore'), 'harmony': ('release', 'select')}
+    if kind not in allowed.get(platform, ()):
+        raise ValueError('平台与操作不匹配，鸿蒙仅支持 release 和 select，appstore 仅支持 iOS')
     if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', version):
         raise ValueError('版本号应为 X.Y.Z')
     if not re.fullmatch(r'[1-9][0-9]{0,9}', code) or int(code) > 2100000000:
         raise ValueError('Build 号应为 1 到 2100000000 的整数')
-    default = 'android-release' if platform == 'android' else 'ios-development'
+    default = {'android': 'android-release', 'ios': 'ios-development', 'harmony': 'harmony-internaltesting'}[platform]
     if kind == 'appstore':
         default = 'ios-distribution'
     if signing == 'auto':
@@ -204,6 +204,12 @@ def main(dest, publish):
     sha = git('rev-parse', 'HEAD')
     if sha != ENV['GITHUB_SHA'] or ENV['GITHUB_REPOSITORY'] != 'ci/nuwax-mobile':
         raise ValueError('检出源码或仓库不符')
+    if req['kind'] == 'select':
+        if publish:
+            raise ValueError('选版不能发布新附件')
+        from harmony_ci import select_version
+        select_version(dict(req, kind='release'))
+        return
     exists = tag_exists(tag, sha)
     req.update(commit=sha, tree=git('rev-parse', 'HEAD^{tree}'), ref=ENV['GITHUB_REF'], run=ENV['GITHUB_RUN_NUMBER'])
     name = f"nuwax-{tag}-{req['platform']}-{req['kind']}"
@@ -243,7 +249,8 @@ def main(dest, publish):
         with tempfile.TemporaryDirectory(dir=home) as work, log_path.open('w') as log:
             manifest.write_text(json.dumps(data, ensure_ascii=False, indent='\t') + '\n')
             run(['bash', 'scripts/packaging/export_local.sh', req['platform']], log)
-            build = android if req['platform'] == 'android' else ios
+            from harmony_ci import build as harmony
+            build = {'android': android, 'ios': ios, 'harmony': harmony}[req['platform']]
             artifact = build(req, Path(work), log)
             dest.mkdir()
             file = dest / (name + artifact.suffix)

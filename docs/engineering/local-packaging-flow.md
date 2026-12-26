@@ -258,14 +258,14 @@ pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
 
 | 输入 | 用法 |
 |---|---|
-| 平台 | `android` 出 APK，`ios` 出真机 IPA |
-| 打包类型 | `release` 为独立运行的验包，`base` 为 HBuilderX 调试基座，`appstore` 仅用于 iOS 分发签名 |
-| 证书 | `auto` 按平台和用途选择 `android-release`、`ios-development` 或 `ios-distribution`。仅 Android 基座可另选 `android-debug`，签名不同无法覆盖安装 |
+| 平台 | `android` 出 APK，`ios` 出真机 IPA，`harmony` 出指定设备 HAP |
+| 打包类型 | `release` 为独立运行的验包，`base` 为 HBuilderX 调试基座，`appstore` 仅用于 iOS 分发签名，`select` 仅指定已归档的鸿蒙版本 |
+| 证书 | `auto` 按平台和用途选择 `android-release`、`ios-development`、`ios-distribution` 或 `harmony-internaltesting`。仅 Android 基座可另选 `android-debug`，签名不同无法覆盖安装 |
 | 版本号与 Build 号 | 分别填 `1.5.0` 与 `150`，成功后登记 `v1.5.0+150`。Build 是正整数，同版本重打换新 Build |
 
 **等上一项完成再触发下一项。** 当前 Gitea 1.23.8 会取消同分支、同工作流中未完成的手动任务。即使平台、类型、Build 不同也要依次触发，已上传成功的文件不受影响。
 
-同一份 Gitea 提交可以共用一个 Tag，分别打两端、验包和基座。Tag 指向不同提交或同一产物已经归档时会中止。要补打同一批次的其他包，先确认选中分支仍指向该提交。工作流按指定版本临时生成应用资源，不回写源码。
+同一份 Gitea 提交可以共用一个 Tag，分别打各端支持的包。Tag 指向不同提交或同一产物已经归档时会中止。要补打同一批次的其他包，先确认选中分支仍指向该提交。工作流按指定版本临时生成应用资源，不回写源码。
 
 在「发行版 / Releases」打开对应 Tag，点击 **APK 直接下载** 或 **IPA 直接下载**。验包文件为 `APK.apk` 和 `IPA.ipa`，基座为 `Android-base.apk`、`Android-base-debug.apk` 或 `iOS-base.ipa`。iOS 验包和基座使用开发签名，限描述文件内的真机使用。同名附件不覆盖。
 
@@ -273,7 +273,22 @@ pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
 
 Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对源码树、提交、分支、SDK、证书指纹和耗时。上传成功后，部署密钥登记 Tag，受限发布账号通过仓外 `keys/release-token` 向本仓库的 Release 添加包。若仅附件同步失败，在打包机加载对应平台的 `environment.sh`，在 `source/` 执行 `python3 scripts/packaging/release.py "$NUWAX_CI_HOME/artifacts/<Tag>/<产物目录>"`，从已核验归档补传。不会自动安装、上架或向其他仓库发布附件。
 
-专用 macOS Runner 使用标签 `nuwax-mobile-macos`，并发数为 1。`~/nuwax-mobile-ci/environment.sh` 按平台选择 `android/` 或 `ios/`。两端都要准备分支锁定版本的 HX 编译器和离线 SDK。Android 需要 JDK 17 和 Android SDK，iOS 需要完整 Xcode、iOS 平台、XcodeGen、CocoaPods 和临时解锁专用开发钥匙串的 `with-identity.sh`。各平台的 `source/` 会被清理，勿在其中开发。签名仅放仓外 `signing/`，日志在 `logs/build-<run_id>.log`，归档在 `artifacts/<Tag>/`。有签名权限的宿主只接受可信代码。
+专用 macOS Runner 使用标签 `nuwax-mobile-macos`，并发数为 1。`~/nuwax-mobile-ci/environment.sh` 按平台选择 `android/`、`ios/` 或 `harmony/`。各端都要准备分支锁定版本的 HX 编译器和离线 SDK。Android 需要 JDK 17 和 Android SDK，iOS 需要完整 Xcode、iOS 平台、XcodeGen、CocoaPods 和临时解锁专用开发钥匙串的 `with-identity.sh`。各平台的 `source/` 会被清理，勿在其中开发。签名仅放仓外 `signing/`，日志在 `logs/build-<run_id>.log`，归档在 `artifacts/<Tag>/`。有签名权限的宿主只接受可信代码。
+
+#### 鸿蒙指定设备发布和选版
+
+在「移动端手动打包」选 `harmony`，证书保持 `auto`。保持运行分支为最新的可信打包分支，版本号和 Build 分开填。两步分别运行。
+
+1. 选 `release`，例如填写 `1.5.0` 和 `153`。成功后在 `v1.5.0+153` 的 Release 下载 `Harmony.hap`，Actions 另存校验清单和构建记录。新包不会改变当前分发目标。
+2. 选 `select`，填要分发的已有版本号和 Build。允许选择较早提交打出的版本。任务校验 Tag、签名、有效期、当前指定设备 Profile、原生版本、资源版本及 Release 下载内容与归档的 SHA-256。通过后原子替换构建机 `~/nuwax-mobile-ci/harmony/distribution/current.json`，失败保留原选择。日志输出目标版本、来源提交和摘要。选版不构建、不创建 Tag、不改动 Release。
+
+分发记录中的 `archive` 相对 `harmony/`，对应已验签的 HAP。后续 HTTPS 服务需按该记录取包并复核摘要，生成并签署安装清单。当前未生成安装页和二维码，私有 Release 只供下载归档。仅 Profile 已登记的设备适用。覆盖更新请选用相同应用和签名、递增的 Build，切换记录不会让手机降级。
+
+**构建机准备**
+
+- 在 `environment.sh` 添加 `harmony` 分支。独立目录 `NUWAX_CI_HOME=~/nuwax-mobile-ci/harmony`，设置 `HX_APP_ROOT`、`DEVECO_HOME`、`DEVECO_SDK_HOME`、`OHOS_SDK_HOME`、`JAVA_HOME`、`NUWAX_HARMONY_RTC_LIBRARY` 和小写无冒号的发布证书指纹 `CI_RELEASE_CERT_SHA256`。准备与锁文件一致的 RTC、HBuilderX 编译器及鸿蒙插件、DevEco 的 Hvigor、ohpm、JBR、SDK 和 pnpm。
+- 仅向仓外私有 `signing/` 配置 `local-signing/harmony-app/` 中的 `nuwax-signing-harmony.cer`、`nuwax-signing-harmony.p12`、`nuwax-signing-harmonyInternalTesting.p7b` 和 `material/`，不使用调试或商店 Profile。更新设备清单后需要重新打包，旧 Profile 的归档无法再次选中。
+- `host/` 取自同版本 HBuilderX 生成并完成 ohpm 安装的本项目鸿蒙原生工程。保留依赖相对链接，去掉构建缓存和应用 `www/`。根 `uni_modules/` 仅保留各插件的 `oh-package.json5`、`oh-package-lock.json5` 和 `oh_modules/` 相对依赖链接，根 `build-profile.json5` 转为 JSON 并清空 `app.signingConfigs`。核对原生配置、图标和插件后，在对应干净源码中执行 `PYTHONPATH=scripts/packaging python3 -c 'import harmony_ci as h; print(h.host_inputs())' > "$NUWAX_CI_HOME/host-inputs"`。变更原生输入、插件清单或升级 SDK 时重新生成宿主。任务每次重新导出应用资源和 UTS，临时工程签名，不向仓库写入凭据。
 
 ## 7. 容易混淆的地方
 

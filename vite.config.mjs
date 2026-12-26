@@ -78,7 +78,7 @@ export default function config() {
   const iosPackMode = iosCloudPackMode(process.env);
   if (needsOfflineH5(process.env)) prepareOfflineH5(source);
   if (iosPackMode) prepareIosCloudPack(source);
-  if (harmony) {
+  if (harmony && process.env.NUWAX_CI_HARMONY_EXPORT !== '1') {
     // Generate the local profile before HBuilderX copies harmony-configs into the native project.
     const preparation = spawnSync('/bin/bash', [
       resolve(source, 'scripts/local-base-env.sh'), '--harmony-signing', '--hbuilderx',

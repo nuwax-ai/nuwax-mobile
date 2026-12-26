@@ -214,3 +214,64 @@ with tempfile.TemporaryDirectory() as tmp:
             assert all(call.args[0]=='GET' for call in api.call_args_list)
 `]);
 });
+
+it('selects only verified Harmony internal releases and preserves the previous choice on failure', () => {
+  execFileSync(/* @test-inputs scripts/packaging/harmony_ci.py scripts/packaging/mobile_ci.py scripts/packaging/release.py */ 'python3', ['-c', `
+import os, json, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, 'scripts/packaging')
+import harmony_ci as hm, mobile_ci, release
+
+def reject(fn):
+    try: fn()
+    except ValueError: return
+    raise AssertionError('expected rejection')
+
+def request(**kwargs):
+    fields = dict(PLATFORM='harmony', KIND='release', SIGNING='auto', VERSION='1.5.0', BUILD='153')
+    return mobile_ci.request({'MOBILE_'+k:v for k,v in dict(fields, **kwargs).items()})
+
+assert request(KIND='select')['signing'] == 'harmony-internaltesting'
+for args in [dict(KIND='base'), dict(KIND='appstore'), dict(SIGNING='android-release'),
+             dict(KIND='select', PLATFORM='ios'), dict(KIND='select', PLATFORM='android')]:
+    reject(lambda: request(**args))
+profile = {'type':'release', 'app-distribution-type':'internaltesting',
+           'validity':{'not-before':10,'not-after':20}, 'debug-info':{'device-ids':['device']},
+           'bundle-info':{'bundle-name':hm.BUNDLE, 'distribution-certificate':'pem'}}
+with patch.dict(os.environ, CI_RELEASE_CERT_SHA256=hm.digest(b'cert')), patch.object(hm.ssl, 'PEM_cert_to_DER_cert', return_value=b'cert'):
+    assert hm.profile_info(profile, 10)['deviceCount'] == 1
+    reject(lambda: hm.profile_info(profile, 20))
+    for k,v in [('type','debug'), ('app-distribution-type','app_gallery'), ('debug-info',{})]:
+        reject(lambda: hm.profile_info({**profile, k:v}, 15))
+
+with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, NUWAX_CI_HOME=tmp, GITHUB_RUN_NUMBER='9'):
+    req = request()
+    tag = req['tag']
+    folder = Path(tmp)/'artifacts'/tag/f'nuwax-{tag}-harmony-release'
+    folder.mkdir(parents=True)
+    record = dict(req, artifact=folder.name+'.hap', commit='old', sha256=hm.digest(b'hap'), bytes=3)
+    assert release.asset(record)[0] == 'Harmony.hap'
+    (folder/'build.json').write_text(json.dumps(record))
+    hap = folder/record['artifact']
+    hap.write_bytes(b'hap')
+    current = Path(tmp)/'distribution/current.json'
+    def api(method, path):
+        if path.startswith('/tags/'): return dict(commit=dict(sha='old'))
+        return dict(draft=False, assets=[dict(name='Harmony.hap', size=3)])
+    with patch.object(release, 'api', api), patch.object(release, 'download_digest', return_value=record['sha256']) as download, patch.object(hm, 'verify', return_value={}) as verify:
+        hm.select_version(req)
+        old = current.read_bytes()
+        assert json.loads(old)['versionCode'] == 153
+        reject(lambda: hm.select_version(request(BUILD='154')))
+        verify.return_value = {'certificateSha256':'unexpected'}
+        reject(lambda: hm.select_version(req))
+        verify.return_value = {}
+        download.return_value = hm.digest(b'bad')
+        reject(lambda: hm.select_version(req))
+        download.return_value = record['sha256']
+        hap.write_bytes(b'bad')
+        reject(lambda: hm.select_version(req))
+        assert current.read_bytes() == old
+`]);
+});

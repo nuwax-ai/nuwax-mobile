@@ -17,11 +17,12 @@ function script(page: string, expose: string) {
 }
 const content = script(readFileSync('subpackages/pages/login/login-content.uvue', 'utf8'), 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
 const form = script(readFileSync('subpackages/pages/login/components/login-form/login-form.uvue', 'utf8'),
-  'showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
+  'editionSwitchText,handleLoginEditionSwitch,showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
 const enabled = { openCaptcha: 1, captchaPrefix: 'a+b', captchaSceneId: 'scene', authType: 1 };
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
 function mount() {
+  const ensureLangList = vi.fn();
   const apiTenantConfig = vi.fn();
   const apiTenantConfigWithUrl = vi.fn();
   const apiSendCode = vi.fn().mockResolvedValue({ code: '0001', message: 'rejected' });
@@ -67,12 +68,14 @@ function mount() {
     normalizeApiBaseUrl: (url: string) => url, setApiBaseUrl: (url: string) => { baseUrl = url; return true; },
     resetApiBaseUrl: () => { baseUrl = 'https://example.test'; },
     clearAccessToken, saveAccessToken, redirectTo, trackDiagnostic: noop, AUTH_TRACE_SITE_SWITCHED: 'site-switch',
-    emptyI18nParams: noop, useI18n: () => ({ t: noop, ensureLangList: noop }), recordDiagnosticLoginShown: noop,
+    emptyI18nParams: noop, useI18n: () => ({ t: (key: string) => key, ensureLangList }), recordDiagnosticLoginShown: noop,
   };
   const page = runInNewContext(content, env);
   const child = runInNewContext(form, {
     ...env, onMounted: noop,
     defineProps: () => ({
+      get isEnterpriseDomain() { return page.domainConfigured.value; },
+      get switchingEdition() { return page.domainValidating.value; },
       get loginPolicy() { return page.loginPolicy.value; },
       get configCheckedAt() { return page.configCheckedAt.value; },
       get configLoading() { return page.configLoading.value; },
@@ -90,12 +93,62 @@ function mount() {
   const foreground = () => { appForegroundRevision.value++; flush(); };
   const online = (isConnected: boolean) => network({ isConnected });
   const unmount = () => cleanup.forEach(fn => fn());
-  return { start, page, child, post, round, flush, online, unmount, foreground, isAppInBackground, offNetworkStatusChange,
+  return { start, page, child, ensureLangList, post, round, flush, online, unmount, foreground, isAppInBackground, offNetworkStatusChange,
     apiTenantConfig, apiTenantConfigWithUrl, apiSendCode, apiLogin, apiLoginCode, clearAccessToken, saveAccessToken, redirectTo, showToast, emitted,
     getBaseUrl: () => baseUrl, setBaseUrl: (value: string) => { baseUrl = value; } };
 }
 
 describe('企业登录入口', () => {
+  it('个人版校验时立即提示并防连点，校验成功后语言请求不阻塞再次切换', async () => {
+    const f = mount();
+    f.setBaseUrl('https://company.example');
+    f.page.domainConfigured.value = true;
+    let validate!: (value: unknown) => void;
+    f.apiTenantConfigWithUrl.mockReturnValueOnce(new Promise(resolve => { validate = resolve; }));
+    let finishLanguages!: () => void;
+    f.ensureLangList.mockReturnValue(new Promise<void>(resolve => { finishLanguages = resolve; }));
+    const pending = f.page.handlePersonalLogin();
+    expect(f.child.editionSwitchText.value).toBe('Mobile.Common.loading');
+    f.child.handleLoginEditionSwitch();
+    expect(f.emitted).toHaveLength(0);
+    expect(f.getBaseUrl()).toBe('https://company.example');
+    expect(f.clearAccessToken).not.toHaveBeenCalled();
+    validate(ok(enabled));
+    await settle();
+    expect(f.ensureLangList).toHaveBeenCalledOnce();
+    expect(f.getBaseUrl()).toBe('https://example.test');
+    expect(f.child.editionSwitchText.value).toBe('Mobile.Auth.enterpriseLogin');
+    f.child.handleLoginEditionSwitch();
+    expect(f.emitted).toContainEqual(['enterprise-login']);
+    f.page.handleEnterpriseLogin();
+    expect(f.page.currentFormType.value).toBe('domain');
+    f.page.domainInput.value = 'https://company.example';
+    f.apiTenantConfigWithUrl.mockResolvedValueOnce(ok(enabled));
+    const enterprise = f.page.handleValidateDomain();
+    await settle();
+    expect(f.page.currentFormType.value).toBe('login');
+    expect(f.child.editionSwitchText.value).toBe('Mobile.Auth.redesignPersonalLogin');
+    expect(f.page.domainValidating.value).toBe(false);
+    finishLanguages();
+    await Promise.all([pending, enterprise]);
+    f.unmount();
+  });
+
+  it('个人版校验失败时恢复切换入口，保留企业站点和认证状态', async () => {
+    const f = mount();
+    f.setBaseUrl('https://company.example');
+    f.page.domainConfigured.value = true;
+    f.apiTenantConfigWithUrl.mockRejectedValueOnce(new Error('offline'));
+    await f.page.handlePersonalLogin();
+    expect(f.getBaseUrl()).toBe('https://company.example');
+    expect(f.clearAccessToken).not.toHaveBeenCalled();
+    expect(f.ensureLangList).not.toHaveBeenCalled();
+    expect(f.child.editionSwitchText.value).toBe('Mobile.Auth.redesignPersonalLogin');
+    f.child.handleLoginEditionSwitch();
+    expect(f.emitted).toContainEqual(['personal-login']);
+    f.unmount();
+  });
+
   it('填写域名后显示可用态，验证期间禁止返回和重复提交', async () => {
     const f = mount();
     f.child.agreeTerms.value = true;

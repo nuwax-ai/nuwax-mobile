@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const fake = vi.hoisted(() => ({ rooms: [] as any[] }));
 vi.mock('livekit-client', () => ({
@@ -20,6 +21,11 @@ async function media(root = {}) {
   const events: any[] = [];
   return { engine: createMediaEngine((event: any) => events.push(event), root), events };
 }
+async function pendingRoom(count = 1) {
+  await flushPromises();
+  expect(fake.rooms).toHaveLength(count);
+  return fake.rooms[count - 1];
+}
 describe('media bridge lifetime', () => {
   it('serializes Harmony events through document titles without a JS proxy', async () => {
     vi.useFakeTimers();
@@ -36,7 +42,8 @@ describe('media bridge lifetime', () => {
   it('confirms a muted peer through a scoped reliable packet and repeats after a peer joins', async () => {
     const { engine, events } = await media();
     const pending = engine.execute({ op: 'connect', callId: 'muted', mediaType: 'audio', microphoneEnabled: false });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1)); const room = fake.rooms[0]; room.resolve(); await pending;
+    const room = await pendingRoom();
+    room.resolve(); await pending;
     expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(false);
     expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalledWith(true);
     expect(events).toContainEqual({ type: 'microphone', callId: 'muted', enabled: false });
@@ -55,22 +62,23 @@ describe('media bridge lifetime', () => {
   it.each(['web', 'android'])('joins a trackless %s peer before capture settles and reports independent device failures', async platform => {
     const { engine, events } = await media();
     const pending = engine.execute({ op: 'connect', protocol: 'im-voip-v1', callId: 'pc-call', peerId: '42', mediaType: 'video' });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1));
-    const room = fake.rooms[0];
+    const room = await pendingRoom();
     let rejectMic!: (error: Error) => void;
     room.localParticipant.setMicrophoneEnabled.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectMic = reject; }));
     room.localParticipant.setCameraEnabled.mockRejectedValueOnce(Object.assign(new Error(), { name: 'NotReadableError' }));
     room.remoteParticipants.set('other', { identity: '1:13:web' });
     room.resolve();
 
-    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: 'connected', callId: 'pc-call' })));
+    await flushPromises();
+    expect(events).toContainEqual(expect.objectContaining({ type: 'connected', callId: 'pc-call' }));
     expect(events.some(event => event.type === 'peerMediaReady')).toBe(false);
     const onJoined = room.on.mock.calls.find(([type]: any[]) => type === 'participant')[1];
     const peer = { identity: `1:42:${platform}` };
     room.remoteParticipants.set('peer', peer);
     onJoined(peer);
     expect(events).toContainEqual(expect.objectContaining({ type: 'peerMediaReady', callId: 'pc-call' }));
-    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: 'localCameraIssue', code: 'unreadable' })));
+    await flushPromises();
+    expect(events).toContainEqual(expect.objectContaining({ type: 'localCameraIssue', code: 'unreadable' }));
 
     rejectMic(Object.assign(new Error(), { name: 'NotFoundError' }));
     await pending;
@@ -83,31 +91,31 @@ describe('media bridge lifetime', () => {
   it('does not acquire the microphone after a pending join is cancelled', async () => {
     const { engine, events } = await media();
     const pending = engine.execute({ op: 'connect', callId: 'old', mediaType: 'audio' });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1));
-    await engine.execute({ op: 'disconnect' }); fake.rooms[0].resolve(); await pending;
-    expect(fake.rooms[0].localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+    const room = await pendingRoom();
+    await engine.execute({ op: 'disconnect' }); room.resolve(); await pending;
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
     expect(engine.room()).toBeNull();
     expect(events.some(e => e.type === 'connected')).toBe(false);
   });
   it('keeps a replacement call when the earlier connect completes late', async () => {
     const { engine, events } = await media();
     const old = engine.execute({ op: 'connect', callId: 'old', mediaType: 'audio' });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1));
+    const room = await pendingRoom();
     const next = engine.execute({ op: 'connect', callId: 'next', mediaType: 'audio' });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(2));
-    fake.rooms[1].resolve(); await next; fake.rooms[0].resolve(); await old;
-    expect(engine.room()).toBe(fake.rooms[1]);
+    const replacement = await pendingRoom(2);
+    replacement.resolve(); await next; room.resolve(); await old;
+    expect(engine.room()).toBe(replacement);
     expect(events.filter(e => e.type === 'connected').map(e => e.callId)).toEqual(['next']);
     await engine.execute({ op: 'disconnect' });
-    expect(fake.rooms[1].disconnect).toHaveBeenCalled();
+    expect(replacement.disconnect).toHaveBeenCalled();
   });
   it('honors background and muted state while the join is pending', async () => {
     const { engine } = await media();
     const pending = engine.execute({ op: 'connect', callId: 'video', mediaType: 'video', microphoneEnabled: false });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1));
-    await engine.execute({ op: 'background', hidden: true }); fake.rooms[0].resolve(); await pending;
-    expect(fake.rooms[0].localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(false);
-    expect(fake.rooms[0].localParticipant.setCameraEnabled).not.toHaveBeenCalledWith(true);
+    const room = await pendingRoom();
+    await engine.execute({ op: 'background', hidden: true }); room.resolve(); await pending;
+    expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(false);
+    expect(room.localParticipant.setCameraEnabled).not.toHaveBeenCalledWith(true);
     await engine.execute({ op: 'disconnect' });
   });
 });
@@ -117,8 +125,7 @@ describe('ArkWeb camera preview', () => {
     const root = { append: vi.fn() };
     const { engine, events } = await media(root);
     const pending = engine.execute({ op: 'connect', callId: 'video', mediaType: 'video', cameraEnabled: false });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1));
-    const room = fake.rooms[0], participant = room.localParticipant;
+    const room = await pendingRoom(), participant = room.localParticipant;
     let facingMode = 'user';
     const track = {
       attach: vi.fn(() => ({ style: { transform: '' }, remove: vi.fn() })),
@@ -233,7 +240,8 @@ describe('ArkWeb camera preview', () => {
       finishEnable = () => resolve(publication);
     }));
     const enable = engine.execute({ op: 'camera', callId: 'video', enabled: true });
-    await vi.waitFor(() => expect(participant.setCameraEnabled).toHaveBeenCalledWith(true));
+    await flushPromises();
+    expect(participant.setCameraEnabled).toHaveBeenCalledWith(true);
     await engine.execute({ op: 'disconnect', callId: 'video' });
     finishEnable();
     await enable;
@@ -248,8 +256,8 @@ describe('business-call remote departure protection', () => {
     vi.useFakeTimers();
     const result = await media();
     const pending = result.engine.execute({ op: 'connect', callId: 'call', protocol: 'im-voip-v1', mediaType: 'audio' });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1));
-    const room = fake.rooms[0]; room.resolve(); await pending;
+    const room = await pendingRoom();
+    room.resolve(); await pending;
     const emit = (event: string) => room.on.mock.calls.find(([type]: any[]) => type === event)[1]();
     return { ...result, room, emit };
   }
@@ -276,8 +284,8 @@ describe('business-call remote departure protection', () => {
     vi.useFakeTimers();
     const { engine, events } = await media();
     const joining = engine.execute({ op: 'connect', callId: 'call', protocol: 'im-voip-v1', peerId: '42', mediaType: 'audio' });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1));
-    const room = fake.rooms[0]; room.resolve(); await joining;
+    const room = await pendingRoom();
+    room.resolve(); await joining;
     const [onJoined, onLeft] = ['participant', 'left'].map(event => room.on.mock.calls.find(([type]: any[]) => type === event)[1]);
     const unexpected = { identity: '1:13:web' };
     room.remoteParticipants.set('other', unexpected); onJoined(unexpected);

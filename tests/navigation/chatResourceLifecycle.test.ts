@@ -478,8 +478,8 @@ it("background and resume defer prepared chat mounting until a pull or releases 
   expect(initialize).toHaveBeenCalledOnce();
 });
 
-it("鸿蒙预载云助理刷新时回退到同一默认智能体不重建，真实身份改变仍替换", () => {
-  const source = forPlatform(tabs, "APP-HARMONY");
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 预载云助理刷新时回退到同一默认智能体不重建，真实身份改变仍替换", platform => {
+  const source = forPlatform(tabs, platform);
   const target = "/pages/message/chat?convId=42&convType=1&peerSubject=2&agentId=10&peerId=20&pullEntry=1";
   const change = execute(`
     const pullChatPrepared = { value: true };

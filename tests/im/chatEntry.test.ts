@@ -1676,6 +1676,60 @@ it('加载提示的显示条件只有一处：网络首屏排版期间显示，�
   expect(timeline.entryLoadingVisible.value).toBe(true);
 });
 
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 重进先挂满可见的两条竖屏视频，首帧不挂屏外视频', platform => {
+  const { timeline, rows, restore } = firstPageFixture(platform, 640);
+  Object.assign(timeline.view.session, {
+    isChatActive: () => false, allowsHiddenEntrySettle: () => false, canLayoutBeforeFirstShow: () => true,
+  });
+  timeline.entryFromCache.value = true;
+  timeline.scrollToBottom();
+  expect(restore.mock.calls.map(([row]) => row.msgId)).toEqual(rows.slice(-2).map(row => row.msgId));
+  expect(timeline.chatRenderWindow.value.end).toBe(rows.length);
+});
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 缓存列表先于 onShow 布局时直接显示末条，onShow 不重复滚动', platform => {
+  let active = false;
+  const pin = vi.fn(() => () => {});
+  const timeline = entryLayout(platform, () => 698, {
+    isChatActive: () => active, canLayoutBeforeFirstShow: () => !active,
+  }, () => ({ top: 600, height: 98 }), { pinChatBottomBeforeDraw: pin });
+  timeline.view.gestures = { pullEntryDialog: false };
+  timeline.entryFromCache.value = true;
+  timeline.scrollToBottom();
+  expect(timeline.scrollAnchor.value).toBe('chat-bottom');
+  expect(timeline.listSettled.value).toBe(false);
+  timeline.noteChatListLaidOut();
+  expect(timeline.listSettled.value).toBe(true);
+  active = true;
+  timeline.resumeDeferredAnchor();
+  expect(timeline.putChatAnchorInWindow).toHaveBeenCalledOnce();
+  expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+  expect(pin).toHaveBeenCalledTimes(platform === 'APP-ANDROID' ? 1 : 0);
+});
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 首次布局还没滚到底时保留定位，转入后台不揭幕', platform => {
+  let top = 920;
+  let background = false;
+  let active = false;
+  const pin = vi.fn(() => top === 698 ? () => {} : null);
+  const timeline = entryLayout(platform, () => top, {
+    isChatActive: () => active, canLayoutBeforeFirstShow: () => !active && !background,
+  }, () => ({ top: 600, height: 98 }), { pinChatBottomBeforeDraw: pin });
+  timeline.view.gestures = { pullEntryDialog: false };
+  timeline.entryFromCache.value = true;
+  timeline.scrollToBottom();
+  timeline.noteChatListLaidOut();
+  expect(timeline.listSettled.value).toBe(false);
+  top = 698;
+  background = true;
+  timeline.noteChatListLaidOut();
+  expect(timeline.listSettled.value).toBe(false);
+  background = false;
+  active = true;
+  timeline.resumeDeferredAnchor();
+  expect(timeline.listSettled.value).toBe(true);
+});
+
 it('安卓缓存贴底进入：原生贴底成功就同步揭幕，守卫生效期间的重排不另起滚动', () => {
   vi.useFakeTimers();
   try {

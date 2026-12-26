@@ -375,19 +375,30 @@ export class ChatTimeline {
       if (this.listSettled.value) this.checkNativeEntryBottom();
       // #endif
     }
-    // #ifdef APP-ANDROID
-    // 首次定位可能早于原生排版。列表已有尺寸时接续缓存贴底，成功才撤掉
-    // 原来的定时探测。若锚点仍未排版或用户已接管，不抢滚动位置。
-    if (this.settlingAnchor == "chat-bottom" && this.messages.value.length > 0 &&
-        this.cancelEntryBottomPin == null && this.canPinEntryBottom()) {
-      const layout = this.entryBottomLayout();
-      if (this.pinEntryBottomBeforeDraw(layout != null && layout.length > 0)) {
-        this.finishSettle("native");
-        this.cancelSettle();
-      }
-    }
+    // #ifdef APP
+    this.tryRevealCachedBottom();
     // #endif
   }
+
+  // #ifdef APP
+  // 消息、锚点、页面显示回调的先后顺序因平台而异。只消费已经落位的缓存首屏，
+  // 未测到末行时保留原来的定位重试。
+  private tryRevealCachedBottom(): boolean {
+    if (this.entryLaidOutAt == 0 || this.messages.value.length == 0 ||
+        this.cancelEntryBottomPin != null || !this.canPinEntryBottom()) return false;
+    const layout = this.entryBottomLayout();
+    const placed = layout != null && layout.length > 0;
+    // #ifdef APP-ANDROID
+    if (!this.pinEntryBottomBeforeDraw(placed)) return false;
+    // #endif
+    // #ifndef APP-ANDROID
+    if (!placed) return false;
+    // #endif
+    this.finishSettle("native");
+    this.cancelSettle();
+    return true;
+  }
+  // #endif
 
   /** 页面首次显示时页面 onShow 钩子的时刻。早于本次进页的是别的页面的旧值，不取。 */
   noteChatPageShown(shownAt: number): void {
@@ -450,12 +461,21 @@ export class ChatTimeline {
     if (cancel != null) cancel();
   }
 
-  /** 贴底守卫继续生效的条件：仍是这次贴底进入，用户没有碰列表，也没有改成别的定位目标。 */
-  private shouldKeepEntryBottomPinned(): boolean {
+  private followsCachedBottom(): boolean {
     return this.entryFromCache.value && this.entryFollowLatest && !this.entryUserTouched &&
       !this.unreadViewportRead && !this.unreadLocating && this.pendingJumpId.length == 0 && !this.jumpLocating &&
-      (this.scrollAnchor.value == "chat-bottom" || this.settlingAnchor == "chat-bottom") &&
-      this.view.session.isChatActive() && !this.view.gestures.pullEntryDialog;
+      !this.view.gestures.pullEntryDialog;
+  }
+
+  /** 贴底守卫继续生效的条件：仍是这次贴底进入，用户没有碰列表，也没有改成别的定位目标。 */
+  private shouldKeepEntryBottomPinned(): boolean {
+    return this.followsCachedBottom() && (this.scrollAnchor.value == "chat-bottom" ||
+      this.settlingAnchor == "chat-bottom") && this.canMeasureEntry();
+  }
+
+  private canMeasureEntry(): boolean {
+    return this.view.session.isChatActive() ||
+      (this.entryFromCache.value && this.view.session.canLayoutBeforeFirstShow());
   }
 
   /** 可以开始贴底：守卫的条件都满足，且还没揭幕、当前目标就是贴底。 */
@@ -878,6 +898,9 @@ export class ChatTimeline {
   // onPageShow 与 App 恢复先后顺序不固定。只消费已挂起的目标，重复通知不重置阅读位置。
   resumeDeferredAnchor(): void {
     if (this.deferredAnchor.length > 0 && this.view.session.isChatActive()) {
+      // #ifdef APP
+      if (this.deferredAnchor == "chat-bottom" && this.tryRevealCachedBottom()) return;
+      // #endif
       this.scrollToAnchorWithSettle(this.deferredAnchor);
     }
   }
@@ -916,6 +939,9 @@ export class ChatTimeline {
 
     // Index a same-length replacement as well as in-place history prepends and pending sends.
     watch((): ImMsgRow[] => this.messages.value, (): void => {
+      // 缓存首屏已同步建好尾部窗口。跳过同一次赋值排队的重建，后续替换仍按引用识别。
+      if (this.deferredAnchor == "chat-bottom" && this.settlingAnchor == "chat-bottom" &&
+          this.messages.value === this.indexedChatRows && this.messages.value.length == this.indexedChatRowCount) return;
       this.syncChatWindowRows();
       this.updateChatWindow(true);
     });
@@ -1417,7 +1443,7 @@ export class ChatTimeline {
     // 窗口会误判在顶部，补挂全部前置行，估高差会把已显示的消息挤出视口。
     // 只校准首屏内部坐标，不写原生滚动位置，用户接管后不再校准。
     if (!this.listSettled.value && this.settlingAnchor == "chat-bottom" && this.entryFollowLatest &&
-        this.chatRenderWindow.value.start > 0 && this.chatLastScrollTop == 0 && this.view.session.isChatActive()) {
+        this.chatRenderWindow.value.start > 0 && this.chatLastScrollTop == 0 && this.canMeasureEntry()) {
       const nodes = this.readChatWindowNodes(false);
       const body = nodes?.get("im-chat-body") ?? uni.getElementById("im-chat-body");
       const origin = nodes?.get("chat-window-origin") ?? uni.getElementById("chat-window-origin");
@@ -1449,7 +1475,7 @@ export class ChatTimeline {
   // 未完成排版返回 null，底部在视口外返回空串，可见时返回末行布局供下一次比对。
   private entryBottomLayout(): string | null {
     const rows = this.messages.value;
-    if (rows.length == 0 || this.scrollAnchor.value != "chat-bottom" || !this.view.session.isChatActive()) return null;
+    if (rows.length == 0 || this.scrollAnchor.value != "chat-bottom" || !this.canMeasureEntry()) return null;
     const nodes = this.readChatWindowNodes();
     const body = nodes?.get("im-chat-body") ?? uni.getElementById("im-chat-body");
     const end = nodes?.get("chat-bottom") ?? uni.getElementById("chat-bottom");
@@ -1647,6 +1673,22 @@ export class ChatTimeline {
     this.cancelSettle();
     if (!this.canSettleEntry()) {
       this.deferredAnchor = anchorId;
+      // #ifdef APP
+      // 普通缓存重进时，首次渲染就把尾部窗口、定位目标一起交给原生列表。
+      // 仍保留 deferredAnchor，首个布局没有落位时由 onPageShow 接着定位。
+      if (anchorId == "chat-bottom" && !this.listSettled.value && this.messages.value.length > 0 &&
+          this.followsCachedBottom() && this.view.session.canLayoutBeforeFirstShow()) {
+        this.settlingAnchor = anchorId;
+        // 此时还未量到列表，只扣除固定标题和输入坞的最小高度，避免额外挂一整行
+        // 屏外媒体。保留至少八成整窗，首次实测后仍由 measureChatWindow 补齐。
+        if (this.chatRenderWindow.value.end == 0) {
+          const chrome = 54 + 28 + 10 + 34 + 8;
+          this.chatViewport = Math.max(this.chatViewport / 1.25, this.chatViewport - chrome);
+        }
+        this.putChatAnchorInWindow(anchorId);
+        this.scrollAnchor.value = anchorId;
+      }
+      // #endif
       return;
     }
     this.settlingAnchor = anchorId;

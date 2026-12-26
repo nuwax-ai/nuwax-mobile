@@ -25,7 +25,7 @@ fi
 share_mode=development
 [[ "${NUWAX_IOS_FORMAL:-0}" != 1 ]] || share_mode=distribution
 python3 scripts/ios-share/prepare_local.py --mode "$share_mode" --check
-bash scripts/hx-cli.sh publish app --type appResource --project "$repo_root"
+bash scripts/hx-cli.sh publish app-ios --type appResource --project "$repo_root"
 test -f "$repo_root/unpackage/resources/app-ios/__UNI__8BF05E4/www/app-service.js"
 unset NUWAX_IOS_QA_PROJECT
 NUWAX_IOS_STANDALONE=1 bash scripts/packaging/ios/package-ios.sh

@@ -4,7 +4,10 @@ import hashlib, json, os, plistlib, subprocess
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[3]
-app = root/'out/ios-host-tester-derived/Build/Products/Debug-iphoneos/UniAppX.app'
+perf = os.environ.get('NUWAX_IOS_PERF') == '1'
+host = root / ('out/ios-host-perf' if perf else 'out/ios-host-tester')
+configuration = 'Release' if perf else 'Debug'
+app = host.with_name(host.name + '-derived')/'Build/Products'/f'{configuration}-iphoneos/UniAppX.app'
 qa = Path(os.environ['NUWAX_IOS_QA_PROJECT']) if os.environ.get('NUWAX_IOS_QA_PROJECT') else None
 export = (qa or root)/'unpackage/resources/app-ios/__UNI__8BF05E4/www'
 www = app/'uni-app-x/apps/__UNI__8BF05E4/www'
@@ -32,16 +35,16 @@ if qa:
 
 native = {}
 for file in (root/'uni_modules/nuwax-voip/utssdk/app-ios').glob('*.swift'):
-    built = root/'out/ios-host-tester/Modules/unimoduleNuwaxVoip'/file.name
+    built = host/'Modules/unimoduleNuwaxVoip'/file.name
     assert digest(file) == digest(built), f'Stale native module: {file.name}'
     native[file.name] = digest(file)
 
 subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
 subprocess.run(['python3', str(root/'scripts/packaging/ios/ios_push_config.py'), str(app)], check=True)
-result = {'bundleId': info['CFBundleIdentifier'], 'version': info['CFBundleShortVersionString'], 'build': info['CFBundleVersion'],
+result = {'configuration': configuration, 'bundleId': info['CFBundleIdentifier'], 'version': info['CFBundleShortVersionString'], 'build': info['CFBundleVersion'],
           'flavor': info.get('NuwaxBuildFlavor', 'current-project'), 'apiOrigin': info.get('NuwaxAPIOrigin'), 'ipatype': 2,
           'hxRuntime': info['uniapp-x']['uniRuntimeVersion'], 'embeddedResourceFiles': len(files), 'nativeSources': native,
           'independentResources': True, 'realDeviceAcceptance': False}
-output = root/'out/ios-packages/ios-qa-verification.json'
+output = root/'out/ios-packages'/('ios-perf-verification.json' if perf else 'ios-qa-verification.json')
 output.parent.mkdir(parents=True, exist_ok=True); output.write_text(json.dumps(result, indent=2))
 print(f'Verified standalone real App QA host: {len(files)} embedded resource files; real-device acceptance pending')

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate isolated iOS 5.34 test or full App hosts; never print signing material."""
+"""Generate isolated iOS test or full App hosts; never print signing material."""
 import os, json, plistlib, re, shutil, subprocess
 from pathlib import Path
 from ios_push_config import IOS_INVITATION_RINGTONE, IOS_LAUNCH_STORYBOARD, selected_profile, selected_push_configuration
@@ -18,7 +18,8 @@ if QA_PROJECT:
  assert qa['flavor']=='voip-business-qa' and qa['apiOrigin']=='https://testagent.xspaceagi.com', 'Invalid QA source variant'
 HX_DEV_ROOT=ROOT/'unpackage/dist/dev/app-ios'
 PROJECT='NuwaxApp' if FULL_APP else 'VoipDeviceTest'
-OUT=ROOT/('out/ios-host-production' if FORMAL else 'out/ios-host-tester' if STANDALONE else 'out/ios-host' if FULL_APP else 'out/voip-device-ios')
+PERF=STANDALONE and os.environ.get('NUWAX_IOS_PERF')=='1'
+OUT=ROOT/('out/ios-host-production' if FORMAL else 'out/ios-host-perf' if PERF else 'out/ios-host-tester' if STANDALONE else 'out/ios-host' if FULL_APP else 'out/voip-device-ios')
 RES=ROOT/('unpackage/resources/app-ios' if FULL_APP else 'out/voip-device-project/unpackage/resources/app-ios')
 if QA_PROJECT: RES=QA_PROJECT/'unpackage/resources/app-ios'
 MANIFEST=json.loads((ROOT/'manifest.json').read_text())

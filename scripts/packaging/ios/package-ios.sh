@@ -20,8 +20,18 @@ if [[ -f "$NUWAX_SIGNING_ENV" ]]; then
   source "$NUWAX_SIGNING_ENV"
   set +a
 fi
+# 性能包只更改编译配置，开发签名、APNs 和扩展描述文件仍按开发环境校验。
+performance="${NUWAX_IOS_PERF:-0}"
 configuration=Debug
 code_sign_identity="Apple Development"
+if [[ "$performance" == 1 ]]; then
+  if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 || "${NUWAX_IOS_HX_DEV_NATIVE:-0}" == 1 || -n "${NUWAX_IOS_QA_PROJECT:-}" ]]; then
+    echo "性能包不能混用正式分发、调试基座或 QA 工程。" >&2
+    exit 1
+  fi
+  configuration=Release
+  export NUWAX_IOS_STANDALONE=1
+fi
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   [[ -z "${NUWAX_IOS_QA_PROJECT:-}" ]] || { echo '正式包不能使用 QA 源码副本' >&2; exit 1; }
   signing_home="${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}"
@@ -67,6 +77,8 @@ export NUWAX_IOS_FULL_APP_HOST=1
 host_dir="$repo_root/out/ios-host"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   host_dir="$repo_root/out/ios-host-production"
+elif [[ "$performance" == 1 ]]; then
+  host_dir="$repo_root/out/ios-host-perf"
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
   host_dir="$repo_root/out/ios-host-tester"
 fi
@@ -81,7 +93,9 @@ if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   python3 scripts/packaging/ios/embed-ios-share.py "$host_app"
   python3 scripts/packaging/ios/ios_push_config.py "$host_app"
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
-  export NUWAX_IOS_SHARE_APPEX="${NUWAX_IOS_SHARE_APPEX:-$repo_root/out/ios-share-build/build/Debug-iphoneos/NuwaxShare.appex}"
+  share_dir="$repo_root/out/ios-share-build"
+  [[ "$performance" != 1 ]] || share_dir="$repo_root/out/ios-share-perf"
+  export NUWAX_IOS_SHARE_APPEX="${NUWAX_IOS_SHARE_APPEX:-$share_dir/build/$configuration-iphoneos/NuwaxShare.appex}"
   python3 scripts/packaging/ios/embed-ios-broadcast.py "$host_app"
   python3 scripts/packaging/ios/embed-ios-share.py "$host_app"
   python3 scripts/packaging/ios/verify-ios-tester.py
@@ -101,6 +115,8 @@ cp -R "$host_app" "$stage_dir/Payload/UniAppX.app"
 package_prefix="iOS_debug"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   package_prefix="Nuwax-iOS-AppStore"
+elif [[ "$performance" == 1 ]]; then
+  package_prefix="Nuwax-iOS-Perf"
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
   package_prefix="Nuwax-iOS-Test"
 fi
@@ -118,7 +134,7 @@ elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; 
   if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" ]]; then
     cp "$NUWAX_IOS_QA_PROJECT/nuwax-local-qa.json" "$package_dir/$ipa_name.json"
   fi
-  ln -sfn "$ipa_name" "$package_dir/Nuwax-iOS-Test-latest.ipa"
+  ln -sfn "$ipa_name" "$package_dir/$package_prefix-latest.ipa"
 else
   mkdir -p "$repo_root/unpackage/debug"
   ln -sfn "$ipa_name" "$package_dir/iOS_debug-latest.ipa"

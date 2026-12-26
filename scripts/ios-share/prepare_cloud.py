@@ -165,6 +165,14 @@ def install_build_profile(profile_path, profile_data):
     return profile_uuid
 
 
+def share_configuration(mode):
+    return 'Release' if mode in ('distribution', 'performance') else 'Debug'
+
+
+def share_build_dir(mode):
+    return BUILD_DIR.with_name('ios-share-perf') if mode == 'performance' else BUILD_DIR
+
+
 def build_share_appex(mode, profile_path, profile_data):
     """只编译 NuwaxShare Share Extension，不依赖主 App 工程 / 页面资源 / CocoaPods。"""
     if shutil.which('xcodegen') is None:
@@ -185,14 +193,15 @@ def build_share_appex(mode, profile_path, profile_data):
     team = profile_team(profile_data) or TEAM
     version_name, version_code = manifest_version()
     is_distribution = mode == 'distribution'
-    configuration = 'Release' if is_distribution else 'Debug'
+    configuration = share_configuration(mode)
+    build_dir = share_build_dir(mode)
     identity = 'Apple Distribution' if is_distribution else 'Apple Development'
 
-    if BUILD_DIR.exists():
-        shutil.rmtree(BUILD_DIR)
-    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    if build_dir.exists():
+        shutil.rmtree(build_dir)
+    build_dir.mkdir(parents=True, exist_ok=True)
 
-    info_plist = BUILD_DIR / 'NuwaxShare-Info.plist'
+    info_plist = build_dir / 'NuwaxShare-Info.plist'
     info = {
         'CFBundleDevelopmentRegion': 'zh_CN',
         'CFBundleDisplayName': '女娲伙伴',
@@ -219,7 +228,7 @@ def build_share_appex(mode, profile_path, profile_data):
     }
     info_plist.write_bytes(plistlib.dumps(info))
 
-    entitlements = BUILD_DIR / 'NuwaxShare.entitlements'
+    entitlements = build_dir / 'NuwaxShare.entitlements'
     entitlements.write_bytes(plistlib.dumps({'com.apple.security.application-groups': [GROUP]}))
 
     spec = {
@@ -269,13 +278,13 @@ def build_share_appex(mode, profile_path, profile_data):
             },
         },
     }
-    spec_path = BUILD_DIR / 'project.json'
+    spec_path = build_dir / 'project.json'
     spec_path.write_text(json.dumps(spec, indent=2) + '\n')
-    project_path = BUILD_DIR / 'NuwaxShare.xcodeproj'
-    symroot = BUILD_DIR / 'build'
+    project_path = build_dir / 'NuwaxShare.xcodeproj'
+    symroot = build_dir / 'build'
 
     print(f'[share] 开始编译 NuwaxShare.appex（{mode}，{configuration}）…')
-    run = subprocess.run(['xcodegen', 'generate', '--spec', str(spec_path), '--project', str(BUILD_DIR)], cwd=ROOT)
+    run = subprocess.run(['xcodegen', 'generate', '--spec', str(spec_path), '--project', str(build_dir)], cwd=ROOT)
     if run.returncode != 0:
         fail('生成 NuwaxShare 工程失败')
     run = subprocess.run([
@@ -312,9 +321,9 @@ def share_fingerprint(mode, profile_path):
 
 
 def cached_share_appex(mode, fingerprint):
-    configuration = 'Release' if mode == 'distribution' else 'Debug'
-    appex = BUILD_DIR / 'build' / (configuration + '-iphoneos') / APPEX_NAME
-    stamp = BUILD_DIR / 'source-fingerprint.json'
+    configuration = share_configuration(mode)
+    appex = share_build_dir(mode) / 'build' / (configuration + '-iphoneos') / APPEX_NAME
+    stamp = share_build_dir(mode) / 'source-fingerprint.json'
     try:
         data = json.loads(stamp.read_text())
         if data == {'fingerprint': fingerprint} and appex.is_dir():
@@ -333,7 +342,7 @@ def ensure_share_appex(mode, profile_path, profile_data):
     appex = build_share_appex(mode, profile_path, profile_data)
     if share_fingerprint(mode, profile_path) != fingerprint:
         fail('编译期间扩展源码或签名输入发生变化，请重新准备。')
-    stamp = BUILD_DIR / 'source-fingerprint.json'
+    stamp = share_build_dir(mode) / 'source-fingerprint.json'
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(json.dumps({'fingerprint': fingerprint}) + '\n')
     return appex

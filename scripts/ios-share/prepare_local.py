@@ -46,7 +46,8 @@ def prepare(mode, check_only=False):
             share.fail(f'找不到指定的分享扩展：{appex}')
         share.validate_appex(appex, profile)
     elif not check_only:
-        appex = share.build_share_appex(mode, profile_path, profile)
+        build_mode = 'performance' if mode == 'development' and os.environ.get('NUWAX_IOS_PERF') == '1' else mode
+        appex = share.ensure_share_appex(build_mode, profile_path, profile)
         share.validate_appex(appex, profile)
     print(f'[ios-share] {mode} 描述文件已验证：{profile_path}')
 

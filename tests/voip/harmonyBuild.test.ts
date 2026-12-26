@@ -9,7 +9,7 @@ import { transformSync } from 'esbuild';
 import JSON5 from 'json5';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import createViteConfig from '../../vite.config.mjs';
-import { rtcSourceHash } from '../../scripts/meeting-native/harmony-audio/rtc-integrity.mjs';
+import { rtcSourceHash, verifyRtcLibrary } from '../../scripts/meeting-native/harmony-audio/rtc-integrity.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const fixtures: string[] = [];
@@ -23,7 +23,7 @@ function readFixture(file: string) {
   return readFileSync(/* @fixture */ file, 'utf8');
 }
 
-async function fixture(abilitySource = 'export default class EntryAbility extends UniEntryAbility {}') {
+async function fixture(abilitySource = 'export default class EntryAbility extends UniEntryAbility {}', { bundleLiveKit = false } = {}) {
   mkdirSync(join(root, 'out'), { recursive: true });
   const directory = mkdtempSync(join(root, 'out/voip-harmony-fixture-'));
   fixtures.push(directory);
@@ -42,6 +42,11 @@ async function fixture(abilitySource = 'export default class EntryAbility extend
   ]) {
     mkdirSync(dirname(join(directory, source)), { recursive: true });
     cpSync(join(root, source), join(directory, source), { recursive: true });
+  }
+  // 完整资源对比用例打包实际 LiveKit。其余临时工程只验证宿主、签名和 RTC，保留两个媒体入口的真实构建。
+  if (!bundleLiveKit) {
+    write('node_modules/livekit-client/index.js',
+      'export const Room = class {}, RoomEvent = {}, Track = {}, ConnectionState = {}, LogLevel = {}, setLogLevel = () => {};');
   }
   write(abilityFile, abilitySource);
   write(moduleFile, JSON.stringify({ module: { abilities: [{
@@ -86,12 +91,13 @@ afterEach(() => {
   for (const path of fixtures.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
+const hookCode = transformSync(readFileSync('harmony-configs/hvigorfile.ts', 'utf8'), { loader: 'ts', format: 'cjs' }).code;
+
 function applyBuildHook(project: string, studio?: string) {
-  const code = transformSync(readFileSync('harmony-configs/hvigorfile.ts', 'utf8'), { loader: 'ts', format: 'cjs' }).code;
   const system = {};
   const require = createRequire(import.meta.url);
   const loaded = { exports: {} };
-  runInNewContext(code, {
+  runInNewContext(hookCode, {
     module: loaded,
     exports: loaded.exports,
     process,
@@ -181,7 +187,7 @@ describe('Harmony generated VoIP host', () => {
     const project = await fixture(`import { UniEntryAbility } from '@dcloudio/uni-app-x-runtime'
 export default class EntryAbility extends UniEntryAbility {
   constructor() { super('__UNI__fixture', {}) }
-}`);
+}`, { bundleLiveKit: true });
     const initial = project.run();
     expect(initial.status, initial.stderr).toBe(0);
     const moduleModifiedAt = statSync(join(project.directory, moduleFile)).mtimeMs;
@@ -218,6 +224,7 @@ export default class EntryAbility extends UniEntryAbility {
       .toEqual(['pages/Index', 'pages/NuwaxVoipMedia']);
     const media = `${entry}/resources/rawfile/voip`;
     expect(project.read(`${media}/media.html`)).toContain('<link rel="stylesheet" href="harmony.css"></head>');
+    expect(project.read(`${media}/media.js`)).toContain('nuwax.voip.media-ready.v1');
     expect(project.read(`${media}/media.html`)).toContain('<script src="media.js"></script>');
     expect(project.read(`${media}/harmony.css`)).toContain('.local-video');
     expect(project.read(`${media}/ringtone.m4a`)).toBe('shared ringtone fixture');
@@ -278,11 +285,12 @@ export default class EntryAbility extends UniEntryAbility {
 
   it('rejects a library or RTC source that differs from the lock', async () => {
     const project = await fixture();
+    const library = join(project.directory, 'native-voice-fixture.so');
     project.write('native-voice-fixture.so', 'different library NwRemotePresenceContractV1');
-    expect(project.run(false, true).stderr).toContain('鸿蒙 RTC 库与锁文件不一致');
+    await expect(verifyRtcLibrary(project.directory, library)).rejects.toThrow('鸿蒙 RTC 库与锁文件不一致');
     project.write('native-voice-fixture.so', 'fixture NwRemotePresenceContractV1');
     project.write('scripts/voip-native/harmony-voice-qa/transport/rtc.go', 'changed RTC source');
-    expect(project.run(false, true).stderr).toContain('鸿蒙 RTC 源码与锁文件不一致');
+    await expect(verifyRtcLibrary(project.directory, library)).rejects.toThrow('鸿蒙 RTC 源码与锁文件不一致');
   });
 
   it('fails clearly when production native meeting audio is enabled without its library', async () => {

@@ -95,7 +95,8 @@ print('Album permission library linked by both iOS host generators')
 
 it('rejects a requested development host before copying release resources when HX compilation is incomplete', () => {
   const result = runPython(`
-import os, sys, tempfile, shutil, subprocess
+import os, sys, tempfile, shutil, runpy
+from unittest.mock import patch
 from pathlib import Path
 source = Path(sys.argv[1])
 with tempfile.TemporaryDirectory() as directory:
@@ -108,14 +109,13 @@ with tempfile.TemporaryDirectory() as directory:
     resources.mkdir(parents=True)
     (resources/'app-service.js').write_text('// release resource must not be used')
     sdk = root/'out/UniAppX-iOS@5.34'; (sdk/'SDK/Libs').mkdir(parents=True)
-    inherited = ['NUWAX_IOS_FULL_APP_HOST', 'NUWAX_VOIP_BUSINESS_HOST']
-    base_env = {key: value for key, value in os.environ.items() if key not in inherited}
-    run = subprocess.run([sys.executable, str(scripts/'prepare-ios.py')], env=dict(base_env, UNIAPPX_SDK_ROOT=str(sdk), NUWAX_IOS_HX_DEV_NATIVE='1'), text=True, capture_output=True)
-    assert 'Export device project app resources' in run.stderr
+    sys.path.insert(0, str(scripts))
+    base_env = {'UNIAPPX_SDK_ROOT': str(sdk), 'NUWAX_IOS_HX_DEV_NATIVE': '1'}
     # Both names select the full-App host. When both are set the current name decides, even
     # when it is set to 0; set to an empty string it counts as unset. Every case stops on its
     # own message before creating anything.
     cases = [
+        ({}, 'Export device project app resources'),
         ({'NUWAX_IOS_FULL_APP_HOST': '1'}, 'HX development resources missing'),
         ({'NUWAX_VOIP_BUSINESS_HOST': '1'}, 'HX development resources missing'),
         ({'NUWAX_IOS_FULL_APP_HOST': '1', 'NUWAX_VOIP_BUSINESS_HOST': '0'}, 'HX development resources missing'),
@@ -123,9 +123,13 @@ with tempfile.TemporaryDirectory() as directory:
         ({'NUWAX_IOS_FULL_APP_HOST': '', 'NUWAX_VOIP_BUSINESS_HOST': '1'}, 'HX development resources missing'),
     ]
     for switches, message in cases:
-        env = dict(base_env, UNIAPPX_SDK_ROOT=str(sdk), NUWAX_IOS_HX_DEV_NATIVE='1', **switches)
-        run = subprocess.run([sys.executable, str(scripts/'prepare-ios.py')], env=env, text=True, capture_output=True)
-        assert message in run.stderr, (switches, run.stderr[-400:])
+        with patch.dict(os.environ, {**base_env, **switches}, clear=True):
+            try:
+                runpy.run_path(str(scripts/'prepare-ios.py'), run_name='__main__')
+            except AssertionError as error:
+                assert message in str(error), (switches, str(error))
+            else:
+                raise AssertionError(('Incomplete host was accepted', switches))
     assert [p.name for p in (root/'out').iterdir()] == ['UniAppX-iOS@5.34'], 'host directory created before resources were validated'
 print('Incomplete development resources rejected without copying release resources')
 `);

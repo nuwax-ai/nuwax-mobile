@@ -4,7 +4,6 @@ import { apiImDeviceRegister, apiImDeviceUnregister, getImDeviceId, revokeManage
 import { SUCCESS_CODE } from '@/constants/codes.constants';
 import { ACCESS_TOKEN } from '@/constants/home.constants';
 import { apiResCode, apiResData } from '@/utils/apiResponse';
-import { bindImPushPreferenceUser } from '@/utils/im/imPushPreference';
 import { getImSessionStamp, invalidateImSession } from '@/utils/im/imSessionScope.uts';
 import { IM_DEVICE_BASE_ID_STORAGE_KEY, IM_PUSH_BINDING_KEY } from '@/utils/installScopedStorage.uts';
 import { runAuthKickSideEffect, setAuthKickSideEffect } from '@/utils/authKickSideEffects';

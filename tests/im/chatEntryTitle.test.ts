@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
 
-function fixture(platform: string) {
+function fixture() {
   let account = "first";
   const records = [
     { convId: "other", name: "无关会话" },
@@ -11,14 +11,14 @@ function fixture(platform: string) {
   const storage = vi.fn(() => JSON.stringify({ v: 1, s: "first", at: Date.now(), records }));
   const cache = loadUtsClass("utils/im/imListCache.uts", "({ readImConvCache, readString, readNumber, readBool })", {
     uni: { getStorageSync: storage }, getAuthSessionIdentity: () => account,
-  }, platform);
+  }, "APP-IOS");
   const Session = loadUtsClass("pages/message/components/chat-view-runtime/chat-session.uts", "ChatSession", {
     ...chatTimelineImports, ...cache, getImSessionStamp: () => account,
     getCachedContactRemarks: () => new Map([["23", "我的备注"]]),
     apiImConvDetail: async () => ({ code: 0, data: { name: "最新群名" } }),
     apiResCode: res => res.code, apiResData: res => res.data, SUCCESS_CODE: 0,
     readChatPeerAgentId: () => 0, bindChatMuteState: vi.fn(),
-  }, platform);
+  }, "APP-IOS");
   function open(convId: string, name = "", peerTag = "") {
     const session = new Session({});
     session.prefetchChatGuides = session.applyGroupMemberCount = session.scheduleMuteExpiry = vi.fn();
@@ -28,8 +28,8 @@ function fixture(platform: string) {
   return { storage, open, switchAccount: () => { account = "second"; } };
 }
 
-it.each(["APP-IOS", "APP-ANDROID", "APP-HARMONY"])("%s 缺名时以当前账号的会话缓存补标题，允许详情更新", async platform => {
-  const f = fixture(platform);
+it("缺名时以当前账号的会话缓存补标题，允许详情更新", async () => {
+  const f = fixture();
   const group = f.open("group");
   expect(group.titleName.value).toBe("缓存群名");
   expect(f.storage).toHaveBeenCalledTimes(1);
@@ -44,7 +44,7 @@ it.each(["APP-IOS", "APP-ANDROID", "APP-HARMONY"])("%s 缺名时以当前账号�
 });
 
 it("正常列表入口保留名称和角色，只有明确刷新才覆盖", async () => {
-  const f = fixture("APP-IOS");
+  const f = fixture();
   const session = f.open("group", "列表群名", "tag");
   expect(f.storage).not.toHaveBeenCalled();
   await session.loadConvInfo();

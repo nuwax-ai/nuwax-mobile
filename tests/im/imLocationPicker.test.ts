@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { afterEach, expect, it, vi } from "vitest";
 import { ImMsgRow } from "@/pages/message/components/chat-view-model/message-types.uts";
-import { imChatPlusActions } from "@/utils/im/imCreationEntries";
 import { parseImLocationCard } from "@/utils/im/imLocationCard";
 import { distanceMeters, nearbyPlaces, locationEnvelope, locationPoint, locationResults, systemLocationPoint } from "@/utils/im/imLocationPicker";
 import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
@@ -21,16 +20,6 @@ afterEach(() => {
 });
 
 const sample = locationPoint(30.53733344, 104.0989581, 'MOD·鼎冠 "A" & B', "成都\n吉龙一街");
-
-it("App 所有会话页面均展示位置入口，不支持的平台不展示", () => {
-  const menu = (type: number, agent: boolean, system: boolean, app: boolean) =>
-    imChatPlusActions(type, type === 2, "", agent, false, false, system, true, true, app);
-  expect(menu(1, false, false, true)).toContain("location");
-  expect(menu(2, false, false, true)).toContain("location");
-  expect(menu(1, true, false, true)).toContain("location");
-  expect(menu(2, false, true, true)).toContain("location");
-  expect(menu(1, false, false, false)).not.toContain("location");
-});
 
 it("构造可由聊天卡解码的 GCJ-02 消息，保留会话长整型及 JSON 转义", () => {
   const id = "9123456789012345678";

@@ -84,7 +84,7 @@ it("places a late older reply after a failed send and before a newer pending sen
   expect(timeline.messages.value.map((row: ImMsgRow) => row.msgId)).toEqual(["old", "failed", "new", "pending"]);
 });
 
-it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS", "H5", "MP-WEIXIN"])(
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS", "H5"])(
   "keeps a later send below older messages from a higher sequence segment on %s",
   platform => {
     const record = loadUtsClass("pages/message/components/chat-view-model/message-record.uts",

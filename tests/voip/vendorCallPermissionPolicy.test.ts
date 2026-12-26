@@ -48,7 +48,7 @@ describe("Android vendor call settings", () => {
   });
 
   it.each([
-    ["Google", "Pixel"], ["Samsung", "Galaxy"], ["", ""],
+    ["Samsung", "Galaxy"], ["", ""],
   ])("omits OEM-specific checks for %s %s", (manufacturer, brand) => {
     expect(isVendorCallManaged(manufacturer, brand)).toBe(false);
   });

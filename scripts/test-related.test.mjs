@@ -130,7 +130,7 @@ test('Vitest related 可解析原生注解并选中真实静态和动态依赖',
     const dynamicTest = 'tests/im/chatStagedMedia.test.ts';
     const plan = planRelated(root, [source]);
     assert.ok(plan.dynamicTests.includes(dynamicTest));
-    assert.ok(!plan.conservativeTests.includes('tests/im/chatImagePreview.test.ts'));
+    assert.ok(!plan.conservativeTests.includes('tests/im/chatPreviewLocalCache.test.ts'));
     const result = spawnSync(process.execPath, [path.join(root, 'node_modules/vitest/vitest.mjs'), 'related',
       'components/conversation-input/conversationInputOptions.uts', source, dynamicTest, '--run', '--reporter=json', `--outputFile=${report}`],
     { cwd: root, encoding: 'utf8', timeout: 30000 });

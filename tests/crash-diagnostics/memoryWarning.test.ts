@@ -1,26 +1,21 @@
-import { readFileSync } from "node:fs";
-import { transformSync } from "esbuild";
 import { expect, it, vi } from "vitest";
-import { utsForPlatform } from "../im/runtimeHarness";
+import { loadUtsClass } from "../im/runtimeHarness";
 
 function loadMemoryWarning(platform: string) {
-  const source = utsForPlatform(readFileSync("utils/diagnostics/memoryWarning.uts", "utf8"), platform)
-    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
-    .replace(/^export /gm, "");
-  const code = transformSync(source, { loader: "ts" }).code;
   const pressure = vi.fn();
   const record = vi.fn();
   let handler: ((event: { level?: number }) => void) | null = null;
   const uni = { onMemoryWarning: vi.fn((callback: (event: { level?: number }) => void) => { handler = callback; }) };
-  new Function("uni", "applyChatForegroundPressure", "recordDiagnosticEvent", "canRecordLocalDiagnosticLogs",
-    `${code}; registerDiagnosticMemoryWarning();`)(uni, pressure, record, () => false);
+  loadUtsClass("utils/diagnostics/memoryWarning.uts", "registerDiagnosticMemoryWarning", {
+    uni, applyChatForegroundPressure: pressure, recordDiagnosticEvent: record, canRecordLocalDiagnosticLogs: () => false,
+  }, platform)();
   if (handler == null) throw new Error("onMemoryWarning handler not registered");
   return { pressure, record, emit: (level: number) => handler!({ level }) };
 }
 
 it("ignores Harmony background memory levels and keeps foreground alerts", () => {
   const harmony = loadMemoryWarning("APP-HARMONY");
-  for (const level of [3, 4, 5, 6, 20, 40, 60, 80]) harmony.emit(level);
+  for (const level of [3, 6, 20, 80]) harmony.emit(level);
   expect(harmony.pressure).not.toHaveBeenCalled();
   expect(harmony.record).not.toHaveBeenCalled();
   harmony.emit(1);

@@ -232,12 +232,15 @@ pnpm hx:ios:device -- --playground custom --customType device --deviceId <序列
 
 ### 本地性能包
 
-在已导入 HBuilderX 的主工程中按正常流程准备签名、推送配置和分享扩展。临时 worktree 只用 `--plan`，不要导入 HBuilderX。打包会刷新 `unpackage/resources`，避开正在进行的调试和其他打包任务。
+Android 单端可直接在独立 worktree 执行，使用 HBuilderX 自带编译器，资源和 Gradle 工程写进当前目录的 `out/perf-packages/work/`。不导入项目，不停止其他编译进程。签名可通过 `NUWAX_SIGNING_ENV` 指向本机已有配置，`UNIAPPX_ANDROID_SDK_ROOT` 可指向同版本的官方 SDK 原件，勿指向正在调试的 Gradle 工程。
+
+iOS 和双端构建仍需在已导入 HBuilderX 的主工程执行，先准备签名、推送配置和分享扩展。它们会刷新 `unpackage/resources`，避开正在进行的调试和其他打包任务。临时 worktree 上这两种模式仅支持 `--plan`。
 
 ```sh
 pnpm perf:package both --plan
 pnpm perf:package both                 # 只导出一次，随后并行构建。内存紧张时加 --serial
-pnpm perf:package android              # 或 ios，只导出和构建所选平台
+pnpm perf:package android              # 可在独立 worktree 执行，无需打开 HBuilderX
+pnpm perf:package ios                  # 只导出和构建 iOS
 pnpm package:sdk --compare "$CLOUD_APK" "$LOCAL_APK"
 pnpm package:sdk --compare "$CLOUD_IPA" "$LOCAL_IPA"
 pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"

@@ -26,14 +26,16 @@ def package(target, serial, plan):
     platforms = ("android", "ios") if target == "both" else (target,)
     publish = "app" if target == "both" else f"app-{target}"
     export = ["bash", "scripts/hx-cli.sh", "publish", publish, "--type", "appResource", "--project", str(ROOT)]
+    if target == "android":
+        export = ["bash", "scripts/packaging/android/export_local.sh"]
     version = subprocess.check_output(["node", "scripts/resolve-package-profile.mjs", "locked-sdk"],
                                       cwd=ROOT, text=True).strip()
     print(f"SDK {version} · {' '.join(export)}", flush=True)
     print(("串行" if serial else "并行") if target == "both" else "单端", *platforms, "Release", flush=True)
     if plan:
         return 0
-    if (ROOT / ".git").is_file():
-        raise SystemExit("请在已导入 HBuilderX 的主工程执行，临时 worktree 只允许 --plan")
+    if target != "android" and (ROOT / ".git").is_file():
+        raise SystemExit("请在已导入 HBuilderX 的主工程执行，临时 worktree 仅支持 Android 单端构建或 --plan")
     OUT.mkdir(parents=True, exist_ok=True)
     with (OUT / ".lock").open("a") as lock:
         try:
@@ -50,9 +52,11 @@ def build(platforms, export, version, serial):
     summary = dict(commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                    sdk=version, stages=reports)
     work = OUT / "work/android"
+    resources = OUT / "work/hx/resources" if platforms == ("android",) else ROOT / "unpackage/resources"
     jobs = {
         "android": ("android/build_store_release.sh", "*.apk", dict(
-            NUWAX_ANDROID_PERF="1", SKIP_APP_RESOURCE="1", ANDROID_RELEASE_FORMATS="apk",
+            NUWAX_ANDROID_PERF="1", NUWAX_ANDROID_PERF_RESOURCES=str(resources / "app-android"),
+            SKIP_APP_RESOURCE="1", ANDROID_RELEASE_FORMATS="apk",
             ANDROID_RELEASE_OUTPUT_DIR=str(folder), ANDROID_ESP_WORK=str(work),
             ANDROID_ESP_PROJECT=str(work / "project"))),
         "ios": ("ios/package-ios.sh", "Nuwax-iOS-Perf-*.ipa", dict(
@@ -64,7 +68,7 @@ def build(platforms, export, version, serial):
         report = reports[name] = {"ok": False}
         try:
             if name == "export":
-                files = [ROOT / "unpackage/resources" / f"app-{p}" / MANIFEST for p in platforms]
+                files = [resources / f"app-{p}" / MANIFEST for p in platforms]
                 before = {f: stamp(f) for f in files}
                 subprocess.run(export, cwd=ROOT, check=True)
                 for file in files:

@@ -113,8 +113,12 @@ HX_CLI="${HX_CLI:-/Applications/HBuilderX.app/Contents/MacOS/cli}"
 [[ -n "${ANDROID_HOME:-}" && -d "$ANDROID_HOME/platforms" ]] \
   || fail "ANDROID_HOME 无效或缺少 platforms/"
 
+export APP_RESOURCES_DIR="$ROOT_DIR/unpackage/resources/app-android"
+if [[ "${NUWAX_ANDROID_PERF:-0}" == 1 && "$SKIP_APP_RESOURCE" == 1 ]]; then
+  APP_RESOURCES_DIR="${NUWAX_ANDROID_PERF_RESOURCES:-$APP_RESOURCES_DIR}"
+fi
 if [[ "$SKIP_APP_RESOURCE" == "1" ]]; then
-  [[ -d "$ROOT_DIR/unpackage/resources/app-android" ]] \
+  [[ -d "$APP_RESOURCES_DIR" ]] \
     || fail "缺少 app-android 资源，不能跳过资源导出"
   echo "✓ 使用已有 appResource"
 else
@@ -126,15 +130,14 @@ else
     --project "$ROOT_DIR"
 fi
 
-[[ -d "$ROOT_DIR/unpackage/resources/app-android" ]] || fail "未生成 app-android 资源"
-RESOURCE_COMPILER_VERSION="$(python3 "$SCRIPT_DIR/../check_sdk.py" --resources "$ROOT_DIR/unpackage/resources/app-android" --print-version)"
+[[ -d "$APP_RESOURCES_DIR" ]] || fail "未生成 app-android 资源"
+RESOURCE_COMPILER_VERSION="$(python3 "$SCRIPT_DIR/../check_sdk.py" --resources "$APP_RESOURCES_DIR" --print-version)"
 # 性能包只读取本轮导出，不改写正在与 iOS 共用的工程资源。
-api_args=(production "$ROOT_DIR/unpackage/resources/app-android")
+api_args=(production "$APP_RESOURCES_DIR")
 if [[ "${NUWAX_ANDROID_PERF:-0}" == 1 ]]; then
   api_args+=(--check)
 fi
 python3 "$SCRIPT_DIR/set_app_resource_api_env.py" "${api_args[@]}"
-export APP_RESOURCES_DIR="$ROOT_DIR/unpackage/resources/app-android"
 export ENABLE_HX_DEBUG=0
 export ANDROID_BUILD_TYPE=release
 export ANDROID_SIGNING_MODE=release

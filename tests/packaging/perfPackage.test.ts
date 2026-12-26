@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { it } from 'vitest';
 
 it('shares one fresh export, overlaps native builds and reports failures without reusing artifacts', () => {
-  execFileSync(/* @test-inputs scripts/packaging/perf_package.py scripts/packaging/check_sdk.py */ 'python3', ['-c', `
+  execFileSync(/* @test-inputs scripts/packaging/perf_package.py scripts/packaging/check_sdk.py scripts/packaging/android/export_local.sh */ 'python3', ['-c', `
 import json, subprocess, sys, tempfile, threading
 from pathlib import Path
 from unittest.mock import patch
@@ -41,5 +41,18 @@ with tempfile.TemporaryDirectory() as tmp:
     with patch.object(subprocess, 'check_output', return_value='5.34'), patch.object(subprocess, 'run') as stub:
         assert perf.package('ios', False, False) == 1
         assert stub.call_count == 1 and stub.call_args.args[0][3] == 'app-ios'
+    (perf.ROOT/'.git').touch()
+    isolated = perf.OUT/'work/hx/resources/app-android'
+    def headless(cmd, cwd, check, env=None):
+        if env is None:
+            assert cmd == ['bash', 'scripts/packaging/android/export_local.sh']
+            file = isolated/perf.MANIFEST
+            file.parent.mkdir(parents=True)
+            file.write_text(json.dumps({'id':APP_ID, 'uni-app-x':{'compilerVersion':'5.34'}}))
+        else:
+            assert Path(env['NUWAX_ANDROID_PERF_RESOURCES']) == isolated
+            (Path(env['ANDROID_RELEASE_OUTPUT_DIR'])/'perf.apk').write_bytes(b'apk')
+    with patch.object(subprocess, 'check_output', return_value='5.34'), patch.object(subprocess, 'run', headless):
+        assert perf.package('android', False, False) == 0
 `]);
 });

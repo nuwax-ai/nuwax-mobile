@@ -196,21 +196,40 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复�
     return media;
   };
   const shown = () => [row.imageThumbnailUrl || row.imageUrl, att.thumbnailUrl || att.url];
+  const retained = () => [row.retainedImageUrl, att.retainedImageUrl];
   const media = create(api);
   media.restoreCachedChatWindowRow(row);
   expect(shown()).toEqual([small, small]);
   media.onChatPreviewDisplayed(original, preview, small);
   expect(shown()).toEqual([small, small]);
+  // 进群时，缓存命中的原生 load 可能先于页面 onShow。只能更新仍绑定在窗口内的那条消息。
+  session.isChatActive = () => false;
+  const replaced = Object.assign(new ImMsgRow(), { msgId: row.msgId, imageUrl: small, imageThumbnailUrl: small });
+  media.handleImageRenderLoaded(replaced, null, small);
+  expect(replaced.imageLoaded).toBe(false);
+  media.handleImageRenderLoaded(row, null, small);
+  media.handleAttImageRenderLoaded(row, att, null, small);
+  session.isChatActive = () => true;
+  expect([row.imageLoaded, att.loaded]).toEqual([true, true]);
   media.onChatPreviewDisplayed(original, preview, large);
   expect(shown()).toEqual([large, large]);
+  expect(retained()).toEqual([small, small]);
   media.onChatPreviewDisplayed(original, original, full);
   media.onChatPreviewDisplayed(original, preview, large);
+  // 连续升级只保留实际画出的那张。旧节点晚到的事件不能撤掉底图或误判原图损坏。
+  media.handleImageRenderLoaded(row, null, large);
+  media.handleAttImageRenderError(row, att, small);
   expect(shown()).toEqual([full, full]);
+  expect(retained()).toEqual([small, small]);
+  expect([row.imageLoaded, att.loaded]).toEqual([true, true]);
+  media.handleImageRenderLoaded(row, null, full);
+  expect(retained()).toEqual(["", small]);
   expect(localMediaResourceKey(media.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl, "")).toBe(original);
   expect(media.nextPrefetchPictureUrl(original)).toBe("");
   // 滑动经过已经预览过的消息时，只挂轻量气泡图。已加载的缩略图不能挡住停稳后的升级。
   timeline.chatScrolling.value = true;
   media.releaseChatWindowRow(row);
+  expect(retained()).toEqual(["", ""]);
   media.restoreCachedChatWindowRow(row);
   expect(shown()).toEqual([small, small]);
   media.handleImageRenderLoaded(row, null);
@@ -224,6 +243,13 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复�
   await flushPromises();
   expect(media.activeChatImageWorkers()).toBe(0);
   expect(shown()).toEqual([full, full]);
+  expect(retained()).toEqual([small, small]);
+  media.handleAttImageRenderLoaded(row, att, null, full);
+  media.handleImageRenderError(row, full);
+  expect(shown()).toEqual([small, full]);
+  expect(retained()).toEqual(["", ""]);
+  expect([row.imageLoaded, row.imageFailed]).toEqual([true, false]);
+  media.onChatPreviewDisplayed(original, original, full);
   timeline.chatRenderProtected.value = true;
   media.releaseChatWindowRow(row);
   media.restoreCachedChatWindowRow(row);

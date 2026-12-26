@@ -627,6 +627,25 @@ function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0) {
   return { timeline, rows, restore };
 }
 
+it('鸿蒙长消息在列表回调传入整窗宽度时仍给已读圈留位，分屏后按实际宽度收窄', () => {
+  let windowWidth = 350;
+  const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+    ...chatTimelineImports,
+    uni: { getWindowInfo: () => ({ windowWidth, windowHeight: 800 }) },
+    createListDiagnosticPerformance: () => ({}),
+  }, 'APP-HARMONY');
+  const timeline = new Timeline({ session: {} });
+  const initial = timeline.bubbleWidth.value;
+  expect(initial + 38 + 10 + 3 + 14 + 8).toBeLessThanOrEqual(windowWidth - 24);
+  timeline.updateChatListWidth(windowWidth);
+  expect(timeline.bubbleWidth.value).toBe(initial);
+  timeline.updateChatListWidth(280);
+  expect(timeline.bubbleWidth.value).toBe(200);
+  windowWidth = 480;
+  timeline.updateChatListWidth(456);
+  expect(timeline.bubbleWidth.value).toBe(342);
+});
+
 it('窄屏切换后，屏外宽图按新气泡宽度估高，首屏仍挂满视口', () => {
   const { timeline } = firstPageFixture('APP-ANDROID');
   timeline.messages.value = Array.from({ length: 30 }, (_, i) => Object.assign(new ImMsgRow(), {

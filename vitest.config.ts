@@ -1,6 +1,6 @@
 import path from "node:path";
 import { defineConfig } from "vitest/config";
-import { transformWithEsbuild } from "vite";
+import { transformWithOxc } from "vite";
 
 /**
  * 移动端纯逻辑单测配置（对齐 PC 端 vitest 模式）。
@@ -8,7 +8,7 @@ import { transformWithEsbuild } from "vite";
  * - 覆盖纯函数及功能生命周期。生命周期测试使用显式的 uni/native/系统 Kit mock。
  * - .uts / .ets 使用 TS loader。先按 uni 条件编译语义（// #ifdef ... // #endif）以 H5 平台
  *   求值剥离无关分支（同一符号在 H5 / 非 H5 各有一份实现，node 下会重复导出），
- *   再用 esbuild 以 ts loader 转译（vite 官方 transformWithEsbuild 方式）
+ *   再用 Vite 的 Oxc 转译 TypeScript
  * - `@` 别名指向仓库根（与 uni 编译一致）；H5 分支的 `import "diff"` 已在 dependencies
  */
 
@@ -28,6 +28,7 @@ function evalConditionExpression(expr: string): boolean {
 
 /** 以 TEST_PLATFORMS 求值条件编译，剥离不生效分支的代码行。 */
 function stripConditionalCompilation(code: string): string {
+  if (!code.includes("#if")) return code;
   const lines = code.split("\n");
   const out: string[] = [];
   // 每层为该 #ifdef/#ifndef 分支是否生效；层内代码仅当所有已开层都生效时保留
@@ -37,7 +38,7 @@ function stripConditionalCompilation(code: string): string {
     const ifndefMatch = line.match(/^\s*\/\/\s*#ifndef\s+(.+)$/);
     const endifMatch = line.match(/^\s*\/\/\s*#endif\b/);
     if (ifdefMatch != null) {
-      activeStack.push(evalConditionExpression(ifndefMatch?.[1] ?? ifdefMatch[1]));
+      activeStack.push(evalConditionExpression(ifdefMatch[1]));
       continue;
     }
     if (ifndefMatch != null) {
@@ -83,11 +84,11 @@ export default defineConfig({
       enforce: "pre",
       transform(code, id) {
         if (id.endsWith(".uts") || id.endsWith(".ets")) {
-          return transformWithEsbuild(
+          return transformWithOxc(
             // UTS 的原生回调注解不是 JS/TS 装饰器；Node 选测与单测只需函数本身。
             stripConditionalCompilation(code).replace(/^[ \t]*@UTSJS\.keepAlive[ \t]*(?:\r?\n|$)/gm, ""),
             id.replace(/\.(uts|ets)$/, ".ts"),
-            { loader: "ts" },
+            { lang: "ts" },
           );
         }
         return undefined;
@@ -95,6 +96,8 @@ export default defineConfig({
     },
   ],
   test: {
+    // 复用 Node 进程，每个文件在独立的 VM 上下文中执行，隔离 uni 和模块状态。
+    pool: "vmForks",
     include: ["tests/**/*.test.ts"],
     setupFiles: ["tests/setup.ts"],
     environment: "node",

@@ -1,17 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkCloudCompiler, iosCloudPackMode, iosCloudPrepSteps, needsOfflineH5 } from '../../vite.config.mjs';
+import { iosCloudPackMode, iosCloudPrepSteps, needsOfflineH5 } from '../../vite.config.mjs';
 
 const ios = { UNI_PLATFORM: 'app', UNI_APP_PLATFORM: 'ios', UNI_APP_PACK_TYPE: 'release' };
-test('云打包在准备签名之前拦截错版编译器，普通运行和子编译不受影响', () => {
-  const check = (env) => checkCloudCompiler(process.cwd(), { ...ios, UNI_COMPILER_VERSION: '0.01', ...env });
-  assert.throws(() => check({}), /编译器 0.01 与分支锁定的 SDK/);
-  assert.throws(() => check({ UNI_APP_PLATFORM: 'android', UNI_APP_PACK_TYPE: 'debug' }), /编译器 0.01/);
-  check({ UNI_APP_PACK_TYPE: undefined });
-  check({ UNI_COMPILE_TARGET: 'ext-api' });
-  check({ UNI_PLATFORM: 'app-harmony' });
-});
-
 test('only iOS cloud builds trigger preparation, using the selected signing mode', () => {
   assert.equal(iosCloudPackMode(ios), 'release');
   assert.equal(iosCloudPackMode({ ...ios, UNI_APP_PACK_TYPE: 'debug' }), 'debug');

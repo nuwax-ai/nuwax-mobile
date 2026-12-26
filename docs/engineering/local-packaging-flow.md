@@ -226,7 +226,7 @@ pnpm hx:ios:device -- --playground custom --customType device --deviceId <序列
 
 `custom-base.lock.json` 的分支配置决定 `sdkVersion`，未列出的分支使用 `default`。升级时同步更新 HBuilderX、离线 SDK 和 `androidSdkBuilds` 中的 Android 构建号，重新导出。环境变量不能绕过版本检查。
 
-- 云打包进入项目的 Vite 配置时，先比较 HBuilderX 提供的 `UNI_COMPILER_VERSION` 和分支锁定版本。缺失或不符会停止，普通运行与子编译跳过。
+- HBuilderX 图形界面和原 CLI 入口沿用需求分支的运行、基座与云打包流程。独立 Runner 导出资源时校验编译器锁，云包下载后用 `pnpm package:sdk` 校验实际运行库。
 - 两端都核对资源的应用 ID 和 `uni-app-x.compilerVersion`。Android 还会读取离线 AAR 和成品中的 `assets/uni-app-x/version.json`，检查运行时版本、构建号及 `devVersion`。
 - iOS 根据锁定版本下载 SDK，读取 SDK Demo 和成品主应用的 `Info.plist` 检查 `uniRuntimeVersion`。云端实际版本以下载的成品为准。
 

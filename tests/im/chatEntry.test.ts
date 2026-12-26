@@ -254,6 +254,7 @@ it.each([false, true])('small unread entry follows the bottom only if user did n
   timeline.scrollToBottom = vi.fn();
   await timeline.locateFirstUnread();
   expect(timeline.scrollToBottom).toHaveBeenCalledOnce();
+  expect(timeline.unreadDividerMsgId.value).toBe("");
   expect(timeline.entryFollowLatest).toBe(!touched);
 });
 
@@ -604,6 +605,7 @@ it("allows retrying failed older history pages without resetting the chat", asyn
 function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0) {
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
     ...chatTimelineImports,
+    nextTick: (fn: () => void) => Promise.resolve().then(fn),
     uni: { ...chatTimelineImports.uni, getElementById: (id: string) => {
       if (id === 'chat-window-origin') return { getBoundingClientRect: () => ({ top: 90 - rowOffset }) };
       if (id === 'im-chat-body' && bodyHeight > 0) return { scrollTop: 0, getBoundingClientRect: () => ({ top: 90, height: bodyHeight }) };
@@ -716,6 +718,31 @@ it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('keeps the visible tail after
   timeline.chatScrolling.value = true;
   timeline.updateChatWindow();
   expect(timeline.chatRenderWindow.value.start).toBe(0);
+});
+
+it('Android 缓存进群从 40 条补到 43 条，原生未回传位置时保留末屏直到手势接管', () => {
+  const { timeline: t } = firstPageFixture('APP-ANDROID');
+  t.entryFromCache.value = true;
+  const rows = Array.from({ length: 43 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i + 1), msgType: 'text', bodyText: '一条消息', status: 1,
+  }));
+  t.messages.value = rows.slice(0, 40);
+  t.scrollAnchor.value = 'chat-bottom';
+  t.putChatAnchorInWindow('chat-bottom');
+  t.listSettled.value = true;
+  t.messages.value = rows;
+  t.syncChatWindowRows();
+  t.updateChatWindow(true);
+  expect(t.chatRenderWindow.value.end).toBe(43);
+  const start = t.chatRenderWindow.value.start;
+  expect(start).toBeGreaterThan(0);
+  t.chatWindowAnchorUntil = Date.now() - 1;
+  t.updateChatWindow(true);
+  expect(t.chatRenderWindow.value.end).toBe(43);
+  expect(t.chatRenderWindow.value.start).toBe(start);
+  t.shouldPullHistoryFromTop();
+  t.updateChatWindow(true);
+  expect(t.chatRenderWindow.value.start).toBe(0);
 });
 
 it('鸿蒙缓存首帧前按整窗预算挂载末屏，不按未测量放大的 1.25 倍预算多挂行', () => {
@@ -1026,6 +1053,45 @@ it("refreshes the iOS history window from the actual offset when pagination unlo
   expect(timeline.chatRenderWindow.value.end).toBeLessThan(40);
   timeline.releaseHistoryLock("stable");
   expect(timeline.chatRowOffsets.coversViewport(timeline.chatRenderWindow.value, body.scrollTop, 800)).toBe(true);
+});
+
+it("鸿蒙手势接管未读定位后释放旧锚点，跨未读线折返时文字行不会换绑到别的消息", async () => {
+  const { timeline: t } = firstPageFixture("APP-HARMONY");
+  t.messages.value = Array.from({ length: 90 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i + 1), status: 1, msgType: i === 85 ? "system" : "text",
+    bodyText: "群内的消息".repeat(i % 3 + 1), bodyFormatted: i % 3 === 0, lines: [{}],
+  }));
+  t.view.presentation.applyRichToRow = (row: ImMsgRow) => { row.lines = [{}]; };
+  t.view.session.isChatCurrent = () => true;
+  t.view.realtime = { reportReadIfNeeded: vi.fn() };
+  t.entryUnreadSnapshot = 5;
+  t.unreadViewportRead = true;
+  await t.locateFirstUnread();
+  expect(t.scrollAnchor.value).toBe("msg-86");
+  expect(t.unreadDividerMsgId.value).toBe("86");
+  t.listSettled.value = true;
+  t.shouldPullHistoryFromTop();
+  expect(t.scrollAnchor.value).toBe("");
+  t.chatScrolling.value = true;
+  const owners = new Map<string, string>();
+  for (const index of [75, 61, 76, 65, 79]) {
+    t.chatLastScrollTop = t.chatRowOffsets.at(index);
+    t.updateChatWindow();
+    const visible = t.chatRows.value.entries.filter((e: any) => e.message != null);
+    expect(visible.length).toBeLessThan(45);
+    for (const entry of visible) {
+      const id = entry.message.msgId;
+      expect(owners.get(entry.key) ?? id).toBe(id);
+      owners.set(entry.key, id);
+    }
+  }
+  expect(t.unreadDividerMsgId.value).toBe("86");
+  expect(t.chatRows.value.entries.slice(-5).map((e: any) => e.message?.msgId)).toEqual(["86", "87", "88", "89", "90"]);
+  t.messages.value.push(Object.assign(new ImMsgRow(), { msgId: "91", msgType: "text", status: 1, bodyText: "新到达" }));
+  t.updateChatWindow(true);
+  t.reportReadAuto();
+  expect(t.unreadDividerMsgId.value).toBe("86");
+  expect(t.scrollAnchor.value).toBe("");
 });
 
 it("keeps iOS message keys tied to the message when paging through image history", () => {

@@ -1443,10 +1443,13 @@ it('离页时撤下贴底守卫', () => {
   expect(cancel).toHaveBeenCalledOnce();
 });
 
-it('原生贴底不可用时照旧挂锚点，等两次布局探测后揭幕', async () => {
+it('安卓初始布局未完成时等两次探测，贴底显示后仍保护后续重排', async () => {
   vi.useFakeTimers();
   try {
-    const timeline = entryLayout('APP-ANDROID', () => 698, {}, () => ({ top: 600, height: 98 }), { pinChatBottomBeforeDraw: () => null });
+    let top = 690;
+    const cancel = vi.fn();
+    const pin = vi.fn().mockReturnValueOnce(null).mockReturnValue(cancel);
+    const timeline = entryLayout('APP-ANDROID', () => top, {}, () => ({ top: 600, height: 90 }), { pinChatBottomBeforeDraw: pin });
     timeline.view.gestures = { pullEntryDialog: false };
     timeline.entryFromCache.value = true;
     timeline.scrollToBottom();
@@ -1455,6 +1458,13 @@ it('原生贴底不可用时照旧挂锚点，等两次布局探测后揭幕', a
     expect(timeline.listSettled.value).toBe(false);
     await vi.advanceTimersByTimeAsync(32);
     expect(timeline.listSettled.value).toBe(true);
+    top += 300;
+    timeline.scheduleChatWindowMeasure = vi.fn();
+    timeline.scrollToBottom = vi.fn();
+    timeline.handleChatContentResize();
+    expect(timeline.scrollToBottom).not.toHaveBeenCalled();
+    timeline.releaseEntryBottomPin();
+    expect(cancel).toHaveBeenCalledOnce();
   } finally {
     vi.useRealTimers();
   }

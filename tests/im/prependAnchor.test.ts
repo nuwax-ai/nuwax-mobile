@@ -110,21 +110,45 @@ function pinFixture(pixelRatio = 1) {
     unlaid: () => { body.height = 0; },
   };
 }
-it('缓存贴底进入：原生同步滚到底，之后的重排在绘制前拉回，连续三拍稳定即撤', () => {
+it('缓存进群转场多帧稳定后才重排，仍在错位画面绘制前贴底', () => {
   const f = pinFixture();
   expect(f.install()).toBeTypeOf('function');
   expect(f.scrollY).toBe(900);
-  expect(f.draw()).toBe(true);
+  for (let i = 0; i < 12; i++) {
+    vi.advanceTimersByTime(16);
+    expect(f.draw()).toBe(true);
+  }
   f.reflow(120); // 气泡宽度修正后列表变高，末屏被顶出视口
   expect(f.draw()).toBe(false); // 这一拍不画
   expect(f.scrollY).toBe(1020);
-  expect(f.draw()).toBe(true);
-  expect(f.draw()).toBe(true);
+  vi.advanceTimersByTime(600);
   expect(f.draw()).toBe(true);
   expect(f.observer.removeOnPreDrawListener).toHaveBeenCalledOnce();
   f.reflow(300); // 守卫已撤，不再干预
   expect(f.draw()).toBe(true);
   expect(f.scrollY).toBe(1020);
+});
+it('锚点已贴底时保留底部内边距，迟到的媒体重排不改变末行位置', () => {
+  const f = pinFixture();
+  // 模拟锚点定位到最底部，底部有 8px 内边距。
+  f.view.scrollTo(0, 908);
+  expect(f.pin('body', 'end', () => true, null, true)).toBeTypeOf('function');
+  expect(f.draw()).toBe(true);
+  f.reflow(300);
+  expect(f.draw()).toBe(false);
+  expect(f.scrollY).toBe(1208);
+  expect(f.draw()).toBe(true);
+});
+it('短会话只在媒体撑满视口后补滚超出的部分', () => {
+  const f = pinFixture();
+  f.reflow(-1100);
+  f.pin('body', 'end', () => true, null, true);
+  f.reflow(100);
+  expect(f.draw()).toBe(true);
+  expect(f.scrollY).toBe(0);
+  f.reflow(130);
+  expect(f.draw()).toBe(false);
+  expect(f.scrollY).toBe(30);
 });
 it('滚动被最大滚动距离截断仍算贴底；滚动没生效或布局未完成时返回 null', () => {
   const clamped = pinFixture();

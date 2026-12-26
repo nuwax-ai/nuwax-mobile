@@ -189,6 +189,8 @@ def main(dest, publish):
             raise ValueError('远端 Tag 回读失败')
         archive.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(dest, archive)
+        from release import publish as publish_release
+        publish_release(archive)
         print(f'{tag} → {sha}，Actions 运行 #{req["run"]}')
         return
 

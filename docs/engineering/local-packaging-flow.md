@@ -267,7 +267,9 @@ pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
 
 同一份 Gitea 提交可以共用一个 Tag，分别打两端、验包和基座。Tag 指向不同提交或同一产物已经归档时会中止。要补打同一批次的其他包，先确认选中分支仍指向该提交。工作流按指定版本临时生成应用资源，不回写源码。
 
-在本次 Actions 运行的产物区下载 ZIP，解压后运行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对提交、Tag、运行编号、SDK、签名指纹、耗时和文件大小。只有上传成功后才会用本仓库部署密钥登记 Tag。文件按 Actions 的保留策略存放，打包机另存一份。不会创建 Release、上传商店或安装到设备。
+在「发行版 / Releases」打开对应 Tag，点击 **APK 直接下载** 或 **IPA 直接下载**。验包文件为 `APK.apk` 和 `IPA.ipa`，基座为 `Android-base.apk`、`Android-base-debug.apk` 或 `iOS-base.ipa`。同名附件不覆盖。iOS 使用 Apple Development 签名，IPA 用于已注册真机，不能直接通过网页安装。
+
+Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对源码树、提交、分支、SDK、证书指纹和耗时。上传成功后，部署密钥登记 Tag，受限发布账号通过仓外 `keys/release-token` 向本仓库的 Release 添加包。若仅附件同步失败，在打包机加载对应平台的 `environment.sh`，在 `source/` 执行 `python3 scripts/packaging/release.py "$NUWAX_CI_HOME/artifacts/<Tag>/<产物目录>"`，从已核验归档补传。不会自动安装、上架或向其他仓库发布附件。
 
 专用 macOS Runner 使用标签 `nuwax-mobile-macos`，并发数为 1。`~/nuwax-mobile-ci/environment.sh` 按平台选择 `android/` 或 `ios/`。两端都要准备分支锁定版本的 HX 编译器和离线 SDK。Android 需要 JDK 17 和 Android SDK，iOS 需要完整 Xcode、iOS 平台、XcodeGen、CocoaPods 和临时解锁专用开发钥匙串的 `with-identity.sh`。各平台的 `source/` 会被清理，勿在其中开发。签名仅放仓外 `signing/`，日志在 `logs/build-<run_id>.log`，归档在 `artifacts/<Tag>/`。有签名权限的宿主只接受可信代码。
 

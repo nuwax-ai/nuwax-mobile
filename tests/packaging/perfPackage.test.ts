@@ -177,3 +177,26 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CI_GITEA_BASE=
     assert methods == ['POST'] + ['PUT']*4 + ['PATCH']
 `]);
 });
+
+it('keeps release packages and bases distinct and refuses a stale tag or duplicate attachment', () => {
+  execFileSync(/* @test-inputs scripts/packaging/release.py */ 'python3', ['-c', `
+import hashlib, json, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, 'scripts/packaging')
+import release
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root/'app.ipa').write_bytes(b'ipa')
+    r=dict(kind='release', platform='ios', signing='ios-development', artifact='app.ipa', bytes=3,
+           sha256=hashlib.sha256(b'ipa').hexdigest(), commit='app', tag='v1.5.0+152', run='9')
+    (root/'build.json').write_text(json.dumps(r))
+    assert release.asset(r)[0]=='IPA.ipa' and release.asset(dict(r,kind='base'))[0]=='iOS-base.ipa'
+    for target, files in [('wrong', []), ('app', [dict(name='IPA.ipa')])]:
+        with patch.object(release, 'api', side_effect=[dict(commit=dict(sha=target)),dict(id=1,assets=files)]) as api:
+            try: release.publish(root)
+            except ValueError: pass
+            else: raise AssertionError('expected rejection')
+            assert all(call.args[0]=='GET' for call in api.call_args_list)
+`]);
+});

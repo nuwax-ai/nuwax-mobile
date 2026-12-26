@@ -487,6 +487,11 @@ it("鸿蒙预载云助理刷新时回退到同一默认智能体不重建，真�
     return pullTargetChange;
   `, { pullChatUrl: target + "&peerTag=CloudAssistant&avatar=icon" });
   expect(change(target)).toBe("same");
+  const partial = target.replace("&agentId=10", "") + "&peerTag=CloudAssistant";
+  expect(change(partial)).toBe("same");
+  expect(change(partial.replace("peerId=20", "peerId=21"))).toBe("peer");
+  expect(change(partial.replace("&peerId=20", ""))).toBe("peer");
+  expect(change(partial.replace("CloudAssistant", "CloudBot"))).toBe("peer");
   expect(change(target.replace("peerId=20", "peerId=21"))).toBe("peer");
   expect(change(target.replace("agentId=10", "agentId=11"))).toBe("peer");
   expect(change(target + "&peerTag=CloudBot")).toBe("peer");

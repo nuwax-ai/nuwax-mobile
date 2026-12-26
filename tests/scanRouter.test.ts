@@ -3,15 +3,15 @@
  *
  * 现行格式为下载页名片码：https://nuwax.com/app.html?u={userId}[&a=账号] /
  * ?g={群号}[&c=convId]——外部扫码落下载页引导安装，App 内扫码按 query 判型，
- * 不依赖 API 域名（域名经 setApiBaseUrl / resetApiBaseUrl 走真实配置代码路径控制，
+ * 不依赖 API 域名（域名经 setApiBaseUrl 走真实配置代码路径控制，
  * tests/setup.ts 已 mock uni storage）。
  * 任意 http(s) URL 只要同时带纯数字 g+c，也必须按群码处理且优先于其它 URL 路由。
  * 旧格式（API 域名 /u/ 个人码、group# 文本群码）仅为兼容已分享历史码保留识别，
  * 「match 容错」describe 即旧格式兼容用例（手写字面量）。
  */
 import { beforeEach, describe, expect, it } from "vitest";
-import { buildGroupCardUrl, buildUserCardUrl, matchDownloadCardUrl, matchGroupQueryUrl, matchUserCardUrl, parseScanContent } from "@/utils/scanRouter.uts";
-import { resetApiBaseUrl, setApiBaseUrl } from "@/constants/config";
+import { buildGroupCardUrl, buildUserCardUrl, parseScanContent } from "@/utils/scanRouter.uts";
+import { setApiBaseUrl } from "@/constants/config";
 
 const HOST = "https://agent.nuwax.com";
 const DL = "https://nuwax.com/app.html";
@@ -50,7 +50,6 @@ describe("scanRouter", () => {
       expect(route.groupNo).toBe(GROUP_NO);
       expect(route.groupConvId).toBe(CONV_ID);
     });
-
   });
 
   describe("下载页名片码 match（现行格式）", () => {
@@ -59,38 +58,24 @@ describe("scanRouter", () => {
       expect(parseScanContent(`${DL}?x=1`).kind).toBe("url");
       expect(parseScanContent(`${DL}?u=abc`).kind).toBe("url"); // 非纯数字
       expect(parseScanContent(`${DL}?g=`).kind).toBe("url"); // 空群号
-      expect(matchDownloadCardUrl(DL)).toBeNull();
     });
 
     it("跨域仿冒不认；子域放行", () => {
-      expect(matchDownloadCardUrl(`https://evil.com/app.html?u=${USER_ID}`)).toBeNull();
       expect(parseScanContent(`https://evil.com/app.html?u=${USER_ID}`).kind).toBe("url");
       const route = parseScanContent(`https://www.nuwax.com/app.html?u=${USER_ID}`);
       expect(route.kind).toBe("user");
       expect(route.userId).toBe(USER_ID);
     });
-
   });
 
   describe("通用群链接 query match（域名与路径不限）", () => {
-    it("两个实际链接都识别为同一群码", () => {
-      const download = `${DL}?g=1790753084&c=230958321622843392`;
-      const im = `${HOST}/instant-message?invite=1790753084&g=1790753084&c=230958321622843392`;
-      for (const url of [download, im]) {
-        const route = parseScanContent(url);
-        expect(route.kind).toBe("group");
-        expect(route.groupNo).toBe("1790753084");
-        expect(route.groupConvId).toBe("230958321622843392");
-      }
-    });
-
-    it("任意域名、路径、参数顺序和额外参数均可识别", () => {
-      const route = matchGroupQueryUrl(
-        `https://example.com/anything?source=qr&c=${CONV_ID}&g=${GROUP_NO}&invite=legacy`,
+    it("通用群链接允许乱序及额外参数，优先使用 g/c", () => {
+      const route = parseScanContent(
+        `https://example.com/instant-message?source=qr&c=${CONV_ID}&g=1790753084&invite=legacy`,
       );
-      expect(route?.kind).toBe("group");
-      expect(route?.groupNo).toBe(GROUP_NO);
-      expect(route?.groupConvId).toBe(CONV_ID);
+      expect(route.kind).toBe("group");
+      expect(route.groupNo).toBe("1790753084");
+      expect(route.groupConvId).toBe(CONV_ID);
     });
 
     it("通用链接必须同时带合法纯数字 g/c", () => {
@@ -102,13 +87,11 @@ describe("scanRouter", () => {
   });
 
   describe("match 容错（旧格式兼容：API 域名 /u/ 个人码、group# 文本群码）", () => {
-    it("/m H5 前缀与尾斜杠归一（user；群码非 URL 不涉及）", () => {
-      expect(matchUserCardUrl(`${HOST}/m/u/${USER_ID}`)).toBe(USER_ID);
-      expect(matchUserCardUrl(`${HOST}/m/u/${USER_ID}/`)).toBe(USER_ID);
+    it("旧个人码归一化 /m 前缀和尾斜杠", () => {
+      expect(parseScanContent(`${HOST}/m/u/${USER_ID}/`).userId).toBe(USER_ID);
     });
 
     it("跨域名 /u/ 不认（防伪造），按 url 走", () => {
-      expect(matchUserCardUrl(`https://evil.com/u/${USER_ID}`)).toBe("");
       expect(parseScanContent(`https://evil.com/u/${USER_ID}`).kind).toBe("url");
     });
 

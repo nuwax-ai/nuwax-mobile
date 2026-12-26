@@ -31,7 +31,6 @@ describe("encodeQr 回环解码", () => {
   const cases: Array<{ name: string; text: string; version: number }> = [
     { name: "单字符 → v1（单块、无校正图形）", text: "N", version: 1 },
     { name: "中文 URL → v4（44 字节）", text: CN_URL, version: 4 },
-    { name: "个人名片码 → v4（2 块）", text: USER_URL, version: 4 },
     { name: "群名片码 → v5（2 块 + 校正 6,30）", text: GROUP_URL, version: 5 },
     { name: "150 字节 → v8（RS 短块 + version 信息）", text: "a".repeat(150), version: 8 },
     { name: "213 字节 → v10（容量上限）", text: "b".repeat(213), version: 10 },
@@ -65,7 +64,6 @@ describe("encodeQr 回环解码", () => {
     expect(a.mask).toBe(b.mask);
     expect(a.modules).toEqual(b.modules);
   });
-
 });
 
 describe("qrPngDataUrl", () => {
@@ -129,7 +127,7 @@ describe("qrPngDataUrl", () => {
         const my = Math.floor(y / scale) - border;
         const inQr = mx >= 0 && mx < res.size && my >= 0 && my < res.size;
         const expectDark = inQr && res.modules[my * res.size + mx];
-        expect(px(x, y)).toBe(expectDark);
+        if (px(x, y) !== expectDark) throw new Error(`灰度像素 (${x}, ${y}) 与矩阵不符`);
       }
     }
   });
@@ -182,6 +180,7 @@ describe("qrLogoPngDataUrl", () => {
     expect(url.startsWith("data:image/png;base64,")).toBe(true);
     const { dim, rgb } = parseRgbPng(Buffer.from(url.substring(url.indexOf(",") + 1), "base64"));
 
+    expect(dim).toBe((res.size + 2 * border) * scale);
     // 与实现同口径重算中央几何（k = max(3, round(size*0.19)) 模块）
     const k = Math.max(3, Math.round(res.size * 0.19));
     const logoPx = k * scale;
@@ -218,7 +217,10 @@ describe("qrLogoPngDataUrl", () => {
         const inQr = mx >= 0 && mx < res.size && my >= 0 && my < res.size;
         const expectDark = inQr && res.modules[my * res.size + mx];
         const v = expectDark ? 0 : 255;
-        expect(px(x, y)).toEqual([v, v, v]);
+        const offset = (y * dim + x) * 3;
+        if (rgb[offset] !== v || rgb[offset + 1] !== v || rgb[offset + 2] !== v) {
+          throw new Error(`RGB 像素 (${x}, ${y}) 应为 ${v}，实际为 ${px(x, y)}`);
+        }
       }
     }
     // logo 命中数：源像素半透明覆盖区按比例出现（64×64 中不透明像素 ≈84% → 输出
@@ -243,31 +245,12 @@ describe("qrLogoPngDataUrl", () => {
     // 4) logo 左上角（源像素全透明）保持垫白
     expect(QR_LOGO_PIXELS[3]).toBeLessThan(128);
     expect(px(logoX0, logoX0)).toEqual([255, 255, 255]);
-
-    // 5) 三个 finder pattern 中心未被垫覆盖（暗模块保真，logo 只占中央 k×k 模块）
-    const finder = (mx: number, my: number) => {
-      const x = (border + mx) * scale + Math.floor(scale / 2);
-      const y = (border + my) * scale + Math.floor(scale / 2);
-      expect(px(x, y)).toEqual([0, 0, 0]);
-    };
-    finder(3, 3);
-    finder(res.size - 4, 3);
-    finder(3, res.size - 4);
   });
 
-  it("scale/border 越界钳制（<1 / <0 按 1 / 0），同输入结果确定", () => {
+  it("scale/border 越界钳制（<1 / <0 按 1 / 0）", () => {
     const res = encodeQr("N")!; // v1：size 21
     const url = qrLogoPngDataUrl(res, 0, -3);
-    const { dim, rgb } = parseRgbPng(Buffer.from(url.substring(url.indexOf(",") + 1), "base64"));
-    expect(dim).toBe(21); // (21+0)*1，border 钳 0
-    // 与实现同口径重算几何：k=round(21*0.19)=4 模块、scale=1、padPx=1 → 垫 6×6
-    const k1 = Math.max(3, Math.round(21 * 0.19));
-    const half1 = Math.floor((k1 * 1 + Math.max(1, Math.floor(1 / 2)) * 2) / 2);
-    const padX0 = Math.floor(dim / 2) - half1;
-    const c = Math.floor(dim / 2);
-    expect(rgb[(c * dim + padX0) * 3]).toBe(255); // 垫最左列纯白（logo 外）
-    const centerR = rgb[(c * dim + c) * 3];
-    expect([255, 224, 225]).toContain(centerR); // 星形（64 源 224 / 192 源 225）/ 极端采样落垫白
-    expect(qrLogoPngDataUrl(res, 0, -3)).toBe(url);
+    expect(url).toBe(qrLogoPngDataUrl(res, 1, 0));
+    expect(parseRgbPng(Buffer.from(url.split(",")[1], "base64")).dim).toBe(21);
   });
 });

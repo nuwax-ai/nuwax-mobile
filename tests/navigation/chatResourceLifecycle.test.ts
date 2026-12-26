@@ -245,6 +245,7 @@ it("keeps Harmony Discover top pulls on one gesture path through release and can
   const callDrawerMethod = vi.fn();
   const source = forPlatform(readFileSync("pages/discover/discover-content.uvue", "utf8"), "APP-HARMONY");
   const methods = ["resetPullGesture", "resetEdgeSwipeGesture", "releaseDiscoverHorizontal", "discoverEarlyHorizontal",
+    "markDiscoverClickSuppressed", "clearDiscoverClickSuppressed", "discoverSwipeSlop",
     "claimDiscoverHorizontal", "onDiscoverEdgeTouchStart", "onDiscoverEdgeTouchMove", "onDiscoverEdgeTouchEnd",
     "onDiscoverEdgeTouchCancel", "handleDiscoverScroll", "handleDiscoverTouchStart", "handleDiscoverTouchMove",
     "handleDiscoverTouchEnd", "handleDiscoverTouchCancel"];
@@ -253,10 +254,13 @@ it("keeps Harmony Discover top pulls on one gesture path through release and can
     let discoverAxis = "", paneScrollTop = 0, pullStartX = 0, pullStartY = 0, pullStartAt = 0, pullDistance = 0;
     let pullDragging = false, pullCandidate = false, edgeSwipeTracking = false, edgeSwipeLocked = false;
     let edgeSwipeFired = false, edgeDrawerDragStarted = false, edgeSwipeStartX = 0, edgeSwipeStartY = 0;
+    let discoverClickSuppressed = false;
     ${methods.map((name) => body(source, name)).join("\n")}
     return { start: handleDiscoverTouchStart, move: handleDiscoverTouchMove, end: handleDiscoverTouchEnd,
       cancel: handleDiscoverTouchCancel, scroll: handleDiscoverScroll };
-  `, { emit, callDrawerMethod, hasOpenPopup: () => false });
+  `, { emit, callDrawerMethod, hasOpenPopup: () => false, gestureTouchSlop: () => 0,
+    drawerGestureSlop: (systemSlop: number, minimum: number) => systemSlop < minimum ? minimum : systemSlop,
+    isDrawerHorizontalSwipe: (dx: number, dy: number, slop: number) => Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy) });
   const touch = (screenX: number, screenY: number) => {
     const point = { screenX, screenY, clientX: 0, clientY: 0 };
     return { touches: [point], changedTouches: [point], preventDefault() {}, stopPropagation() {} };

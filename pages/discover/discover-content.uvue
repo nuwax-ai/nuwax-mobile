@@ -158,6 +158,8 @@
   import { computed, inject } from "vue";
   // #endif
   import { hasOpenPopup } from "@/utils/popupBackRegistry";
+  import { gestureTouchSlop } from "@/utils/gestureTouchSlop";
+  import { drawerGestureSlop, isDrawerHorizontalSwipe } from "@/utils/horizontalGesture";
   import { appGlobalState } from "@/utils/appGlobalState";
   import { PinnedProjectInfo } from "@/types/interfaces/displayRecommend";
   import ProjectTaskDrawer from "@/components/project-task-drawer/project-task-drawer.uvue";
@@ -374,6 +376,29 @@
   let edgeSwipeLocked = false;
   let edgeSwipeFired = false;
   let edgeDrawerDragStarted = false;
+  /** 本次右滑抬手后紧跟的 click 不是点按。下一次真正按下再恢复。 */
+  let discoverClickSuppressed = false;
+
+  function markDiscoverClickSuppressed(): void {
+    discoverClickSuppressed = true;
+  }
+
+  function clearDiscoverClickSuppressed(): void {
+    discoverClickSuppressed = false;
+  }
+
+  function discoverClickBlocked(): boolean {
+    return discoverClickSuppressed;
+  }
+
+  /** 鸿蒙 gestureTouchSlop 为 0，抬到 8px，避免把点按抖动认成右滑。 */
+  function discoverSwipeSlop(): number {
+    let minimum = 0;
+    // #ifdef APP-HARMONY
+    minimum = 8;
+    // #endif
+    return drawerGestureSlop(gestureTouchSlop(), minimum);
+  }
 
   function edgeSwipeMinDx(): number {
     const info = uni.getWindowInfo();
@@ -426,6 +451,7 @@
   }
 
   function handleDrawerOpen(): void {
+    if (discoverClickBlocked()) return;
     if (isLoggedIn.value != true) {
       // #ifdef MP-WEIXIN
       checkAuthAndShowPopup();
@@ -445,6 +471,8 @@
   }
 
   function onDiscoverEdgeTouchStart(eventValue: Any): void {
+    // 下一次真正按下后恢复点击。右滑补发的 click 落在本次抬手之后、下一次按下之前。
+    if (!edgeSwipeTracking) clearDiscoverClickSuppressed();
     if (edgeSwipeTracking) return;
     releaseDiscoverHorizontal();
     resetEdgeSwipeGesture();
@@ -461,6 +489,7 @@
   }
 
   function onDiscoverEdgeTouchCancel(): void {
+    if (edgeSwipeLocked || edgeDrawerDragStarted) markDiscoverClickSuppressed();
     if (edgeDrawerDragStarted) callDrawerMethod("endOpenDrag", true, true);
     resetEdgeSwipeGesture();
     releaseDiscoverHorizontal();
@@ -492,6 +521,7 @@
       }
       edgeSwipeLocked = true;
       claimDiscoverHorizontal();
+      markDiscoverClickSuppressed();
     }
     event.preventDefault();
     event.stopPropagation();
@@ -508,28 +538,53 @@
   }
 
   function onDiscoverEdgeTouchEnd(eventValue: Any): boolean {
-    if (edgeDrawerDragStarted) {
-      const event = eventValue as UniTouchEvent;
-      if (event != null && event.changedTouches != null && event.changedTouches.length > 0) {
-        const touch = event.changedTouches[0];
-        if (touch != null) callDrawerMethod("updateOpenDrag", touch.screenX - edgeSwipeStartX, true);
+    const event = eventValue as UniTouchEvent;
+    let dx = 0;
+    let dy = 0;
+    let hasEnd = false;
+    if (event != null && event.changedTouches != null && event.changedTouches.length > 0) {
+      const touch = event.changedTouches[0];
+      if (touch != null) {
+        hasEnd = true;
+        dx = touch.screenX - edgeSwipeStartX;
+        dy = touch.screenY - edgeSwipeStartY;
       }
+    }
+    // 鸿蒙 move 稀疏时方向可能没锁上；抬手用起终点再判一次右滑开抽屉。
+    // #ifdef APP-HARMONY
+    if (edgeSwipeTracking && edgeSwipeLocked != true && edgeSwipeFired != true && hasEnd
+      && dx > 0 && isDrawerHorizontalSwipe(dx, dy, discoverSwipeSlop())) {
+      edgeSwipeLocked = true;
+      claimDiscoverHorizontal();
+      markDiscoverClickSuppressed();
+      if (isLoggedIn.value != true) {
+        if (dx >= edgeSwipeMinDx()) fireEdgeSwipeOpen();
+      } else if (edgeDrawerDragStarted != true) {
+        callDrawerMethod("beginOpenDrag", null, false);
+        edgeDrawerDragStarted = true;
+        callDrawerMethod("updateOpenDrag", dx, true);
+      }
+    }
+    // #endif
+    if (edgeDrawerDragStarted) {
+      markDiscoverClickSuppressed();
+      if (hasEnd) callDrawerMethod("updateOpenDrag", dx, true);
       callDrawerMethod("endOpenDrag", false, true);
       resetEdgeSwipeGesture();
       releaseDiscoverHorizontal();
       return true;
     }
     if (edgeSwipeTracking && edgeSwipeLocked && !edgeSwipeFired) {
-      const event = eventValue as UniTouchEvent;
-      const touches = event != null ? event.changedTouches : null;
-      if (touches != null && touches.length > 0) {
-        const touch = touches[0];
-        if (touch != null && touch.screenX - edgeSwipeStartX >= edgeSwipeMinDx()) {
-          fireEdgeSwipeOpen();
-          releaseDiscoverHorizontal();
-          return true;
-        }
+      markDiscoverClickSuppressed();
+      if (hasEnd && dx >= edgeSwipeMinDx()) {
+        fireEdgeSwipeOpen();
+        releaseDiscoverHorizontal();
+        return true;
       }
+    }
+    // 没拉开抽屉，但抬手位移已经是右滑：仍吞掉随后的 click。点按抖动和纵滑不吞。
+    if (hasEnd && dx > 0 && isDrawerHorizontalSwipe(dx, dy, discoverSwipeSlop())) {
+      markDiscoverClickSuppressed();
     }
     resetEdgeSwipeGesture();
     releaseDiscoverHorizontal();
@@ -741,11 +796,13 @@
 
   /** 日程：进入月历页。 */
   function openCalendar(): void {
+    if (discoverClickBlocked()) return;
     uni.navigateTo({ url: "/pages/schedule/schedule" });
   }
 
   // 任务：从发现进入原任务页
   function openTasks(): void {
+    if (discoverClickBlocked()) return;
     uni.navigateTo({ url: "/pages/index/index" });
   }
 
@@ -794,17 +851,20 @@
 
   // 会议：独立页承载 meeting-pane（发起 / 加入 / 预约 + 会议列表）
   function openMeetings(): void {
+    if (discoverClickBlocked()) return;
     uni.navigateTo({ url: "/subpackages/pages/im-meeting/im-meeting-home" });
   }
 
   // 应用：进入原应用页；iOS 文案仍为「场景」
   function openApps(): void {
+    if (discoverClickBlocked()) return;
     uni.navigateTo({ url: "/pages/app-dev/app-dev" });
   }
 
   // 资料库：站内 repo-web 首页，目标页需登录态——
   // 复用 _ticket 免登链路（同 conversation-search 的资料库文档跳法），在 webview 新页打开。
   async function openRepo(): Promise<void> {
+    if (discoverClickBlocked()) return;
     if (workRepoBlocked.value) {
       uni.showToast({ title: t("Mobile.Message.workCommercialRequired"), icon: "none" });
       return;
@@ -820,6 +880,7 @@
 
   // 连接器：需登录后进入连接器列表
   function openConnectors(): void {
+    if (discoverClickBlocked()) return;
     uni.navigateTo({ url: "/pages/connector-list/connector-list" });
   }
 

@@ -13,6 +13,10 @@ source "$SCRIPT_DIR/ensure_env.sh"
 PROJ="${ANDROID_ESP_PROJECT:-$ANDROID_ESP_WORK/project}"
 OUTPUT_DIR="${ANDROID_RELEASE_OUTPUT_DIR:-$ROOT_DIR/unpackage/release}"
 FORMATS="${ANDROID_RELEASE_FORMATS:-apk,aab}"
+if [[ "${NUWAX_ANDROID_PERF:-0}" == 1 && "$FORMATS" != apk ]]; then
+  echo "独立性能宿主仅用于本地 APK 对照，不生成上架包" >&2
+  exit 1
+fi
 SKIP_APP_RESOURCE="${SKIP_APP_RESOURCE:-0}"
 EXPECTED_BUNDLE="com.nuwax.app"
 

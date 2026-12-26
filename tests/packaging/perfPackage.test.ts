@@ -1,6 +1,35 @@
 import { execFileSync } from 'node:child_process';
 import { it } from 'vitest';
 
+it('applies cloud settings only to the isolated Android 5.34 performance host', () => {
+  execFileSync(/* @test-inputs scripts/packaging/android/configure_app.py */ 'python3', ['-c', `
+import os, runpy, tempfile, xml.etree.ElementTree as ET
+from pathlib import Path
+with tempfile.TemporaryDirectory() as tmp:
+    for version, perf in [('5.34', '1'), ('5.34', '0'), ('5.35', '1')]:
+        host = Path(tmp)/'out/perf-packages/work/android'/('SDK-'+version)/'project'
+        gradle = host/'app/build.gradle'
+        gradle.parent.mkdir(parents=True, exist_ok=True)
+        gradle.write_text('android { compileSdk 36\\n targetSdk 36\\n buildTypes { release { } } }')
+        os.environ.update(NUWAX_ANDROID_PERF=perf, ANDROID_ESP_PROJECT=str(host), ANDROID_TARGET_SDK='36')
+        manifest = host/'app/src/main/AndroidManifest.xml'
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text('<manifest><application /></manifest>')
+        (Path(tmp)/'AndroidManifest.xml').write_text('<manifest />')
+        ns = runpy.run_path('scripts/packaging/android/configure_app.py')
+        ns['configure_app_gradle'].__globals__['PROJECT_ROOT'] = Path(tmp)
+        for _ in range(2):
+            ns['configure_app_gradle']()
+            ns['configure_app_manifest']()
+        aligned = version=='5.34' and perf=='1'
+        heap = ET.parse(manifest).find('application').get('{http://schemas.android.com/apk/res/android}largeHeap')
+        assert heap == ('true' if aligned else None)
+        assert 'compileSdk 36' in gradle.read_text()
+        assert ('targetSdk 32' if aligned else 'targetSdk 36') in gradle.read_text()
+        assert gradle.read_text().count("warning 'ExpiredTargetSdkVersion'")==int(aligned)
+`], { env: { ...process.env, DCLOUD_APPKEY: 'fixture', ANDROID_SIGNING_MODE: 'debug' } });
+});
+
 it('shares one fresh export, overlaps native builds and reports failures without reusing artifacts', () => {
   execFileSync(/* @test-inputs scripts/packaging/perf_package.py scripts/packaging/check_sdk.py scripts/packaging/android/export_local.sh */ 'python3', ['-c', `
 import json, subprocess, sys, tempfile, threading

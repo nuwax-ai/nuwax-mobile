@@ -173,12 +173,19 @@ def configure_remote_deps(gradle_path: Path) -> None:
         print(f"✓ 配置远程依赖: {gradle_path.relative_to(PROJ)}")
 
 
-def configure_perf_player() -> None:
-    """5.34 官方示例附带七牛直播播放器。仅在性能包专用工程中按实际用量裁剪。"""
+def is_perf_host_534() -> bool:
+    """只对已核对过云包的独立 5.34 性能宿主应用差异配置。"""
     if os.environ.get("NUWAX_ANDROID_PERF") != "1" or not PROJ.resolve().parent.name.endswith("-5.34"):
-        return
+        return False
     if PROJ.resolve().parent.parent != (PROJECT_ROOT / "out/perf-packages/work/android").resolve():
         die("性能包必须使用独立 Android 宿主")
+    return True
+
+
+def configure_perf_player() -> None:
+    """5.34 官方示例附带七牛直播播放器。仅在性能包专用工程中按实际用量裁剪。"""
+    if not is_perf_host_534():
+        return
     # 生成代码开始引用直播组件时，不能继续沿用已经裁剪的缓存工程。
     usage = re.compile(rb"live-?player|qplayer2|com\.qiniu\.player", re.I)
     for source in APP_RESOURCES_DIR.rglob("*.kt"):
@@ -372,9 +379,19 @@ def configure_app_gradle() -> None:
     )
     # minSdk 至少 26（ESP 插件要求）
     text = re.sub(r"minSdk\s+\d+", "minSdk 26", text, count=1)
-    # compileSdk / targetSdk：对齐本机已安装 platform
+    # 1.5.0 云包的目标版本为 32，编译仍使用本机的 SDK。普通发行包和基座保持原设置。
+    perf = is_perf_host_534()
+    target_sdk = 32 if perf else TARGET_SDK
     text = re.sub(r"compileSdk\s+\d+", f"compileSdk {COMPILE_SDK}", text, count=1)
-    text = re.sub(r"targetSdk\s+\d+", f"targetSdk {TARGET_SDK}", text, count=1)
+    text, count = re.subn(r"targetSdk\s+\d+", f"targetSdk {target_sdk}", text, count=1)
+    if perf and not count:
+        die("app/build.gradle 缺少可识别的 targetSdk")
+    # 仅供同机对照的 APK 不上架。保留其它 lintVital 检查。
+    target_lint = "    lint { warning 'ExpiredTargetSdkVersion' }"
+    if perf and target_lint not in text:
+        text, count = re.subn(r"(?m)^android\s*\{", r"\g<0>" + "\n" + target_lint, text, count=1)
+        if not count:
+            die("app/build.gradle 缺少 android 配置块")
     # 仅打 arm64-v8a：真机唯一需要的目标 ABI；去掉 armeabi-v7a/x86/x86_64 等约 127MB 死重量原生库。
     if "abiFilters 'arm64-v8a'" not in text and 'abiFilters "arm64-v8a"' not in text:
         text = re.sub(
@@ -398,7 +415,7 @@ def configure_app_gradle() -> None:
     print(
         f"✓ app applicationId/namespace={BUNDLE} "
         f"versionName={APP_VERSION_NAME} versionCode={APP_VERSION_CODE} "
-        f"minSdk=26 compileSdk={COMPILE_SDK} targetSdk={TARGET_SDK}"
+        f"minSdk=26 compileSdk={COMPILE_SDK} targetSdk={target_sdk}"
     )
 
 
@@ -439,8 +456,8 @@ def configure_manifest() -> None:
     print(f"✓ uniappx AndroidManifest appid={APPID} dcloud_appkey=***")
 
 
-def configure_location_permissions() -> None:
-    """Apply the project manifest's location overrides to the offline host."""
+def configure_app_manifest() -> None:
+    """同步离线宿主定位权限及性能包的应用配置。"""
     project_manifest = ET.parse(PROJECT_ROOT / "AndroidManifest.xml").getroot()
     host = PROJ / "app" / "src" / "main" / "AndroidManifest.xml"
     android = "{http://schemas.android.com/apk/res/android}"
@@ -449,6 +466,11 @@ def configure_location_permissions() -> None:
     ET.register_namespace("tools", tools[1:-1])
     tree = ET.parse(host)
     root = tree.getroot()
+    if is_perf_host_534():
+        application = root.find("application")
+        if application is None:
+            die("性能宿主 AndroidManifest.xml 缺少 application")
+        application.set(android + "largeHeap", "true")
     for name in ("android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"):
         source = next((p for p in project_manifest.findall("uses-permission") if p.get(android + "name") == name), None)
         if source is None:
@@ -1088,7 +1110,7 @@ def main() -> None:
     configure_perf_player()
     patch_gradle_properties()
     configure_manifest()
-    configure_location_permissions()
+    configure_app_manifest()
     configure_app_name()
     configure_splash_screen()
     configure_launcher_icon()

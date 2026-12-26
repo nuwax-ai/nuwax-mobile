@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -101,7 +102,8 @@ describe('Harmony production meeting audio host', () => {
     const task = deferred<boolean>();
     mocks.acquire.mockReturnValueOnce(task.promise);
     const starting = HarmonyMeetingAudio.start(context, 43, 'wss://rtc.example.test', 'seat-token', true, event);
-    await vi.waitFor(() => expect(mocks.acquire).toHaveBeenCalledOnce());
+    await flushPromises();
+    expect(mocks.acquire).toHaveBeenCalledOnce();
     const stopping = HarmonyMeetingAudio.stop();
     task.resolve(true);
 

@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LocalMediaEntry, LocalMediaIndex, localMediaResourceKey } from "../../utils/im/localMediaIndex.uts";
 import { loadUtsClass } from "./runtimeHarness";
@@ -26,8 +27,9 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("shares completed media acros
   expect(api.peekLocalChatImage(url, "group-c")).toBe(a);
   expect(await api.lookupLocalMediaFile("/api/f/s3/b/a.jpg?w=192&ak=new", "image", "group-c")).toBe(a);
   expect(api.peekLocalChatImage(url.replace("192", "448"), "group-c")).toBe("");
-  await vi.waitFor(() => expect(latestEntries(h.storage, h.dir).entries[0].uses.sort())
-    .toEqual(["avatar|group-a", "avatar|group-b", "image|group-c"]));
+  await vi.advanceTimersByTimeAsync(100);
+  expect(latestEntries(h.storage, h.dir).entries[0].uses.sort())
+    .toEqual(["avatar|group-a", "avatar|group-b", "image|group-c"]);
   const index = latestEntries(h.storage, h.dir);
   expect(JSON.stringify(index)).not.toContain("ak=old");
   h.identity.user = account = "bob";
@@ -219,7 +221,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复�
   expect(shown()).toEqual([small, small]);
   timeline.chatScrolling.value = false;
   media.resolveRowMedia(row);
-  await vi.waitFor(() => expect(media.activeChatImageWorkers()).toBe(0));
+  await flushPromises();
+  expect(media.activeChatImageWorkers()).toBe(0);
   expect(shown()).toEqual([full, full]);
   timeline.chatRenderProtected.value = true;
   media.releaseChatWindowRow(row);
@@ -234,7 +237,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复�
   expect(shown()).toEqual([full, full]);
   expect(api.peekLocalChatImage(bubble, "chat")).toBe(small);
   expect(media.resolveChatImage).not.toHaveBeenCalled();
-  await vi.waitFor(() => expect(latestEntries(h.storage, h.dir).entries.filter(e => e.chatPreviewed)).toHaveLength(3));
+  await vi.advanceTimersByTimeAsync(100);
+  expect(latestEntries(h.storage, h.dir).entries.filter(e => e.chatPreviewed)).toHaveLength(3);
   const restarted = h.open();
   const next = create(restarted);
   const fresh = Object.assign(new ImMsgRow(), { msgId: "row", imageUrl: original + "?ak=fresh" });

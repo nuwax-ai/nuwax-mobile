@@ -474,9 +474,10 @@ describe('Harmony system call cold start', () => {
     VoipBridge.mediaContentLoaded = true;
     VoipBridge.resumeSystemAnswer();
     VoipBridge.resumeSystemAnswer();
-    await vi.waitFor(() => expect(media).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    await flushPromises();
+    expect(media).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       callId, state: 'connecting', mediaType: 'audio', roomName: 'authenticated-room',
-    })));
+    }));
     expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'answered');
     vi.spyOn(VoipBridge, 'startTask').mockResolvedValue();
     vi.spyOn(VoipBridge, 'mediaJoined').mockResolvedValue();

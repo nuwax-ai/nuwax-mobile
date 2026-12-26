@@ -182,6 +182,30 @@ it("never passes or fails an old log and keeps positioning entries out of the ve
   expect(check(firstReport(section("1.5.0", "150", cachedVisits({}, 2))), BLANK)).toBe("insufficient");
 });
 
+it("does not let smooth scrolling hide unverified cached entries", () => {
+  const steady = [1, 2, 3].map(i => scroll(4000 + i * 8000, i, 20, 0, 30));
+  const report = (shape: EntryShape) => firstReport(section("1.5.0", "150",
+    [...steady, ...cachedVisits(), ...chatEntry(3200, 4, "cache", 60, "page", shape)]));
+  const incomplete = report({ reason: "confirm", layoutMs: -1 });
+  expect(check(incomplete, BLANK)).toBe("unmeasured");
+  expect(incomplete.status).toBe("warn");
+  expect(report({ reason: "timeout" }).status).toBe("warn");
+  expect(report({ reason: "timeout", target: "unread" }).status).toBe("pass");
+  expect(report({ reason: "timeout", revealMs: 600 }).status).toBe("fail");
+});
+
+it("flags persistent list gaps and native clipping without treating a transient mount as a white screen", () => {
+  const viewport = (fields: string) => ev(3000, "custom.perf.conversation_viewport", MESSAGE, fields);
+  const report = (...samples: string[]) => firstReport(section("1.5.0", "150",
+    [...cachedVisits(), ...samples.map(viewport)]));
+  expect(report("stage=attached native=zero", "stage=resume state=zero rows=35",
+    "stage=confirm state=ok rows=35").status).toBe("pass");
+  expect(report("stage=resume state=ok rows=50 native=clipped").status).toBe("warn");
+  expect(report("stage=confirm state=gap rows=50", "stage=after_restore state=ok rows=50").status).toBe("warn");
+  expect(report("stage=after_fill state=zero rows=50").status).toBe("warn");
+  expect(report("stage=confirm state=empty rows=0").status).toBe("pass");
+});
+
 it("compares the visible blank of cached revisits against a baseline from the same device", () => {
   const baseline = section("1.5.0", "150", cachedVisits());
   const [fixed] = analyzeDiagnosticsText(section("1.5.0", "151", cachedVisits({ revealMs: 20, layoutMs: 15 })), baseline);

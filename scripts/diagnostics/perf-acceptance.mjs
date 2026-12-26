@@ -63,9 +63,9 @@ const EVENT_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3})(?:[+-]\d{2}:\d{2
 const FIELD_RE = /([A-Za-z_][A-Za-z0-9_]*)=(\S+)/g;
 
 const routeName = (route) => ROUTE_LABEL[route] ?? route;
-const number = (value) => {
+const number = (value, fallback = 0) => {
   const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : 0;
+  return Number.isFinite(parsed) ? parsed : fallback;
 };
 
 /**
@@ -73,12 +73,12 @@ const number = (value) => {
  * blankMs 是用户能看到的空白：列表有尺寸到揭幕，再裁掉页面显示之前的部分；量不到为 null。
  */
 function chatEntryRecord(fields) {
-  const revealMs = number(fields.reveal_ms);
-  const layoutMs = number(fields.layout_ms);
+  const revealMs = number(fields.reveal_ms, -1);
+  const layoutMs = number(fields.layout_ms, -1);
   return {
     trigger: fields.trigger ?? "", entry: fields.entry ?? "page", source: fields.source ?? "", target: fields.target ?? "bottom",
     reason: fields.reason ?? "", revealMs, layoutMs, indicatorMs: number(fields.indicator_ms),
-    blankMs: revealMs >= 0 && layoutMs >= 0 ? Math.max(0, revealMs - Math.min(revealMs, layoutMs)) : null,
+    blankMs: revealMs >= 0 && layoutMs >= 0 ? Math.max(0, revealMs - layoutMs) : null,
   };
 }
 
@@ -191,6 +191,7 @@ export function collectPerformance(events) {
     chat: { page: {}, pull: {}, entry: { legacy: 0, records: [] } },
     scroll: { valid: 0, short: 0, frames: 0, longFrames: 0, hitches: 0, freezes: 0, worst: null },
     navigation: { opened: [], other: 0 },
+    viewport: { normal: 0, abnormal: 0, clipped: 0, restored: 0 },
     history: { failed: 0, slowApply: 0 },
     requests: { completed: 0, failed: 0, slow: 0, byGroup: {} },
     errors: {},
@@ -281,6 +282,20 @@ export function collectPerformance(events) {
     if (event.fields.stage === "opened") metrics.navigation.opened.push(number(event.fields.duration_ms));
     else if (event.fields.stage !== "requested") metrics.navigation.other += 1;
   }
+  // 挂载瞬间可能还没有尺寸。只看有数据的实测，区分布局复核异常与原生裁剪。
+  for (const { fields } of ofName("custom.perf.conversation_viewport")) {
+    if (!fields.state || number(fields.rows) <= 0) continue;
+    const viewport = metrics.viewport;
+    const after = fields.stage === "after_fill" || fields.stage === "after_restore";
+    if (fields.state !== "ok") {
+      if (fields.stage === "confirm" || after) viewport.abnormal++;
+    } else if (["clipped", "zero", "parent_zero", "hidden", "detached"].includes(fields.native)) {
+      viewport.clipped++;
+    } else {
+      viewport.normal++;
+      if (after) viewport.restored++;
+    }
+  }
   for (const event of ofName("custom.perf.chat_history_page")) {
     if (event.fields.result === "failed") metrics.history.failed += 1;
     else if (number(event.fields.apply_ms) >= LIMITS.historyApplyMs) metrics.history.slowApply += 1;
@@ -343,6 +358,12 @@ export function evaluatePerformance(metrics) {
       "受控纯切换场景下应为 0");
   }
 
+  const viewport = metrics.viewport;
+  if (viewport && viewport.normal + viewport.abnormal + viewport.clipped > 0) {
+    add("tab", "消息列表视口", viewport.abnormal || viewport.clipped ? "warn" : "pass",
+      `正常 ${viewport.normal} 次（含修正后 ${viewport.restored} 次），复核异常 ${viewport.abnormal} 次，原生不可见 ${viewport.clipped} 次`,
+      "异常时核对返回录屏和修正后的视口");
+  }
   const page = metrics.chat.page;
   const cache = page.cache;
   if (cache == null || cache.n < LIMITS.minChatSamples) {
@@ -378,8 +399,11 @@ export function evaluatePerformance(metrics) {
     const measured = decided.filter((item) => item.blankMs != null);
     const over = measured.filter((item) => item.blankMs > LIMITS.chatVisibleBlankMs);
     const blankMax = measured.length ? Math.max(...measured.map((item) => item.blankMs)) : null;
-    add("cache", "命中缓存时内容区可见空白", over.length > 0 ? "fail" : short || measured.length < decided.length ? "insufficient" : "pass",
-      `最大 ${ms(blankMax)}，超限 ${over.length}/${decided.length} 次`, `≤ ${LIMITS.chatVisibleBlankMs}ms`);
+    const missing = decided.length - measured.length;
+    add("cache", "命中缓存时内容区可见空白", over.length > 0 ? "fail" : missing > 0 ? "unmeasured" : short ? "insufficient" : "pass",
+      `最大 ${ms(blankMax)}，超限 ${over.length} 次，实测 ${measured.length}/${decided.length} 次`, `≤ ${LIMITS.chatVisibleBlankMs}ms`);
+    const timeouts = decided.filter((item) => item.reason === "timeout").length;
+    if (timeouts > 0) add("cache", "缓存进群贴底超时", "warn", `${timeouts} 次`, "核对末条消息是否可见");
   }
   if (unrevealed > 0) add("cache", "进页后到离开仍未揭幕", "warn", `${unrevealed} 次（reason=none）`, "0 次");
 
@@ -455,7 +479,7 @@ const STATUS_LABEL = { pass: "通过", fail: "不通过", warn: "待核对", ins
 const GROUP_TITLE = { tab: "Tab 切换响应", cache: "二次进群与缓存加载", scroll: "滑动与加载", zero: "零容忍", regression: "与基线对比" };
 
 /** 每个场景的主指标是否可判定：切换看有没有哪个 tab 的样本够数，进群与滚动看主指标是否样本不足；
- *  进群还可能是日志本身量不了（旧版本没有揭幕字段）。 */
+ *  进群还可能缺少揭幕或布局时间。 */
 function scenarioCoverage(checks) {
   const decided = (group, pattern) => checks.some((check) =>
     check.group === group && pattern.test(check.name) && (check.status === "pass" || check.status === "fail"));

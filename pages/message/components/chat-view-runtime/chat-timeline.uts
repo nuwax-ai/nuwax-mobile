@@ -79,6 +79,10 @@ export class ChatTimeline {
     this.view = view;
     this.historyCache = new ChatHistoryCache(view, this.MSG_PAGE_SIZE);
     this.historyGaps = new ChatHistoryGaps(this, view.session, this.MSG_PAGE_SIZE);
+    const windowInfo = uni.getWindowInfo();
+    this.chatViewport = windowInfo.windowHeight;
+    // 原生列表尚未排版时先扣除 .chat-body 左右各 12px 的内边距。
+    this.updateChatListWidth(windowInfo.windowWidth - 24);
   }
 
   /** 首屏和历史行缓存的页大小；向上预取单独加大，避免拖慢首屏。 */
@@ -446,7 +450,8 @@ export class ChatTimeline {
   }
   // #endif
 
-  private chatViewport = uni.getWindowInfo().windowHeight;
+  private chatViewport = 0;
+  readonly bubbleWidth = ref<number>(0);
   private chatLastScrollTop = 0;
   private chatRowsOrigin = 0;
   private chatWindowAnchor = "";
@@ -454,6 +459,27 @@ export class ChatTimeline {
   private chatWindowLayoutTimer = 0;
   private indexedChatRows: ImMsgRow[] | null = null;
   private indexedChatRowCount = 0;
+
+  /** 按实际列表宽度给头像和状态列留位，渲染与虚拟列表使用同一个宽度。 */
+  updateChatListWidth(width: number): void {
+    if (!(width > 0)) return;
+    const next = Math.max(1, Math.floor(Math.min(width * 0.75, width - 80)));
+    if (next == this.bubbleWidth.value) return;
+    this.bubbleWidth.value = next;
+    const rows = this.indexedChatRows;
+    if (rows == null || rows !== this.messages.value || rows.length != this.indexedChatRowCount) return;
+    // 分屏或旋转后，屏外图片的旧高度也会影响滚动范围。
+    const records = toRaw<ImMsgRow[]>(rows);
+    let changed = false;
+    for (let i = 0; i < records.length; i++) {
+      const row = records[i];
+      if (row.imageUrl.length == 0 && row.imageAtts.length == 0) continue;
+      this.chatMeasuredHeights.delete(row.msgId);
+      this.chatRowOffsets.setHeight(i, this.estimateChatRowHeight(row, i));
+      changed = true;
+    }
+    if (changed) this.updateChatWindow(true);
+  }
 
   rememberHistoryRowHeight(index: number, msgId: string): number {
     const height = this.chatRowOffsets.at(index + 1) - this.chatRowOffsets.at(index);
@@ -472,7 +498,7 @@ export class ChatTimeline {
       return (row.msgType == "location" ? 228 : 190) + 18 + sender + divider;
     }
     const standalone = row.msgType == "image" && row.imageUrl.length > 0;
-    const photos = pictureContentHeight(row);
+    const photos = pictureContentHeight(row, this.bubbleWidth.value);
     // #ifdef APP
     // 历史页的竖屏视频同样可高达 320px。按气泡实际比例留位，避免用固定 200px 导致跳动。
     if (row.videoUrl.length > 0 && (row.msgType == "video" || row.msgType == "file")) {
@@ -592,12 +618,13 @@ export class ChatTimeline {
       if (measured != null) remaining -= measured;
       else if (!row.revoked && row.msgType != "system") {
         // 独立视频复用已按封面比例计算的行高，不再把所有竖屏视频当作最矮的横屏视频。
-        // 图片只算主图，位置卡只算固定地图，富文本和未知卡片仍保守计入。
+        // 图文按图片、上下内边距 24 和行距 18 计入，最多沿用原先的 126px 预算。
         if (row.videoUrl.length > 0 && (row.msgType == "video" || row.msgType == "file")) {
           remaining -= this.chatRowOffsets.at(start + 1) - this.chatRowOffsets.at(start);
-        } else if (row.msgType == "image" && row.imageUrl.length > 0) remaining -= pictureContentHeight(row) + 18;
+        } else if (row.msgType == "image" && row.imageUrl.length > 0) remaining -= pictureContentHeight(row, this.bubbleWidth.value) + 18;
         else if (row.msgType == "location" && row.locationValid) remaining -= 96 + 18;
-        else if (row.videoUrl.length > 0 || row.imageUrl.length > 0 || row.imageAtts.length > 0) remaining -= 126;
+        else if (row.imageAtts.length > 0) remaining -= Math.min(126, pictureContentHeight(row, this.bubbleWidth.value) + 42);
+        else if (row.videoUrl.length > 0 || row.imageUrl.length > 0) remaining -= 126;
         else if (row.msgType == "vote" && row.dataCard != null) remaining -= 144;
         else if (row.bodyText.length > 0) {
           // 长文本首屏不用按单行挂载十几条。折叠态只计最多四行，测量后仍可向上补行。

@@ -59,7 +59,7 @@ export const chatTimelineImports = {
   computed: (read: () => unknown) => ({ get value() { return read(); } }),
   ref: (value: unknown) => ({ value }),
   toRaw: (value: unknown) => value,
-  uni: { getWindowInfo: () => ({ windowHeight: 800 }), getElementById: () => null },
+  uni: { getWindowInfo: () => ({ windowWidth: 360, windowHeight: 800 }), getElementById: () => null },
   ChatPerformance: class {},
   ChatHistoryGaps: loadUtsClass("pages/message/components/chat-view-runtime/chat-history-gaps.uts", "ChatHistoryGaps", {
     ref: (value: unknown) => ({ value }),

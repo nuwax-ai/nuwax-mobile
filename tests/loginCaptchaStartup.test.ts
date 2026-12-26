@@ -15,7 +15,7 @@ function script(page: string, expose: string) {
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '');
   return transformSync(source + '\n;({' + expose + '})', { loader: 'ts' }).code;
 }
-const content = script(readFileSync('subpackages/pages/login/login-content.uvue', 'utf8'), 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
+const content = script(readFileSync('subpackages/pages/login/login-content.uvue', 'utf8'), 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,cancelDomainValidation,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
 const form = script(readFileSync('subpackages/pages/login/components/login-form/login-form.uvue', 'utf8'),
   'editionSwitchText,handleLoginEditionSwitch,showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
@@ -146,6 +146,38 @@ describe('企业登录入口', () => {
     expect(f.child.editionSwitchText.value).toBe('Mobile.Auth.redesignPersonalLogin');
     f.child.handleLoginEditionSwitch();
     expect(f.emitted).toContainEqual(['personal-login']);
+    f.unmount();
+  });
+
+  it.each(['personal', 'enterprise'])('取消 %s 校验后可立刻重试，旧请求不能切站或解锁新请求', async site => {
+    const f = mount();
+    f.setBaseUrl('https://old.example');
+    f.page.domainConfigured.value = true;
+    if (site === 'enterprise') {
+      f.page.handleEnterpriseLogin();
+      f.page.domainInput.value = 'https://new.example';
+    }
+    const validate = site === 'personal' ? f.page.handlePersonalLogin : f.page.handleValidateDomain;
+    let finishOld!: (result: unknown) => void;
+    let finishNew!: (result: unknown) => void;
+    f.apiTenantConfigWithUrl.mockReturnValueOnce(new Promise(resolve => { finishOld = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { finishNew = resolve; }));
+    const first = validate();
+    f.page.cancelDomainValidation();
+    expect(f.page.domainValidating.value).toBe(false);
+    const second = validate();
+    finishOld(ok(enabled));
+    await first;
+    expect(f.page.domainValidating.value).toBe(true);
+    expect(f.getBaseUrl()).toBe('https://old.example');
+    expect(f.clearAccessToken).not.toHaveBeenCalled();
+    expect(f.showToast).not.toHaveBeenCalled();
+    finishNew(ok(enabled));
+    await second;
+    expect(f.page.domainValidating.value).toBe(false);
+    expect(f.getBaseUrl()).toBe(site === 'personal' ? 'https://example.test' : 'https://new.example');
+    expect(f.clearAccessToken).toHaveBeenCalledOnce();
+    expect(f.ensureLangList).toHaveBeenCalledOnce();
     f.unmount();
   });
 

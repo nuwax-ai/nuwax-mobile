@@ -160,7 +160,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   return { dir, indexPath, files, storage, fs, open, settings, identity };
 }
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复用展示过的大图，重启换签后仍优先原图 %s", async platform => {
+async function chatPictureFixture(platform: string) {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
   const api = h.open();
   const original = "/api/f/s3/b/photo.jpg";
@@ -198,6 +198,58 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复�
   const shown = () => [row.imageThumbnailUrl || row.imageUrl, att.thumbnailUrl || att.url];
   const retained = () => [row.retainedImageUrl, att.retainedImageUrl];
   const media = create(api);
+  return { h, api, original, preview, bubble, small, large, full, other, otherFull, row, att,
+    timeline, session, create, shown, retained, media };
+}
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("首屏图片失败留到显示后回退，不误伤成功或已换绑的节点 %s", async platform => {
+  const { api, original, small, full, row, att, timeline, session, shown, media } = await chatPictureFixture(platform);
+  media.refreshChatWindowMedia.mockRestore();
+  for (const name of ["scheduleTallImages", "preloadChatVideos", "prefetchChatPictures", "warmVote"]) {
+    vi.spyOn(media, name).mockImplementation(() => {});
+  }
+  api.rememberLocalChatPreview(original, original, full);
+  session.isChatActive = () => false;
+  media.restoreCachedChatWindowRow(row);
+  const failBoth = () => {
+    media.handleImageRenderError(row, full);
+    media.handleAttImageRenderError(row, att, full);
+  };
+  failBoth();
+  // 同一节点随后成功，或离窗重新挂载，旧失败都应作废。
+  media.handleImageRenderLoaded(row, null, full);
+  media.handleAttImageRenderLoaded(row, att, null, full);
+  session.isChatActive = () => true;
+  media.refreshChatWindowMedia();
+  await flushPromises();
+  expect(shown()).toEqual([full, full]);
+
+  session.isChatActive = () => false;
+  failBoth();
+  media.releaseChatWindowRow(row);
+  timeline.chatRowBindingOf = () => 2;
+  media.restoreCachedChatWindowRow(row);
+  session.isChatActive = () => true;
+  media.refreshChatWindowMedia();
+  await flushPromises();
+  expect(shown()).toEqual([full, full]);
+
+  session.isChatActive = () => false;
+  failBoth();
+  failBoth();
+  media.refreshChatWindowMedia();
+  expect(api.peekLocalChatPreview(original, "chat")).toBe(full);
+  session.isChatActive = () => true;
+  media.refreshChatWindowMedia();
+  await flushPromises();
+  expect(shown()).toEqual([small, small]);
+  expect(media.resolveChatImage).not.toHaveBeenCalled();
+  expect(row.imageFailed || att.imageFailed).toBe(false);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复用展示过的大图，重启换签后仍优先原图 %s", async platform => {
+  const { h, api, original, preview, bubble, small, large, full, other, otherFull, row, att,
+    timeline, session, create, shown, retained, media } = await chatPictureFixture(platform);
   media.restoreCachedChatWindowRow(row);
   expect(shown()).toEqual([small, small]);
   media.onChatPreviewDisplayed(original, preview, small);

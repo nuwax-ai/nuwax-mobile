@@ -49,6 +49,21 @@ import { isVoipAudioOccupied } from "@/features/voip/audioFocus";
 import type { ChatViewRuntime } from "./chat-view-runtime";
 import { t } from "./chat-text";
 
+class PendingPictureError {
+  readonly row: ImMsgRow;
+  readonly attachment: ImMsgAtt | null;
+  readonly source: string;
+  readonly retry: number;
+  readonly binding: number;
+
+  constructor(row: ImMsgRow, attachment: ImMsgAtt | null, source: string, binding: number) {
+    this.row = row;
+    this.attachment = attachment;
+    this.source = source;
+    this.retry = attachment == null ? row.imageRetry : attachment.imageRetry;
+    this.binding = binding;
+  }
+}
 
 /** 受保护媒体、头像、视频和语音的加载与播放。 */
 export class ChatMedia {
@@ -64,6 +79,7 @@ export class ChatMedia {
   private readonly CHAT_IMAGE_WORKERS = 3;
   private chatImageWorkers = 0;
   private chatWindowMediaEpoch = 0;
+  private pendingPictureErrors: PendingPictureError[] = [];
   private autoRenderedVideoId = "";
 
   // #ifdef APP-ANDROID
@@ -1425,6 +1441,7 @@ export class ChatMedia {
 
   releaseChatImages(): void {
     this.warmVote("");
+    this.pendingPictureErrors = [];
     this.chatWindowMediaEpoch++;
     this.chatImageGeneration++;
     // #ifdef APP
@@ -1498,6 +1515,7 @@ export class ChatMedia {
   }
 
   releaseChatWindowRow(row: ImMsgRow): void {
+    this.clearPendingPictureError(row, null, true);
     row.mediaPrepared = false;
     row.previewPending = false;
     row.retainedImageUrl = "";
@@ -1987,6 +2005,7 @@ export class ChatMedia {
       if (this.chatImageWorkers == 0) this.prefetchChatPictures(true);
       return;
     }
+    this.resumePictureErrors();
     const range = this.view.timeline.chatRenderWindow.value;
     const rows = this.view.timeline.messages.value;
     const workerLimit = this.view.timeline.chatRenderProtected.value ? 1 : this.CHAT_IMAGE_WORKERS;
@@ -2791,10 +2810,38 @@ export class ChatMedia {
     return !row.revoked && this.chatMediaRowBoundInWindow(row) && (attachment == null || row.imageAtts.includes(attachment));
   }
 
+  private clearPendingPictureError(row: ImMsgRow, attachment: ImMsgAtt | null, wholeRow: boolean = false): void {
+    for (let i = this.pendingPictureErrors.length - 1; i >= 0; i--) {
+      const pending = this.pendingPictureErrors[i];
+      if (pending.row === row && (wholeRow || pending.attachment === attachment)) this.pendingPictureErrors.splice(i, 1);
+    }
+  }
+
+  private resumePictureErrors(): void {
+    if (this.pendingPictureErrors.length == 0) return;
+    // 回退缩略图会再次刷新媒体窗口，先取走这批事件，避免重复处理。
+    const pending = this.pendingPictureErrors;
+    this.pendingPictureErrors = [];
+    for (let i = 0; i < pending.length; i++) {
+      const item = pending[i];
+      const att = item.attachment;
+      if (this.view.timeline.chatRowBindingOf(item.row) != item.binding ||
+          (att == null ? item.row.imageRetry : att.imageRetry) != item.retry) continue;
+      this.handleChatPictureError(item.row, att, item.source);
+    }
+  }
+
   private handleChatPictureError(row: ImMsgRow, attachment: ImMsgAtt | null, sourceUrl: string): void {
-    if (!this.chatPictureIsCurrent(row, attachment)) return;
+    if (!this.chatPictureIsBound(row, attachment)) return;
     const shown = this.chatPictureSource(row, attachment);
-    if (sourceUrl.length > 0 && sourceUrl != shown) return;
+    if (shown.length == 0 || (sourceUrl.length > 0 && sourceUrl != shown)) return;
+    this.clearPendingPictureError(row, attachment);
+    if (!this.view.session.isChatActive()) {
+      // 缓存图可能在首次 onShow 前就解码失败。隐藏页只记当前节点，不重试或删缓存。
+      const binding = this.view.timeline.chatRowBindingOf(row);
+      if (binding > 0) this.pendingPictureErrors.push(new PendingPictureError(row, attachment, shown, binding));
+      return;
+    }
     // #ifdef APP
     // 缩图文件被系统清理或解码失败时回退到同一份 w 缓存，保留可用的源文件。
     const url = attachment == null ? row.imageUrl : attachment.url;
@@ -2907,6 +2954,7 @@ export class ChatMedia {
   handleImageRenderLoaded(msg: ImMsgRow, eventValue: any | null, source: string = ""): void {
     const shown = this.chatPictureSource(msg, null);
     if (source.length > 0 && source != shown) return;
+    this.clearPendingPictureError(msg, null);
     // #ifdef APP
     const preview = this.chatPreviewPaths.has(shown);
     // #endif
@@ -2934,6 +2982,7 @@ export class ChatMedia {
   handleAttImageRenderLoaded(msg: ImMsgRow, att: ImMsgAtt, eventValue: any | null, source: string = ""): void {
     const shown = this.chatPictureSource(msg, att);
     if (source.length > 0 && source != shown) return;
+    this.clearPendingPictureError(msg, att);
     // #ifdef APP
     const preview = this.chatPreviewPaths.has(shown);
     // #endif

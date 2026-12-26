@@ -43,7 +43,10 @@
       >
         <text class="nuwax-submit-btn__text" :class="domainReady ? 'nuwax-submit-btn__text--enabled' : ''">{{ domainValidating ? t("Mobile.Common.loading") : t("Mobile.Auth.nextStep") }}</text>
       </view>
-      <view class="domain-back" @tap="handleDomainBack">
+      <view v-if="domainValidating" class="domain-back" @tap="cancelDomainValidation">
+        <text class="domain-back-text">{{ t("Mobile.Common.cancel") }}</text>
+      </view>
+      <view v-else class="domain-back" @tap="handleDomainBack">
         <text class="domain-back-text">{{ t("Mobile.Auth.back") }}</text>
       </view>
     </view>
@@ -53,7 +56,6 @@
       :key="loginFormRevision"
       :tenantConfigInfo="tenantConfigInfo"
       :siteName="tenantConfigSiteName"
-      :siteLogo="tenantConfigSiteLogo"
       :redirectUrl="redirectUrl"
       :isEnterpriseDomain="isEnterpriseDomain"
       :submitting="inlineCodeLoginLoading"
@@ -68,6 +70,7 @@
       @code-login="handleInlineCodeLogin"
       @enterprise-login="handleEnterpriseLogin"
       @personal-login="handlePersonalLogin"
+      @cancel-switch="cancelDomainValidation"
     />
 
     <captcha-verify
@@ -214,6 +217,7 @@ let tenantConfigSignature = tenantConfigSignatureOf(cachedTenantConfig);
 const domainInput = ref<string>("");
 const domainError = ref<string>("");
 const domainValidating = ref<boolean>(false);
+let domainValidationId = 0;
 const domainReady = computed((): boolean => domainInput.value.trim().length > 0 && !domainValidating.value);
 let domainAutoAdjust = true;
 // #ifdef APP
@@ -349,40 +353,67 @@ const handleClearDomain = () => {
   domainError.value = "";
 };
 
-const handlePersonalLogin = async () => {
-  if (!isEnterpriseDomain.value || domainValidating.value) return;
-  const defaultBaseUrl = getDefaultApiBaseUrl();
-  if (defaultBaseUrl.length == 0) return;
+// 验证是只读请求。取消后即可重新操作，迟到的响应和 finally 都不得影响新一轮。
+const cancelDomainValidation = (): void => {
+  if (!domainValidating.value) return;
+  domainValidationId += 1;
+  domainValidating.value = false;
+};
+
+async function validateLoginSite(target: string, personal: boolean): Promise<void> {
+  if (domainValidating.value || loginDisposed || target.length == 0) return;
+  domainValidationId += 1;
+  const id = domainValidationId;
   domainValidating.value = true;
+  domainError.value = "";
   try {
-    const response = await apiTenantConfigWithUrl(defaultBaseUrl);
-    if (loginDisposed) return;
-    const config = apiResData<any>(response);
-    if (apiResCode(response) != SUCCESS_CODE || config == null) {
-      uni.showToast({ title: t("Mobile.Auth.domainValidateFailed"), icon: "none" });
+    // 目标域名校验不携带原站 Token，成功前不修改当前站点和认证状态。
+    const res = await apiTenantConfigWithUrl(target);
+    if (loginDisposed || id != domainValidationId) return;
+    const config = apiResData<any>(res);
+    if (apiResCode(res) != SUCCESS_CODE || config == null) {
+      if (personal) {
+        uni.showToast({ title: t("Mobile.Auth.domainValidateFailed"), icon: "none" });
+      } else {
+        const message = apiResMessage(res);
+        domainError.value = message.length > 0 ? message : t("Mobile.Auth.domainValidateFailed");
+      }
       return;
     }
-    trackDiagnostic("auth.site.switched_to_default");
-    clearAccessToken(AUTH_TRACE_SITE_SWITCHED);
-    resetApiBaseUrl();
-    domainConfigured.value = false;
-    domainInput.value = defaultBaseUrl;
+    if (personal || target != getApiBaseUrl()) {
+      trackDiagnostic(personal ? "auth.site.switched_to_default" : "auth.site.switched_to_enterprise");
+      clearAccessToken(AUTH_TRACE_SITE_SWITCHED);
+    }
+    if (personal) {
+      resetApiBaseUrl();
+    } else if (!setApiBaseUrl(target)) {
+      domainError.value = t("Mobile.Auth.invalidDomain");
+      return;
+    }
+    domainConfigured.value = !personal;
+    domainInput.value = target;
     applyTenantConfig(config, true);
+    currentFormType.value = "login";
     // #ifdef APP
     if (loginPolicy.value.length == 0) scheduleConfigRetry();
     // #endif
     // 登录策略已就绪，语言列表在后台刷新，不占用切站按钮。
     ensureLangList();
-    uni.showToast({
-      title: t("Mobile.Auth.personalLoginSwitched"),
-      icon: "none",
-    });
+    const title = personal ? t("Mobile.Auth.personalLoginSwitched") : t("Mobile.Auth.domainValidateSuccess");
+    uni.showToast({ title, icon: "none" });
   } catch (_error) {
-    if (loginDisposed) return;
-    uni.showToast({ title: t("Mobile.Auth.domainValidateFailed"), icon: "none" });
+    if (loginDisposed || id != domainValidationId) return;
+    const message = t("Mobile.Auth.domainValidateFailed");
+    if (personal) uni.showToast({ title: message, icon: "none" });
+    else domainError.value = message;
   } finally {
-    domainValidating.value = false;
+    if (id == domainValidationId) domainValidating.value = false;
   }
+}
+
+const handlePersonalLogin = async () => {
+  if (!isEnterpriseDomain.value) return;
+  await validateLoginSite(getDefaultApiBaseUrl(), true);
 };
 
 const handleValidateDomain = async () => {
@@ -392,43 +423,7 @@ const handleValidateDomain = async () => {
     domainError.value = t("Mobile.Auth.invalidDomain");
     return;
   }
-  domainError.value = "";
-  domainValidating.value = true;
-  try {
-    // 验证请求不携带旧域名 Token，验证成功前也不会修改全局服务地址。
-    const res = await apiTenantConfigWithUrl(normalized);
-    if (loginDisposed) return;
-    if (apiResCode(res) != SUCCESS_CODE || apiResData<any>(res) == null) {
-      const message = apiResMessage(res);
-      domainError.value = message.length > 0 ? message : t("Mobile.Auth.domainValidateFailed");
-      return;
-    }
-    if (normalized != getApiBaseUrl()) {
-      trackDiagnostic("auth.site.switched_to_enterprise");
-      clearAccessToken(AUTH_TRACE_SITE_SWITCHED);
-    }
-    if (!setApiBaseUrl(normalized)) {
-      domainError.value = t("Mobile.Auth.invalidDomain");
-      return;
-    }
-    const configData = apiResData<any>(res);
-    domainConfigured.value = true;
-    domainInput.value = normalized;
-    // 使用本次目标域名 /api/tenant/config 返回的完整配置刷新登录页。
-    applyTenantConfig(configData, true);
-    currentFormType.value = "login";
-    ensureLangList();
-    // #ifdef APP
-    if (loginPolicy.value.length == 0) scheduleConfigRetry();
-    // #endif
-    uni.showToast({ title: t("Mobile.Auth.domainValidateSuccess"), icon: "none" });
-  } catch (error) {
-    if (loginDisposed) return;
-    console.error("企业域名验证失败", error);
-    domainError.value = t("Mobile.Auth.domainValidateFailed");
-  } finally {
-    domainValidating.value = false;
-  }
+  await validateLoginSite(normalized, false);
 };
 
 let codeRedirectTimer: number | null = null;
@@ -506,6 +501,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   loginDisposed = true;
+  domainValidationId += 1;
   const timer = codeRedirectTimer;
   if (timer != null) clearTimeout(timer);
   codeRedirectTimer = null;

@@ -1,5 +1,6 @@
 import { computed, reactive, type Ref } from "vue";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { getApiBaseUrl } from "@/constants/config";
 import { CUSTOM_TAB_BAR_ENABLED } from "@/constants/customTabBar.constants";
 import {
   DEFAULT_LANG,
@@ -235,7 +236,12 @@ const setStoredLangMap = (langMap: Record<string, string>) => {
   uni.setStorageSync(I18N_LANG_MAP_STORAGE_KEY, JSON.stringify(safeMap));
 };
 
-const setStoredLangList = (langList: I18nLangDto[]) => {
+// 旧版共用键无法判断所属站点，不用于切站后的语言回退。
+function langListCacheKey(origin: string): string {
+  return `${I18N_LANG_LIST_STORAGE_KEY}:${encodeURIComponent(origin)}`;
+}
+
+const setStoredLangList = (origin: string, langList: I18nLangDto[]) => {
   const safeList = langList != null ? langList : ([] as I18nLangDto[]);
   // Android：直接 JSON.stringify(class[]) 字段可能丢失/抛错；先转 UTSJSONObject 再序列化
   const plain: UTSJSONObject[] = [];
@@ -255,7 +261,7 @@ const setStoredLangList = (langList: I18nLangDto[]) => {
     o["created"] = d.created;
     plain.push(o);
   }
-  uni.setStorageSync(I18N_LANG_LIST_STORAGE_KEY, JSON.stringify(plain));
+  uni.setStorageSync(langListCacheKey(origin), JSON.stringify(plain));
 };
 
 const getCachedLangMap = (): Record<string, string> => {
@@ -271,8 +277,8 @@ const getCachedLangMap = (): Record<string, string> => {
   }
 };
 
-const getCachedLangList = (): I18nLangDto[] => {
-  const _rawText = uni.getStorageSync(I18N_LANG_LIST_STORAGE_KEY);
+const getCachedLangList = (origin: string): I18nLangDto[] => {
+  const _rawText = uni.getStorageSync(langListCacheKey(origin));
   const text = (_rawText != null ? _rawText : "") as string;
   if (text.length == 0) return [];
   try {
@@ -313,6 +319,7 @@ export function getCurrentLanguage(): string {
 
 let loadI18nTask: Promise<void> | null = null;
 let langListGeneration = 0;
+let langListOrigin = "";
 
 type TabBarI18nItem = {
   index : number;
@@ -384,7 +391,7 @@ const pickLangForInit = (): string => {
   return normalizeLang(chosen);
 };
 
-const fetchLangList = async (generation: number): Promise<I18nLangDto[]> => {
+const fetchLangList = async (origin: string, generation: number): Promise<I18nLangDto[]> => {
   // 允许在 H5、微信小程序和 APP 环境调用接口
   if (isH5Platform() || isMpWeixinPlatform() || isAppPlatform()) {
     try {
@@ -393,7 +400,7 @@ const fetchLangList = async (generation: number): Promise<I18nLangDto[]> => {
       if (apiResCode(res) == SUCCESS_CODE && dataRaw != null) {
         const list = toLangList(dataRaw);
         const sortedList = sortLangList(list);
-        if (generation == langListGeneration) setStoredLangList(sortedList);
+        if (generation == langListGeneration && origin == getApiBaseUrl()) setStoredLangList(origin, sortedList);
         return sortedList;
       }
     } catch (error) {
@@ -401,7 +408,7 @@ const fetchLangList = async (generation: number): Promise<I18nLangDto[]> => {
       console.error("fetchLangList failed:", errMsg);
     }
   }
-  return sortLangList(getCachedLangList());
+  return sortLangList(getCachedLangList(origin));
 };
 
 async function fetchLangMap(lang: string = "", active: boolean = false): Promise<Record<string, string>> {
@@ -433,7 +440,8 @@ export const bootstrapI18nCache = () => {
   const lang = getStoredLang();
   i18nState.currentLang = normalizeLang(lang.length > 0 ? lang : pickLangForInit());
   i18nState.langMap = getCachedLangMap();
-  i18nState.langList = sortLangList(getCachedLangList());
+  langListOrigin = getApiBaseUrl();
+  i18nState.langList = sortLangList(getCachedLangList(langListOrigin));
   const langMapKeys = i18nState.langMap != null ? (i18nState.langMap as Map<string, string>).size : 0;
   i18nState.loaded = langMapKeys > 0;
   syncThirdPartyLocales(i18nState.currentLang as string);
@@ -577,8 +585,13 @@ export const ensureLangList = async (): Promise<void> => {
     // 连续切站时，旧站的慢响应不能覆盖新站的语言列表或本地缓存。
     langListGeneration += 1;
     const generation = langListGeneration;
-    const list = await fetchLangList(generation);
-    if (generation == langListGeneration) i18nState.langList = list;
+    const origin = getApiBaseUrl();
+    if (langListOrigin != origin) {
+      langListOrigin = origin;
+      i18nState.langList = [] as I18nLangDto[];
+    }
+    const list = await fetchLangList(origin, generation);
+    if (generation == langListGeneration && origin == getApiBaseUrl()) i18nState.langList = list;
   } catch (error) {
     console.error("ensureLangList failed:", error);
   }

@@ -247,6 +247,27 @@ it("iOS 锚点节点不可用时退回普通定位，保留新增消息且不阻
   expect(t.historyLock.value).toBe(false);
 });
 
+it("iOS 快速退群时原生页已卸载，放弃位置快照并继续使在途翻页失效", () => {
+  const getElementById = vi.fn(() => { throw new TypeError("native page detached"); });
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getElementById },
+  }, "APP-IOS");
+  const scheduleChatUiTimeout = vi.fn();
+  const t = new Timeline({ session: { isChatActive: () => true, scheduleChatUiTimeout } });
+  t.listSettled.value = true;
+  t.messages.value = [Object.assign(new ImMsgRow(), { msgId: "10" })];
+  t.chatRenderWindow.value.end = 1;
+  t.chatLastScrollTop = 1032;
+  t.resumeRowId = "9";
+  const revision = t.historyVisibilityRevision;
+  t.suspendHistoryForHide();
+  expect(getElementById).toHaveBeenCalled();
+  expect(t.historyVisibilityRevision).toBeGreaterThan(revision);
+  t.restoreVisibleRow();
+  expect(scheduleChatUiTimeout).not.toHaveBeenCalled();
+});
+
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 恢复时只补偿原行的偏移，触摸后不再校正", platform => {
   const timers: (() => void)[] = [];
   const boxes = new Map([

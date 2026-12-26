@@ -224,6 +224,27 @@ it('resumes following resized content after the user explicitly returns to the l
   expect(timeline.scrollToBottom).toHaveBeenLastCalledWith(true);
 });
 
+it('sending a message resumes following later layout changes until the user takes over again', () => {
+  const timeline = entryLayout('APP-ANDROID', () => 780);
+  timeline.view.session.myUserId = { value: 'self' };
+  timeline.view.session.myDisplayName = { value: 'Me' };
+  timeline.view.session.myAvatar = { value: '' };
+  timeline.listSettled.value = true;
+  timeline.entryFollowLatest = false;
+  timeline.scrollAnchor.value = 'chat-bottom';
+  timeline.scrollToBottom = vi.fn();
+  timeline.scheduleChatWindowMeasure = vi.fn();
+
+  timeline.appendOutgoingMessage(new ImMsgRow());
+  timeline.handleChatContentResize();
+  expect(timeline.scrollToBottom).toHaveBeenCalledOnce();
+  expect(timeline.scrollToBottom).toHaveBeenCalledWith(true);
+
+  timeline.entryFollowLatest = false; // 发送后上翻历史，不应再被异步布局拉回
+  timeline.handleChatContentResize();
+  expect(timeline.scrollToBottom).toHaveBeenCalledOnce();
+});
+
 it.each([false, true])('small unread entry follows the bottom only if user did not touch: %s', async touched => {
   const timeline = entryLayout('APP-ANDROID', () => 698);
   timeline.view.session.isChatCurrent = () => true;

@@ -2,6 +2,8 @@
 
 这里放打**完整 App** 的通用本地打包脚本，不绑定任何业务功能。整条链路怎么跑、哪些环节经过 HBuilderX，见 [local-packaging-flow.md](../../docs/engineering/local-packaging-flow.md)。
 
+联调前可用 `pnpm perf:package both --plan` 查看双端 Release 打包计划。构建、签名边界和 `pnpm package:sdk --compare` 见[本地性能包](../../docs/engineering/local-packaging-flow.md#本地性能包)。
+
 ## `make` 目标与入口脚本
 
 | `make` 目标 | 入口脚本 | 产物 |

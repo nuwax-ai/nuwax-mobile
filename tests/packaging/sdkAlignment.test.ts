@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { it } from 'vitest';
 
 it('checks the embedded runtime and exported compiler in APK, AAB and IPA, including same-version Android rebuilds', () => {
-  execFileSync(/* @test-inputs scripts/packaging/check_sdk.py scripts/resolve-package-profile.mjs custom-base.lock.json */ 'python3', ['-c', `
+  execFileSync(/* @test-inputs scripts/packaging/check_sdk.py scripts/packaging/compare_runtime.py scripts/resolve-package-profile.mjs custom-base.lock.json */ 'python3', ['-c', `
 import json, os, plistlib, sys, tempfile
 from pathlib import Path
 from zipfile import ZipFile
@@ -42,6 +42,19 @@ with tempfile.TemporaryDirectory() as tmp:
     android(bundle)
     ios(version)
     run(app, bundle, ipa)
+    # Version strings alone cannot identify a repackaged binary.
+    other = root/'other.apk'
+    for file in (app, other):
+        if file == other: android(file)
+        with ZipFile(file, 'a') as z:
+            z.writestr('lib/arm64-v8a/libuniappx.so', file.name)
+            z.writestr('lib/arm64-v8a/libuts-runtime.so', b'uts')
+    xml = """E: manifest
+  A: package="com.nuwax.app"
+  E: uses-sdk
+    A: android:targetSdkVersion=32"""
+    with patch('android.check_apk_network_security.find_aapt2'), patch('android.check_apk_network_security.dump', return_value=xml):
+        run('--compare', app, other, error='arm64')
     android(bundle, 'other')
     run(app, bundle, error='devVersion')
     ios('0.01')

@@ -36,7 +36,10 @@ def check_android(data, version, build):
 
 
 def check_ios(data, version):
-    require_version("iOS uniRuntimeVersion", plistlib.loads(data)["uniapp-x"]["uniRuntimeVersion"], version)
+    runtime = plistlib.loads(data)["uniapp-x"]
+    require_version("iOS uniRuntimeVersion", runtime["uniRuntimeVersion"], version)
+    if "hxVersion" in runtime:
+        require_version("iOS hxVersion", runtime["hxVersion"], version)
 
 
 def check_package(path, version, build):
@@ -60,12 +63,16 @@ def check_package(path, version, build):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare", action="store_true", help="依次提供云包、本地包，比较 arm64 运行库和宿主配置")
     parser.add_argument("--print-version", action="store_true", help="成功时只输出 SDK 版本")
     parser.add_argument("--resources", type=Path, help="app-android 或 app-ios 导出目录")
     parser.add_argument("--android-project", type=Path, help="解包后的 Android 原生工程")
     parser.add_argument("--ios-sdk", type=Path, help="解包后的 iOS SDK")
     parser.add_argument("artifacts", nargs="*", type=Path, help="本地或云端 APK / AAB / IPA")
     args = parser.parse_args()
+    if args.compare and (len(args.artifacts) != 2 or
+                         {p.suffix.lower() for p in args.artifacts} not in ({".apk"}, {".ipa"})):
+        parser.error("--compare 需要两个 APK 或两个 IPA，云包在前")
     if not any(vars(args).values()):
         parser.error("请提供资源、原生工程或安装包")
     version = subprocess.check_output(
@@ -90,6 +97,9 @@ def main():
                 raise ValueError(f"{path.name} 与对照的 Android 运行时 devVersion 不一致")
             runtime = metadata
         print(f"✓ {path.name} 编译器和运行时一致")
+    if args.compare:
+        from compare_runtime import compare
+        compare(*args.artifacts)
     print(version if args.print_version else f"✓ SDK {version}" + (f" / Android build {build}" if runtime else ""))
 
 

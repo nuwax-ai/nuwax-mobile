@@ -4,7 +4,7 @@
 >
 > **整条链路只有「生成本地打包 App 资源」这一步经过 HBuilderX CLI。** 其余环节都是仓库脚本做加工，再由 Gradle（Android）或 Xcode 工具链（iOS）出安装包。`make android-tester`、`make ios-tester`、`make android-release`、`make base-ship` 会自己调这一步；`make base-android`、`make base-ios-device`、`make base-ios-simulator` 不调，要先 `make app-resource`。
 >
-> 依据是 `Makefile` 和 `scripts/` 的现状，2026-12-09 按 HBuilderX 5.34 核对。各目标的操作步骤与前置条件见 [local-custom-base-maintenance.md](local-custom-base-maintenance.md)、[voip-android-qa-package.md](voip-android-qa-package.md)、[voip-ios-qa-package.md](voip-ios-qa-package.md)，本文不重复。
+> 依据是 `Makefile` 和 `scripts/` 的现状，当前分支使用 HBuilderX 5.34。各目标的操作步骤与前置条件见 [local-custom-base-maintenance.md](local-custom-base-maintenance.md)、[voip-android-qa-package.md](voip-android-qa-package.md)、[voip-ios-qa-package.md](voip-ios-qa-package.md)，本文不重复。
 
 ## 1. 一条命令里有三种角色
 
@@ -59,7 +59,7 @@ HBuilderX CLI 相当于 HBuilderX 主程序的遥控器：主程序要先启动�
 | `app-resource` | `scripts/hx-cli.sh` | 调，`publish app --type appResource`，iOS 和 Android 一起 | 不出包 | `unpackage/resources/app-android`、`app-ios` |
 | `android-tester` | `scripts/packaging/android/build_tester_release_apk.sh` | 调，`publish app-android --type appResource`，只有 Android | `package_custom_base.sh` → `./gradlew :app:assembleRelease` | `unpackage/debug/android_release.apk`、`nuwa-zhuoda-release-<时间>.apk` |
 | `android-release` | `scripts/packaging/android/build_store_release.sh` | 调，`publish app --platform APP --type appResource` | `./gradlew :app:assembleRelease`、`:app:bundleRelease` | `unpackage/release/nuwax-<版本>-<构建号>-release-<时间>.apk`、`.aab` |
-| `ios-tester` | `scripts/packaging/ios/package-ios-tester.sh` | 调，`publish app --type appResource`，iOS 和 Android 一起 | `package-ios.sh` → `xcodebuild` | `out/ios-packages/Nuwax-iOS-Test-<时间>.ipa` |
+| `ios-tester` | `scripts/packaging/ios/package-ios-tester.sh` | 调，`publish app-ios --type appResource`，只有 iOS | `package-ios.sh` → `xcodebuild` | `out/ios-packages/Nuwax-iOS-Test-<时间>.ipa` |
 | `base-android` | `scripts/packaging/android/package_custom_base.sh` | 不调，要求资源已导出 | `./gradlew :app:assembleDebug` | `unpackage/debug/android_debug.apk` |
 | `base-ios-device` | `scripts/packaging/ios/package-ios.sh` | 不调，要求资源已导出 | `xcodebuild` | `unpackage/debug/iOS_debug.ipa` |
 | `base-ios-simulator` | `scripts/ios-esp/package_simulator_base.sh` | 不调，要求资源已导出 | `xcodebuild`，Release，x86_64 模拟器 | `unpackage/debug/Pandora_simulator_debug.app` |
@@ -71,13 +71,13 @@ HBuilderX CLI 相当于 HBuilderX 主程序的遥控器：主程序要先启动�
 
 | CLI 子命令 | 谁在调 | 作用 |
 |---|---|---|
-| `publish app`、`publish app-android`，带 `--type appResource` | `app-resource`、`android-tester`、`android-release`、`ios-tester`、`base-ship` | 导出本地打包 App 资源 |
+| `publish app`、`publish app-android`、`publish app-ios`，带 `--type appResource` | `app-resource`、`android-tester`、`android-release`、`ios-tester`、`base-ship` | 导出本地打包 App 资源 |
 | `launch app-android`、`launch app-ios` | `pnpm hx:android`、`hx:android:custom`、`hx:ios:sim`、`hx:ios:device` 等 | 编译并运行到设备或模拟器，不产生安装包 |
 | `logcat app-*`、`devices list` | `pnpm hx:android:log`、`hx:ios:log`、`hx:devices`、`hx:ios:devices`、`hx:ios:simulators` | 看日志、列设备 |
 | `publish web` | `pnpm publish:h5` | H5 发行，产物在 `unpackage/dist/build/web/` |
 | `config get`、`config set` | 只有 `scripts/ios-tester/run-hx-local-build.py` | 直接调 CLI，不经过 `hx-cli.sh`：把 HBuilderX 编译器内存临时调到 8192，跑完还原。调用方只有 `scripts/ios-tester/build.sh`，本分支的 `make ios-tester` 不经过它 |
 
-`hx-cli.sh` 和直接敲 `cli` 的区别是它在前后各补了一步。执行前，只要子命令是 `launch app-*`、`publish app`、`publish app-android` 或 `pack app*`，就先用 HBuilderX 自带的 node 跑三个准备脚本：生成隐私协议、安装离线 H5 资源、生成音视频媒体页。执行成功后，再校验产物里的离线 H5 清单，缺文件按失败处理。
+`hx-cli.sh` 和直接敲 `cli` 的区别是它在前后各补了一步。执行前，只要子命令是 `launch app-*`、`publish app`、`publish app-android`、`publish app-ios` 或 `pack app*`，就先用 HBuilderX 自带的 node 跑三个准备脚本：生成隐私协议、安装离线 H5 资源、生成音视频媒体页。执行成功后，再校验产物里的离线 H5 清单，缺文件按失败处理。
 
 ## 3. make android-tester：发给测试的 Android 完整包
 
@@ -121,7 +121,7 @@ flowchart TD
 
     A["make ios-tester<br/>scripts/packaging/ios/<br/>package-ios-tester.sh"]:::sh
     A --> D["scripts/hx-cli.sh<br/>先用 HBuilderX 自带的 node<br/>跑三个准备脚本"]:::sh
-    D --> E["cli publish app<br/>--type appResource<br/>iOS 和 Android 资源<br/>一起导出"]:::hx
+    D --> E["cli publish app-ios<br/>--type appResource<br/>只导出 iOS 资源"]:::hx
     E --> F["校验离线 H5 清单，确认已生成<br/>unpackage/resources/app-ios/<br/>__UNI__8BF05E4/www/<br/>app-service.js"]:::sh
     F --> G["package-ios.sh<br/>NUWAX_IOS_STANDALONE=1<br/>读取签名配置<br/>Debug · Apple Development"]:::sh
     G --> H["首次运行先执行<br/>fetch-ios-sdk.sh<br/>从 DCloud 官方地址下载<br/>UniAppX-iOS@5.34 离线 SDK"]:::sh
@@ -222,13 +222,30 @@ pnpm hx:ios:device -- --playground custom --customType device --deviceId <序列
 
 所以无论哪一端，业务代码都打在安装包里面。改了业务代码，测试包要重新导出资源并重跑原生构建，不能靠替换包内文件更新。
 
-HBuilderX、导出资源、离线 SDK 三者的版本必须一致，脚本在三个地方把关：
+### 云包与本地包的 SDK 对齐
 
-- 导出资源的 `www/manifest.json` 记着 `uni-app-x.compilerVersion`。`package_custom_base.sh` 读出它作为 `NUWAX_HX_VERSION`，再按这个版本找 SDK 工作副本；与外部已设置的 `NUWAX_HX_VERSION` 不一致时直接退出。
-- `build_store_release.sh` 要求 appResource 的 `compilerVersion`、`NUWAX_HX_VERSION`、SDK 工作副本目录名三者一致。
-- iOS 的版本不查配置，直接写死 5.34：`fetch-ios-sdk.sh` 的下载地址带 `5.34`，`prepare-ios.py` 会断言 SDK 目录名是 `UniAppX-iOS@5.34`。
+`custom-base.lock.json` 的分支配置决定 `sdkVersion`，未列出的分支使用 `default`。升级时同步更新 HBuilderX、离线 SDK 和 `androidSdkBuilds` 中的 Android 构建号，重新导出。环境变量不能绕过版本检查。
 
-没有显式设置 `NUWAX_HX_VERSION` 时，`local-base-env.sh` 从 `custom-base.lock.json` 取当前分支的 `sdkVersion`，分支没有配置就用 `default` 的，当前都是 5.34。
+- 两端都核对资源的应用 ID 和 `uni-app-x.compilerVersion`。Android 还会读取离线 AAR 和成品中的 `assets/uni-app-x/version.json`，检查运行时版本、构建号及 `devVersion`。
+- iOS 根据锁定版本下载 SDK，读取 SDK Demo 和成品主应用的 `Info.plist` 检查 `uniRuntimeVersion`。云端实际版本以下载的成品为准。
+
+### 本地性能包
+
+在已导入 HBuilderX 的主工程中按正常流程准备签名、推送配置和分享扩展。临时 worktree 只用 `--plan`，不要导入 HBuilderX。打包会刷新 `unpackage/resources`，避开正在进行的调试和其他打包任务。
+
+```sh
+pnpm perf:package both --plan
+pnpm perf:package both                 # 只导出一次，随后并行构建。内存紧张时加 --serial
+pnpm perf:package android              # 或 ios，只导出和构建所选平台
+pnpm package:sdk --compare "$CLOUD_APK" "$LOCAL_APK"
+pnpm package:sdk --compare "$CLOUD_IPA" "$LOCAL_IPA"
+pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
+```
+
+- 每次独立输出到 `out/perf-packages/<本次目录>/`。`timings.json` 记录源码提交、SDK、导出和各端耗时、成功状态与总墙钟时间。比较冷、热构建时分开统计，双端并行耗时看 `totalSeconds`。
+- Android 走正式签名 Release APK，检查默认生产接口，复用独立 Gradle 工程。iOS 用独立 Release 宿主与 Apple Development 签名，设备须在开发描述文件内。两者都不会安装、上传或替换调试基座。先在目标系统验证冷启动，尤其注意 iOS 27 的 Release 启动风险。
+- `--compare` 用 Android 的 `aapt2` 和 arm64 核心库 SHA-256，或 macOS 的 `dwarfdump` 和 iOS arm64 框架 UUID。构建标识不一致会失败。宿主配置、应用版本和原生库差异仅供排查，缺失字段表示未显式声明。只检查版本时可用 `pnpm package:sdk <APK/AAB/IPA> ...`。
+- 三星对照要固定源码、手机、系统、账号、接口和会话，按[响应性能验收标准](performance-acceptance.md)采集切换、重进和滚动日志。逐项验证 targetSdk、largeHeap、原生依赖等差异。打包耗时和包体大小都不能证明运行流畅度。
 
 ## 7. 容易混淆的地方
 

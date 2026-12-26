@@ -173,6 +173,34 @@ def configure_remote_deps(gradle_path: Path) -> None:
         print(f"✓ 配置远程依赖: {gradle_path.relative_to(PROJ)}")
 
 
+def configure_perf_player() -> None:
+    """5.34 官方示例附带七牛直播播放器。仅在性能包专用工程中按实际用量裁剪。"""
+    if os.environ.get("NUWAX_ANDROID_PERF") != "1" or not PROJ.resolve().parent.name.endswith("-5.34"):
+        return
+    if PROJ.resolve().parent.parent != (PROJECT_ROOT / "out/perf-packages/work/android").resolve():
+        die("性能包必须使用独立 Android 宿主")
+    # 生成代码开始引用直播组件时，不能继续沿用已经裁剪的缓存工程。
+    usage = re.compile(rb"live-?player|qplayer2|com\.qiniu\.player", re.I)
+    for source in APP_RESOURCES_DIR.rglob("*.kt"):
+        if usage.search(source.read_bytes()):
+            die(f"{source.name} 引用了直播播放器，请重新核对性能包依赖")
+
+    gradle = PROJ / "app/build.gradle"
+    text = gradle.read_text()
+    exclude = "'**/uni-live-player-release.aar'"
+    if exclude not in text:
+        anchor = "'**/uni-live-pusher-release.aar'"
+        if anchor not in text:
+            die("未找到 SDK 直播组件排除清单")
+        text = text.replace(anchor, f"{anchor}, {exclude}", 1)
+    # 组件注册、组件 AAR 和独立的七牛依赖必须同步移除。保留 video 所用的 Media3。
+    text = re.sub(r"(?m)^[ \t]*'.*DCloudUniLivePlayer\.UniLivePlayerExtApiComponentsRegister.*' *\+ *\n", "", text)
+    text = re.sub(r'(?m)^[ \t]*implementation "com\.qiniu:(?:qplayer2-core|happy-dns):[^"\n]+"[ \t]*\n', "", text)
+    if "DCloudUniLivePlayer" in text or "com.qiniu:qplayer2-core:" in text:
+        die("SDK 直播播放器依赖格式变化，请核对宿主清单")
+    gradle.write_text(text)
+
+
 def confine_leakcanary_to_debug(gradle_path: Path) -> None:
     """
     官方示例把 LeakCanary 写成 implementation，assembleRelease 会打进非 debuggable 包，
@@ -1057,6 +1085,7 @@ def main() -> None:
     hide_leakcanary_launcher_entry()
     patch_sdk_libs_excludes(PROJ / "app" / "build.gradle")
     patch_sdk_libs_excludes(PROJ / "uniappx" / "build.gradle")
+    configure_perf_player()
     patch_gradle_properties()
     configure_manifest()
     configure_location_permissions()

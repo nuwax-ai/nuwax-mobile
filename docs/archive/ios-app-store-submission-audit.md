@@ -2,7 +2,7 @@
 
 > 审计日期：2026-08-17
 > 依据：DCloud 官方文档 [iOS 上架指南](https://uniapp.dcloud.net.cn/tutorial/ios-app-store.html)、[iOS 隐私清单](https://uniapp.dcloud.net.cn/tutorial/app-ios-privacyinfo.html)，对照本仓代码逐项核查。
-> 结论：**存在 2 个代码侧阻断级合规缺口 + 1 个打包路线坑**，处理后其余为材料准备。配套清单见 [pre-release-checklist.md](./pre-release-checklist.md)。
+> 结论：**存在 2 个代码侧阻断级合规缺口 + 1 个打包路线坑**，处理后其余为材料准备。配套清单见 [pre-release-checklist.md](../engineering/pre-release-checklist.md)。
 
 ## 总览
 
@@ -147,7 +147,7 @@ manifest.json:111 配置 `universalLink: https://link.nuwax.com/wechat/`。
 3. ⏳ 注销 API 契约到货 → 接「我的」页删除账号入口
 4. ⏳ ICP 备案确认（决定发行区域）
 5. ⏳ 云打包出新包 → 真机回归（支付入口不可见 / logout 跳转 / 语音扫码权限）
-6. 提审前最后过一遍 [pre-release-checklist.md](./pre-release-checklist.md) 清调试残留
+6. 提审前最后过一遍 [pre-release-checklist.md](../engineering/pre-release-checklist.md) 清调试残留
 
 ## 变更记录
 
@@ -157,4 +157,4 @@ manifest.json:111 配置 `universalLink: https://link.nuwax.com/wechat/`。
 - **2026-08-17（二轮，按产品细化口径）**：「我的订阅」菜单项整个隐藏（mine）；订单卡「去支付」限 `bizType == DESK_BUDDY`；应用详情侧栏增购 action + 立即订阅按钮隐藏；确认「会议订阅弹窗」= 会话详情 agent-subscription-modal（一轮已挡自动弹出与入口）。
 - **2026-08-17（一轮）**：方案 A 实施（5 处支付入口条件编译）+ logout 两处补 `APP-IOS` + 新增 `nativeResources/ios/PrivacyInfo.xcprivacy` + 打包路线定云打包。云打包 profile 侧 associated-domains 已修复（Identifiers 开能力 + regenerate profile）。
 
-> 关联文档：[pre-release-checklist.md](./pre-release-checklist.md) · [ios-esp-provisioning-local-base.md](./ios-esp-provisioning-local-base.md) · [local-custom-base-maintenance.md](./local-custom-base-maintenance.md)
+> 关联文档：[pre-release-checklist.md](../engineering/pre-release-checklist.md) · [ios-esp-provisioning-local-base.md](../engineering/ios-esp-provisioning-local-base.md) · [local-custom-base-maintenance.md](../engineering/local-custom-base-maintenance.md)

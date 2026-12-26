@@ -3,9 +3,8 @@ import { loadVideoMedia } from "./videoMediaHarness";
 import { loadUtsClass } from "./runtimeHarness";
 import { videoAspectRatio, videoBoxStyle } from "../../pages/message/components/chat-view-model/video-layout.uts";
 
-const model = "pages/message/components/chat-view-model";
-const { ImMsgRow, ImMsgAtt } = loadUtsClass(model + "/message-types.uts", "({ ImMsgRow, ImMsgAtt })", {}, "APP-HARMONY");
-const decode = loadUtsClass(model + "/message-record.uts", "decodeMessageRecord", {
+const { ImMsgRow, ImMsgAtt } = loadUtsClass("pages/message/components/chat-view-model/message-types.uts", "({ ImMsgRow, ImMsgAtt })", {}, "APP-HARMONY");
+const decode = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "decodeMessageRecord", {
   ImMsgRow, ImMsgAtt, videoAspectRatio, classifyKind: () => "video",
   applyChatRichText: () => {}, parseAgentStatusDetail: () => [], aggregateAgentStatus: () => ({ has: false }),
 }, "APP-HARMONY");
@@ -44,7 +43,8 @@ function cachedVideo(platform: string, cachedDuration = 12.5, indexed = false) {
   }, platform);
   const scrolling = ref(false);
   const media = new Media({
-    session: { convId: ref("g"), isChatCurrent: () => true, isChatActive: () => true },
+    presentation: { isMine: () => false },
+    session: { convId: ref("g"), isGroupLike: ref(true), isChatCurrent: () => true, isChatActive: () => true },
     timeline: { messages: ref([row]), chatRowIndices: new Map(), chatRenderWindow: ref({ start: 0, end: 1 }), chatScrolling: scrolling,
       chatRenderProtected: ref(false), historyDiagnostics: { listInstance: "test" } },
   });

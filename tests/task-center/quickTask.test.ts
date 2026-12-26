@@ -27,9 +27,8 @@ function harness() {
     buildConfirmedRow: (_data: unknown, row: unknown) => row, grantRepoDocAccessAfterSend: vi.fn(),
     apiResMessage: () => "",
   };
-  const runtime = "pages/message/components/chat-view-runtime/";
-  const Composer = loadUtsClass(runtime + "chat-composer.uts", "ChatComposer", scope, "APP-ANDROID");
-  const Delivery = loadUtsClass(runtime + "chat-delivery.uts", "ChatDelivery", scope, "APP-ANDROID");
+  const Composer = loadUtsClass("pages/message/components/chat-view-runtime/chat-composer.uts", "ChatComposer", scope, "APP-ANDROID");
+  const Delivery = loadUtsClass("pages/message/components/chat-view-runtime/chat-delivery.uts", "ChatDelivery", scope, "APP-ANDROID");
   const messages = ref([] as any[]);
   const view: any = {
     session: {

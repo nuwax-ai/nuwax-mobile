@@ -8,20 +8,21 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { isDocumentation } from './ci-change-scope.cjs';
 
 const require = createRequire(import.meta.url);
-const { parsers } = require('prettier/plugins/babel');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ioCalls = new Set(['readFileSync', 'readFile', 'readdirSync', 'readdir', 'loadUtsClass', 'spawnSync', 'spawn', 'execFileSync', 'execFile']);
 const processCalls = new Set(['spawnSync', 'spawn', 'execFileSync', 'execFile']);
 
-function walk(node, visit) {
-  if (!node || typeof node !== 'object') return;
-  visit(node);
+function walk(node, visit, fn) {
+  if (typeof node?.type !== 'string') return;
+  if (node.type.includes('Function') || node.type.endsWith('Method')) fn = node;
+  visit(node, fn);
   for (const [key, value] of Object.entries(node)) {
     if (['loc', 'extra', 'tokens', 'comments', 'leadingComments', 'trailingComments', 'innerComments'].includes(key)) continue;
-    if (Array.isArray(value)) value.forEach(child => walk(child, visit));
-    else if (value && typeof value === 'object') walk(value, visit);
+    if (Array.isArray(value)) value.forEach(child => walk(child, visit, fn));
+    else if (value && typeof value === 'object') walk(value, visit, fn);
   }
 }
 
@@ -47,12 +48,11 @@ function normalized(rootDir, value) {
   return relative.split(path.sep).join('/');
 }
 
-function collectTests(directory) {
+function testModules(directory) {
   if (!existsSync(directory)) return [];
-  return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
-    const file = path.join(directory, entry.name);
-    return entry.isDirectory() ? collectTests(file) : entry.isFile() && /\.test\.ts$/.test(entry.name) ? [file] : [];
-  });
+  return readdirSync(directory, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile() && /\.(?:ts|mjs|js)$/.test(entry.name))
+    .map(entry => path.join(entry.parentPath, entry.name));
 }
 
 function resolveHelper(rootDir, importer, specifier) {
@@ -69,9 +69,11 @@ function resolveHelper(rootDir, importer, specifier) {
 function analyzeFile(rootDir, file, cache) {
   if (cache.has(file)) return cache.get(file);
   const code = readFileSync(file, 'utf8');
+  const { parsers } = require('prettier/plugins/babel');
   const ast = parsers['babel-ts'].parse(code, { filepath: file });
   const info = { literals: [], helpers: [], uncertain: false };
   cache.set(file, info);
+  const runtimeHarness = file === path.join(rootDir, 'tests/im/runtimeHarness.ts');
   const aliases = new Map();
   for (const item of ast.program.body) {
     if (item.type !== 'ImportDeclaration') continue;
@@ -81,20 +83,24 @@ function analyzeFile(rootDir, file, cache) {
       if (specifier.type === 'ImportSpecifier' && ioCalls.has(specifier.imported.name)) aliases.set(specifier.local.name, specifier.imported.name);
     }
   }
-  walk(ast, node => {
+  walk(ast, (node, fn) => {
     const text = literal(node);
     if (typeof text === 'string' && text.length < 1024 && (text.includes('/') || /\.[a-z0-9]+$/i.test(text))) info.literals.push(text);
-    if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return;
-    const callee = node.callee;
-    if (callee?.type === 'Identifier' && callee.name === 'require') {
-      const specifier = literal(node.arguments[0]);
+    if (node.type === 'ImportExpression' || (node.type === 'CallExpression' && node.callee.name === 'require')) {
+      const specifier = literal(node.source ?? node.arguments?.[0]);
       const helper = typeof specifier === 'string' ? resolveHelper(rootDir, file, specifier) : null;
       if (helper) info.helpers.push(helper);
     }
+    if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return;
+    const callee = node.callee;
     const name = callee?.type === 'Identifier' ? (aliases.get(callee.name) || callee.name) :
       callee?.type === 'MemberExpression' && !callee.computed ? callee.property.name : '';
     if (!ioCalls.has(name)) return;
-    if (processCalls.has(name) || !staticReadArgument(node.arguments[0])) info.uncertain = true;
+    const input = node.arguments[0];
+    // loadUtsClass 本身是已跟踪的读取入口。仅该函数原样透传首参时由调用点判断。
+    if (runtimeHarness && name === 'readFileSync' && fn?.id?.name === 'loadUtsClass' &&
+        input?.type === 'Identifier' && input.name === fn.params[0]?.name) return;
+    if (processCalls.has(name) || !staticReadArgument(input)) info.uncertain = true;
   });
   return info;
 }
@@ -107,22 +113,35 @@ function literalMatches(rootDir, importer, value, changed) {
     const relative = path.relative(rootDir, candidate);
     if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
     const key = relative.split(path.sep).join('/');
-    return changed.has(key) || (existsSync(candidate) && statSync(candidate).isDirectory() && [...changed].some(item => item.startsWith(`${key}/`)));
+    return changed.has(key);
   });
 }
 
 /** Build a conservative supplement to Vitest's static import graph. */
 export function planRelated(rootDir, inputPaths) {
   const changedFiles = [...new Set(inputPaths.map(value => normalized(rootDir, value)))];
-  // docs/legal 的 Markdown 是打包脚本输入，不能按普通文档忽略。
-  const isDocumentation = value => (/^docs\/(?!legal\/).*\.md$/i.test(value) || /^(?:AGENTS|CLAUDE|README|CONTRIBUTING|CHANGELOG)\.md$/i.test(value));
   const relevant = changedFiles.filter(value => !isDocumentation(value));
-  if (!relevant.length) return { changedFiles, relevantFiles: [], dynamicTests: [], conservativeTests: [] };
-  const sources = new Set(relevant);
+  const plan = { changedFiles, relevantFiles: relevant, dynamicTests: [], conservativeTests: [] };
+  if (!relevant.length) return plan;
+  const modules = testModules(path.join(rootDir, 'tests'));
   const hasSourceChange = relevant.some(value => !/^tests\/.*\.test\.ts$/.test(value));
+  if (!hasSourceChange && relevant.every(file => modules.includes(path.join(rootDir, file)))) {
+    // 独立测试文件直接运行。若其他测试或夹具可能引用它，仍交给完整依赖图。
+    const names = relevant.map(file => path.basename(file, '.ts'));
+    const referenced = modules.some(file => {
+      const code = readFileSync(file, 'utf8');
+      return code.includes('import.meta.glob') || names.some(name => code.includes(name));
+    });
+    if (!referenced) return { ...plan, direct: true };
+  }
+  // 在小得多的变更集合上展开父目录，避免对每个字符串常量访问文件系统。
+  const sources = new Set(relevant);
+  for (const file of relevant) {
+    for (let dir = path.posix.dirname(file); dir !== '.'; dir = path.posix.dirname(dir)) sources.add(dir);
+  }
   const cache = new Map();
-  const dynamicTests = [], conservativeTests = [];
-  for (const testFile of collectTests(path.join(rootDir, 'tests'))) {
+  const { dynamicTests, conservativeTests } = plan;
+  for (const testFile of modules.filter(file => file.endsWith('.test.ts'))) {
     const queue = [testFile], seen = new Set();
     let matches = false, uncertain = false;
     while (queue.length) {
@@ -138,7 +157,9 @@ export function planRelated(rootDir, inputPaths) {
     if (matches) dynamicTests.push(relative);
     else if (uncertain && hasSourceChange) conservativeTests.push(relative);
   }
-  return { changedFiles, relevantFiles: relevant, dynamicTests: dynamicTests.sort(), conservativeTests: conservativeTests.sort() };
+  dynamicTests.sort();
+  conservativeTests.sort();
+  return plan;
 }
 
 function gitPaths(rootDir, args) {
@@ -163,11 +184,13 @@ async function main() {
   if (planOnly) { console.log(JSON.stringify(plan, null, 2)); return; }
   if (!plan.relevantFiles.length) { console.log('没有需要 Vitest 的变更；提交前其他质量门仍需执行。'); return; }
   const selected = [...new Set([...plan.relevantFiles, ...plan.dynamicTests, ...plan.conservativeTests])];
-  console.log(`变更 ${plan.relevantFiles.length} 项，动态引用命中 ${plan.dynamicTests.length} 个测试，无法静态判定时保守加入 ${plan.conservativeTests.length} 个测试；Vitest 还会检查静态依赖。`);
+  console.log(plan.direct ? `直接运行 ${selected.length} 个独立测试文件。` :
+    `变更 ${plan.relevantFiles.length} 项，动态引用命中 ${plan.dynamicTests.length} 个测试，保守加入 ${plan.conservativeTests.length} 个测试，另由 Vitest 检查静态依赖。`);
   const vitest = path.join(root, 'node_modules', 'vitest', 'vitest.mjs');
   if (!existsSync(vitest)) throw new Error('找不到 Vitest，请先安装项目依赖。');
   let noTests = false, outputTail = '';
-  const child = spawn(process.execPath, [vitest, 'related', ...selected, '--run'], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+  const command = plan.direct ? ['run', ...selected] : ['related', ...selected, '--run'];
+  const child = spawn(process.execPath, [vitest, ...command], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
   for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => {
     const text = chunk.toString();
     outputTail = (outputTail + text).slice(-2048);

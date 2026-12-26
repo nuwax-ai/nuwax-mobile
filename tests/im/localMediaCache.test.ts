@@ -157,7 +157,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   };
   const settings = new Map<string, string>();
   const identity = { origin: "https://app.test", session: "session-a", user: "alice" };
-  const open = () => loadUtsClass("utils/im/localMediaCache.uts", `({
+  const open = (clock: Pick<DateConstructor, "now"> = Date) => loadUtsClass("utils/im/localMediaCache.uts", `({
     readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
     recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
     peekLocalChatAvatar: typeof peekLocalChatAvatar == 'function' ? peekLocalChatAvatar : null,
@@ -167,7 +167,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs,
       getStorageSync: key => settings.get(key), setStorageSync: (key, value) => settings.set(key, value),
       removeStorageSync: key => settings.delete(key) },
-    getAuthSessionIdentity: () => identity.session,
+    Date: clock, getAuthSessionIdentity: () => identity.session,
     getApiBaseUrl: () => identity.origin, getImSessionStamp: getSessionStamp,
     getCachedMyInfo: () => identity.user ? { userId: identity.user } : null, recordDiagnosticMeasurements: vi.fn(),
     LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, IMAGE_CHAT_WIDTH, setTimeout: (fn: () => void, ms: number) => ms <= 300 || ms === 8000 ? setTimeout(fn, ms) : 0,
@@ -487,7 +487,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses cached images after r
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(resumed.getLocalMediaSummary()).toMatchObject({ available: true, totalCount: 1, totalBytes: 1024 });
   h.files.delete(first);
-  const reloaded = h.open();
+  // 模拟重启后的时钟。文件名由毫秒和进程内序号组成，不能依赖转译耗时跨过一毫秒。
+  const reloaded = h.open({ now: () => Date.now() + 1000 });
   expect(reloaded.getLocalMediaSummary()).toMatchObject({ available: true, totalCount: 0, totalBytes: 0 });
   const replacement = await reloaded.resolveLocalMediaFile(url, "image", "group", fetch);
   expect(replacement).not.toBe(first);

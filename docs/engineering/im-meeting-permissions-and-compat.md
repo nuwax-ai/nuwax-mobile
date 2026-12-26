@@ -1,6 +1,6 @@
 # IM 实时会议：三端权限、性能与兼容性清单
 
-> 立项：2026-11-13　对应方案：[docs/integration/im-meeting-app-plan.md](../integration/im-meeting-app-plan.md)
+> 立项于 2026-11-13。实际请求和权限实现请结合[会议请求层](../../servers/imMeeting.uts)与各端原生配置核对。
 > 适用范围：Android / iOS / 鸿蒙 App。H5 与微信小程序不纳入本轮会议媒体能力。
 > 本文只写**已经在本仓库核对过的事实**与**必须做的动作**；未验证的能力一律标「待验」。
 

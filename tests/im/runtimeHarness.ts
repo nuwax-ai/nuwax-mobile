@@ -26,22 +26,33 @@ export const noChatSnapshots = {
   readChatSnapshot: () => null, saveChatSnapshot: () => {}, dropChatSnapshot: () => {},
 };
 
+// 只复用当前测试模块内的转译文本。每次仍读取源码、注入独立的 mock 并创建新作用域。
+const compiled = new Map<string, { source: string; code: string }>();
+
+// test:related 按调用点的第一个参数选测，递归加载也用完整路径。
 export function loadUtsClass(path: string, className: string, scope: Record<string, unknown>, platform?: string) {
   if (path === "utils/im/imChatCache.uts") scope = { ...noChatSnapshots, ...scope };
   if (path.endsWith("/chat-media.uts")) {
-    const avatarPath = path.replace("chat-media.uts", "chat-avatar-source.uts");
-    scope = { ...scope, ChatAvatarSource: loadUtsClass(avatarPath, "ChatAvatarSource", scope, platform) };
+    scope = { ...scope, ChatAvatarSource: loadUtsClass(
+      "pages/message/components/chat-view-runtime/chat-avatar-source.uts", "ChatAvatarSource", scope, platform) };
   }
   if (path.endsWith("/chat-timeline.uts")) {
-    const sourcePath = path.replace("chat-timeline.uts", "chat-history-source.uts");
-    scope = { ...scope, ChatHistorySource: loadUtsClass(sourcePath, "ChatHistorySource", scope, platform) };
+    scope = { ...scope, ChatHistorySource: loadUtsClass(
+      "pages/message/components/chat-view-runtime/chat-history-source.uts", "ChatHistorySource", scope, platform) };
   }
-  const source = readFileSync(path, "utf8")
-    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
-    .replace(/^export\s+\{[^}]+\}\s+from\s+["'][^"']+["'];\s*$/gm, "")
-    .replace(/^export /gm, "");
-  const code = transformSync(platform ? utsForPlatform(source, platform) : source, { loader: "ts" }).code;
-  return new Function(...Object.keys(scope), `${code}; return ${className};`)(...Object.values(scope));
+  const source = readFileSync(path, "utf8");
+  const key = `${platform ?? ""}:${path}`;
+  let cached = compiled.get(key);
+  if (cached?.source !== source) {
+    const body = source
+      .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
+      .replace(/^export\s+\{[^}]+\}\s+from\s+["'][^"']+["'];\s*$/gm, "")
+      .replace(/^export /gm, "");
+    const { code } = transformSync(platform ? utsForPlatform(body, platform) : body, { loader: "ts" });
+    cached = { source, code };
+    compiled.set(key, cached);
+  }
+  return new Function(...Object.keys(scope), `${cached.code}; return ${className};`)(...Object.values(scope));
 }
 
 export const chatOrder = loadUtsClass("pages/message/components/chat-view-model/message-record.uts",

@@ -49,6 +49,33 @@ test('无法确定的文件读取或子进程，及其测试引用方保守纳�
   } finally { f.clean(); }
 });
 
+test('共享 UTS 加载器按调用点选测，动态参数与额外未知读取仍保守纳入', () => {
+  const f = fixture();
+  try {
+    const loader = 'export function loadUtsClass(path) { return readFileSync(path, "utf8"); }';
+    f.put('tests/im/runtimeHarness.ts', loader);
+    f.put('tests/im/a.test.ts', 'import {loadUtsClass as load} from "./runtimeHarness"; load("utils/a.uts");');
+    f.put('tests/im/b.test.ts', 'const {loadUtsClass} = await import("./runtimeHarness"); loadUtsClass(input);');
+    const plan = planRelated(f.directory, ['utils/b.uts']);
+    assert.deepEqual(plan.conservativeTests, ['tests/im/b.test.ts']);
+    assert.deepEqual(planRelated(f.directory, ['utils/a.uts']).dynamicTests, ['tests/im/a.test.ts']);
+    f.put('tests/im/runtimeHarness.ts', loader + ' readFileSync(otherFile);');
+    assert.deepEqual(planRelated(f.directory, ['utils/b.uts']).conservativeTests, ['tests/im/a.test.ts', 'tests/im/b.test.ts']);
+  } finally { f.clean(); }
+});
+
+test('仅独立测试可直跑，存在引用或混合源码变更时保留依赖图', () => {
+  const f = fixture();
+  try {
+    const file = 'tests/im/a.test.ts';
+    f.put(file, 'test("a", () => {});');
+    assert.ok(planRelated(f.directory, [file, 'docs/guide.md']).direct);
+    assert.ok(!planRelated(f.directory, [file, 'utils/a.uts']).direct);
+    f.put('tests/im/b.test.ts', 'import "./a.test";');
+    assert.ok(!planRelated(f.directory, [file]).direct);
+  } finally { f.clean(); }
+});
+
 test('仅一般文档跳过选测，隐私文档属于实际构建输入', () => {
   const f = fixture();
   try {
@@ -84,6 +111,7 @@ test('Vitest related 可解析原生注解并选中真实静态和动态依赖',
     const dynamicTest = 'tests/im/chatStagedMedia.test.ts';
     const plan = planRelated(root, [source]);
     assert.ok(plan.dynamicTests.includes(dynamicTest));
+    assert.ok(!plan.conservativeTests.includes('tests/im/chatImagePreview.test.ts'));
     const result = spawnSync(process.execPath, [path.join(root, 'node_modules/vitest/vitest.mjs'), 'related',
       'components/conversation-input/conversationInputOptions.uts', source, dynamicTest, '--run', '--reporter=json', `--outputFile=${report}`],
     { cwd: root, encoding: 'utf8', timeout: 30000 });

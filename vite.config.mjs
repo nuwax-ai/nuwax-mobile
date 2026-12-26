@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -21,6 +21,19 @@ export function harmonyVoipSource(source) {
 export function iosCloudPackMode(env) {
   if (env.UNI_PLATFORM !== 'app' || env.UNI_APP_PLATFORM !== 'ios' || env.UNI_COMPILE_TARGET) return null;
   return ['release', 'debug'].includes(env.UNI_APP_PACK_TYPE) ? env.UNI_APP_PACK_TYPE : null;
+}
+
+// 云端的实际运行库仍需下载成品核对。此处只检查本次提交使用的编译器。
+export function checkCloudCompiler(source, env) {
+  if (env.UNI_COMPILE_TARGET || !['release', 'debug'].includes(env.UNI_APP_PACK_TYPE)) return;
+  const platform = env.UNI_PLATFORM === 'app' ? env.UNI_APP_PLATFORM : env.UNI_PLATFORM;
+  if (!['android', 'ios', 'app-android', 'app-ios'].includes(platform)) return;
+  const locked = execFileSync(process.execPath, [
+    resolve(source, 'scripts/resolve-package-profile.mjs'), 'locked-sdk',
+  ], { encoding: 'utf8' }).trim();
+  if (env.UNI_COMPILER_VERSION !== locked) {
+    throw new Error(`[cloud] HBuilderX 编译器 ${env.UNI_COMPILER_VERSION || '未知'} 与分支锁定的 SDK ${locked} 不一致，请切换版本后再打包`);
+  }
 }
 
 export function needsOfflineH5(env) {
@@ -75,6 +88,7 @@ function prepareIosCloudPack(source) {
 export default function config() {
   const harmony = process.env.UNI_PLATFORM === 'app-harmony';
   const source = process.env.UNI_INPUT_DIR ?? import.meta.dirname;
+  checkCloudCompiler(source, process.env);
   const iosPackMode = iosCloudPackMode(process.env);
   if (needsOfflineH5(process.env)) prepareOfflineH5(source);
   if (iosPackMode) prepareIosCloudPack(source);

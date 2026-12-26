@@ -702,7 +702,8 @@ it.each(["APP-ANDROID", "APP-IOS"])("binds cached pictures before the first rend
     createImWorkSampler: () => () => {},
     peekLocalChatImage: (url: string, conv: string) => conv === "chat" ? paths.get(url) ?? "" : "",
   }, platform);
-  const media = new Media({ session: { convId: ref("chat"), isChatCurrent: () => true }, timeline: { historyDiagnostics: { listInstance: "test" } } });
+  const media = new Media({ session: { convId: ref("chat"), isChatCurrent: () => true, isGroupLike: ref(true) },
+    presentation: { isMine: () => false }, timeline: { historyDiagnostics: { listInstance: "test" } } });
   media.restoreCachedChatWindowRow(row);
   expect([row.imageUrl, hit.url, miss.url]).toEqual(["/cache/one", "/cache/two", "/api/f/s3/missing.jpg"]);
   expect(media.chatMediaOrigins.get(hit.url)).toBe(other);
@@ -992,7 +993,8 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("separates warm admission, co
     }, platform);
     const timeline = { messages: ref([row]), chatScrolling: ref(true), chatRenderProtected: ref(true),
       chatRowIndices: new Map([["row", 0]]), chatRenderWindow: ref({ start: 0, end: 1 }), historyDiagnostics: {listInstance: "test"} };
-    const media = new Media({session: {convId: ref("conv"), isChatCurrent: () => true, isChatActive: () => true}, timeline});
+    const media = new Media({session: {convId: ref("conv"), isChatCurrent: () => true, isChatActive: () => true,
+      isGroupLike: ref(true)}, presentation: { isMine: () => false }, timeline});
     vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
     const fetch = vi.spyOn(media, "resolveChatImage").mockImplementation(async (url: string) => {
       paths.set(url, downloaded);
@@ -1047,6 +1049,39 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("行高估算前只补缺失�
   expect([known.width, known.height]).toEqual([1920, 1080]);
   expect([missing.width, missing.height]).toEqual([448, 896]);
   expect(lookup).toHaveBeenCalledTimes(2);
+});
+
+it("Android 滚动保护期间直接绑定已缓存头像，文件失效后停稳只修复一次", async () => {
+  const ref = <T>(value: T) => ({ value });
+  const raw = "/api/user/avatar/1/user";
+  const row = Object.assign(new ImMsgRow(), { msgId: "a", senderAvatar: raw });
+  const duplicate = Object.assign(new ImMsgRow(), { msgId: "b", senderAvatar: raw });
+  const peek = vi.fn(() => "/cached");
+  const invalidate = vi.fn();
+  const load = vi.fn(async () => "/repaired");
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {}, peekLocalChatAvatar: peek, invalidateLocalMediaFile: invalidate,
+    resolveDisplayImageUrl: load,
+  }, "APP-ANDROID");
+  const timeline = { chatScrolling: ref(true), chatRenderProtected: ref(true), historyDiagnostics: { listInstance: "test" },
+    chatRowIndices: new Map([["a", 0], ["b", 1]]), messages: ref([row, duplicate]) };
+  const media = new Media({ timeline, session: { convId: ref("room"), isChatCurrent: () => true, isChatActive: () => true } });
+  vi.spyOn(media, "refreshChatWindowMedia").mockImplementation(() => {});
+  media.restoreCachedChatWindowRow(row);
+  media.restoreCachedChatWindowRow(duplicate);
+  expect(peek).toHaveBeenCalledExactlyOnceWith(raw, "room");
+  expect(media.avatarSrcOf(duplicate)).toBe("/cached");
+  media.handleAvatarError(row, "/cached");
+  media.handleAvatarError(duplicate, "/cached");
+  expect(invalidate).toHaveBeenCalledExactlyOnceWith(raw);
+  expect(media.avatarSrcOf(row)).toBe("");
+  expect(load).not.toHaveBeenCalled();
+  timeline.chatScrolling.value = false;
+  media.resolveChatAvatarUrl(raw);
+  media.resolveChatAvatarUrl(raw);
+  await vi.waitFor(() => expect(media.avatarSrcOf(row)).toBe("/repaired"));
+  expect(load).toHaveBeenCalledOnce();
 });
 
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("头像统一走 192 规格，重复行共享请求，清理后可重新加载 %s", async platform => {

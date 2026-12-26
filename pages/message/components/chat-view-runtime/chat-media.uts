@@ -32,7 +32,8 @@ import { finishAndroidVideoProgress } from "@/utils/chatVideoControl.uts";
 import { defaultAvatarInitial, defaultAvatarTone } from "@/utils/im/defaultAvatar.uts";
 // #ifdef APP
 // #ifdef APP-ANDROID
-import { hasCompleteVideoBlocks } from "@/utils/im/localMediaCache";
+import { CHAT_AVATAR_VARIANT, hasCompleteVideoBlocks, peekLocalChatAvatar } from "@/utils/im/localMediaCache";
+import { cacheChatAvatar } from "@/utils/im/androidChatAvatar";
 // #endif
 import { cacheTallChatImage } from "@/utils/im/chatTallImage";
 import { CHAT_TALL_VARIANT, flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, rememberLocalChatImageSize, peekLocalVideoAspect, peekLocalVideoCover, peekLocalVideoDuration, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
@@ -158,12 +159,20 @@ export class ChatMedia {
   // #ifdef APP
   // 只保留小批路径，既不持有行对象，也不在滚动或后台时启动缩图。
   private readonly tallImageQueue = new Map<string, string>();
+  // #ifdef APP-ANDROID
+  private readonly avatarResizeQueue = new Map<string, string>();
+  // #endif
   private readonly tallImagePaths = new Map<string, string>();
   private tallImageTimer = 0;
   private tallImageBusy = false;
 
   private scheduleTallImages(): void {
-    if (this.tallImageBusy || this.tallImageTimer != 0 || this.tallImageQueue.size == 0) return;
+    if (this.tallImageBusy || this.tallImageTimer != 0) return;
+    let pending = this.tallImageQueue.size;
+    // #ifdef APP-ANDROID
+    pending += this.avatarResizeQueue.size;
+    // #endif
+    if (pending == 0) return;
     this.tallImageTimer = setTimeout((): void => {
       this.tallImageTimer = 0;
       if (!this.view.session.isChatActive() || this.view.timeline.chatRenderProtected.value) return;
@@ -176,19 +185,40 @@ export class ChatMedia {
       this.tallImageQueue.forEach((url: string, path: string): void => {
         if (source.length == 0) { source = path; request = url; }
       });
+      // #ifdef APP-ANDROID
+      const avatar = source.length == 0;
+      if (avatar) this.avatarResizeQueue.forEach((url: string, path: string): void => {
+        if (source.length == 0) { source = path; request = url; }
+      });
+      // #endif
       if (source.length == 0) return;
       const generation = this.chatImageGeneration;
       const conversation = this.view.session.convId.value;
       const stamp = getImSessionStamp();
       this.tallImageBusy = true;
-      cacheTallChatImage(request, conversation, source).then((stored: string): void => {
+      // #ifdef APP-ANDROID
+      const task = avatar ? cacheChatAvatar(request, conversation, source) : cacheTallChatImage(request, conversation, source);
+      // #endif
+      // #ifndef APP-ANDROID
+      const task = cacheTallChatImage(request, conversation, source);
+      // #endif
+      task.then((stored: string): void => {
+        // #ifdef APP-ANDROID
+        if (avatar) return;
+        // #endif
         if (stored.length == 0 || generation != this.chatImageGeneration || stamp != getImSessionStamp() ||
             conversation != this.view.session.convId.value || !this.view.session.isChatCurrent()) return;
         // 下次入窗再换地址，当前已展示的图片不重挂。
         this.tallImagePaths.set(source, stored);
       }).catch((_error: any | null): void => {}).finally((): void => {
         if (generation != this.chatImageGeneration) return;
+        // #ifdef APP-ANDROID
+        if (avatar) this.avatarResizeQueue.delete(source);
+        else this.tallImageQueue.delete(source);
+        // #endif
+        // #ifndef APP-ANDROID
         this.tallImageQueue.delete(source);
+        // #endif
         this.tallImageBusy = false;
         this.scheduleTallImages();
       });
@@ -1109,6 +1139,15 @@ export class ChatMedia {
       this.avatarPaintedSources.delete(oldest);
     }
     this.avatarPaintedSources.add(source);
+    // #ifdef APP-ANDROID
+    if (source.indexOf("/nuwax-media/nuwax-cache-v1-") >= 0 && this.avatarResizeQueue.size < 6) {
+      const request = imageWidthVariant(this.avatarRawOfRow(row), IMAGE_AVATAR_WIDTH);
+      if (peekLocalChatAvatar(request, this.view.session.convId.value, true, 96 * 1024) == source) {
+        this.avatarResizeQueue.set(source, request);
+        this.scheduleTallImages();
+      }
+    }
+    // #endif
     if (this.avatarPaintTimer != 0) return;
     this.avatarPaintTimer = this.view.session.scheduleChatUiTimeout((): void => {
       this.avatarPaintTimer = 0;
@@ -1391,6 +1430,9 @@ export class ChatMedia {
     this.tallImageTimer = 0;
     this.tallImageBusy = false;
     this.tallImageQueue.clear();
+    // #ifdef APP-ANDROID
+    this.avatarResizeQueue.clear();
+    // #endif
     this.tallImagePaths.clear();
     // #endif
     this.chatImageUrls.forEach((url: string) => { releaseDisplayImageUrl(url); });
@@ -1511,6 +1553,17 @@ export class ChatMedia {
   // #endif
 
   restoreCachedChatWindowRow(row: ImMsgRow, next: ImRowWindow | null = null): void {
+    // #ifdef APP-ANDROID
+    // 首次绑定就提供本地头像，纯文本消息也要在下面的图片早退之前恢复。
+    if (!row.revoked && row.msgType != "system" && this.view.session.isChatCurrent()) {
+      const raw = this.avatarRawOfRow(row);
+      if (raw.length > 0 && !this.avatars.displayCache.has(raw) && !this.avatars.attempted.has(raw) &&
+          !this.avatars.remounts.has(raw) && !isRemoteSvgUrl(raw)) {
+        const path = peekLocalChatAvatar(imageWidthVariant(raw, IMAGE_AVATAR_WIDTH), this.view.session.convId.value);
+        if (path.length > 0) this.avatars.displayCache.set(raw, path);
+      }
+    }
+    // #endif
     // #ifdef APP
     // 随行恢复已就绪的封面和比例，滚动期间不读盘、不取帧。
     if (row.videoUrl.length > 0 && this.view.session.isChatCurrent()) {
@@ -2772,6 +2825,31 @@ export class ChatMedia {
   handleAvatarError(msg: ImMsgRow, source: string): void {
     if (source.length == 0 || !this.chatMediaRowIsCurrent(msg) || this.avatarSrcOf(msg) != source) return;
     this.avatarPaintedSources.delete(source);
+    // #ifdef APP-ANDROID
+    // 同步命中的文件可能已被回收。只作废仍指向这份文件的索引，按原队列重试一次。
+    const raw = this.avatarRawOfRow(msg);
+    if (this.avatars.displayCache.get(raw) == source && !this.avatars.remounts.has(raw)) {
+      const request = imageWidthVariant(raw, IMAGE_AVATAR_WIDTH);
+      const conversation = this.view.session.convId.value;
+      if (peekLocalChatAvatar(request, conversation) == source) {
+        const original = peekLocalChatAvatar(request, conversation, true);
+        if (original != source) {
+          invalidateLocalMediaFile(request, CHAT_AVATAR_VARIANT);
+          if (original.length > 0) {
+            this.avatars.displayCache.set(raw, original);
+            this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+            return;
+          }
+        } else invalidateLocalMediaFile(request);
+      }
+      this.avatars.remounts.set(raw, 1);
+      this.avatars.displayCache.delete(raw);
+      this.avatars.attempted.delete(raw);
+      this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+      this.resolveChatAvatarUrl(raw);
+      return;
+    }
+    // #endif
     // #ifdef APP-HARMONY
     // 鸿蒙「已挂节点换新 src 不重绘，只有新挂载的节点才绘制」：加载失败若只置失败标记，
     // 原节点会一直停在空白（字母层露出来＝用户看到「默认头像」，且永不恢复）。这里做

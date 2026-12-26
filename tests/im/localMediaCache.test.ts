@@ -157,6 +157,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   const open = () => loadUtsClass("utils/im/localMediaCache.uts", `({
     readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
     recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
+    peekLocalChatAvatar: typeof peekLocalChatAvatar == 'function' ? peekLocalChatAvatar : null,
     flushVideoBlockIndex, resolveLocalMediaFile, peekLocalChatImageSize, rememberLocalChatImageSize, peekLocalChatImage, peekVerifiedLocalChatImage, peekLocalVideoAspect, peekLocalVideoDuration, rememberLocalVideoMetadata, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia, noteLocalMediaScroll
   })`, {
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs,
@@ -203,10 +204,20 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("commits concurrent avatars t
   const pending = urls.map((url, i) => api.resolveLocalMediaFile(url, "avatar", "g", async () => sources[i]));
   await vi.waitFor(() => expect([...h.files.keys()].filter(path => path.includes("nuwax-cache-v1-")).length).toBe(2));
   expect(await api.lookupLocalMediaFile(urls[0], "avatar", "g")).toBe("");
+  if (platform == "APP-ANDROID") expect(api.peekLocalChatAvatar(urls[0], "g")).toBe("");
   if (platform != "APP-HARMONY") expect(api.readLocalAvatarPaths(urls, "").size).toBe(0);
   expect(api.clearLocalMedia("*", "*")).toBe(2);
   const paths = await Promise.all(pending);
   expect(paths[0]).not.toBe(paths[1]);
+  if (platform == "APP-ANDROID") {
+    const stat = vi.spyOn(h.fs, "stat");
+    expect(api.peekLocalChatAvatar(urls[0], "g")).toBe(paths[0]);
+    expect(stat).not.toHaveBeenCalled();
+    const user = h.identity.user;
+    h.identity.user = "other-user";
+    expect(api.peekLocalChatAvatar(urls[0], "g")).toBe("");
+    h.identity.user = user;
+  }
   expect(write.mock.calls.filter(([path]) => path.includes("index-v2-")).length).toBe(1);
   const restarted = h.open();
   expect(await restarted.lookupLocalMediaFile(urls[0], "avatar", "g")).toBe(paths[0]);
@@ -290,6 +301,29 @@ it("rejects a preview cache hit when its file was removed after index load", asy
   expect(api.peekVerifiedLocalChatImage(url, "chat")).toBe("");
   expect(api.peekLocalChatImage(url, "chat")).toBe("");
   expect(await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/source")).not.toBe(path);
+});
+
+it("Android 头像小图独立持久化，普通图片和原图不被替换，小图损坏后回落原图", async () => {
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, "APP-ANDROID");
+  const url = "/api/user/avatar/1/immutable";
+  const source = "/tmp/nuwax-thumb-original.png";
+  const thumb = "/tmp/nuwax-thumb-avatar-192.png";
+  h.files.set(source, 1296411);
+  h.files.set(thumb, 58000);
+  const api = h.open();
+  const full = await api.resolveLocalMediaFile(url, "avatar", "chat", async () => source);
+  expect(api.peekLocalChatAvatar(url, "chat", true, 96 * 1024)).toBe(full);
+  const small = await api.resolveLocalMediaFile(url, "avatar", "chat", async () => thumb, "chat-avatar-v1-192");
+  expect(small).not.toBe(full);
+  expect(small).toMatch(/\.png$/);
+  const reopened = h.open();
+  reopened.getLocalMediaSummary();
+  expect(reopened.peekLocalChatAvatar(url, "chat")).toBe(small);
+  expect(reopened.peekLocalChatImage(url, "chat")).toBe(full);
+  expect(reopened.peekLocalChatAvatar(url, "chat", true)).toBe(full);
+  expect(reopened.peekLocalChatAvatar(url + "-new", "chat")).toBe("");
+  reopened.invalidateLocalMediaFile(url, "chat-avatar-v1-192");
+  expect(reopened.peekLocalChatAvatar(url, "chat")).toBe(full);
 });
 
 it.each(["APP-ANDROID", "APP-IOS"])("restores account-scoped avatars offline before opening the full media index on %s", async platform => {

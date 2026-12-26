@@ -48,6 +48,7 @@ function harness(platform = "android", disabled = false) {
   const backBody = chat.slice(backStart, chat.indexOf("\n  });", backStart) + 6);
   let back: (options: { from: string }) => boolean = () => { throw new Error("onBackPress not registered"); };
   new Function("scope", `with(scope){${transformSync(backBody, { loader: "ts" }).code}}`)({
+    recordMessageNavigation: vi.fn(),
     onBackPress: (callback: (options: { from: string }) => boolean) => {
       if (callback.length != 1) throw new Error("onBackPress requires an OnBackPressOptions parameter");
       back = callback;

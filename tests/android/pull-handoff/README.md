@@ -1,6 +1,6 @@
 # Android 下拉容器交接验证
 
-独立测试 App 直接编译项目的 `PullActionBridge.kt`，使用真实 Android View 和 SmartRefreshLayout 验证：旧实例卸载不影响新实例；模拟父容器添加 wrapper 失败后，原列表恢复到原位置。App 使用独立包名，不依赖或覆盖业务 App。它不验证 uni-app 的页面 ID 查找或用户原始白屏。
+独立测试 App 直接编译项目的 `PullActionBridge.kt`，使用真实 Android View 和 SmartRefreshLayout 验证：旧实例卸载不影响新实例，模拟挂载失败后原列表回到原位。另用初始宽高均为零的列表模拟换页，检查下拉壳跟随父视口从 720 调整到 960 像素，解除后列表不恢复成零高。App 使用独立包名，不依赖或覆盖业务 App。它不验证 uni-app 的页面 ID 查找或用户原始白屏。
 
 使用 JDK 17、Android SDK 36 和 Gradle 8.14.3；在本目录运行：
 

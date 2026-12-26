@@ -85,6 +85,8 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内连续两次独立的聊天 Vue 更新超过 500 ms 时记录一次，覆盖首屏与历史窗口更新。可见会话触发时进入聊天渲染和媒体资源保护。默认智能体会话继续预热。用 `list_instance` 和 `foreground` 关联聊天首屏和窗口日志。 |
 | `custom.perf.list_scroll` | 一次采样输出一条汇总。按 `list_instance` 对应到首屏，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
 | `custom.perf.pull_gesture` | 消息列表下拉智能体。用 `interaction` 串联 `start`（开始时是否已挂载、已初始化）、`wait` / `ready`（等待和就绪）、`commit`（开始展开）和 `entered`（展开结束且列表仍在前台）。`generation` 对应 `chat_lifecycle` 的预热组件代数。`rejected` / `aborted` 的 `reason` 说明入口拒绝或退出原因。`fallback` 记录回退原因，`fallback_opened` / `fallback_failed` 记录独立页面的跳转回调。`short`、`retreat`、`cancel` 分别表示距离不足、越线回拉和手势取消。`preview` 表示开始时使用轻量预览，`missing_shell` / `missing_chat` 表示移动期间曾取不到外层或已经请求挂载的背层节点。移动期间只在内存汇总，`moves` 和 `peak_px` 分别为移动事件数和最大位移。节点和动画状态不能证明设备实际绘制了消息内容。 |
+| `custom.perf.message_navigation` | 三端聊天返回、主页面加载、显示、隐藏和卸载。按 `owner` 识别同进程内的根页面，`depth` 是页面栈深度，`shells` 是栈中主页面数，`top` 只记页面类别。 |
+| `custom.perf.conversation_viewport` | 消息列表挂载、显隐、卸载、视口测量及 Android 下拉挂载结果。按 `owner`、`list_instance` 和 `foreground` 对照会话行数、渲染窗口、实测位置与裁剪情况。 |
 | `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
 | `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
 | `custom.perf.chat_memory` | 鸿蒙聊天活动触发的进程采样。首次触发时采一次，此后约每 5 秒采样，最后一次聊天生命周期、窗口或投票事件后继续约 60 秒。进入后台或关闭诊断即停止。`idle_ms` 表示距最近一次相关事件的时间。 |
@@ -119,6 +121,13 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `chat_prepend` / `chat_merge` | 本批输入消息条数 | 页面持有的 UI 定时器数 |
 | `chat_read_status` | 本批回执条数 | 合并前已读缓存行数 |
 | `chat_media_refresh` | 延后解析的媒体行数 | 页面持有的 UI 定时器数 |
+
+## 消息标题和底栏可见，列表空白
+
+1. 沿 `message_navigation` 查看返回动作和主页面交接。`close_back` 和 `close_to_tab` 是聊天组件请求关闭，`back_api` 和 `back_system` 区分返回回调来源，`back_handled` 表示本页消费返回。`relaunch` 是切换底栏时找不到主页面发起的重建请求。`load_tab` 表示根页带 tab 参数加载。无所属根页的事件用 `owner=0`，只根据实际的 load、show、hide、unload 和列表 mount、dispose 判断交叠。
+2. 按 `list_instance` 对齐 `list_initial_data`、`conversation_avatars` 和 `conversation_viewport`。可见约 350ms 后采样，异常时隔 250ms 复核。三端 `w/h/y/visible/body_h` 依次为视口宽、高、顶边、与窗口纵向相交的高度、整表内容高度，单位为逻辑像素。`tracked` 是业务层位置，`offset` 根据视口与内容顶边算出，`scroll` 读取元素 scrollTop，鸿蒙用 -1 表示不读取。
+3. `state=zero/offscreen/no_body` 指向布局。连续两次父区域可见高度 `parent_visible` 稳定、列表有数据且宽度正常但高度为零时，只切换一次 flex 布局，复核结果看 `after_fill`。`disagree` 表示两个实测位置不一致。`gap` 表示渲染范围 [start, end) 与视口完全错开，两次稳定确认后只更新窗口，再看 `after_restore` 是否回到 `ok`。隐藏、退后台、卸载会取消延时检查。即使关闭诊断，窗口纠正仍有效。
+4. Android 额外对照 `before_attach`、`attached/attached_retry/attach_failed` 和稳定后的测量。`lp_h` 是列表布局参数，负值可能为自动尺寸。`native_h/parent_w/parent_h/clip_w/clip_h/native_y` 以物理像素记录列表高度、直接父层尺寸、原生可见矩形和滚动位置。挂载瞬间尺寸可能为零，重点看稍后是否仍有 `native=parent_zero/zero/clipped/hidden/detached`。逻辑窗口 `state=ok` 仍可能被原生层裁剪，矩形正常也不能排除遮挡或绘制异常。
 
 ## 消息与全屏通话排查
 

@@ -19,7 +19,7 @@ function navigation(custom = true, routes = ["pages/tab-shell/tab-shell"], ios =
     ref: <T>(value: T) => ({ value }),
     nextTick: (callback: () => void) => nextTicks.push(callback),
     closeAllPopups: vi.fn(),
-    activateAppEntryMain: vi.fn(),
+    activateAppEntryMain: vi.fn(), recordMessageNavigation: vi.fn(),
     isAppEntryLogin: () => false,
     getCurrentPages: () => routes.map(route => ({ route })),
     TENANT_CONFIG_INFO: "TENANT_CONFIG_INFO",
@@ -63,6 +63,7 @@ describe("常驻主界面路由", () => {
     const page = navigation(true, ["subpackages/pages/login/login"]);
     page.switchMainTab({ url: "/pages/mine/mine" });
     expect(page.uni.reLaunch).toHaveBeenCalledWith(expect.objectContaining({ url: "/pages/tab-shell/tab-shell?tab=/pages/mine/mine" }));
+    expect(page.recordMessageNavigation).toHaveBeenCalledWith("relaunch");
     expect(page.uni.switchTab).not.toHaveBeenCalled();
   });
 

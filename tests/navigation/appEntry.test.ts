@@ -31,6 +31,7 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
   const storage: Record<string, unknown> = { token: initialToken };
   const context: any = {
     ref: (value: unknown) => ({ value }),
+    provide: vi.fn(), MESSAGE_SHELL_OWNER: 'nuwaxMessageShellOwner', recordMessageNavigation: vi.fn(),
     ACCESS_TOKEN: 'token', hasAppPrivacyConsent: () => accepted,
     nextTick: (callback: () => void) => ticks.push(callback),
     watch: (source: () => any, callback: (value: any) => void, options?: { immediate?: boolean }) => {
@@ -151,6 +152,9 @@ describe('根页面冷启动生命周期', () => {
     expect(f.api.isAppEntryMainReady()).toBe(false);
     f.api.markAppEntryReady(next);
     f.hooks.onUnload();
+    const owner = f.api.provide.mock.calls[0][1];
+    expect(owner).not.toBe(next);
+    expect(f.api.recordMessageNavigation.mock.calls).toEqual([['load', owner], ['show', owner], ['unload', owner]]);
     expect(f.api.isAppEntryMainReady()).toBe(true);
     f.api.detachAppEntry(next);
     expect(f.api.isAppEntryMainReady()).toBe(false);

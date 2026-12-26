@@ -1,8 +1,10 @@
 <template>
   <!-- #ifdef APP-HARMONY -->
   <scroll-view
+    ref="paneElement"
     id="partner-conv-scroll"
     class="im-pane"
+    :class="fillViewport ? 'im-pane--fill' : 'im-pane--height'"
     :direction="(menuVisible && ROW_MENU_LOCK_SCROLL) || scrollLocked ? 'none' : 'vertical'"
     :show-scrollbar="false"
     :scroll-into-view="renderedScrollAnchor"
@@ -19,8 +21,10 @@
   <!-- #endif -->
   <!-- #ifndef APP-HARMONY -->
   <scroll-view
+    ref="paneElement"
     :id="conversationScrollId"
     class="im-pane"
+    :class="fillViewport ? 'im-pane--fill' : 'im-pane--height'"
     :direction="menuVisible || scrollLocked || pullReboundLocked ? 'none' : 'vertical'"
     :show-scrollbar="false"
     :scroll-into-view="renderedScrollAnchor"
@@ -35,7 +39,7 @@
     @touchcancel="handlePaneTouchCancel($event)"
   >
   <!-- #endif -->
-    <view class="im-pane-body">
+    <view ref="paneBody" class="im-pane-body">
       <!-- #ifdef APP-HARMONY -->
       <view id="im-conv-window-origin" style="height: 0px; flex-shrink: 0;" />
       <!-- #endif -->
@@ -84,7 +88,12 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+  import { computed, getCurrentInstance, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+  // #ifdef APP
+  import { appBackgroundRevision, appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
+  import { MESSAGE_SHELL_OWNER } from "@/utils/diagnostics/messageNavigation";
+  import { ConversationViewport, measureConversationViewport, recordConversationViewport } from "./conversation-viewport";
+  // #endif
   import { fixedImRowWindow, IM_DIRECTORY_ROW_HEIGHT, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
   // #ifdef APP-HARMONY
   import { chatForegroundPressure } from "@/utils/im/chatFlushPressure";
@@ -107,6 +116,7 @@
     retry: [];
     scroll: [firstVisibleIndex: number];
     "scroll-lower": [];
+    "window-restored": [firstVisibleIndex: number];
     "pull-gesture-start": [];
     "pull-gesture-move": [distance: number];
     "pull-gesture-end": [distance: number, velocity: number];
@@ -208,7 +218,7 @@
   }
 
   const renderedScrollAnchor = ref<string>("");
-  const sampleWindow = createImWorkSampler("/pages/message/message", "conversation_window");
+  const sampleWindow = createImWorkSampler("/pages/message/message", "conversation_window", props.instanceId);
 
   function updateRowWindow(offset: number): void {
     const count = props.conversations.length;
@@ -282,6 +292,76 @@
   }
 
   onUnmounted((): void => { unlockPullReboundScroll(); });
+
+  const fillViewport = ref<boolean>(false);
+  // #ifdef APP
+  const paneElement = ref<UniElement | null>(null);
+  const paneBody = ref<UniElement | null>(null);
+  const shellOwner = inject<number>(MESSAGE_SHELL_OWNER, 0);
+  let paneMounted = false;
+  let viewportTimer = 0;
+
+  function cancelViewportCheck(): void {
+    if (viewportTimer != 0) clearTimeout(viewportTimer);
+    viewportTimer = 0;
+  }
+
+  function checkViewport(stage: string, previous: ConversationViewport | null): void {
+    viewportTimer = 0;
+    if (!paneMounted || !props.pageActive || isAppInBackground()) return;
+    const range = rowWindow.value;
+    const sample = measureConversationViewport(paneElement.value, paneBody.value, props.conversations.length,
+      range.start, range.end, paneScrollTop, convRowHeight);
+    recordConversationViewport(stage, shellOwner, props.instanceId, paneElement.value, sample);
+    if (sample.state == "ok" || sample.state == "empty" || stage == "after_restore") return;
+    if (previous == null) {
+      // 转场首帧、定位锚点和列表重排可能短暂错位，只在稳定后修正。
+      viewportTimer = setTimeout((): void => { checkViewport("confirm", sample); }, 250);
+      return;
+    }
+    if (props.menuVisible || props.scrollLocked || props.scrollAnchor.length > 0) return;
+    // 父容器两次都有可见高度，但百分比高度仍为零时，改用剩余空间布局一次。
+    // 保留同一滚动节点和下拉手势绑定，不重建会话行，也不固定像素高度。
+    if (!fillViewport.value && sample.confirmsCollapsedPane(previous)) {
+      fillViewport.value = true;
+      viewportTimer = setTimeout((): void => { checkViewport("after_fill", null); }, 250);
+      return;
+    }
+    if (!sample.confirmsGap(previous)) return;
+    // 原生返回可能恢复了滚动位置却没派 scroll。仅换渲染切片，不给原生列表写 scroll-top。
+    paneScrollTop = Math.max(0, sample.offset);
+    updateRowWindow(paneScrollTop);
+    emit("window-restored", Math.floor(paneScrollTop / convRowHeight));
+    viewportTimer = setTimeout((): void => { checkViewport("after_restore", null); }, 250);
+  }
+
+  function queueViewportCheck(stage: string): void {
+    cancelViewportCheck();
+    if (!paneMounted || !props.pageActive || isAppInBackground()) return;
+    viewportTimer = setTimeout((): void => { checkViewport(stage, null); }, 350);
+  }
+
+  onMounted((): void => {
+    paneMounted = true;
+    recordConversationViewport("mount", shellOwner, props.instanceId, null, null);
+    queueViewportCheck("initial");
+  });
+  watch((): boolean => props.pageActive, (active: boolean): void => {
+    if (!paneMounted) return;
+    recordConversationViewport(active ? "show" : "hide", shellOwner, props.instanceId, null, null);
+    queueViewportCheck("resume");
+  });
+  watch((): number => appForegroundRevision.value, (): void => { queueViewportCheck("foreground"); });
+  watch((): number => appBackgroundRevision.value, (): void => { cancelViewportCheck(); });
+  watch((): boolean => props.conversations.length > 0, (hasRows: boolean): void => {
+    if (hasRows && viewportTimer == 0) queueViewportCheck("data");
+  });
+  onUnmounted((): void => {
+    paneMounted = false;
+    cancelViewportCheck();
+    recordConversationViewport("dispose", shellOwner, props.instanceId, null, null);
+  });
+  // #endif
 
   // #ifdef APP-ANDROID
   // Android scroll-view 会在超过 touch slop 后截获 touchmove。使用项目已有的原生
@@ -360,6 +440,9 @@
   function attachAndroidPullNow(generation: number): void {
     androidPullAttachTimer = 0;
     if (generation != androidPullAttachGeneration) return;
+    if (androidPullAttachAttempts == 0) {
+      recordConversationViewport("before_attach", shellOwner, props.instanceId, paneElement.value, null);
+    }
     const attached = attachAndroidPullAction(
       ANDROID_PULL_KEY,
       ANDROID_PULL_ELEMENT_ID,
@@ -370,8 +453,12 @@
       handleAndroidPullProgress,
       handleAndroidPullTriggered,
       handleAndroidPullSettled,
+      true, // 消息列表独占 im-body，外层随父视口测量
     );
     if (attached) {
+      recordConversationViewport(androidPullAttachAttempts == 0 ? "attached" : "attached_retry",
+        shellOwner, props.instanceId, paneElement.value, null);
+      if (viewportTimer == 0) queueViewportCheck("late_attach");
       androidPullAttachAttempts = 0;
       return;
     }
@@ -380,6 +467,8 @@
       androidPullAttachTimer = setTimeout((): void => {
         attachAndroidPullNow(generation);
       }, 50);
+    } else {
+      recordConversationViewport("attach_failed", shellOwner, props.instanceId, paneElement.value, null);
     }
   }
 
@@ -398,6 +487,7 @@
     if (androidPullAttachTimer != 0) clearTimeout(androidPullAttachTimer);
     androidPullAttachTimer = 0;
     detachAndroidPullAction(ANDROID_PULL_KEY);
+    recordConversationViewport("detached", shellOwner, props.instanceId, null, null);
   });
 
   watch((): boolean => props.pullEntryEnabled && !props.menuVisible, (enabled: boolean): void => {
@@ -604,7 +694,9 @@
 
 <style lang="scss" scoped>
   /* scroll-view 视口用新底色，仅在列表内容不足时露出。 */
-  .im-pane { height: 100%; background-color: $nuwax-page-bg; }
+  .im-pane { background-color: $nuwax-page-bg; }
+  .im-pane--height { height: 100%; }
+  .im-pane--fill { flex: 1; min-height: 0; }
   /* 实际列表内容保持原来的白底；不再 min-height:100%，否则白底会铺满空白区。 */
   .im-pane-body { background-color: #ffffff; }
   .im-state { padding: 100px 24px; display: flex; flex-direction: column; align-items: center; }

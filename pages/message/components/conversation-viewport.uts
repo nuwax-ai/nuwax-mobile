@@ -1,0 +1,129 @@
+// #ifdef APP
+import { appForegroundRevision } from "@/utils/appLifecycle";
+import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
+// #ifdef APP-ANDROID
+import Rect from "android.graphics.Rect";
+import View from "android.view.View";
+// #endif
+
+export class ConversationViewport {
+  state = "missing";
+  width = 0;
+  height = 0;
+  top = 0;
+  visible = 0;
+  bodyHeight = 0;
+  parentVisible = -1;
+  offset = -1;
+  scroll = -1;
+  start = 0;
+  end = 0;
+  rows = 0;
+  tracked = 0;
+
+  confirmsCollapsedPane(previous: ConversationViewport): boolean {
+    return previous.state == "zero" && this.state == "zero" && this.rows > 0 && previous.rows > 0 &&
+      previous.height == 0 && this.height == 0 && this.width > 0 && previous.width == this.width &&
+      this.parentVisible > 0 && previous.parentVisible == this.parentVisible;
+  }
+
+  // 两次检查之间滚动、换窗、行数或视口变化，都不能拿上一帧的判断修正当前窗口。
+  confirmsGap(previous: ConversationViewport | null): boolean {
+    return previous != null && previous.state == "gap" && this.state == "gap" &&
+      previous.rows == this.rows && previous.start == this.start && previous.end == this.end &&
+      previous.height == this.height && previous.width == this.width &&
+      previous.top == this.top && previous.bodyHeight == this.bodyHeight &&
+      previous.offset == this.offset && previous.tracked == this.tracked;
+  }
+}
+
+/** im-pane 无内边距，body 顶部就是整表原点。鸿蒙不依赖元素 scrollTop。 */
+export function measureConversationViewport(
+  pane: UniElement | null, body: UniElement | null, rows: number, start: number, end: number,
+  tracked: number, rowHeight: number,
+): ConversationViewport {
+  const result = new ConversationViewport();
+  result.rows = rows;
+  result.start = start;
+  result.end = end;
+  result.tracked = Math.round(tracked);
+  if (pane == null || body == null) return result;
+  try {
+    const viewport = pane.getBoundingClientRect();
+    const content = body.getBoundingClientRect();
+    const screen = uni.getWindowInfo();
+    result.width = Math.round(viewport.width);
+    result.height = Math.round(viewport.height);
+    result.top = Math.round(viewport.top);
+    result.bodyHeight = Math.round(content.height);
+    result.offset = Math.round(viewport.top - content.top);
+    result.visible = Math.max(0, Math.round(Math.min(screen.windowHeight, viewport.bottom) - Math.max(0, viewport.top)));
+    // #ifndef APP-HARMONY
+    const scrollTop = pane.scrollTop;
+    if (Number.isFinite(scrollTop)) result.scroll = Math.round(scrollTop);
+    // #endif
+    if (result.width <= 0 || result.height <= 0) {
+      result.state = "zero";
+      const parent = pane.parentElement;
+      if (parent != null) {
+        const rect = parent.getBoundingClientRect();
+        if (rect.width > 0 && rect.right > 0 && rect.left < screen.windowWidth) {
+          result.parentVisible = Math.max(0, Math.round(Math.min(screen.windowHeight, rect.bottom) - Math.max(0, rect.top)));
+        }
+      }
+    } else if (result.visible <= 0 || viewport.right <= 0 || viewport.left >= screen.windowWidth) result.state = "offscreen";
+    else if (rows == 0) result.state = "empty";
+    else if (result.bodyHeight <= 0) result.state = "no_body";
+    else if (result.offset < -1 || result.offset >= rows * rowHeight) result.state = "outside";
+    else if (result.scroll >= 0 && Math.abs(result.scroll - result.offset) > 2) result.state = "disagree";
+    else if (start >= end || end * rowHeight <= result.offset || start * rowHeight >= result.offset + result.height) result.state = "gap";
+    else result.state = "ok";
+  } catch (_error) {
+    result.state = "unavailable";
+  }
+  return result;
+}
+
+// #ifdef APP-ANDROID
+// uni 元素尺寸正常时仍可能被原生父节点裁掉。先读布局参数，再看实际尺寸和可见交集。
+function androidViewportFields(pane: UniElement): string {
+  const host = pane.getAndroidView<View>();
+  if (host == null) return " native=missing";
+  const parent = host.getParent();
+  const params = host.getLayoutParams();
+  const visible = new Rect();
+  const shown = host.getGlobalVisibleRect(visible);
+  const parentHeight = parent instanceof View ? (parent as View).getHeight() : -1;
+  const parentWidth = parent instanceof View ? (parent as View).getWidth() : -1;
+  let state = "visible";
+  if (!host.isAttachedToWindow()) state = "detached";
+  else if (!host.isShown()) state = "hidden";
+  else if (parentHeight == 0 || parentWidth == 0) state = "parent_zero";
+  else if (host.getHeight() == 0 || host.getWidth() == 0) state = "zero";
+  else if (!shown) state = "clipped";
+  return ` native=${state} lp_h=${params != null ? params.height : -1} native_h=${host.getHeight()} parent_w=${parentWidth} parent_h=${parentHeight}` +
+    ` clip_h=${shown ? visible.height() : 0} clip_w=${shown ? visible.width() : 0} native_y=${host.getScrollY()}`;
+}
+// #endif
+
+export function recordConversationViewport(
+  stage: string, owner: number, instance: string, pane: UniElement | null, sample: ConversationViewport | null,
+): void {
+  try {
+    if (!canRecordLocalDiagnosticLogs()) return;
+    let fields = `stage=${stage} owner=${owner} list_instance=${instance} foreground=${appForegroundRevision.value}`;
+    if (sample != null) {
+      fields += ` state=${sample.state} rows=${sample.rows} start=${sample.start} end=${sample.end} tracked=${sample.tracked}` +
+        ` offset=${sample.offset} scroll=${sample.scroll} w=${sample.width} h=${sample.height} y=${sample.top} visible=${sample.visible} body_h=${sample.bodyHeight}`;
+      if (sample.state == "zero") fields += ` parent_visible=${sample.parentVisible}`;
+    }
+    // #ifdef APP-ANDROID
+    if (pane != null) {
+      try { fields += androidViewportFields(pane); } catch (_error) { fields += " native=unavailable"; }
+    }
+    // #endif
+    recordDiagnosticMeasurements("conversation_viewport", "/pages/message/message", fields);
+  } catch (_error) {}
+}
+// #endif

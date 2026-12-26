@@ -223,13 +223,15 @@ export class ChatTimeline {
     }
     const previousMembers = this.chatWindowMembers;
     this.chatWindowMembers = members;
+    let measuredNodes: Map<string, UniElement> | null = null;
     previousMembers.forEach((binding: ChatWindowBinding, id: string): void => {
       if (members.get(id) === binding) return;
       // 上方行替换成占位前，保存它实际占据的高度。快速滚动时行可能尚未等到
       // 停止后的批量测量；若直接使用估算值，前置占位高度变化会带着可见消息跳动。
       const index = this.chatRowIndices.get(id);
       if (active && index != null && index < next.start && index < rows.length && rows[index] === binding.row) {
-        const node = uni.getElementById("msg-" + id);
+        if (measuredNodes == null) measuredNodes = this.readChatWindowNodes();
+        const node = measuredNodes != null ? measuredNodes.get("msg-" + id) : uni.getElementById("msg-" + id);
         if (node != null) {
           const height = node.getBoundingClientRect().height;
           if (height > 0) {
@@ -571,11 +573,51 @@ export class ChatTimeline {
     this.chatRowOffsets.replace(heights);
   }
 
+  // #ifdef APP-HARMONY
+  chatListElement: UniElement | null = null;
+  // #endif
+
+  /** 鸿蒙 getElementById 每次递归扫描页面。只读列表的直接槽位和行根，
+   * 按实际 DOM id 对齐，不能假设复用槽位的次序与数据相同。索引仅本次测量使用。 */
+  private readChatWindowNodes(): Map<string, UniElement> | null {
+    // #ifdef APP-HARMONY
+    const root = this.chatListElement;
+    if (root == null || !root.isConnected) return null;
+    const nodes = new Map<string, UniElement>();
+    const body = root.parentElement;
+    if (body != null && body.getAttribute("id") == "im-chat-body") {
+      nodes.set("im-chat-body", body);
+      const siblings = body.children;
+      for (let i = 0; i < siblings.length; i++) {
+        const sibling = siblings[i];
+        if (sibling.getAttribute("id") == "chat-window-origin") {
+          nodes.set("chat-window-origin", sibling);
+          break;
+        }
+      }
+    }
+    const slots = root.children;
+    for (let i = 0; i < slots.length; i++) {
+      const children = slots[i].children;
+      for (let j = 0; j < children.length; j++) {
+        const row = children[j];
+        const id = row.getAttribute("id");
+        if (row.isConnected && id != null && id.startsWith("msg-")) nodes.set(id, row);
+      }
+    }
+    return nodes;
+    // #endif
+    // #ifndef APP-HARMONY
+    return null;
+    // #endif
+  }
+
   private measureChatWindow(): void {
     // 惯性滚动时原生位置与上一拍的 scrollTop 不同步，不能用两者的差重算列表原点。
     if (!this.view.session.isChatActive() || this.chatScrolling.value) return;
-    const list = uni.getElementById("im-chat-body");
-    const origin = uni.getElementById("chat-window-origin");
+    const nodes = this.readChatWindowNodes();
+    const list = nodes?.get("im-chat-body") ?? uni.getElementById("im-chat-body");
+    const origin = nodes?.get("chat-window-origin") ?? uni.getElementById("chat-window-origin");
     if (list == null || origin == null) return;
     const viewport = list.getBoundingClientRect();
     if (viewport.height <= 0) return;
@@ -590,7 +632,8 @@ export class ChatTimeline {
       if (message == null) continue;
       const msgId = message.msgId;
       if (this.chatRowIndices.get(msgId) != entry.index) continue;
-      const node = uni.getElementById("msg-" + msgId);
+      // 已有当前列表的快照时，尚未挂载的行留到下一次布局，不跨页面找同名节点。
+      const node = nodes != null ? nodes.get("msg-" + msgId) : uni.getElementById("msg-" + msgId);
       if (node == null) continue;
       const height = node.getBoundingClientRect().height;
       const previous = this.chatMeasuredHeights.get(msgId);
@@ -2062,13 +2105,14 @@ export class ChatTimeline {
   /** 翻页锚点行：视口内第一条可见行（rect 判定，微信式锚定取用户正在看的行）；
       upper-threshold=50 故至多扫前几行；测量失败退回列表首行。 */
   private firstVisibleRowKey(): ImMsgRow {
-    const body = uni.getElementById("im-chat-body");
+    const nodes = this.readChatWindowNodes();
+    const body = nodes?.get("im-chat-body") ?? uni.getElementById("im-chat-body");
     if (body != null) {
       const bodyRect = body.getBoundingClientRect();
       const range = this.chatRenderWindow.value;
       for (let i = range.start; i < Math.min(range.end, this.messages.value.length); i++) {
         const row = this.messages.value[i];
-        const el = uni.getElementById(`msg-${row.msgId}`);
+        const el = nodes != null ? nodes.get("msg-" + row.msgId) : uni.getElementById("msg-" + row.msgId);
         if (el == null) continue;
         const rect = el.getBoundingClientRect();
         if (rect.height > 0 && rect.top < bodyRect.top + bodyRect.height && rect.top + rect.height > bodyRect.top + 2) {

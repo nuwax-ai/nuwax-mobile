@@ -448,6 +448,22 @@ it("background and resume defer prepared chat mounting until a pull or releases 
   expect(initialize).toHaveBeenCalledOnce();
 });
 
+it("鸿蒙预载云助理刷新时回退到同一默认智能体不重建，真实身份改变仍替换", () => {
+  const source = forPlatform(tabs, "APP-HARMONY");
+  const target = "/pages/message/chat?convId=42&convType=1&peerSubject=2&agentId=10&peerId=20&pullEntry=1";
+  const change = execute(`
+    const pullChatPrepared = { value: true };
+    ${body(source, "chatUrlParam")}
+    ${body(source, "pullTargetChange")}
+    return pullTargetChange;
+  `, { pullChatUrl: target + "&peerTag=CloudAssistant&avatar=icon" });
+  expect(change(target)).toBe("same");
+  expect(change(target.replace("peerId=20", "peerId=21"))).toBe("peer");
+  expect(change(target.replace("agentId=10", "agentId=11"))).toBe("peer");
+  expect(change(target + "&peerTag=CloudBot")).toBe("peer");
+  expect(change(target.replace("convId=42", "convId=43"))).toBe("conversation");
+});
+
 it("reuses the prepared chat when the message list returns to the same target", () => {
   const initialize = vi.fn();
   const unload = vi.fn();

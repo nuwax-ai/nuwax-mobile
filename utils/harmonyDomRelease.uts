@@ -99,6 +99,7 @@ interface HarmonyElement {
   tagName: string;
   page: NativePage | null;
   layoutNode: MeasureHost | null;
+  getNodeId(): string;
   dispose(): void;
 }
 
@@ -189,9 +190,19 @@ function disposeElement(node: ReleaseCandidate, redrawAnchorId: string): void {
     // 排版节点已不可用时照常释放。
   }
   // dispose 会清空 page，先取当页文档。
-  const document = element.tagName == "IMAGE" ? (element.page?.document ?? null) : null;
+  const image = element.tagName == "IMAGE";
+  const document = element.page?.document ?? null;
   element.dispose();
-  requestImageReleaseFrame(document, redrawAnchorId);
+  // 鸿蒙 WeakStore 的弱引用不保活元素，但键和 WeakRef 要等文档销毁才清除。
+  // 只清已成功释放且仍指向本节点的条目。运行时结构变化时保留原生清理路径。
+  try {
+    const index = document?.store?.idMap;
+    if (index != null && element.getNodeId != null) {
+      const id = element.getNodeId();
+      if (index.get(id)?.deref() === node) index.delete(id);
+    }
+  } catch (e) {}
+  if (image) requestImageReleaseFrame(document, redrawAnchorId);
 }
 
 /** 元素所属页面的文档。 */
@@ -204,8 +215,17 @@ interface NativePage {
 }
 
 interface NativeDocument {
+  store: NativeElementStore | null;
   waitNativeRender(task: () => void): void;
   getElementById(id: string): NativeRenderElement | null;
+}
+
+interface NativeElementStore {
+  idMap: Map<string, NativeElementReference>;
+}
+
+interface NativeElementReference {
+  deref(): ReleaseCandidate | null;
 }
 
 function nativeDocumentOf(node: ReleaseCandidate | null): NativeDocument | null {
@@ -432,6 +452,22 @@ export class DetachedDomReleaser {
     }
     this.queue.add(pending);
   }
+}
+
+/** 常驻宿主替换整棵组件时，框架不会销毁宿主文档。只在卸载后收集一次，
+ * 不在每次滚动更新时扫描整页。与行组件共用延迟队列和 dispose 去重。 */
+export function useReleaseUnmountedDom(redrawAnchorId: string, enabled: () => boolean): void {
+  // #ifdef APP-HARMONY
+  const instance = getCurrentInstance();
+  if (instance == null) return;
+  const proxy = instance.proxy;
+  onUnmounted((): void => {
+    if (proxy == null || !enabled()) return;
+    const root = proxy.$el as UniElement | null as ReleaseCandidate | null;
+    if (root == null || root.isConnected) return;
+    enqueueNativeRelease(root, redrawAnchorId, collectSubtreeElements(root));
+  });
+  // #endif
 }
 
 /**

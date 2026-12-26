@@ -262,6 +262,27 @@ describe("Harmony element disposal", () => {
     expect(calls).toEqual(["a"]);
   });
 
+  it("常驻文档反复替换预载页不积累已释放节点的索引，保留同 ID 的新节点", () => {
+    const idMap = new Map<string, WeakRef<object>>();
+    const page = { document: { store: { idMap } } };
+    const make = (id: string) => {
+      const node = { ...element(id, "VIEW"), isConnected: false, page: page as typeof page | null,
+        getNodeId: () => id, dispose: () => { node.page = null; } };
+      idMap.set(id, new WeakRef(node));
+      return node;
+    };
+    const old = make("slot");
+    const current = make("slot");
+    Core.disposeElement(old, "chat-window-origin");
+    for (let i = 0; i < 500; i++) Core.disposeElement(make(String(i)), "chat-window-origin");
+    expect(idMap.size).toBe(1);
+    expect(idMap.get("slot")?.deref()).toBe(current);
+    const failed = make("failed");
+    failed.dispose = () => { throw new Error("native dispose failed"); };
+    expect(() => Core.disposeElement(failed, "chat-window-origin")).toThrow();
+    expect(idMap.get("failed")?.deref()).toBe(failed);
+  });
+
   it("replaces a text's measure function so a late layout pass cannot hit the disposed element", () => {
     const text = textElement();
     // 运行时登记的测量函数会读元素自己的 frameNode，dispose 之后它是空
@@ -636,6 +657,34 @@ describe("useReleaseDetachedDom on Harmony", () => {
   }
 
   const nextTask = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+
+  it("预载聊天换代后清理整页其它节点，已排队的消息行不重复释放，仍连接的节点不动", () => {
+    const page = pageDocument();
+    const disposed: string[] = [];
+    const header = element("header", "TEXT");
+    const row = element("row", "VIEW", [element("body", "TEXT")]);
+    const editor = element("editor", "VIEW");
+    const root = element("chat", "VIEW", [header, row, editor]);
+    root.page = row.page = page.page;
+    disposable([root, header, row, row.children[0], editor], disposed);
+    let current = row;
+    const unmount: Task[] = [];
+    const api = loadUtsClass(source, "({ useReleaseDetachedDom, useReleaseUnmountedDom })", {
+      getCurrentInstance: () => ({ proxy: { $el: current } }),
+      onMounted: (hook: Task) => hook(), onUpdated: () => {},
+      onUnmounted: (hook: Task) => unmount.push(hook),
+    }, "APP-HARMONY");
+    api.useReleaseDetachedDom("chat-window-origin");
+    current = root;
+    api.useReleaseUnmountedDom("chat-window-origin", () => true);
+    detach(root);
+    unmount.forEach(fn => fn());
+    expect(disposed).toEqual([]);
+    editor.isConnected = true;
+    page.pass();
+    page.frame();
+    expect(disposed).toEqual(["body", "row", "header", "chat"]);
+  });
 
   it("binds the releaser to the component lifecycle", () => {
     const { hooks, use } = loadHarmony((): FakeNode | null => null);

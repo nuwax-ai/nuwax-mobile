@@ -629,6 +629,47 @@ function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0) {
   return { timeline, rows, restore };
 }
 
+it('鸿蒙按当前列表的消息 ID 测高，跳过占位和离屏节点，换绑后重新取高且不扫描整页', () => {
+  const globalLookup = vi.fn(() => null);
+  const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+    ...chatTimelineImports,
+    uni: { ...chatTimelineImports.uni, getElementById: globalLookup },
+    setTimeout: () => 1, createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+  }, 'APP-HARMONY');
+  const t = new Timeline({
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => '' },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { restoreCachedChatWindowRow: vi.fn(), releaseChatWindowRow: vi.fn() },
+  });
+  const rows = ['a', 'b', 'c'].map(msgId => Object.assign(new ImMsgRow(), { msgId, bodyText: msgId }));
+  t.messages.value = rows;
+  t.syncChatWindowRows();
+  t.chatRenderWindow.value = { start: 0, end: 3 };
+  const node = (id: string, top: number, height: number) => ({
+    isConnected: true, getAttribute: () => id, getBoundingClientRect: () => ({ top, height }),
+  });
+  const a = node('msg-a', 18, 82);
+  const b = node('msg-b', 100, 106);
+  const c = node('msg-c', 206, 140);
+  const body = { ...node('im-chat-body', 100, 600), children: [node('chat-window-origin', 18, 0)] };
+  const slots = [{ children: [] }, { children: [b] }, { children: [a] }, { children: [c] }];
+  t.chatListElement = { isConnected: true, parentElement: body, children: slots };
+  t.chatLastScrollTop = 82;
+  t.measureChatWindow();
+  expect(t.chatRowOffsets.at(3)).toBe(328);
+  expect(t.firstVisibleRowKey().msgId).toBe('b');
+  b.isConnected = false;
+  t.measureChatWindow();
+  expect(t.firstVisibleRowKey().msgId).toBe('c');
+  expect(t.chatRowOffsets.at(3)).toBe(328);
+  slots[1].children = [node('msg-b', 100, 150)];
+  t.measureChatWindow();
+  expect(t.chatRowOffsets.at(3)).toBe(372);
+  expect(t.firstVisibleRowKey().msgId).toBe('b');
+  expect(globalLookup).not.toHaveBeenCalled();
+});
+
 it('鸿蒙长消息在列表回调传入整窗宽度时仍给已读圈留位，分屏后按实际宽度收窄', () => {
   let windowWidth = 350;
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {

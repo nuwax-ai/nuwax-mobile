@@ -1484,6 +1484,7 @@ export class ChatMedia {
       row.imageLoading = false;
       row.imageFailed = false;
       row.mediaPrepared = false;
+      row.previewPending = false;
       row.videoCoverUrl = "";
       if (row.videoPlayUrl.startsWith("http://127.0.0.1:") || (row.videoPlayUrl.indexOf("/nuwax-media/") >= 0 && !isChatVideoPlaying(this.chatVideoKeyOf(row.msgId)))) {
         row.videoPlayUrl = "";
@@ -1496,8 +1497,29 @@ export class ChatMedia {
 
   releaseChatWindowRow(row: ImMsgRow): void {
     row.mediaPrepared = false;
+    row.previewPending = false;
     row.imageLoading = false;
-    for (let i = 0; i < row.imageAtts.length; i++) row.imageAtts[i].imageLoading = false;
+    // Android 和 iOS 把展示路径写回原址字段。离窗时还原大图，避免折返直接挂载旧路径。
+    // #ifdef APP-ANDROID || APP-IOS
+    if (this.chatPreviewPaths.has(row.imageUrl)) {
+      row.imageUrl = this.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl;
+      row.imageLoaded = false;
+    }
+    // #endif
+    for (let i = 0; i < row.imageAtts.length; i++) {
+      const attachment = row.imageAtts[i];
+      attachment.imageLoading = false;
+      // #ifdef APP-ANDROID || APP-IOS
+      if (this.chatPreviewPaths.has(attachment.url)) {
+        attachment.url = this.chatMediaOrigins.get(attachment.url) ?? attachment.url;
+        attachment.loaded = false;
+      }
+      // #endif
+      // #ifdef APP-HARMONY
+      attachment.thumbnailUrl = "";
+      attachment.loaded = false;
+      // #endif
+    }
     if (this.videoStartId.value == row.msgId) this.videoStartId.value = "";
     // #ifdef APP
     row.videoCoverUrl = "";
@@ -1515,11 +1537,6 @@ export class ChatMedia {
     if (row.imageThumbnailUrl.length > 0) {
       row.imageThumbnailUrl = "";
       row.imageLoaded = false;
-    }
-    for (let i = 0; i < row.imageAtts.length; i++) {
-      const attachment = row.imageAtts[i];
-      attachment.thumbnailUrl = "";
-      attachment.loaded = false;
     }
     this.harmonyAvaHeldIds.delete(row.msgId);
     this.scheduleChatMediaTrim();
@@ -1544,7 +1561,7 @@ export class ChatMedia {
   private restoreLocalChatImage(row: ImMsgRow, attachment: ImMsgAtt | null): void {
     const url = attachment == null ? row.imageUrl : attachment.url;
     if (url.length == 0 || isRemoteSvgUrl(url)) return;
-    if (this.restoreChatPreview(row, attachment)) return;
+    if (this.restoreChatPreview(row, attachment, true)) return;
     if (attachment == null ? row.imageFailed || row.imageRetry > 0 : attachment.imageFailed || attachment.imageRetry > 0) return;
     const original = this.chatMediaOrigins.get(url);
     const path = original != null ? (this.tallImagePaths.get(url) ?? "") :
@@ -1558,16 +1575,27 @@ export class ChatMedia {
 
   // #ifdef APP
   /** 只替换气泡显示路径。转发、再次预览和下载仍使用消息原址。 */
-  private restoreChatPreview(row: ImMsgRow, attachment: ImMsgAtt | null): boolean {
+  private restoreChatPreview(row: ImMsgRow, attachment: ImMsgAtt | null,
+    enteringWindow: boolean = false, displayedPath: string = ""): boolean {
     const url = attachment == null ? row.imageUrl : attachment.url;
     if (row.local || row.revoked || url.length == 0) return false;
     const original = this.chatMediaOrigins.get(url) ?? url;
     const path = peekLocalChatPreview(original, this.view.session.convId.value);
-    if (path.length == 0) return false;
+    if (path.length == 0 || (displayedPath.length > 0 && path != displayedPath)) return false;
+    // 文件命中不代表位图已解码。换窗先用气泡图，大图走停稳后的限流队列。
+    if (enteringWindow && (this.view.timeline.chatScrolling.value || this.view.timeline.chatRenderProtected.value)) {
+      row.previewPending = true;
+      return false;
+    }
     this.chatPreviewPaths.add(path);
     // #ifdef APP-HARMONY
-    if (attachment == null) row.imageThumbnailUrl = path;
-    else attachment.thumbnailUrl = path;
+    if (attachment == null) {
+      if (row.imageThumbnailUrl != path) row.imageLoaded = false;
+      row.imageThumbnailUrl = path;
+    } else {
+      if (attachment.thumbnailUrl != path) attachment.loaded = false;
+      attachment.thumbnailUrl = path;
+    }
     // #endif
     // #ifdef APP-ANDROID || APP-IOS
     if (url != path) this.bindChatImageSource(row, attachment, original, path);
@@ -1582,18 +1610,24 @@ export class ChatMedia {
     return true;
   }
 
+  private restoreRowPreviews(row: ImMsgRow, displayedPath: string = ""): void {
+    this.restoreChatPreview(row, null, false, displayedPath);
+    for (let i = 0; i < row.imageAtts.length; i++) {
+      this.restoreChatPreview(row, row.imageAtts[i], false, displayedPath);
+    }
+  }
+
   onChatPreviewDisplayed(original: string, request: string, path: string): void {
     if (!this.view.session.isChatCurrent()) return;
     rememberLocalChatPreview(original, request, path);
     if (peekLocalChatPreview(original, this.view.session.convId.value) != path) return;
-    // 只更新当前窗口，离屏消息在重新入窗时读取同一个索引。
+    // 只更新当前窗口内同一资源，避免翻页时把其它行暂缓的大图一起挂载。
     const rows = this.view.timeline.messages.value;
     const range = this.view.timeline.chatRenderWindow.value;
     for (let i = range.start; i < range.end && i < rows.length; i++) {
       const row = rows[i];
       if (row.historyReservedHeight > 0) continue;
-      this.restoreChatPreview(row, null);
-      for (let j = 0; j < row.imageAtts.length; j++) this.restoreChatPreview(row, row.imageAtts[j]);
+      this.restoreRowPreviews(row, path);
     }
     this.scheduleChatMediaRefresh(false);
   }
@@ -1633,14 +1667,14 @@ export class ChatMedia {
     for (let i = 0; i < row.imageAtts.length; i++) this.restoreLocalChatImage(row, row.imageAtts[i]);
     // #endif
     // #ifdef APP-HARMONY
-    // 滑动时只读内存索引，已查看的大图优先于页内缩略图。
-    if (row.imageUrl.length > 0 && !this.restoreChatPreview(row, null) && !row.imageFailed && row.imageThumbnailUrl.length == 0) {
+    // 滑动时只读内存索引，停稳后再升级已查看的大图。
+    if (row.imageUrl.length > 0 && !this.restoreChatPreview(row, null, true) && !row.imageFailed && row.imageThumbnailUrl.length == 0) {
       const original = this.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl;
       row.imageThumbnailUrl = this.restoreHarmonyPicture(original, row.imageRetry, next);
     }
     for (let i = 0; i < row.imageAtts.length; i++) {
       const attachment = row.imageAtts[i];
-      if (attachment.url.length == 0 || this.restoreChatPreview(row, attachment) || attachment.imageFailed || attachment.thumbnailUrl.length > 0) continue;
+      if (attachment.url.length == 0 || this.restoreChatPreview(row, attachment, true) || attachment.imageFailed || attachment.thumbnailUrl.length > 0) continue;
       const original = this.chatMediaOrigins.get(attachment.url) ?? attachment.url;
       attachment.thumbnailUrl = this.restoreHarmonyPicture(original, attachment.imageRetry, next);
     }
@@ -1862,6 +1896,13 @@ export class ChatMedia {
     if (this.view.timeline.chatScrolling.value) this.harmonyAvaHeldIds.add(row.msgId);
     // #endif
     this.resolveChatAvatarUrl(this.avatarRawOfRow(row));
+    // #ifdef APP
+    if (row.previewPending) {
+      row.previewPending = false;
+      this.restoreRowPreviews(row);
+      this.scheduleChatMediaRefresh(false);
+    }
+    // #endif
     if (row.imageUrl.length > 0 && !row.imageFailed && !row.imageLoaded && row.imageThumbnailUrl.length == 0) {
       await this.prepareChatRowImage(row, null, epoch, binding, userInitiated);
     }

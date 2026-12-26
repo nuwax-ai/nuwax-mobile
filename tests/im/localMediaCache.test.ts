@@ -188,11 +188,14 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复�
   const large = await file(preview);
   h.files.set("/tmp/source", 8192);
   const full = await file(original);
+  const other = "/api/f/s3/b/other.jpg";
+  const otherFull = await file(other);
   const ref = <T>(value: T) => ({ value });
   const att = Object.assign(new ImMsgAtt(), { url: original + "?ak=renewed" });
   const row = Object.assign(new ImMsgRow(), { msgId: "row", imageUrl: original, imageAtts: [att] });
   const timeline = { historyDiagnostics: { listInstance: "test" }, chatRenderWindow: ref({ start: 0, end: 1 }),
-    messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), chatRowBindingOf: () => 1, chatScrolling: ref(false) };
+    messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), chatRowBindingOf: () => 1,
+    chatScrolling: ref(false), chatRenderProtected: ref(false) };
   const session = { convId: ref("chat"), isChatCurrent: () => true, isChatActive: () => true };
   const create = (cache: typeof api) => {
     const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
@@ -221,12 +224,35 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复�
   expect(shown()).toEqual([full, full]);
   expect(localMediaResourceKey(media.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl, "")).toBe(original);
   expect(media.nextPrefetchPictureUrl(original)).toBe("");
+  // 滑动经过已经预览过的消息时，只挂轻量气泡图。已加载的缩略图不能挡住停稳后的升级。
+  timeline.chatScrolling.value = true;
+  media.releaseChatWindowRow(row);
+  media.restoreCachedChatWindowRow(row);
+  expect(shown()).toEqual([small, small]);
+  media.handleImageRenderLoaded(row, null);
+  media.handleAttImageRenderLoaded(row, att, null);
+  media.resolveRowMedia(row);
+  // 同一图集的其它页就绪，不得提前升级这行。
+  media.onChatPreviewDisplayed(other, other, otherFull);
+  expect(shown()).toEqual([small, small]);
+  timeline.chatScrolling.value = false;
+  media.resolveRowMedia(row);
+  await vi.waitFor(() => expect(media.activeChatImageWorkers()).toBe(0));
+  expect(shown()).toEqual([full, full]);
+  timeline.chatRenderProtected.value = true;
+  media.releaseChatWindowRow(row);
+  media.restoreCachedChatWindowRow(row);
+  expect(shown()).toEqual([small, small]);
+  // 渲染保护期也允许主动预览立即回填同一资源。
+  media.onChatPreviewDisplayed(original, original, full);
+  expect(shown()).toEqual([full, full]);
+  timeline.chatRenderProtected.value = false;
   media.releaseChatWindowRow(row);
   media.restoreCachedChatWindowRow(row);
   expect(shown()).toEqual([full, full]);
   expect(api.peekLocalChatImage(bubble, "chat")).toBe(small);
   expect(media.resolveChatImage).not.toHaveBeenCalled();
-  await vi.waitFor(() => expect(latestEntries(h.storage, h.dir).entries.filter(e => e.chatPreviewed)).toHaveLength(2));
+  await vi.waitFor(() => expect(latestEntries(h.storage, h.dir).entries.filter(e => e.chatPreviewed)).toHaveLength(3));
   const restarted = h.open();
   const next = create(restarted);
   const fresh = Object.assign(new ImMsgRow(), { msgId: "row", imageUrl: original + "?ak=fresh" });

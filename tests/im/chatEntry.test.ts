@@ -520,6 +520,111 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('keeps the first frame hidden
   }
 });
 
+function harmonySlowEntry() {
+  const timeline = entryLayout('APP-HARMONY', () => null);
+  timeline.messages.value[0].msgId = 'tail';
+  const element = (id: string, top: () => number, height: number) => ({
+    isConnected: true, getAttribute: () => id, getBoundingClientRect: () => ({ top: top(), height }),
+  });
+  const bottom = () => 2698 - body.scrollTop;
+  const body = {
+    ...element('im-chat-body', () => 100, 600),
+    children: [element('chat-window-origin', () => 100, 0), element('chat-bottom', bottom, 2)],
+    scrollTop: 0, scrollHeight: 2600, scrollTo: vi.fn(),
+  };
+  const slot = { children: [element('msg-tail', () => bottom() - 90, 90)] };
+  timeline.chatListElement = { isConnected: true, parentElement: body, children: [slot] };
+  return { timeline, body, slot };
+}
+
+it('鸿蒙首屏锚点和 scroll-top 落空后按原生内容高度补滚，末行真正出现才揭幕', async () => {
+  vi.useFakeTimers();
+  try {
+    const { timeline, body, slot } = harmonySlowEntry();
+    const row = slot.children.pop()!;
+    // 慢布局中第一次原生滚动也没有生效。
+    body.scrollTo.mockImplementationOnce(() => {}).mockImplementation(() => { body.scrollTop = 2000; });
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(405);
+    expect(body.scrollTo).toHaveBeenCalledTimes(2);
+    expect(body.scrollTo).toHaveBeenCalledWith(0, 2600);
+    expect(timeline.listSettled.value).toBe(false);
+    slot.children.push(row);
+    await vi.advanceTimersByTimeAsync(65);
+    expect(timeline.listSettled.value).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['布局先到', '揭幕先到'])('鸿蒙首屏被重置到顶部占位时，只修正当前列表一次（%s）', async order => {
+  vi.useFakeTimers();
+  try {
+    const { timeline, body } = harmonySlowEntry();
+    body.scrollTop = 2000;
+    timeline.scrollToBottom();
+    if (order === '布局先到') timeline.noteChatListLaidOut();
+    await vi.advanceTimersByTimeAsync(80);
+    expect(timeline.listSettled.value).toBe(true);
+    expect(body.scrollTo).not.toHaveBeenCalled();
+    body.scrollTop = 0;
+    if (order === '揭幕先到') timeline.noteChatListLaidOut();
+    await vi.advanceTimersByTimeAsync(200);
+    timeline.noteChatListLaidOut();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(body.scrollTo).toHaveBeenCalledExactlyOnceWith(0, 2600);
+    expect(timeline.resumeScrollTop.value).toBe(2600);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['touch', 'search', 'unread', 'leave', 'bottom'])('鸿蒙实测补滚不打断 %s', async scenario => {
+  vi.useFakeTimers();
+  try {
+    const { timeline, body } = harmonySlowEntry();
+    body.scrollTop = 2000;
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(400);
+    timeline.noteChatListLaidOut();
+    if (scenario !== 'bottom') body.scrollTop = 0;
+    if (scenario === 'touch') timeline.entryUserTouched = true;
+    if (scenario === 'search') timeline.pendingJumpId = 'earlier';
+    if (scenario === 'unread') timeline.unreadLocating = true;
+    if (scenario === 'leave') timeline.cancelSettle();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(body.scrollTo).not.toHaveBeenCalled();
+    expect(timeline.resumeScrollTop.value).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('鸿蒙首屏补滚尊重触摸接管，原生滚动失效时限次结束并标记超时', async () => {
+  vi.useFakeTimers();
+  try {
+    const { timeline, body } = harmonySlowEntry();
+    const reveal = vi.spyOn(timeline, 'revealChatList');
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(reveal).toHaveBeenCalledWith('timeout');
+    expect(body.scrollTo).toHaveBeenCalledTimes(2);
+    const next = harmonySlowEntry();
+    next.timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(230);
+    next.timeline.entryUserTouched = true;
+    next.timeline.entryFollowLatest = false;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(next.body.scrollTo).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('shows a short chat without waiting for overflow and lets a history target replace a pending bottom', async () => {
   vi.useFakeTimers();
   try {

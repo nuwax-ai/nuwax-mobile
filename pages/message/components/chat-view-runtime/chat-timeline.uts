@@ -368,7 +368,13 @@ export class ChatTimeline {
 
   /** 列表首次量到非零尺寸；可见空白从这一刻起算。 */
   noteChatListLaidOut(): void {
-    if (this.entryLaidOutAt == 0) this.entryLaidOutAt = Date.now();
+    if (this.entryLaidOutAt == 0) {
+      this.entryLaidOutAt = Date.now();
+      // #ifdef APP-HARMONY
+      // 首次通知不会走内容重排逻辑，慢布局时它可能晚于首屏揭幕。
+      if (this.listSettled.value) this.checkNativeEntryBottom();
+      // #endif
+    }
     // #ifdef APP-ANDROID
     // 首次定位可能早于原生排版。列表已有尺寸时接续缓存贴底，成功才撤掉
     // 原来的定时探测。若锚点仍未排版或用户已接管，不抢滚动位置。
@@ -581,7 +587,7 @@ export class ChatTimeline {
 
   /** 鸿蒙 getElementById 每次递归扫描页面。只读列表的直接槽位和行根，
    * 按实际 DOM id 对齐，不能假设复用槽位的次序与数据相同。索引仅本次测量使用。 */
-  private readChatWindowNodes(): Map<string, UniElement> | null {
+  private readChatWindowNodes(includeRows: boolean = true): Map<string, UniElement> | null {
     // #ifdef APP-HARMONY
     const root = this.chatListElement;
     if (root == null || !root.isConnected) return null;
@@ -592,12 +598,11 @@ export class ChatTimeline {
       const siblings = body.children;
       for (let i = 0; i < siblings.length; i++) {
         const sibling = siblings[i];
-        if (sibling.getAttribute("id") == "chat-window-origin") {
-          nodes.set("chat-window-origin", sibling);
-          break;
-        }
+        const id = sibling.getAttribute("id");
+        if (id == "chat-window-origin" || id == "chat-bottom") nodes.set(id, sibling);
       }
     }
+    if (!includeRows) return nodes;
     const slots = root.children;
     for (let i = 0; i < slots.length; i++) {
       const children = slots[i].children;
@@ -1384,6 +1389,10 @@ export class ChatTimeline {
    * 全部跳变不可见，定位稳定后揭幕。
    */
   cancelSettle(preserveEntry: boolean = false): void {
+    // #ifdef APP-HARMONY
+    if (this.entryLayoutTimer != 0) clearTimeout(this.entryLayoutTimer);
+    this.entryLayoutTimer = 0;
+    // #endif
     if (!preserveEntry) this.deferredAnchor = "";
     else if (!this.listSettled.value && this.settlingAnchor.length > 0) this.deferredAnchor = this.settlingAnchor;
     this.settlingAnchor = "";
@@ -1408,8 +1417,9 @@ export class ChatTimeline {
     // 只校准首屏内部坐标，不写原生滚动位置，用户接管后不再校准。
     if (!this.listSettled.value && this.settlingAnchor == "chat-bottom" && this.entryFollowLatest &&
         this.chatRenderWindow.value.start > 0 && this.chatLastScrollTop == 0 && this.view.session.isChatActive()) {
-      const body = uni.getElementById("im-chat-body");
-      const origin = uni.getElementById("chat-window-origin");
+      const nodes = this.readChatWindowNodes(false);
+      const body = nodes?.get("im-chat-body") ?? uni.getElementById("im-chat-body");
+      const origin = nodes?.get("chat-window-origin") ?? uni.getElementById("chat-window-origin");
       if (body != null && origin != null) {
         const viewport = body.getBoundingClientRect();
         const offset = viewport.top - origin.getBoundingClientRect().top;
@@ -1419,6 +1429,9 @@ export class ChatTimeline {
         }
       }
     }
+    // #endif
+    // #ifdef APP-HARMONY
+    if (!this.listSettled.value && this.settlingAnchor == "chat-bottom") this.checkNativeEntryBottom();
     // #endif
     this.settlingAnchor = "";
     this.revealChatList(reason);
@@ -1436,16 +1449,20 @@ export class ChatTimeline {
   private entryBottomLayout(): string | null {
     const rows = this.messages.value;
     if (rows.length == 0 || this.scrollAnchor.value != "chat-bottom" || !this.view.session.isChatActive()) return null;
-    const body = uni.getElementById("im-chat-body");
-    const end = uni.getElementById("chat-bottom");
+    const nodes = this.readChatWindowNodes();
+    const body = nodes?.get("im-chat-body") ?? uni.getElementById("im-chat-body");
+    const end = nodes?.get("chat-bottom") ?? uni.getElementById("chat-bottom");
     if (body == null || end == null) return null;
     const viewport = body.getBoundingClientRect();
     const anchor = end.getBoundingClientRect();
     if (viewport.height <= 0 || anchor.height <= 0) return null;
     // 屏外末行可能拿到临时高度，不能用它阻塞首次补滚。
     if (anchor.top < viewport.top || anchor.top + anchor.height > viewport.top + viewport.height + 1) return "";
+    // #ifdef APP-HARMONY
+    if (nodes != null && body.scrollHeight - body.scrollTop > viewport.height + 2) return "";
+    // #endif
     const id = rows[rows.length - 1].msgId;
-    const last = uni.getElementById("msg-" + id);
+    const last = nodes != null ? nodes.get("msg-" + id) : uni.getElementById("msg-" + id);
     if (last == null) return null;
     const row = last.getBoundingClientRect();
     if (row.height <= 0 || row.top + row.height <= viewport.top || row.top + row.height > anchor.top + 1) return null;
@@ -1482,18 +1499,46 @@ export class ChatTimeline {
   // #ifdef APP-HARMONY
   private entryOffsetUsed = false;
   private settledOffsetUsed = false;
+  private entryLayoutTimer = 0;
+
+  private canCorrectEntryBottom(): boolean {
+    return this.entryFollowLatest && !this.entryUserTouched && this.scrollAnchor.value == "chat-bottom" &&
+      this.view.session.isChatActive() && !this.unreadViewportRead && !this.unreadLocating &&
+      !this.jumpLocating && this.pendingJumpId.length == 0 && !this.historyLock.value &&
+      this.historyGaps.readBoundary.value == 0 && this.isInitialChatWindow();
+  }
+
+  // 预载和当前会话可能有同名锚点。揭幕和首次非零布局先后不定，等两者都到达后，
+  // 只从当前列表的原生父容器核对一次，避免把顶部的虚拟占位当作已贴底。
+  private checkNativeEntryBottom(): void {
+    if (this.entryLaidOutAt == 0 || this.entryLayoutTimer != 0 || !this.canCorrectEntryBottom()) return;
+    this.entryLayoutTimer = setTimeout((): void => {
+      this.entryLayoutTimer = 0;
+      if (!this.listSettled.value || this.chatScrolling.value || !this.canCorrectEntryBottom()) return;
+      const root = this.chatListElement;
+      if (root == null || !root.isConnected) return;
+      const body = root.parentElement;
+      if (body == null || !body.isConnected) return;
+      const height = body.getBoundingClientRect().height;
+      if (height <= 0 || body.scrollTop > 1 || body.scrollHeight <= height + 1) return;
+      this.settledOffsetUsed = true;
+      this.chatWindowAnchorUntil = Date.now() + 550;
+      const target = Math.ceil(body.scrollHeight);
+      this.resumeScrollTop.value = target;
+      body.scrollTo(0, target);
+      this.scheduleJumpLatestCheck(120);
+    }, 100);
+  }
 
   // 慢布局中 scroll-into-view 可能被吞掉。只在已测到末端仍在屏外时，通过
   // scroll-top 校准。若原生布局在揭幕后仍变化，仅允许首次有效距底探测再补一次。
   // 不对正在阅读、定位或前插历史的窗口写位置。
   private correctMissedEntryBottom(distance: number): boolean {
     const settled = this.listSettled.value;
-    if ((settled ? this.settledOffsetUsed : this.entryOffsetUsed) || !this.entryFollowLatest || this.entryUserTouched ||
-        this.scrollAnchor.value != "chat-bottom" || !this.view.session.isChatActive() ||
-        this.unreadViewportRead || this.unreadLocating || this.jumpLocating || this.pendingJumpId.length > 0 ||
-        this.historyLock.value || !this.isInitialChatWindow() || !(distance > 1)) return false;
-    const body = uni.getElementById("im-chat-body");
-    const origin = uni.getElementById("chat-window-origin");
+    if ((settled ? this.settledOffsetUsed : this.entryOffsetUsed) || !this.canCorrectEntryBottom() || !(distance > 1)) return false;
+    const nodes = this.readChatWindowNodes(false);
+    const body = nodes?.get("im-chat-body") ?? uni.getElementById("im-chat-body");
+    const origin = nodes?.get("chat-window-origin") ?? uni.getElementById("chat-window-origin");
     if (body == null || origin == null) return false;
     const viewport = body.getBoundingClientRect();
     if (viewport.height <= 0) return false;
@@ -1512,8 +1557,9 @@ export class ChatTimeline {
   // #endif
 
   private chatBottomVisible(): boolean {
-    const body = uni.getElementById("im-chat-body");
-    const end = uni.getElementById("chat-bottom");
+    const nodes = this.readChatWindowNodes(false);
+    const body = nodes?.get("im-chat-body") ?? uni.getElementById("im-chat-body");
+    const end = nodes?.get("chat-bottom") ?? uni.getElementById("chat-bottom");
     if (body == null || end == null) return false;
     const viewport = body.getBoundingClientRect();
     const anchor = end.getBoundingClientRect();
@@ -1528,12 +1574,23 @@ export class ChatTimeline {
       this.settleTimer = 0;
       if (version != this.settleVersion || !this.canSettleEntry()) return;
       if (this.listSettled.value && !this.entryFollowLatest) return;
-      if (this.scrollAnchor.value != "chat-bottom" || attempt >= 7) {
+      let limit = 7;
+      // #ifdef APP-HARMONY
+      const verifyEntry = !this.listSettled.value && this.canCorrectEntryBottom();
+      if (verifyEntry) limit = 10;
+      // #endif
+      if (this.scrollAnchor.value != "chat-bottom" || attempt >= limit) {
+        // #ifdef APP-HARMONY
+        this.finishSettle("timeout");
+        // #endif
+        // #ifndef APP-HARMONY
         this.finishSettle("confirm");
+        // #endif
         return;
       }
-      const body = uni.getElementById("im-chat-body");
-      const end = uni.getElementById("chat-bottom");
+      const nodes = this.readChatWindowNodes(false);
+      const body = nodes?.get("im-chat-body") ?? uni.getElementById("im-chat-body");
+      const end = nodes?.get("chat-bottom") ?? uni.getElementById("chat-bottom");
       let visible = false;
       if (body != null && end != null) {
         const viewport = body.getBoundingClientRect();
@@ -1542,6 +1599,20 @@ export class ChatTimeline {
           visible = anchor.top >= viewport.top && anchor.top + anchor.height <= viewport.top + viewport.height + 1;
           // 消息行重排可能使原定位失效，最多补定位一次。
           // #ifdef APP-HARMONY
+          // 锚点可能先于末行布局完成。仅在当前列表内核对末行，避免全页遍历。
+          if (visible && verifyEntry && nodes != null) {
+            const layout = this.entryBottomLayout();
+            visible = layout != null && layout.length > 0;
+          }
+          // 声明式锚点和 scroll-top 都可能早于原生内容高度就绪。首屏此时只剩
+          // 等高占位。仅在实测仍可滚时直接补滚，下一拍再核对，绝不用于阅读定位。
+          if (!visible && verifyEntry && (attempt == 4 || attempt == 7) && body.isConnected) {
+            const extent = body.scrollHeight;
+            if (extent - viewport.height - body.scrollTop > 1) {
+              this.chatWindowAnchorUntil = Date.now() + 550;
+              body.scrollTo(0, Math.ceil(extent));
+            }
+          }
           if (!visible && attempt == 2 && !this.listSettled.value &&
               this.correctMissedEntryBottom(anchor.top + anchor.height - viewport.top - viewport.height)) {
             this.confirmChatBottom(version, attempt + 1, false);

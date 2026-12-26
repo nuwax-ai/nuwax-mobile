@@ -68,6 +68,31 @@ function chatPage() {
 
 afterEach(() => vi.useRealTimers());
 
+it("鸿蒙聊天预载不创建未使用的弹窗容器，首次打开仍能显示和关闭", () => {
+  const popup = readFileSync("components/uni-modal-popup/uni-modal-popup.uvue", "utf8");
+  const setup = forPlatform(popup.split('<script setup lang="uts">')[1].split("</script>")[0], "APP-HARMONY")
+    .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];/gm, "");
+  function mount(inChat: boolean) {
+    const emit = vi.fn();
+    const expose = vi.fn();
+    execute(setup + "\nexpose({ renderPageContainer, open, close })", {
+      defineProps: () => ({}), withDefaults: (_: unknown, defaults: unknown) => defaults,
+      ref: (value: unknown) => ({ value }), inject: (key: string) => inChat && key === "deferPageContainer",
+      computed: vi.fn(), defineEmits: () => emit, ReliableTap: class { reset() {} },
+      watch: vi.fn(), onUnmounted: vi.fn(), registerBackInterceptionGlobals: vi.fn(), defineExpose: vi.fn(), expose,
+    });
+    return { ...expose.mock.calls[0][0], emit };
+  }
+  const sheet = mount(true);
+  expect(sheet.renderPageContainer.value).toBe(false);
+  sheet.open();
+  expect(sheet.renderPageContainer.value).toBe(true);
+  expect(sheet.emit).toHaveBeenLastCalledWith("update-visible", true);
+  sheet.close();
+  expect(sheet.emit).toHaveBeenLastCalledWith("update-visible", false);
+  expect(mount(false).renderPageContainer.value).toBe(true);
+});
+
 it("does not initialize after a fast back when the child ref has not mounted", () => {
   vi.useFakeTimers();
   const page = chatPage();

@@ -27,7 +27,7 @@ def package(target, serial, plan):
     publish = "app" if target == "both" else f"app-{target}"
     export = ["bash", "scripts/hx-cli.sh", "publish", publish, "--type", "appResource", "--project", str(ROOT)]
     if target == "android":
-        export = ["bash", "scripts/packaging/android/export_local.sh"]
+        export = ["bash", "scripts/packaging/export_local.sh", "android"]
     version = subprocess.check_output(["node", "scripts/resolve-package-profile.mjs", "locked-sdk"],
                                       cwd=ROOT, text=True).strip()
     print(f"SDK {version} · {' '.join(export)}", flush=True)

@@ -1,0 +1,82 @@
+name: 移动端手动打包
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 平台
+        type: choice
+        options: [android, ios]
+        default: android
+        required: true
+      kind:
+        description: 打包类型（release 验包，base 自定义调试基座）
+        type: choice
+        options: [release, base]
+        default: release
+        required: true
+      signing:
+        description: 证书（auto 自动匹配，Android 调试证书仅限基座）
+        type: choice
+        options: [auto, android-release, android-debug, ios-development]
+        default: auto
+        required: true
+      version:
+        description: 版本号，例如 1.5.0
+        type: string
+        required: true
+      build:
+        description: Build 号，例如 150
+        type: string
+        required: true
+
+jobs:
+  package:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'ci/nuwax-mobile'
+    runs-on: nuwax-mobile-macos
+    env:
+      MOBILE_PLATFORM: ${{ inputs.platform }}
+      MOBILE_KIND: ${{ inputs.kind }}
+      MOBILE_SIGNING: ${{ inputs.signing }}
+      MOBILE_VERSION: ${{ inputs.version }}
+      MOBILE_BUILD: ${{ inputs.build }}
+    steps:
+      - name: 检出手动指定的提交
+        shell: bash
+        env:
+          JOB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$HOME/nuwax-mobile-ci/environment.sh"
+          cd "$NUWAX_CI_HOME"
+          git init -q source
+          cd source
+          auth=$(printf 'oauth2:%s' "${JOB_TOKEN:?}" | base64 | tr -d '\r\n')
+          GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+            git fetch --no-tags --depth 1 "${CI_GITEA_BASE:-$GITHUB_SERVER_URL}/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -qf --detach FETCH_HEAD
+          git clean -ffdqx -e node_modules/ -e out/perf-packages/
+          git log -1 --format='%H %s'
+      - name: 打包并核对版本、签名和调试标志
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$HOME/nuwax-mobile-ci/environment.sh"
+          dest="$PWD/artifacts"
+          cd "$NUWAX_CI_HOME/source"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          pnpm install --frozen-lockfile --ignore-scripts --store-dir "$NUWAX_CI_HOME/cache/pnpm"
+          python3 scripts/packaging/mobile_ci.py "$dest"
+      - name: 校验并上传 Actions 产物，登记版本 Tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$HOME/nuwax-mobile-ci/environment.sh"
+          dest="$PWD/artifacts"
+          (cd "$dest" && shasum -a 256 -c SHA256SUMS)
+          cd "$NUWAX_CI_HOME/source"
+          python3 scripts/packaging/mobile_ci.py "$dest" --publish

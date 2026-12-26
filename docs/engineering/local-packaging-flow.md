@@ -252,6 +252,23 @@ pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
 - Android 5.34 性能包使用云包同版的 ML Kit 扫码 17.3.0 和卓信 ID 个推渠道 3.3.7.58976。`--compare` 从 `aapt2` 读取宿主配置，逐个比较同路径原生库的 SHA-256，输出一致数量、内容变化及双方独有的库。Android arm64 核心库或 iOS arm64 框架 UUID 不一致会失败，其他差异供排查。只检查版本时可用 `pnpm package:sdk <APK/AAB/IPA> ...`。
 - 三星对照要固定源码、手机、系统、账号、接口和会话，按[响应性能验收标准](performance-acceptance.md)采集切换、重进和滚动日志。逐项验证 targetSdk、largeHeap、原生依赖等差异。打包耗时和包体大小都不能证明运行流畅度。
 
+### Gitea 手动打包
+
+在私有仓库 `ci/nuwax-mobile` 打开「Actions → 移动端手动打包 → 运行工作流」，选择已同步、已审查的源码分支。工作流 `mobile.yml` 只接受手动触发。推送、创建 Tag 都不会触发构建。
+
+| 输入 | 用法 |
+|---|---|
+| 平台 | `android` 出 APK，`ios` 出真机 IPA |
+| 打包类型 | `release` 为独立运行的 Release 验包，`base` 为带 HBuilderX 调试通道的自定义基座 |
+| 证书 | `auto` 按平台选择 `android-release` 或 `ios-development`。仅 Android 基座可另选 `android-debug`，签名不同无法覆盖安装。iOS 需在开发描述文件设备清单内 |
+| 版本号与 Build 号 | 分别填 `1.5.0` 与 `150`，成功后登记 `v1.5.0+150`。Build 是正整数，同版本重打换新 Build |
+
+同一份 Gitea 提交可以共用一个 Tag，分别打两端、验包和基座。Tag 指向不同提交或同一产物已经归档时会中止。要补打同一批次的其他包，先确认选中分支仍指向该提交。工作流按指定版本临时生成应用资源，不回写源码。
+
+在本次 Actions 运行的产物区下载 ZIP，解压后运行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对提交、Tag、运行编号、SDK、签名指纹、耗时和文件大小。只有上传成功后才会用本仓库部署密钥登记 Tag。文件按 Actions 的保留策略存放，打包机另存一份。不会创建 Release、上传商店或安装到设备。
+
+专用 macOS Runner 使用标签 `nuwax-mobile-macos`，并发数为 1。`~/nuwax-mobile-ci/environment.sh` 按平台选择 `android/` 或 `ios/`。两端都要准备分支锁定版本的 HX 编译器和离线 SDK。Android 需要 JDK 17 和 Android SDK，iOS 需要完整 Xcode、iOS 平台、XcodeGen、CocoaPods 和临时解锁专用开发钥匙串的 `with-identity.sh`。各平台的 `source/` 会被清理，勿在其中开发。签名仅放仓外 `signing/`，日志在 `logs/build-<run_id>.log`，归档在 `artifacts/<Tag>/`。有签名权限的宿主只接受可信代码。
+
 ## 7. 容易混淆的地方
 
 1. **`make base-*` 不会自己导出资源。** 三个基座目标只消费 `unpackage/resources` 里已有的资源：Android 一开头就检查 `manifest.json`，iOS 在读完签名配置之后检查。资源不存在就报错退出，不会替你调 CLI。tester、release、base-ship 自带导出。

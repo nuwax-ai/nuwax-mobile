@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory() as tmp:
 });
 
 it('shares one fresh export, overlaps native builds and reports failures without reusing artifacts', () => {
-  execFileSync(/* @test-inputs scripts/packaging/perf_package.py scripts/packaging/check_sdk.py scripts/packaging/android/export_local.sh */ 'python3', ['-c', `
+  execFileSync(/* @test-inputs scripts/packaging/perf_package.py scripts/packaging/check_sdk.py scripts/packaging/export_local.sh */ 'python3', ['-c', `
 import json, subprocess, sys, tempfile, threading
 from pathlib import Path
 from unittest.mock import patch
@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory() as tmp:
     isolated = perf.OUT/'work/hx/resources/app-android'
     def headless(cmd, cwd, check, env=None):
         if env is None:
-            assert cmd == ['bash', 'scripts/packaging/android/export_local.sh']
+            assert cmd == ['bash', 'scripts/packaging/export_local.sh', 'android']
             file = isolated/perf.MANIFEST
             file.parent.mkdir(parents=True)
             file.write_text(json.dumps({'id':APP_ID, 'uni-app-x':{'compilerVersion':'5.34'}}))
@@ -98,5 +98,73 @@ with tempfile.TemporaryDirectory() as tmp:
             (Path(env['ANDROID_RELEASE_OUTPUT_DIR'])/'perf.apk').write_bytes(b'apk')
     with patch.object(subprocess, 'check_output', return_value='5.34'), patch.object(subprocess, 'run', headless):
         assert perf.package('android', False, False) == 0
+`]);
+});
+
+it('binds each mobile version and build to one commit and a compatible signing profile', () => {
+  execFileSync(/* @test-inputs scripts/packaging/mobile_ci.py */ 'python3', ['-c', `
+import os, sys
+from unittest.mock import patch
+sys.path.insert(0, 'scripts/packaging')
+import mobile_ci as ci
+def request(**overrides):
+    fields = dict(platform='android', kind='release', signing='auto', version='1.5.0', build='150')
+    fields.update(overrides)
+    return ci.request({'MOBILE_'+k.upper(): v for k, v in fields.items()})
+def reject(fn):
+    try: fn()
+    except ValueError: return
+    raise AssertionError('expected rejection')
+assert request(platform='ios')['signing'] == 'ios-development'
+assert request(kind='base', signing='android-debug')['signing'] == 'android-debug'
+for fields in [dict(version='1.2/3'), dict(build='0150'), dict(build='2100000001'),
+               dict(signing='android-debug'), dict(platform='ios', signing='android-release')]:
+    reject(lambda: request(**fields))
+tag = request()['tag']
+assert tag == 'v1.5.0+150' and tag != request(build='151')['tag']
+with patch.dict(os.environ, CI_TAG_URL='fixture'), patch.object(ci, 'git') as git:
+    git.return_value = ''
+    assert not ci.tag_exists(tag, 'first')
+    git.return_value = 'tagobject refs/tags/'+tag+chr(10)+'first refs/tags/'+tag+'^{}'
+    assert ci.tag_exists(tag, 'first')
+    reject(lambda: ci.tag_exists(tag, 'another'))
+`]);
+});
+
+it('uploads verifiable chunks through the configured Gitea relay before confirming the artifact', () => {
+  execFileSync(/* @test-inputs scripts/packaging/mobile_ci.py */ 'python3', ['-c', `
+import base64, hashlib, io, json, os, sys, tempfile, urllib.parse
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, 'scripts/packaging')
+import mobile_ci as ci
+with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CI_GITEA_BASE='http://relay',
+                                                      GITHUB_RUN_ID='42', ACTIONS_RUNTIME_TOKEN='fixture'):
+    name = 'v1.5.0+150'
+    files = {'test.apk': b'a' * (4 * 1024 * 1024 + 1), 'build.json': b'{}', 'SHA256SUMS': b'sum'}
+    for path, data in files.items(): (Path(tmp)/path).write_bytes(data)
+    received = {}
+    methods = []
+    def send(req, timeout):
+        assert req.host == 'relay'
+        methods.append(req.method)
+        if req.method == 'POST':
+            return io.BytesIO(json.dumps({'fileContainerResourceUrl': 'http://server'+req.selector.split('?')[0]+'/id/upload'}).encode())
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
+        if req.method == 'PUT':
+            prefix, path = query['itemPath'][0].split('/')
+            assert prefix == name
+            headers = {k.lower(): v for k, v in req.header_items()}
+            assert headers['x-actions-results-md5'] == base64.b64encode(hashlib.md5(req.data).digest()).decode()
+            assert int(headers['x-tfs-filelength']) == len(files[path])
+            start = len(received.get(path, b''))
+            received[path] = received.get(path, b'') + req.data
+            assert headers['content-range'] == f'bytes {start}-{len(received[path])-1}/{len(files[path])}'
+        else:
+            assert query['artifactName'] == [name] and received == files
+        return io.BytesIO()
+    with patch.object(ci.urllib.request, 'urlopen', send):
+        ci.upload(Path(tmp), name, {'artifact':'test.apk'})
+    assert methods == ['POST'] + ['PUT']*4 + ['PATCH']
 `]);
 });

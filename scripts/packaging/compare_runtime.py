@@ -32,12 +32,12 @@ def android(apk):
                                     and name == "name" and value == "DCLOUD_DEBUG"
                                     for node, name, value in manifest)
     with ZipFile(apk) as package:
-        libs = sorted(n for n in package.namelist() if n.startswith("lib/") and n.endswith(".so"))
-        core = {name: hashlib.sha256(package.read(f"lib/arm64-v8a/{name}")).hexdigest()
-                for name in ("libuniappx.so", "libuts-runtime.so")}
+        libs = {n: hashlib.sha256(package.read(n)).hexdigest()
+                for n in package.namelist() if n.startswith("lib/") and n.endswith(".so")}
+        core = {name: libs[f"lib/arm64-v8a/{name}"] for name in ("libuniappx.so", "libuts-runtime.so")}
         info["nativeLibraries"] = len(libs)
         info["dexBytes"] = sum(f.file_size for f in package.infolist() if re.fullmatch(r"classes\d*\.dex", f.filename))
-    return info, core, set(libs)
+    return info, core, libs
 
 
 def ios(ipa):
@@ -58,7 +58,7 @@ def ios(ipa):
             if not match:
                 raise ValueError(f"{name} 缺少 arm64 UUID")
             core[name] = match.group(1)
-    return info, core, set()
+    return info, core, {}
 
 
 def compare(cloud, local):
@@ -66,8 +66,12 @@ def compare(cloud, local):
     left, left_core, left_libs = inspect(cloud)
     right, right_core, right_libs = inspect(local)
     report = dict(cloud=left, local=right, cloudRuntime=left_core, localRuntime=right_core)
-    if left_libs != right_libs:
-        report.update(cloudOnly=sorted(left_libs - right_libs), localOnly=sorted(right_libs - left_libs))
+    if inspect is android:
+        common = left_libs.keys() & right_libs.keys()
+        changed = sorted(n for n in common if left_libs[n] != right_libs[n])
+        report.update(cloudOnly=sorted(left_libs.keys() - right_libs.keys()),
+                      localOnly=sorted(right_libs.keys() - left_libs.keys()),
+                      changedNativeLibraries=changed, matchingNativeLibraries=len(common) - len(changed))
     print(json.dumps(report, indent=2, ensure_ascii=False))
     if left_core != right_core:
         raise ValueError("arm64 核心运行库构建标识不同，请先核对 SDK 和产物处理流程")

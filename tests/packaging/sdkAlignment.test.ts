@@ -4,6 +4,8 @@ import { it } from 'vitest';
 it('checks the embedded runtime and exported compiler in APK, AAB and IPA, including same-version Android rebuilds', () => {
   execFileSync(/* @test-inputs scripts/packaging/check_sdk.py scripts/packaging/compare_runtime.py scripts/resolve-package-profile.mjs custom-base.lock.json */ 'python3', ['-c', `
 import json, os, plistlib, sys, tempfile
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from zipfile import ZipFile
 from unittest.mock import patch
@@ -54,7 +56,12 @@ with tempfile.TemporaryDirectory() as tmp:
   E: uses-sdk
     A: android:targetSdkVersion=32"""
     with patch('android.check_apk_network_security.find_aapt2'), patch('android.check_apk_network_security.dump', return_value=xml):
-        run('--compare', app, other, error='arm64')
+        with redirect_stdout(StringIO()) as output:
+            run('--compare', app, other, error='arm64')
+        text = output.getvalue()
+        report, _ = json.JSONDecoder().raw_decode(text[text.index('{'):])
+        assert report['matchingNativeLibraries'] == 1
+        assert report['changedNativeLibraries'] == ['lib/arm64-v8a/libuniappx.so']
     android(bundle, 'other')
     run(app, bundle, error='devVersion')
     ios('0.01')

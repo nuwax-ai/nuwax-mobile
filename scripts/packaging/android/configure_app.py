@@ -186,21 +186,43 @@ def configure_perf_modules() -> None:
     """清理独立性能宿主中与已排除的 AAR 配套的注册和依赖。"""
     if not is_perf_host_534():
         return
-    # 生成代码开始引用直播组件时，不能继续沿用已经裁剪的缓存工程。
-    usage = re.compile(rb"live-?player|qplayer2|com\.qiniu\.player", re.I)
+    # 新代码依赖被裁掉的模块时，不能继续沿用缓存宿主。
+    usage = re.compile(
+        rb"live-?player|qplayer2|com\.qiniu\.player|com\.(?:meishu|czhj|dcloudym)\."
+        rb"|facialRecognitionVerify|DCloudUniFacialVerify|com\.alipay\.alipaysecuritysdk\."
+        rb"|uni-?verify|com\.g\.gysdk\.|DCloudUniAd\.|androidx\.(?:activity\.)?compose\.", re.I,
+    )
     for source in APP_RESOURCES_DIR.rglob("*.kt"):
-        if usage.search(source.read_bytes()):
-            die(f"{source.name} 引用了直播播放器，请重新核对性能包依赖")
+        used = usage.search(source.read_bytes())
+        if used:
+            die(f"{source.name} 引用了 {used[0].decode()}，请重新核对性能包依赖")
 
     gradle = PROJ / "app/build.gradle"
     text = gradle.read_text()
     if "'**/uni-live-player-release.aar'" not in text:
         die("未找到 SDK 性能包排除清单")
+    # 1.5.0 (150) 云包的 libbarhopper_v3.so 来自 ML Kit 17.3.0。
+    barcode = 'implementation "com.google.mlkit:barcode-scanning:17.3.0"'
+    text = text.replace('implementation "com.google.mlkit:barcode-scanning:17.2.0"', barcode)
+    if text.count(barcode) != 1:
+        die("扫码依赖已变更，请重新核对云包版本")
+    # 个推间接引入的卓信 ID 需要与云包的 libzxprotect.so 同版。
+    zxid = 'implementation "com.zxid.sdk:sdk-prod-channel-getui:3.3.7.58976"'
+    if "com.zxid.sdk:sdk-prod-channel-getui:" not in text:
+        text = text.replace(barcode, f"{barcode}\n    {zxid}")
+    if text.count(zxid) != 1:
+        die("卓信 ID 依赖已变更，请重新核对云包版本")
     # 组件注册、组件 AAR 和独立的七牛依赖必须同步移除。保留 video 所用的 Media3。
-    text = re.sub(r"(?m)^[ \t]*'.*DCloudUniLivePlayer\.UniLivePlayerExtApiComponentsRegister.*' *\+ *\n", "", text)
-    text = re.sub(r"(?m)^[ \t]*'.*DCloudUniAd\.AdComponent.*' *\+ *\n", "", text)
+    for registration in (
+        "DCloudUniLivePlayer.UniLivePlayerExtApiComponentsRegister",
+        "DCloudUniAd.AdComponent",
+        "DCloudUniVerify.UniVerifyExtApiPagesRegister",
+    ):
+        text = re.sub(rf"(?m)^[ \t]*'.*{re.escape(registration)}.*' *\+ *\n", "", text)
+        if registration in text:
+            die(f"SDK 注册格式变化，请核对 {registration}")
     text = re.sub(r'(?m)^[ \t]*implementation "com\.qiniu:(?:qplayer2-core|happy-dns):[^"\n]+"[ \t]*\n', "", text)
-    if "DCloudUniLivePlayer" in text or "com.qiniu:qplayer2-core:" in text or "DCloudUniAd.AdComponent" in text:
+    if "DCloudUniLivePlayer" in text or "com.qiniu:qplayer2-core:" in text:
         die("SDK 直播播放器依赖格式变化，请核对宿主清单")
     gradle.write_text(text)
 
@@ -938,10 +960,15 @@ def patch_sdk_libs_excludes(gradle_path: Path) -> None:
     ]
     perf = is_perf_host_534() and gradle_path == PROJ / "app/build.gradle"
     if perf:
+        # 云包保留 Canvas，SDK 示例也已注册 CanvasComponent。
+        excludes.remove("'**/uni-canvas-component-release.aar'")
         # 5.34 的广告适配器和广告 SDK 分开分发。缓存宿主也须刷新完整清单。
         excludes += [
             "'**/uni-live-player-release.aar'",
             "'**/ms-sdk_*.aar'", "'**/wind-common.aar'", "'**/YmDCloudymSdk*.aar'",
+            # 官方 5.34 文件名是 DeepSec，原有 deepSec 通配符未命中。保留支付 SDK。
+            "'**/APSecuritySDK-DeepSec-*.aar'",
+            "'**/uni-verify-release.aar'", "'**/GY-*.aar'",
         ]
     # vapor 模式（5.21+）：运行时由 app/vapor-libs 提供，排除 SDK/libs 副本以免重复类。
     # VDOM 模式（如 5.15）：运行时必须从 SDK/libs 取，绝不能排除，否则断运行时。

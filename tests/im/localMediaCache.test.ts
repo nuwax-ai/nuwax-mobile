@@ -1,6 +1,9 @@
 import { expect, it, vi } from "vitest";
 import { LocalMediaEntry, LocalMediaIndex, localMediaResourceKey } from "../../utils/im/localMediaIndex.uts";
 import { loadUtsClass } from "./runtimeHarness";
+import { ImMsgAtt, ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
+import { ChatThumbnailCache } from "../../utils/im/chatThumbnailCache.uts";
+import { IMAGE_CHAT_WIDTH, imageWidthVariant } from "../../utils/im/imageWidthVariant.uts";
 import { LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia } from "../../utils/im/localMediaManagement.uts";
 
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("shares completed media across views, and isolates accounts on %s", async (platform) => {
@@ -158,6 +161,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
     readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
     recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
     peekLocalChatAvatar: typeof peekLocalChatAvatar == 'function' ? peekLocalChatAvatar : null,
+    peekLocalChatPreview, rememberLocalChatPreview, forgetLocalChatPreview,
     flushVideoBlockIndex, resolveLocalMediaFile, peekLocalChatImageSize, rememberLocalChatImageSize, peekLocalChatImage, peekVerifiedLocalChatImage, peekLocalVideoAspect, peekLocalVideoDuration, rememberLocalVideoMetadata, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia, noteLocalMediaScroll
   })`, {
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs,
@@ -166,11 +170,83 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
     getAuthSessionIdentity: () => identity.session,
     getApiBaseUrl: () => identity.origin, getImSessionStamp: getSessionStamp,
     getCachedMyInfo: () => identity.user ? { userId: identity.user } : null, recordDiagnosticMeasurements: vi.fn(),
-    LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, setTimeout: (fn: () => void, ms: number) => ms <= 300 || ms === 8000 ? setTimeout(fn, ms) : 0,
+    LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, IMAGE_CHAT_WIDTH, setTimeout: (fn: () => void, ms: number) => ms <= 300 || ms === 8000 ? setTimeout(fn, ms) : 0,
     LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia,
   }, platform);
   return { dir, indexPath, files, storage, fs, open, settings, identity };
 }
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("主图与图文附件只复用展示过的大图，重启换签后仍优先原图 %s", async platform => {
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+  const api = h.open();
+  const original = "/api/f/s3/b/photo.jpg";
+  const preview = original + "?w=1280";
+  const bubble = original + "?w=448";
+  const file = (url: string) => api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/source");
+  const small = await file(bubble);
+  h.files.set("/tmp/source", 4096);
+  const large = await file(preview);
+  h.files.set("/tmp/source", 8192);
+  const full = await file(original);
+  const ref = <T>(value: T) => ({ value });
+  const att = Object.assign(new ImMsgAtt(), { url: original + "?ak=renewed" });
+  const row = Object.assign(new ImMsgRow(), { msgId: "row", imageUrl: original, imageAtts: [att] });
+  const timeline = { historyDiagnostics: { listInstance: "test" }, chatRenderWindow: ref({ start: 0, end: 1 }),
+    messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), chatRowBindingOf: () => 1, chatScrolling: ref(false) };
+  const session = { convId: ref("chat"), isChatCurrent: () => true, isChatActive: () => true };
+  const create = (cache: typeof api) => {
+    const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+      ...cache, ref, imageWidthVariant, IMAGE_CHAT_WIDTH, ChatThumbnailCache, ChatAudioPlayback: class {},
+      chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {}, isRemoteSvgUrl: () => false,
+      localMediaResourceKey, getApiBaseUrl: () => "", getImSessionStamp: () => "session",
+    }, platform);
+    const media = new Media({ timeline, session });
+    vi.spyOn(media, "avatarRawOfRow").mockReturnValue("");
+    vi.spyOn(media, "scheduleChatMediaTrim").mockImplementation(() => {});
+    vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+    vi.spyOn(media, "refreshChatWindowMedia").mockImplementation(() => {});
+    vi.spyOn(media, "resolveChatImage").mockRejectedValue(new Error("unexpected network request"));
+    return media;
+  };
+  const shown = () => [row.imageThumbnailUrl || row.imageUrl, att.thumbnailUrl || att.url];
+  const media = create(api);
+  media.restoreCachedChatWindowRow(row);
+  expect(shown()).toEqual([small, small]);
+  media.onChatPreviewDisplayed(original, preview, small);
+  expect(shown()).toEqual([small, small]);
+  media.onChatPreviewDisplayed(original, preview, large);
+  expect(shown()).toEqual([large, large]);
+  media.onChatPreviewDisplayed(original, original, full);
+  media.onChatPreviewDisplayed(original, preview, large);
+  expect(shown()).toEqual([full, full]);
+  expect(localMediaResourceKey(media.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl, "")).toBe(original);
+  expect(media.nextPrefetchPictureUrl(original)).toBe("");
+  media.releaseChatWindowRow(row);
+  media.restoreCachedChatWindowRow(row);
+  expect(shown()).toEqual([full, full]);
+  expect(api.peekLocalChatImage(bubble, "chat")).toBe(small);
+  expect(media.resolveChatImage).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(latestEntries(h.storage, h.dir).entries.filter(e => e.chatPreviewed)).toHaveLength(2));
+  const restarted = h.open();
+  const next = create(restarted);
+  const fresh = Object.assign(new ImMsgRow(), { msgId: "row", imageUrl: original + "?ak=fresh" });
+  timeline.messages.value = [fresh];
+  await next.prepareChatRowImage(fresh, null, next.chatWindowMediaEpoch, 1, false);
+  expect(fresh.imageThumbnailUrl || fresh.imageUrl).toBe(full);
+  expect(next.resolveChatImage).not.toHaveBeenCalled();
+  h.identity.user = "bob";
+  expect(restarted.peekLocalChatPreview(original, "chat")).toBe("");
+  h.identity.user = "alice";
+  next.handleImageRenderError(fresh);
+  expect(fresh.imageThumbnailUrl || fresh.imageUrl).toBe(large);
+  next.handleImageRenderError(fresh);
+  expect(fresh.imageThumbnailUrl || fresh.imageUrl).toBe(small);
+  expect(restarted.peekVerifiedLocalChatImage(original, "chat")).toBe(full);
+  expect(fresh.imageFailed).toBe(false);
+  restarted.rememberLocalChatPreview(original, original, full);
+  expect(restarted.clearLocalMedia("image", "chat")).toBe(0);
+  expect(restarted.peekLocalChatPreview(original, "chat")).toBe("");
+});
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("waits until scrolling stops before committing avatar writes on %s", async platform => {
   vi.useFakeTimers();

@@ -59,6 +59,7 @@ interface FileResultCallback {
  */
 interface ViewerFileProvider {
     fun fetchFile(url: String, cb: FileResultCallback)
+    fun onDisplayed(url: String, path: String)
 }
 
 /**
@@ -459,7 +460,9 @@ private class PagerHost(
             var p = pages[i]
             if (p == null) {
                 // 单击关闭与返回手势同一转场（缩放回缩略图原位），不再硬切
-                val created = PageView(context, { closeWithTransition() }, save, files, fileCache, snapshots)
+                val created = PageView(context, { closeWithTransition() }, save, files, fileCache, snapshots) {
+                    !closing && currentPage() === it
+                }
                 pages[i] = created
                 addView(created, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
                 val u = urls[i]
@@ -468,6 +471,8 @@ private class PagerHost(
             }
             p.translationX = d * w
         }
+        // 邻页可能已在屏外解码，真正翻到它时再通知气泡。
+        currentPage()?.reportDisplayed()
     }
 
     private fun canPage(): Boolean {
@@ -599,7 +604,8 @@ private class PageView(
     private val save: (String) -> Unit,
     private val files: ViewerFileProvider,
     private val fileCache: MutableMap<String, String>,
-    private val snapshots: PreviewSnapshots
+    private val snapshots: PreviewSnapshots,
+    private val isCurrent: (PageView) -> Boolean
 ) : FrameLayout(context) {
 
     val ssiv = SubsamplingScaleImageView(context)
@@ -612,6 +618,13 @@ private class PageView(
     private var frescoBacked = false
     /** 首帧渐显只播一次（相邻页预加载时也会走到 onReady，此时页面在屏外，播了也无感）。 */
     private var revealed = false
+    private var reported = false
+
+    fun reportDisplayed() {
+        if (reported || !ssiv.isReady || !isCurrent(this) || fileUrl.isEmpty()) return
+        reported = true
+        files.onDisplayed(url, fileUrl)
+    }
 
     init {
         setBackgroundColor(Color.TRANSPARENT)   // 黑底由 PagerHost 的 scrim 承担（关闭时要单独渐隐）
@@ -623,6 +636,7 @@ private class PageView(
                 lastFrame.visibility = View.GONE
                 lastFrame.setImageDrawable(null)
                 revealFirstFrame()
+                reportDisplayed()
                 val sW = ssiv.sWidth
                 val sH = ssiv.sHeight
                 if (sW <= 0 || sH <= 0 || width <= 0 || height <= 0) return

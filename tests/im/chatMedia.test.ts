@@ -8,7 +8,7 @@ import { loadUtsClass as loadRuntimeClass } from "./runtimeHarness";
 function loadUtsClass(path: string, name: string, scope: Record<string, unknown>, platform?: string) {
   return loadRuntimeClass(path, name, {
     getImSessionStamp: () => "session", getApiBaseUrl: () => "", localMediaResourceKey, CHAT_THUMBNAIL_VARIANT: "chat-thumb-v1-448",
-    peekLocalChatImage: () => "", lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
+    peekLocalChatImage: () => "", peekLocalChatPreview: () => "", lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     resolveCachedDisplayImageUrl: async () => "",
     isBundledStaticPath: (url: string) => url.startsWith("/static/"),
@@ -894,6 +894,32 @@ it("does not reuse an image task started before a user retry", async () => {
   pending[1]("/cache/recovered.jpg");
   await vi.waitFor(() => expect(row.imageUrl).toBe("/cache/recovered.jpg"));
   expect(media.chatMediaOrigins.has("/cache/broken.jpg")).toBe(false);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("晚到的缩略图不能覆盖已预览的原图 %s", async platform => {
+  const ref = <T>(value: T) => ({ value });
+  const original = "/api/f/s3/b/photo.jpg";
+  const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: original });
+  const timeline = { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]),
+    chatRenderWindow: ref({ start: 0, end: 1 }), chatScrolling: ref(false), chatRowBindingOf: () => 1,
+    historyDiagnostics: { listInstance: "test" } };
+  let preview = "";
+  let finish!: (path: string) => void;
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, imageWidthVariant, IMAGE_CHAT_WIDTH, ChatThumbnailCache, ChatAudioPlayback: class {},
+    chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    peekLocalChatPreview: () => preview,
+    rememberLocalChatPreview: (_original: string, _request: string, path: string) => { preview = path; },
+    lookupLocalMediaFile: () => new Promise<string>(resolve => { finish = resolve; }),
+  }, platform);
+  const media = new Media({ timeline, session: { convId: ref("chat"), isChatActive: () => true, isChatCurrent: () => true } });
+  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+  const load = media.prepareChatRowImage(row, null, media.chatWindowMediaEpoch, 1, false);
+  media.onChatPreviewDisplayed(original, original, "/cache/original.jpg");
+  finish("/cache/thumbnail.jpg");
+  await load;
+  expect(row.imageThumbnailUrl || row.imageUrl).toBe("/cache/original.jpg");
+  expect(row.imageLoading || row.imageFailed).toBe(false);
 });
 
 it("restores a cached width variant without creating a thumbnail", () => {

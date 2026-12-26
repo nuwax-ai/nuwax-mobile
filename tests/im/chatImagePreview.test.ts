@@ -10,7 +10,7 @@ it.each(["APP-ANDROID"])("opens original image URLs instead of display variants 
   const nativeViewer = vi.fn(() => true);
   const Preview = loadUtsClass("pages/message/components/chat-view-runtime/chat-media-preview.uts", "ChatMediaPreview", {
     ref: (value: unknown) => ({ value }), isRemoteSvgUrl: () => false,
-    openNativeImageViewer: nativeViewer, previewImageCompat: preview, getImSessionStamp: () => "session",
+    openNativeImageViewer: nativeViewer, previewImageCompat: preview, getImSessionStamp: () => "session", getLocalMediaCacheRevision: () => 0,
   }, platform);
   const view = new Preview({
     session: { convId: { value: "conversation" }, isChatCurrent: () => true },

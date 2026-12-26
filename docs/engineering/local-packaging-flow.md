@@ -247,7 +247,7 @@ pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
 ```
 
 - 每次独立输出到 `out/perf-packages/<本次目录>/`。`timings.json` 记录源码提交、SDK、导出和各端耗时、成功状态与总墙钟时间。比较冷、热构建时分开统计，双端并行耗时看 `totalSeconds`。
-- Android 走正式签名 Release APK，检查默认生产接口，复用独立 Gradle 工程。5.34 性能包排除示例自带的七牛直播组件和 Compose UI 依赖，保留 Media3。导出的 Kotlin 如开始引用直播组件，构建会中止，需先核对依赖。iOS 用独立 Release 宿主与 Apple Development 签名，设备须在开发描述文件内。两者都不会安装、上传或替换调试基座。先在目标系统验证冷启动，尤其注意 iOS 27 的 Release 启动风险。
+- Android 走正式签名 Release APK，检查默认生产接口，复用独立 Gradle 工程。5.34 性能包排除示例自带的七牛直播组件、Compose UI 依赖和未使用的广告 SDK，保留 Media3。导出的 Kotlin 如开始引用直播组件，构建会中止，需先核对依赖。iOS 用独立 Release 宿主与 Apple Development 签名，设备须在开发描述文件内。两者都不会安装、上传或替换调试基座。先在目标系统验证冷启动，尤其注意 iOS 27 的 Release 启动风险。
 - 5.34 独立性能宿主按 1.5.0 (150) 云包设置 `targetSdk 32`、`largeHeap=true`、`extractNativeLibs=true`（原生库压缩后安装解压），保持 `compileSdk` 不变。仅此本地对照 APK 将 `ExpiredTargetSdkVersion` 降为警告，不能用于上架。普通发行包和基座保留原配置。更换云包后先用下方命令复核。
 - `--compare` 用 Android 的 `aapt2` 和 arm64 核心库 SHA-256，或 macOS 的 `dwarfdump` 和 iOS arm64 框架 UUID。构建标识不一致会失败。宿主配置、应用版本和原生库差异仅供排查，缺失字段表示未显式声明。只检查版本时可用 `pnpm package:sdk <APK/AAB/IPA> ...`。
 - 三星对照要固定源码、手机、系统、账号、接口和会话，按[响应性能验收标准](performance-acceptance.md)采集切换、重进和滚动日志。逐项验证 targetSdk、largeHeap、原生依赖等差异。打包耗时和包体大小都不能证明运行流畅度。

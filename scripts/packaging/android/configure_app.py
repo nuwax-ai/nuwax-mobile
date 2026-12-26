@@ -182,8 +182,8 @@ def is_perf_host_534() -> bool:
     return True
 
 
-def configure_perf_player() -> None:
-    """5.34 官方示例附带七牛直播播放器。仅在性能包专用工程中按实际用量裁剪。"""
+def configure_perf_modules() -> None:
+    """清理独立性能宿主中与已排除的 AAR 配套的注册和依赖。"""
     if not is_perf_host_534():
         return
     # 生成代码开始引用直播组件时，不能继续沿用已经裁剪的缓存工程。
@@ -194,16 +194,13 @@ def configure_perf_player() -> None:
 
     gradle = PROJ / "app/build.gradle"
     text = gradle.read_text()
-    exclude = "'**/uni-live-player-release.aar'"
-    if exclude not in text:
-        anchor = "'**/uni-live-pusher-release.aar'"
-        if anchor not in text:
-            die("未找到 SDK 直播组件排除清单")
-        text = text.replace(anchor, f"{anchor}, {exclude}", 1)
+    if "'**/uni-live-player-release.aar'" not in text:
+        die("未找到 SDK 性能包排除清单")
     # 组件注册、组件 AAR 和独立的七牛依赖必须同步移除。保留 video 所用的 Media3。
     text = re.sub(r"(?m)^[ \t]*'.*DCloudUniLivePlayer\.UniLivePlayerExtApiComponentsRegister.*' *\+ *\n", "", text)
+    text = re.sub(r"(?m)^[ \t]*'.*DCloudUniAd\.AdComponent.*' *\+ *\n", "", text)
     text = re.sub(r'(?m)^[ \t]*implementation "com\.qiniu:(?:qplayer2-core|happy-dns):[^"\n]+"[ \t]*\n', "", text)
-    if "DCloudUniLivePlayer" in text or "com.qiniu:qplayer2-core:" in text:
+    if "DCloudUniLivePlayer" in text or "com.qiniu:qplayer2-core:" in text or "DCloudUniAd.AdComponent" in text:
         die("SDK 直播播放器依赖格式变化，请核对宿主清单")
     gradle.write_text(text)
 
@@ -939,13 +936,20 @@ def patch_sdk_libs_excludes(gradle_path: Path) -> None:
         "'**/APSecuritySDK-deepSec-*.aar'", "'**/Android-AliyunFaceGuard-*.aar'", "'**/aliyun-*.aar'",
         "'**/facialRecognitionVerify-*.aar'", "'**/uni-facialVerify-*.aar'",
     ]
+    perf = is_perf_host_534() and gradle_path == PROJ / "app/build.gradle"
+    if perf:
+        # 5.34 的广告适配器和广告 SDK 分开分发。缓存宿主也须刷新完整清单。
+        excludes += [
+            "'**/uni-live-player-release.aar'",
+            "'**/ms-sdk_*.aar'", "'**/wind-common.aar'", "'**/YmDCloudymSdk*.aar'",
+        ]
     # vapor 模式（5.21+）：运行时由 app/vapor-libs 提供，排除 SDK/libs 副本以免重复类。
     # VDOM 模式（如 5.15）：运行时必须从 SDK/libs 取，绝不能排除，否则断运行时。
     is_vapor = (PROJ / "app" / "vapor-libs").is_dir()
     if is_vapor:
         excludes = ["'**/app-runtime-release.aar'", "'**/uts-runtime-release.aar'"] + excludes
     new_exclude = "exclude: [" + ", ".join(excludes) + "]"
-    if "**/uni-facialVerify-*.aar" in text:
+    if not perf and "**/uni-facialVerify-*.aar" in text:
         print(f"✓ SDK libs exclude 已是规范化清单(vapor={is_vapor}): {gradle_path.relative_to(PROJ)}")
         return
     text2, n = re.subn(
@@ -1125,7 +1129,7 @@ def main() -> None:
     hide_leakcanary_launcher_entry()
     patch_sdk_libs_excludes(PROJ / "app" / "build.gradle")
     patch_sdk_libs_excludes(PROJ / "uniappx" / "build.gradle")
-    configure_perf_player()
+    configure_perf_modules()
     patch_gradle_properties()
     configure_manifest()
     configure_app_manifest()

@@ -103,7 +103,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `custom.perf.app_memory` | 三端前台页面显示、回前台，以及 Android 与 iOS 聊天窗口活动共用 15 秒节流，内存告警可立即采样。按路由、`trigger` 和时间关联已有事件。Android 记录 Java 堆用量和上限、原生堆分配量及可用时的 PSS，iOS 记录 footprint 和 RSS，鸿蒙复用上述 VM、原生堆和进程指标。单位为 KiB，不同口径不能相加。 |
 | `custom.perf.tab_response` | 记录已提交的底栏切换或双击定位未读。`from` 为来源路由，`queue_ms` 为合并密集点击时的等待，`handler_ms` 为切换处理时间，`ui_commit_ms` 为被采样输入到 Vue 更新提交的总时间，`coalesced` 为本次切换合并的其他待处理输入数。 |
 | `custom.perf.conversation_list_tap` | 消息会话行的按下、抬手、取消、后备点击、激活与拦截。抬手的 `pressed=1` 表示已触发行点击态，`reason` 说明手势判定或拦截原因。用本地 `interaction` 序号关联后续跳转。日志不包含会话 ID、触摸坐标或聊天内容。 |
-| `custom.perf.conversation_navigation` | `entry` 区分会话、联系人和团队。`stage` 区分发起跳转、拦截重复操作、重试、跳转成功、失败和取消。消息会话行通过 `interaction` 关联点击日志。`duration_ms` 从接收操作起算；日志不包含会话 ID 或目标 URL。 |
+| `custom.perf.conversation_navigation` | `entry` 区分会话、群组、联系人和团队。`stage` 区分发起跳转、拦截重复操作、重试、跳转成功、失败和取消。活跃列表再次点按时，`stage=recovered` 记录被释放的旧操作，`reason` 区分尚未发起跳转（`prepare_timeout`）、未收到跳转结果（`route_timeout`）和已回调成功但来源页未执行隐藏清理（`hide_timeout`）。消息会话行通过 `interaction` 关联点击日志。`duration_ms` 从接收操作起算。日志不包含会话 ID 或目标 URL。 |
 | `custom.diagnostics.export.finished` | `status=1` 保存成功，`2` 用户取消，`3` 保存失败。`files` 为选中的原日志数量。 |
 
 头像汇总在显示或回前台时立即记录一次，约 750 ms 后再汇报首轮活动。后续头像活动按 4 秒合并，列表隐藏时结算，静置期间不持续写日志。`layers` 只统计已绑定头像地址的图片层，`load_max_ms` 从绑定图片到收到加载结果，包含网络、解码及派发等待。`image_max_px` 是期间加载事件上报的最大像素数，用于识别大图。进程 RSS/PSS 和 ArkTS 堆趋势需与同一时段的设备采样对齐。

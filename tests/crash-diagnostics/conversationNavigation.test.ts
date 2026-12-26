@@ -39,6 +39,54 @@ it("keeps one route transition outstanding across repeated row taps", () => {
   expect(navigation.begin("contact")).toBeGreaterThan(first);
 });
 
+it.each([true, false])("recovers on the next tap if the list never hides (success callback: %s)", (acknowledged) => {
+  const { navigation, attempts, setVisible } = fixture();
+  const first = navigation.beginTraced("conversation", "1-2-1");
+  navigation.open(first, "/pages/message/chat?convId=old");
+  if (acknowledged) attempts[0].success();
+  vi.advanceTimersByTime(1999);
+  expect(navigation.beginTraced("conversation", "1-2-2")).toBe(0);
+  vi.advanceTimersByTime(1);
+  setVisible(false);
+  expect(navigation.beginTraced("conversation", "1-2-3")).toBe(0);
+  setVisible(true);
+  expect(attempts).toHaveLength(1);
+  const next = navigation.beginTraced("conversation", "1-2-4");
+  expect(next).toBeGreaterThan(first);
+  navigation.open(next, "/pages/message/chat?convId=new");
+  if (!acknowledged) attempts[0].fail("router locked");
+  vi.advanceTimersByTime(80);
+  expect(attempts.map(a => a.url)).toEqual(["/pages/message/chat?convId=old", "/pages/message/chat?convId=new"]);
+  expect(navigation.canContinue(next)).toBe(true);
+  const recovery = record.mock.calls.filter(call => call[2].startsWith("stage=recovered"));
+  expect(recovery).toHaveLength(1);
+  expect(recovery[0][2]).toContain("interaction=1-2-1 reason=" + (acknowledged ? "hide_timeout" : "route_timeout"));
+  expect(JSON.stringify(record.mock.calls)).not.toContain("convId");
+});
+
+it("protects slow contact resolution and gives the actual route its own guard window", () => {
+  const { navigation } = fixture();
+  const contact = navigation.begin("contact");
+  vi.advanceTimersByTime(5000);
+  expect(navigation.begin("conversation")).toBe(0);
+  navigation.open(contact, "/pages/message/chat");
+  expect(navigation.begin("conversation")).toBe(0);
+  vi.advanceTimersByTime(2000);
+  expect(navigation.begin("conversation")).toBeGreaterThan(contact);
+});
+
+it("does not let an abandoned request open over the next row after minutes on the list", () => {
+  const { navigation, attempts } = fixture();
+  const first = navigation.begin("space");
+  vi.advanceTimersByTime(239224);
+  const next = navigation.beginTraced("conversation", "1-2-62");
+  expect(next).toBeGreaterThan(first);
+  navigation.open(first, "/stale");
+  navigation.resolveFailed(first);
+  navigation.open(next, "/current");
+  expect(attempts.map(a => a.url)).toEqual(["/current"]);
+});
+
 it("allows one locked retry and releases the guard after a final failure", () => {
   const { navigation, attempts } = fixture();
   navigation.open(navigation.begin("conversation"), "/pages/message/chat");

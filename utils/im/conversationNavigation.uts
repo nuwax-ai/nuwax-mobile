@@ -1,6 +1,8 @@
+import { API_TIMEOUT } from "@/constants/api.constants";
 import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
 
 const ROUTE_RETRY_DELAY_MS = 80;
+const ROUTE_GUARD_MS = 2000;
 
 type ConversationNavigation = {
   begin: (origin: string) => number;
@@ -16,6 +18,8 @@ export function createConversationNavigation(source: string, isActive: () => boo
   let sequence = 0;
   let pending = 0;
   let startedAt = 0;
+  let routeStartedAt = -1;
+  let routeOpened = false;
   let entry = "";
   let interaction = "";
   let retryTimer = 0;
@@ -47,15 +51,27 @@ export function createConversationNavigation(source: string, isActive: () => boo
       if (trace.length > 0) record("blocked", origin, Date.now(), 0, trace, "source_inactive");
       return 0;
     }
+    const now = Date.now();
     if (pending != 0) {
-      if (trace.length > 0 || !blockedLogged) {
-        blockedLogged = true;
-        record("blocked", origin, startedAt, 0, trace, "navigation_pending");
+      // 正常由来源页隐藏解锁。若回调或隐藏事件丢失，只在活跃列表再次点按时接管，不自动重跳。
+      const routing = routeStartedAt >= 0;
+      const resolving = !routing && (entry == "contact" || entry == "space" || entry == "team");
+      const elapsed = now - (routing ? routeStartedAt : startedAt);
+      if (elapsed >= 0 && elapsed < (resolving ? API_TIMEOUT : ROUTE_GUARD_MS)) {
+        if (trace.length > 0 || !blockedLogged) {
+          blockedLogged = true;
+          record("blocked", origin, startedAt, 0, trace, "navigation_pending");
+        }
+        return 0;
       }
-      return 0;
+      const reason = routing ? (routeOpened ? "hide_timeout" : "route_timeout") : "prepare_timeout";
+      record("recovered", entry, startedAt, 0, interaction, reason);
+      cancel();
     }
     pending = ++sequence;
-    startedAt = Date.now();
+    startedAt = now;
+    routeStartedAt = -1;
+    routeOpened = false;
     entry = origin;
     interaction = trace;
     blockedLogged = false;
@@ -80,6 +96,8 @@ export function createConversationNavigation(source: string, isActive: () => boo
         if (trace.length > 0) record("cancelled", origin, start, attempt, trace, "source_inactive");
         return;
       }
+      // 联系人和团队可能先等接口，跳转防重从实际调用 navigateTo 起算。
+      routeStartedAt = Date.now();
       let settled = false;
       const fail = (error: string): void => {
         if (settled) return;
@@ -111,6 +129,7 @@ export function createConversationNavigation(source: string, isActive: () => boo
           success: () => {
             if (settled) return;
             settled = true;
+            if (ticket == pending) routeOpened = true;
             // The source page may already be hidden when success arrives.
             record("opened", origin, start, attempt, trace);
           },

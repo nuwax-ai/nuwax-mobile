@@ -88,7 +88,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS", "H5", "MP-WEIXIN"])(
   "keeps a later send below older messages from a higher sequence segment on %s",
   platform => {
     const record = loadUtsClass("pages/message/components/chat-view-model/message-record.uts",
-      "({ buildConfirmedRow, chatInsertIndex })", { ImMsgRow }, platform);
+      "({ buildConfirmedRow, chatInsertIndex, removeConfirmedPlaceholder })", { ImMsgRow }, platform);
     const Outbox = loadUtsClass("pages/message/components/chat-view-model/outbox.uts", "ChatOutbox", {
       ...record, UTSJSONObject: class {}, EVENT_TYPE: { ImMessageSent: "sent" },
       eventBus: { emit: vi.fn() }, removeFailedSend: vi.fn(),

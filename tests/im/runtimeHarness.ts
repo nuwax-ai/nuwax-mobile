@@ -45,7 +45,7 @@ export function loadUtsClass(path: string, className: string, scope: Record<stri
 }
 
 export const chatOrder = loadUtsClass("pages/message/components/chat-view-model/message-record.uts",
-  "({ msgRowPosKey, compareChatRows, chatInsertIndex })", {});
+  "({ msgRowPosKey, compareChatRows, chatInsertIndex, chatSortTime, anchorLaterSends, removeConfirmedPlaceholder })", {});
 
 export const chatTimelineImports = {
   ...chatOrder,

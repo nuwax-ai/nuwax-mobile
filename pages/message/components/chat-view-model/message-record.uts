@@ -475,8 +475,12 @@ export function msgRowPosKey(r: ImMsgRow): number {
 /** 有发送锚的占位按入队时间排，避免后到的回复和先确认的下一条越过它。
  *  同毫秒借用入队时的最大 seq，旧发件箱缺少锚时仍贴尾。 */
 function chatSortSeq(row: ImMsgRow): number {
-  if (row.local && row.seq <= 0 && row.anchorSeq >= 0 && row.sendTime > 0) return row.anchorSeq;
+  if (row.local && row.seq <= 0 && row.anchorSeq >= 0 && row.sendTime > 0) return Math.max(row.anchorSeq, row.sortSeqFloor);
   return msgRowPosKey(row);
+}
+
+export function chatSortTime(row: ImMsgRow): number {
+  return Math.max(row.sendTime > 0 ? row.sendTime : 0, row.sortTimeFloor);
 }
 
 /** 与 PC 时间线一致，跨实例号段可能交错，后发消息的 seq 可能更小。 */
@@ -484,13 +488,35 @@ export function compareChatRows(a: ImMsgRow, b: ImMsgRow): number {
   const ka = chatSortSeq(a);
   const kb = chatSortSeq(b);
   if (ka != kb && (ka == LOCAL_ROW_TAIL_SEQ || kb == LOCAL_ROW_TAIL_SEQ)) return ka - kb;
-  const ta = a.sendTime > 0 ? a.sendTime : 0;
-  const tb = b.sendTime > 0 ? b.sendTime : 0;
+  const ta = chatSortTime(a);
+  const tb = chatSortTime(b);
   if (ta != tb) return ta - tb;
   if (ka != kb) return ka - kb;
   if (a.local && a.seq <= 0 && b.seq > 0) return 1;
   if (b.local && b.seq <= 0 && a.seq > 0) return -1;
   return 0;
+}
+
+/** 连发 A、B 时，A 的服务端时间可能晚于 B 入队。只推进其后仍在发送的行。 */
+export function anchorLaterSends(rows: ImMsgRow[], index: number, confirmed: ImMsgRow): boolean {
+  const pending = rows[index];
+  if (pending.status != 0 || confirmed.seq <= 0) return false;
+  let changed = false;
+  for (let i = index + 1; i < rows.length; i++) {
+    const next = rows[i];
+    if (!next.local || next.seq > 0 || next.status != 0 || compareChatRows(next, confirmed) >= 0) continue;
+    next.sortTimeFloor = chatSortTime(confirmed);
+    next.sortSeqFloor = Math.max(next.sortSeqFloor, confirmed.seq);
+    changed = true;
+  }
+  return changed;
+}
+
+/** 单条确认先移除占位再恢复有序，批量同步则在整批合并结束后统一排序。 */
+export function removeConfirmedPlaceholder(rows: ImMsgRow[], index: number, confirmed: ImMsgRow): void {
+  const changed = anchorLaterSends(rows, index, confirmed);
+  rows.splice(index, 1);
+  if (changed) rows.sort((a: ImMsgRow, b: ImMsgRow): number => compareChatRows(a, b));
 }
 
 /** 新消息通常就在末尾，倒查也能保留同一时刻的发送顺序。 */

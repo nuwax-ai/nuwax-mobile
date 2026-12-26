@@ -18,7 +18,7 @@ import { peekLocalVideoAspect } from "@/utils/im/localMediaCache";
 import { videoBoxHeight } from "../chat-view-model/video-layout";
 // #endif
 import { pictureContentHeight } from "../chat-view-model/picture-layout";
-import { applyAgentStatusToRow, chatInsertIndex, compareChatRows, mergeRowAgentDetail, parseReactions, reactionsEqual, readBool, readNumber, readString } from "../chat-view-model/message-record";
+import { anchorLaterSends, removeConfirmedPlaceholder, applyAgentStatusToRow, chatInsertIndex, chatSortTime, compareChatRows, mergeRowAgentDetail, parseReactions, reactionsEqual, readBool, readNumber, readString } from "../chat-view-model/message-record";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImMsgDetail } from "@/servers/im";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
@@ -979,7 +979,7 @@ export class ChatTimeline {
       row.senderAvatar = this.view.session.myAvatar.value;
     }
     const rows = this.messages.value;
-    row.sendTime = Math.max(Date.now(), rows.length > 0 ? rows[rows.length - 1].sendTime : 0);
+    row.sendTime = Math.max(Date.now(), rows.length > 0 ? chatSortTime(rows[rows.length - 1]) : 0);
     row.anchorSeq = this.maxSeq();
     row.status = 0;
     rows.push(row);
@@ -1919,6 +1919,13 @@ export class ChatTimeline {
         const cold = previous.historyReservedHeight > 0;
         if (cold && revision < previous.revisionAt) continue;
         if (!cold && !previous.local && !(revoked && !previous.revoked) && revision <= previous.revisionAt) {
+          // 补拉带回实时帧遗漏的时间，正文版本可能没有变化。
+          const sendTime = readNumber(record, "sendTime", 0);
+          if (previous.sendTime <= 0 && sendTime > 0) {
+            previous.sendTime = sendTime;
+            previous.sortTimeFloor = 0;
+            changed.add(msgId);
+          }
           // 离线期间原文被撤回，回复本身的版本不会变化。
           const reply = record["replyTo"] as UTSJSONObject | null;
           if (reply != null && !previous.replyRevoked && readNumber(reply, "msgStatus", 1) == 2) {
@@ -1943,6 +1950,7 @@ export class ChatTimeline {
           continue;
         }
         const fresh = this.view.presentation.readMsgRow(record, true);
+        if (fresh.sendTime <= 0) fresh.sortTimeFloor = chatSortTime(previous);
         // 本地已并入的 3006 帧状态可能领先 HTTP 快照：单调并入防回退（同 PC mergeAgentDetailList）
         const agentKeep = mergeAgentStatusItems(fresh.agentDetail, previous.agentDetail);
         if (agentKeep != null) {
@@ -1950,6 +1958,7 @@ export class ChatTimeline {
           applyAgentStatusToRow(fresh);
         }
         if (previous.local && previous.seq <= 0 && previous.clientMsgId.length > 0) {
+          anchorLaterSends(rows, index, fresh);
           clientIndices.delete(previous.clientMsgId);
           removeFailedSend(this.view.session.convId.value, previous.clientMsgId);
         }
@@ -2710,10 +2719,14 @@ export class ChatTimeline {
       }
       if (ownEcho && rows[i].local && rows[i].seq <= 0 && rows[i].clientMsgId == row.clientMsgId) pending = i;
     }
+    // 缺时间的实时帧暂留在原占位或列表尾部，补拉后按真实时间归位。
+    if (row.sendTime <= 0 && rows.length > 0) {
+      row.sortTimeFloor = pending >= 0 ? chatSortTime(rows[pending]) : chatSortTime(rows[rows.length - 1]) + 1;
+    }
     // 同一条消息先经实时通道到达时，一次性替换占位，不同时渲染两份。
     if (pending >= 0) {
       rows = rows.slice();
-      rows.splice(pending, 1);
+      removeConfirmedPlaceholder(rows, pending, row);
       removeFailedSend(this.view.session.convId.value, row.clientMsgId);
     }
     const insertAt = chatInsertIndex(rows, row);

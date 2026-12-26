@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
-import { chatOrder, chatTimelineImports, loadUtsClass } from "./runtimeHarness";
+import { loadUtsClass } from "./runtimeHarness";
+import { chatOrder, chatTimelineImports } from "./chatTimelineHarness";
 
 it("keeps a pending question before its reply and the next send when confirmations arrive in reverse", () => {
   const rows = { value: [

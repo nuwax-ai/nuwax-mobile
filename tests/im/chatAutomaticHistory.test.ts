@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
-import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
+import { loadUtsClass } from "./runtimeHarness";
+import { chatTimelineImports } from "./chatTimelineHarness";
 
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });

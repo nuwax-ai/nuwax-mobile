@@ -1,6 +1,7 @@
 import { ImMsgAtt, ImMsgRow, ImRichLine } from "../../pages/message/components/chat-view-model/message-types.uts";
 import { expect, it, vi } from 'vitest';
-import { chatTimelineImports, loadUtsClass } from './runtimeHarness';
+import { loadUtsClass } from './runtimeHarness';
+import { chatTimelineImports } from './chatTimelineHarness';
 import { applyChatRichText } from '../../pages/message/components/chat-view-model/message-rich-text.uts';
 
 function fixture(cached: unknown[] | null, cachedHasMore: boolean | null = null, scope: Record<string, unknown> = {}) {

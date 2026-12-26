@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { ImMsgRow, ImReaction } from "@/pages/message/components/chat-view-model/message-types.uts";
 import { failedPayloadToRow, failedRowToPayload } from "@/pages/message/components/chat-view-model/outbox.uts";
-import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
+import { loadUtsClass } from "./runtimeHarness";
+import { chatTimelineImports } from "./chatTimelineHarness";
 
 vi.mock("@/utils/i18n", () => ({ t: (key: string) => key, emptyI18nParams: () => ({}) }));
 

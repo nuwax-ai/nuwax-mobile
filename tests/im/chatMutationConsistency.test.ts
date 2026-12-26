@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
+import { loadUtsClass } from "./runtimeHarness";
+import { chatTimelineImports } from "./chatTimelineHarness";
 import { ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
 
 const ref = (value: unknown) => ({ value });

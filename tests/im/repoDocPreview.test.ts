@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { apiRepoPageBySlug } from "@/servers/repo";
 import { ImMsgRow } from "@/pages/message/components/chat-view-model/message-types.uts";
-import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
+import { loadUtsClass } from "./runtimeHarness";
+import { chatTimelineImports } from "./chatTimelineHarness";
 import {
   formatImRepoDocExcerpt,
   applyImRepoDocPreview,

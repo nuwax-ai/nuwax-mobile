@@ -13,6 +13,8 @@ REPO = 'ci/nuwax-mobile'
 
 
 def asset(record):
+    if record['kind'] == 'appstore':
+        return 'AppStore.ipa', 'App Store 分发签名包（非真机验包）'
     if record['platform'] == 'ios':
         return ('IPA.ipa', 'IPA 直接下载') if record['kind'] == 'release' else ('iOS-base.ipa', 'iOS 调试基座')
     if record['kind'] == 'release':

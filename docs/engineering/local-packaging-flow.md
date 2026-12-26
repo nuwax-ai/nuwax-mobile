@@ -259,15 +259,17 @@ pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
 | 输入 | 用法 |
 |---|---|
 | 平台 | `android` 出 APK，`ios` 出真机 IPA |
-| 打包类型 | `release` 为独立运行的 Release 验包，`base` 为带 HBuilderX 调试通道的自定义基座 |
-| 证书 | `auto` 按平台选择 `android-release` 或 `ios-development`。仅 Android 基座可另选 `android-debug`，签名不同无法覆盖安装。iOS 需在开发描述文件设备清单内 |
+| 打包类型 | `release` 为独立运行的验包，`base` 为 HBuilderX 调试基座，`appstore` 仅用于 iOS 分发签名 |
+| 证书 | `auto` 按平台和用途选择 `android-release`、`ios-development` 或 `ios-distribution`。仅 Android 基座可另选 `android-debug`，签名不同无法覆盖安装 |
 | 版本号与 Build 号 | 分别填 `1.5.0` 与 `150`，成功后登记 `v1.5.0+150`。Build 是正整数，同版本重打换新 Build |
 
 **等上一项完成再触发下一项。** 当前 Gitea 1.23.8 会取消同分支、同工作流中未完成的手动任务。即使平台、类型、Build 不同也要依次触发，已上传成功的文件不受影响。
 
 同一份 Gitea 提交可以共用一个 Tag，分别打两端、验包和基座。Tag 指向不同提交或同一产物已经归档时会中止。要补打同一批次的其他包，先确认选中分支仍指向该提交。工作流按指定版本临时生成应用资源，不回写源码。
 
-在「发行版 / Releases」打开对应 Tag，点击 **APK 直接下载** 或 **IPA 直接下载**。验包文件为 `APK.apk` 和 `IPA.ipa`，基座为 `Android-base.apk`、`Android-base-debug.apk` 或 `iOS-base.ipa`。同名附件不覆盖。iOS 使用 Apple Development 签名，IPA 用于已注册真机，不能直接通过网页安装。
+在「发行版 / Releases」打开对应 Tag，点击 **APK 直接下载** 或 **IPA 直接下载**。验包文件为 `APK.apk` 和 `IPA.ipa`，基座为 `Android-base.apk`、`Android-base-debug.apk` 或 `iOS-base.ipa`。iOS 验包和基座使用开发签名，限描述文件内的真机使用。同名附件不覆盖。
+
+**上架包**单独选择 `ios`、`appstore` 和 `auto`。按 [Apple 的 SDK 最低要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a)，Runner 会校验 Xcode 和 iOS SDK 均至少为 26。分发环境使用独立的 `ios/distribution/`，需准备私有钥匙串、`distribution.cer`、`local-secrets.env`、主应用和三个扩展的分发描述文件、匹配的广播扩展。校验主应用和各扩展的证书、App ID 与调试权限，要求主应用使用生产推送。输出 `AppStore.ipa`，不会调用 App Store Connect。
 
 Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对源码树、提交、分支、SDK、证书指纹和耗时。上传成功后，部署密钥登记 Tag，受限发布账号通过仓外 `keys/release-token` 向本仓库的 Release 添加包。若仅附件同步失败，在打包机加载对应平台的 `environment.sh`，在 `source/` 执行 `python3 scripts/packaging/release.py "$NUWAX_CI_HOME/artifacts/<Tag>/<产物目录>"`，从已核验归档补传。不会自动安装、上架或向其他仓库发布附件。
 

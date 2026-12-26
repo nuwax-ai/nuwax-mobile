@@ -40,7 +40,11 @@ if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   export NUWAX_IOS_BROADCAST_APPEX="${NUWAX_IOS_DISTRIBUTION_BROADCAST_APPEX:-$signing_home/ios-app/AppStore/MeetingBroadcast.appex}"
   export NUWAX_IOS_STANDALONE=1
   configuration=Release
-  code_sign_identity="Apple Distribution"
+  code_sign_identity="${NUWAX_IOS_DISTRIBUTION_IDENTITY:-Apple Distribution}"
+  if [[ -n "${NUWAX_IOS_DISTRIBUTION_IDENTITY:-}" ]]; then
+    unset IOS_WIDGET_PROVISIONING_PROFILE_UUID
+    export IOS_WIDGET_PROVISIONING_PROFILE_PATH="$signing_home/ios-app/NuwaxVoiceNoteWidgetDistribution.mobileprovision"
+  fi
 fi
 # 录音 Live Activity 的 Widget Extension 是独立 App ID，需要自己的描述文件。
 # 只给路径时自动解析 UUID，和上面 App 描述文件的处理方式一致。
@@ -106,7 +110,7 @@ else
   python3 scripts/packaging/ios/ios_push_config.py "$host_app"
 fi
 package_dir="$repo_root/out/ios-packages"
-if [[ "$performance" == 1 ]]; then
+if [[ "$performance" == 1 || "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   package_dir="${NUWAX_IOS_PERF_OUTPUT_DIR:-$package_dir}"
 fi
 mkdir -p "$package_dir"

@@ -125,8 +125,11 @@ def reject(fn):
     except ValueError: return
     raise AssertionError('expected rejection')
 assert request(platform='ios')['signing'] == 'ios-development'
+assert request(platform='ios',kind='appstore')['signing'] == 'ios-distribution'
 assert request(kind='base', signing='android-debug')['signing'] == 'android-debug'
-for fields in [dict(version='1.2/3'), dict(build='0150'), dict(build='2100000001'),
+for fields in [dict(kind='appstore'), dict(platform='ios',kind='appstore',signing='ios-development'),
+               dict(platform='ios',kind='base',signing='ios-distribution'),
+               dict(version='1.2/3'), dict(build='0150'), dict(build='2100000001'),
                dict(signing='android-debug'), dict(platform='ios', signing='android-release')]:
     reject(lambda: request(**fields))
 tag = request()['tag']
@@ -137,6 +140,16 @@ with patch.dict(os.environ, CI_TAG_URL='fixture'), patch.object(ci, 'git') as gi
     git.return_value = 'tagobject refs/tags/'+tag+chr(10)+'first refs/tags/'+tag+'^{}'
     assert ci.tag_exists(tag, 'first')
     reject(lambda: ci.tag_exists(tag, 'another'))
+with patch.object(ci.subprocess, 'check_output', side_effect=['Xcode 16.4','18.5','Xcode 26.3','26.2']):
+    reject(ci.check_store_tools)
+    ci.check_store_tools()
+bundle='com.nuwax.app'
+profile=dict(TeamIdentifier=['T'],DeveloperCertificates=[b'leaf'],Entitlements={
+    'application-identifier':'T.'+bundle,'get-task-allow':False,'aps-environment':'production'})
+ci.verify_profile(profile,bundle,b'leaf',True)
+reject(lambda: ci.verify_profile(profile,bundle,b'leaf',False))
+reject(lambda: ci.verify_profile(dict(profile,ProvisionedDevices=['device']),bundle,b'leaf',True))
+reject(lambda: ci.verify_profile(profile,bundle,b'other',True))
 `]);
 });
 
@@ -192,6 +205,7 @@ with tempfile.TemporaryDirectory() as tmp:
            sha256=hashlib.sha256(b'ipa').hexdigest(), commit='app', tag='v1.5.0+152', run='9')
     (root/'build.json').write_text(json.dumps(r))
     assert release.asset(r)[0]=='IPA.ipa' and release.asset(dict(r,kind='base'))[0]=='iOS-base.ipa'
+    assert release.asset(dict(r,kind='appstore'))[0]=='AppStore.ipa'
     for target, files in [('wrong', []), ('app', [dict(name='IPA.ipa')])]:
         with patch.object(release, 'api', side_effect=[dict(commit=dict(sha=target)),dict(id=1,assets=files)]) as api:
             try: release.publish(root)

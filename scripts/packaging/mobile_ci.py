@@ -24,13 +24,16 @@ ENV = os.environ
 
 def request(env):
     platform, kind, signing, version, code = (env['MOBILE_' + k] for k in ('PLATFORM', 'KIND', 'SIGNING', 'VERSION', 'BUILD'))
-    if platform not in ('android', 'ios') or kind not in ('base', 'release'):
-        raise ValueError('请选择 Android / iOS 和验包 / 基座')
+    if (platform not in ('android', 'ios') or kind not in ('base', 'release', 'appstore')
+            or (kind == 'appstore' and platform != 'ios')):
+        raise ValueError('平台与打包类型不匹配，appstore 仅支持 iOS')
     if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', version):
         raise ValueError('版本号应为 X.Y.Z')
     if not re.fullmatch(r'[1-9][0-9]{0,9}', code) or int(code) > 2100000000:
         raise ValueError('Build 号应为 1 到 2100000000 的整数')
     default = 'android-release' if platform == 'android' else 'ios-development'
+    if kind == 'appstore':
+        default = 'ios-distribution'
     if signing == 'auto':
         signing = default
     if signing != default and (platform, kind, signing) != ('android', 'base', 'android-debug'):
@@ -93,14 +96,39 @@ def android(req, folder, log):
     return apk
 
 
+def check_store_tools():
+    xcode = subprocess.check_output(['xcodebuild', '-version'], text=True).split()[1]
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'], text=True).strip()
+    if min(int(v.split('.')[0]) for v in (xcode, sdk)) < 26:
+        raise ValueError(f'App Store 要求 Xcode 和 iOS SDK 都至少为 26，当前为 {xcode} / {sdk}')
+
+
+def verify_profile(profile, bundle, cert, store):
+    ent = profile['Entitlements']
+    if (cert not in profile['DeveloperCertificates']
+            or ent.get('application-identifier') != profile['TeamIdentifier'][0] + '.' + bundle
+            or ent.get('get-task-allow') is not (not store)):
+        raise ValueError(f'{bundle} 签名、App ID 或调试权限不符')
+    if store and (profile.get('ProvisionedDevices') or profile.get('ProvisionsAllDevices')
+                  or (bundle == 'com.nuwax.app' and ent.get('aps-environment') != 'production')):
+        raise ValueError(f'{bundle} 未使用 App Store 分发描述文件')
+
+
 def ios(req, folder, log):
     home = Path(ENV['NUWAX_CI_HOME'])
     base = req['kind'] == 'base'
+    store = req['kind'] == 'appstore'
+    signing = home/('distribution' if store else 'signing')
+    cert = (signing/('distribution.cer' if store else 'development.cer')).read_bytes()
+    flags = {'NUWAX_IOS_PERF': '1' if req['kind'] == 'release' else '0',
+             'NUWAX_IOS_PERF_OUTPUT_DIR': str(folder), 'NUWAX_IOS_FORMAL': '1' if store else '0'}
+    if store:
+        flags.update(NUWAX_SIGNING_HOME=str(signing), NUWAX_SIGNING_ENV=str(signing/'local-secrets.env'),
+                     NUWAX_IOS_DISTRIBUTION_IDENTITY=hashlib.sha1(cert).hexdigest().upper())
     ipa = ROOT/'unpackage/debug/iOS_debug.ipa'
     if base:
         ipa.unlink(missing_ok=True)
-    run([str(home/'with-identity.sh'), 'bash', 'scripts/packaging/ios/package-ios.sh'], log,
-        NUWAX_IOS_PERF='0' if base else '1', NUWAX_IOS_PERF_OUTPUT_DIR=str(folder))
+    run([str(home/'with-identity.sh'), 'bash', 'scripts/packaging/ios/package-ios.sh'], log, **flags)
     if not base:
         ipa, = [p for p in folder.glob('*.ipa') if not p.is_symlink()]
     run(['ditto', '-x', '-k', ipa, folder/'verify'], log)
@@ -112,12 +140,17 @@ def ios(req, folder, log):
         raise ValueError('iOS 包名、版本或 Build 号不符')
     if info['uniapp-x']['ipatype'] != (1 if base else 2):
         raise ValueError('IPA 调试状态与打包类型不符')
-    profile = plistlib.loads(subprocess.check_output(['security', 'cms', '-D', '-i', app/'embedded.mobileprovision']))
-    run(['codesign', '-d', f'--extract-certificates={folder}/cert', app], log)
-    cert = (folder/'cert0').read_bytes()
-    if (cert != (home/'signing/development.cer').read_bytes() or cert not in profile['DeveloperCertificates']
-            or not profile['Entitlements'].get('get-task-allow')):
-        raise ValueError('iOS 开发签名或描述文件不符')
+    extensions = list((app/'PlugIns').glob('*.appex'))
+    if store and (int(info['DTXcode']) < 2600 or int(info['DTPlatformVersion'].split('.')[0]) < 26 or
+                  {p.name for p in extensions} != {'MeetingBroadcast.appex', 'NuwaxShare.appex', 'VoiceNoteLiveActivity.appex'}):
+        raise ValueError('上架包实际编译工具版本或扩展清单不符')
+    for i, target in enumerate([app, *extensions]):
+        bundle = plistlib.loads((target/'Info.plist').read_bytes())['CFBundleIdentifier']
+        profile = plistlib.loads(subprocess.check_output(['security', 'cms', '-D', '-i', target/'embedded.mobileprovision']))
+        run(['codesign', '-d', f'--extract-certificates={folder}/cert-{i}-', target], log)
+        if (folder/f'cert-{i}-0').read_bytes() != cert:
+            raise ValueError(f'{bundle} 证书与所选签名不符')
+        verify_profile(profile, bundle, cert, store)
     req['certificateSha256'] = hashlib.sha256(cert).hexdigest()
     return ipa
 
@@ -165,6 +198,8 @@ def upload(dest, name, record):
 
 def main(dest, publish):
     req = request(ENV)
+    if req['kind'] == 'appstore':
+        check_store_tools()
     tag = req['tag']
     sha = git('rev-parse', 'HEAD')
     if sha != ENV['GITHUB_SHA'] or ENV['GITHUB_REPOSITORY'] != 'ci/nuwax-mobile':

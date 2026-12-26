@@ -195,7 +195,7 @@ def build_share_appex(mode, profile_path, profile_data):
     is_distribution = mode == 'distribution'
     configuration = share_configuration(mode)
     build_dir = share_build_dir(mode)
-    identity = 'Apple Distribution' if is_distribution else 'Apple Development'
+    identity = os.environ.get('NUWAX_IOS_DISTRIBUTION_IDENTITY', 'Apple Distribution') if is_distribution else 'Apple Development'
 
     if build_dir.exists():
         shutil.rmtree(build_dir)

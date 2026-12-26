@@ -376,11 +376,40 @@ export class ChatTimeline {
       // #endif
     }
     // #ifdef APP
-    this.tryRevealCachedBottom();
+    if (!this.tryRevealCachedBottom()) this.tryRevealUnreadAnchor();
     // #endif
   }
 
   // #ifdef APP
+  private isUnreadEntryAnchor(anchor: string): boolean {
+    const id = this.unreadDividerMsgId.value;
+    return id.length > 0 && anchor == "msg-" + id && !this.listSettled.value &&
+      this.entryFromCache.value && this.unreadViewportRead && !this.entryUserTouched &&
+      this.pendingJumpId.length == 0 && !this.jumpLocating && !this.view.gestures.pullEntryDialog;
+  }
+
+  /** 仅当首条未读已贴顶，或剩余内容不足一屏且已经贴底时，略过定时重定位。 */
+  private tryRevealUnreadAnchor(): boolean {
+    const anchor = this.settlingAnchor;
+    if (!this.isUnreadEntryAnchor(anchor) || this.scrollAnchor.value != anchor || !this.canMeasureEntry()) return false;
+    const body = uni.getElementById("im-chat-body");
+    const row = uni.getElementById(anchor);
+    if (body == null || row == null) return false;
+    const viewport = body.getBoundingClientRect();
+    const rect = row.getBoundingClientRect();
+    const y = rect.top - viewport.top;
+    if (viewport.height <= 0 || rect.height <= 0 || y < -2 || y >= viewport.height - 24) return false;
+    if (y > 2) {
+      const end = uni.getElementById("chat-bottom");
+      if (end == null) return false;
+      const tail = end.getBoundingClientRect();
+      if (tail.height <= 0 || tail.top < rect.top || tail.top + tail.height > viewport.top + viewport.height + 1) return false;
+    }
+    this.finishSettle("anchor");
+    this.cancelSettle();
+    return true;
+  }
+
   // 消息、锚点、页面显示回调的先后顺序因平台而异。只消费已经落位的缓存首屏，
   // 未测到末行时保留原来的定位重试。
   private tryRevealCachedBottom(): boolean {
@@ -844,7 +873,19 @@ export class ChatTimeline {
     }
     let start = 0;
     // #ifdef APP
-    if (tail) {
+    // 等待同步时也只预备末屏和首条未读之间的行。目标行在窗口外时不能裁掉，
+    // 手动翻历史后按实际视口向上补行，避免把整页重新挂上。
+    if (firstPage && this.entryFromCache.value && this.unreadViewportRead &&
+        this.entryUnreadSnapshot > 0 && this.entryUnreadSnapshot <= count &&
+        count == this.messages.value.length && this.pendingJumpId.length == 0 &&
+        !this.jumpLocating && !this.historyLock.value && !this.view.gestures.pullEntryDialog) {
+      this.syncChatWindowRows();
+      start = Math.min(count - this.entryUnreadSnapshot, this.initialTailStart(count));
+      if (previous.end == count) start = Math.min(start, previous.start);
+      if (this.entryUserTouched || anchoring) {
+        start = Math.min(start, this.chatRowOffsets.range(offset, this.chatViewport, compact, direction).start);
+      }
+    } else if (tail) {
       start = this.initialTailStart(count);
       if (previous.end == count) start = Math.min(start, previous.start);
     } else if (expanding) {
@@ -900,6 +941,7 @@ export class ChatTimeline {
     if (this.deferredAnchor.length > 0 && this.view.session.isChatActive()) {
       // #ifdef APP
       if (this.deferredAnchor == "chat-bottom" && this.tryRevealCachedBottom()) return;
+      if (this.tryRevealUnreadAnchor()) return;
       // #endif
       this.scrollToAnchorWithSettle(this.deferredAnchor);
     }
@@ -1677,7 +1719,11 @@ export class ChatTimeline {
       // #ifdef APP
       // 普通缓存重进时，首次渲染就把尾部窗口、定位目标一起交给原生列表。
       // 仍保留 deferredAnchor，首个布局没有落位时由 onPageShow 接着定位。
-      if (anchorId == "chat-bottom" && !this.listSettled.value && this.messages.value.length > 0 &&
+      if (this.isUnreadEntryAnchor(anchorId) && this.view.session.canLayoutBeforeFirstShow()) {
+        this.settlingAnchor = anchorId;
+        this.putChatAnchorInWindow(anchorId);
+        this.scrollAnchor.value = anchorId;
+      } else if (anchorId == "chat-bottom" && !this.listSettled.value && this.messages.value.length > 0 &&
           this.followsCachedBottom() && this.view.session.canLayoutBeforeFirstShow()) {
         this.settlingAnchor = anchorId;
         // 此时还未量到列表，只扣除固定标题和输入坞的最小高度，避免额外挂一整行
@@ -2104,8 +2150,9 @@ export class ChatTimeline {
       this.chatScrolling.value = true;
     }
     // #ifdef APP
+    if (this.unreadViewportRead) this.tryRevealUnreadAnchor();
     // 首次原生滚底通知到达时若末条已真实排版并在屏内，立即显示。
-    // 未读/搜索和几何不确定时仍走原有稳定探测。
+    // 搜索和几何不确定时仍走原有稳定探测。
     if (!this.listSettled.value && this.settlingAnchor == "chat-bottom" && this.entryFollowLatest &&
         !this.unreadViewportRead && !this.unreadLocating && !this.jumpLocating && this.pendingJumpId.length == 0) {
       const layout = this.entryBottomLayout();
@@ -3089,17 +3136,18 @@ export class ChatTimeline {
     }
   }
 
-  /** 少量未读不画分隔线。仅当末尾每条未读都在缓存中，才可在增量同步之前贴底。 */
+  /** 逐条核对缓存尾部与列表快照。缺条、顺序变化或本地占位仍需先同步再定位。 */
   private cachedUnreadTailReady(): boolean {
     const n = this.entryUnreadSnapshot;
     const end = this.entryLastMsgSeq;
-    if (n < 1 || n > 3 || end < n || this.pendingJumpId.length > 0 || this.entryUserTouched ||
+    if (n < 1 || n > this.MSG_PAGE_SIZE || end < n || this.pendingJumpId.length > 0 || this.entryUserTouched ||
         !this.entryFollowLatest || this.view.gestures.pullEntryDialog) return false;
     const rows = this.messages.value;
     if (rows.length < n) return false;
     for (let i = 0; i < n; i++) {
       const row = rows[rows.length - 1 - i];
-      if (row.local || row.seq != end - i) return false;
+      // Android 服务端序号和下标计算结果可能使用不同的 Number 子类型。
+      if (row.local || row.msgId.length == 0 || !(row.seq > 0) || Math.abs(row.seq - (end - i)) > 0) return false;
     }
     return true;
   }
@@ -3140,6 +3188,9 @@ export class ChatTimeline {
    */
   async locateFirstUnread(): Promise<void> {
     if (!this.unreadViewportRead || this.unreadLocating) return;
+    // 缓存已钉住首条未读。同步追加的新消息不参与本次进入时的倒数。
+    const pinned = this.unreadDividerMsgId.value;
+    if (pinned.length > 0 && this.findMsgById(pinned) != null) return;
     this.unreadLocating = true;
     // 定位目标在历史区：关掉「贴底跟随」（防 settleAfterSync 补滚底 / WS 新消息拽底）
     this.entryFollowLatest = false;
@@ -3189,6 +3240,8 @@ export class ChatTimeline {
       if (idx >= this.messages.value.length - 3) {
         // 少量未读（目标行已在末 3 行内）：贴底即全部可见，不展示分隔线
         // （unreadDividerMsgId 保持空串=不渲染），直接贴底免顶对齐观感差
+        this.unreadViewportRead = false;
+        this.unreadLocating = false;
         if (!this.entryUserTouched) this.entryFollowLatest = true;
         this.scrollToBottom();
       } else {
@@ -3262,17 +3315,16 @@ export class ChatTimeline {
       this.hasMore.value = this.source.entryHasMore(this.view.session.convId.value);
       this.historyDiagnostics.timedDataReady("cache", this.messages.value.length, dataStartedAt, dataReceivedAt, this.messages.value.length);
       // 重新进入会话始终展示最新消息，不恢复上次阅读的历史位置。
-      // 需要定位分隔线或缓存尾部不完整时，先等同步，再由 onLoad 定位。
-      // ★await 增量同步：缓存尾巴可能缺「上次离开后新到的消息」，不等同步落地就
-      //   定位会把倒数法 idx 算在过期尾巴上——同步补齐后分隔线下面多出已读内容
-      //   （线下条数=未读数+缓存缺条数）。等待全程 veiled 遮蔽，观感无差；同步
-      //   失败静默放行，按旧尾巴定位（与现状一致，不更糟）。
       if (this.unreadViewportRead) {
-        // 只提前呈现已齐的尾屏。报读仍等同步完成，用户上滑后不再跟随。
-        const showCachedTail = this.cachedUnreadTailReady();
+        // 缓存尾部不完整时，先同步再倒数；已齐时按原规则贴底或钉分隔线。
+        // 保持同步完成后报读，用户上滑后不再跟随。
+        const ready = this.cachedUnreadTailReady();
+        const showCachedTail = ready && this.entryUnreadSnapshot <= 3;
         if (showCachedTail) {
           this.unreadViewportRead = false;
           this.scrollToBottom();
+        } else if (ready) {
+          await this.locateFirstUnread();
         }
         await this.settleAfterSync(showCachedTail);
         // 未读定位：同步补齐后重压基线，分隔线以下的内容仍由分隔线表达，不叠提示

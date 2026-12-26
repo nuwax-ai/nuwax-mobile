@@ -170,7 +170,7 @@ def main(dest, publish):
     if sha != ENV['GITHUB_SHA'] or ENV['GITHUB_REPOSITORY'] != 'ci/nuwax-mobile':
         raise ValueError('检出源码或仓库不符')
     exists = tag_exists(tag, sha)
-    req.update(commit=sha, run=ENV['GITHUB_RUN_NUMBER'])
+    req.update(commit=sha, tree=git('rev-parse', 'HEAD^{tree}'), ref=ENV['GITHUB_REF'], run=ENV['GITHUB_RUN_NUMBER'])
     name = f"nuwax-{tag}-{req['platform']}-{req['kind']}"
     if req['signing'] == 'android-debug':
         name += '-debug-key'
@@ -198,7 +198,8 @@ def main(dest, publish):
     original = manifest.read_bytes()
     data = json.loads(original)
     data.update(versionName=req['version'], versionCode=req['build'])
-    req['sdk'] = json.loads((ROOT/'custom-base.lock.json').read_text())['default']['sdkVersion']
+    req['sdk'] = subprocess.check_output(
+        ['node', 'scripts/resolve-package-profile.mjs', 'locked-sdk'], cwd=ROOT, text=True).strip()
     start = time.monotonic()
     print(f'{name} · {sha} · SDK {req["sdk"]}', flush=True)
     try:

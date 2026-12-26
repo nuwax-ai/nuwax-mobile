@@ -263,6 +263,8 @@ pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
 | 证书 | `auto` 按平台选择 `android-release` 或 `ios-development`。仅 Android 基座可另选 `android-debug`，签名不同无法覆盖安装。iOS 需在开发描述文件设备清单内 |
 | 版本号与 Build 号 | 分别填 `1.5.0` 与 `150`，成功后登记 `v1.5.0+150`。Build 是正整数，同版本重打换新 Build |
 
+**等上一项完成再触发下一项。** 当前 Gitea 1.23.8 会取消同分支、同工作流中未完成的手动任务。即使平台、类型、Build 不同也要依次触发，已上传成功的文件不受影响。
+
 同一份 Gitea 提交可以共用一个 Tag，分别打两端、验包和基座。Tag 指向不同提交或同一产物已经归档时会中止。要补打同一批次的其他包，先确认选中分支仍指向该提交。工作流按指定版本临时生成应用资源，不回写源码。
 
 在本次 Actions 运行的产物区下载 ZIP，解压后运行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对提交、Tag、运行编号、SDK、签名指纹、耗时和文件大小。只有上传成功后才会用本仓库部署密钥登记 Tag。文件按 Actions 的保留策略存放，打包机另存一份。不会创建 Release、上传商店或安装到设备。

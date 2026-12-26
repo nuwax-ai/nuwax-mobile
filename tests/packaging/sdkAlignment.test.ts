@@ -73,3 +73,19 @@ with tempfile.TemporaryDirectory() as tmp:
         run(app, error='NUWAX_HX_VERSION')
 `]);
 });
+
+it('uses the Gitea dispatch branch SDK for a detached checkout', () => {
+  execFileSync(/* @test-inputs scripts/resolve-package-profile.mjs */ 'python3', ['-c', `
+import json, os, shutil, subprocess, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root/'scripts').mkdir()
+    resolver = shutil.copy('scripts/resolve-package-profile.mjs', root/'scripts')
+    lock = dict(default=dict(sdkVersion='5.34'), branches={'test/ios':dict(baseVersion='1.5.0', sdkVersion='5.35')})
+    (root/'custom-base.lock.json').write_text(json.dumps(lock))
+    for branch, expected in [('test/ios', '5.35'), ('other', '5.34')]:
+        env = dict(os.environ, GITHUB_REPOSITORY='ci/nuwax-mobile', GITHUB_REF='refs/heads/'+branch)
+        assert subprocess.check_output(['node', resolver, 'locked-sdk'], text=True, env=env) == expected
+`]);
+});

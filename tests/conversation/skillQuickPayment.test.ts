@@ -3,9 +3,6 @@ import { transformSync } from "esbuild";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const listSource = readFileSync("components/skill-list-view/skill-list-view.uvue", "utf8");
-const popupSource = readFileSync("components/conversation-input/expert-quick-popup/expert-quick-popup.uvue", "utf8");
-const composerSource = readFileSync("components/conversation-input/conversation-input.uvue", "utf8");
-const modalSource = readFileSync("components/skill-list-view/skill-payment-modal/skill-payment-modal.uvue", "utf8");
 
 function fragment(source: string, startMarker: string, endMarker: string): string {
   const start = source.indexOf(startMarker);

@@ -113,7 +113,7 @@ def ios(req, folder, log):
     if info['uniapp-x']['ipatype'] != (1 if base else 2):
         raise ValueError('IPA 调试状态与打包类型不符')
     profile = plistlib.loads(subprocess.check_output(['security', 'cms', '-D', '-i', app/'embedded.mobileprovision']))
-    run(['codesign', '-d', '--extract-certificates', folder/'cert', app], log)
+    run(['codesign', '-d', f'--extract-certificates={folder}/cert', app], log)
     cert = (folder/'cert0').read_bytes()
     if (cert != (home/'signing/development.cer').read_bytes() or cert not in profile['DeveloperCertificates']
             or not profile['Entitlements'].get('get-task-allow')):

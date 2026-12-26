@@ -2,8 +2,9 @@ import UIKit
 
 /// Only inspect the requested list. Never change a recognizer or retain a view.
 public final class NuwaxDiagnosticScroll {
-    public static func snapshot(_ view: UIView) -> String {
+    public static func snapshot(_ view: UIView?) -> String {
         guard Thread.isMainThread else { return "thread" }
+        guard let view else { return "missing" }
         guard let scroll = (view as? UIScrollView) ?? (view.subviews.first { $0 is UIScrollView } as? UIScrollView)
         else { return "missing" }
         guard scroll.window != nil else { return "detached" }

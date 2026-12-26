@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const token = vi.hoisted(() => ({ get: vi.fn() }));
@@ -208,7 +209,8 @@ describe('Harmony outgoing waiting sound', () => {
     'plays %s waiting sound through its communication stream and stops on hangup', async (mediaType, usage) => {
       const { resourceManager, player, command } = fixture(mediaType);
       command(true);
-      await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+      await flushPromises();
+      expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce();
       command(true);
       expect(kits.createAVPlayer).toHaveBeenCalledOnce();
       const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
@@ -219,8 +221,9 @@ describe('Harmony outgoing waiting sound', () => {
       command(false);
       changeState('prepared');
       expect(player.play).toHaveBeenCalledOnce();
-      await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
-      await vi.waitFor(() => expect(resourceManager.closeRawFdSync).toHaveBeenCalledOnce());
+      await flushPromises();
+      expect(player.release).toHaveBeenCalledOnce();
+      expect(resourceManager.closeRawFdSync).toHaveBeenCalledOnce();
     },
   );
 
@@ -230,7 +233,8 @@ describe('Harmony outgoing waiting sound', () => {
     VoipBridge.mediaForeground = true;
     VoipBridge.audioRoute = 'earpiece';
     VoipBridge.syncOutgoingRingtone();
-    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+    await flushPromises();
+    expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce();
     const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
     changeState('initialized');
     changeState('prepared');
@@ -250,7 +254,8 @@ describe('Harmony outgoing waiting sound', () => {
     expect(kits.createAVPlayer).toHaveBeenCalledOnce();
 
     command(false);
-    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+    await flushPromises();
+    expect(player.release).toHaveBeenCalledOnce();
   });
 
 });
@@ -332,7 +337,8 @@ describe('Harmony system call cold start', () => {
     const incoming = message();
     incoming.body.mediaType = mediaType;
     await VoipBridge.receiveInvitation(incoming as any);
-    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledExactlyOnceWith('voip/ringtone.m4a'));
+    await flushPromises();
+    expect(resourceManager.getRawFdSync).toHaveBeenCalledExactlyOnceWith('voip/ringtone.m4a');
     expect(kits.report).not.toHaveBeenCalled();
     const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
     changeState('initialized');
@@ -340,7 +346,8 @@ describe('Harmony system call cold start', () => {
     expect(player.play).toHaveBeenCalledOnce();
 
     VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { convId, callId } } as any);
-    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+    await flushPromises();
+    expect(player.release).toHaveBeenCalledOnce();
   });
 
   it('keeps control available for a background call and releases it when the caller cancels', async () => {
@@ -366,18 +373,21 @@ describe('Harmony system call cold start', () => {
       VoipBridge.adopt(ringingCall(mediaType));
       if (mediaType === 'video') kits.getOutputDevices.mockReturnValue([{ deviceType: 'speaker' }]);
       VoipBridge.speaker(mediaType === 'video', false);
-      await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
+      await flushPromises();
+      expect(VoipBridge.audioRoutePending).toBe(false);
       expect(kits.getOutputDevices).toHaveBeenCalledWith({ usage, rendererFlags: 0 });
       expect(kits.setDefaultOutputDevice).toHaveBeenCalledExactlyOnceWith(route);
       expect(kits.setCommunicationDevice).not.toHaveBeenCalled();
       expect(VoipBridge.audioRoute).toBe(route);
       VoipBridge.speaker(mediaType === 'audio');
       VoipBridge.speaker(mediaType === 'video', false);
-      await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
+      await flushPromises();
+      expect(VoipBridge.audioRoutePending).toBe(false);
       expect(VoipBridge.audioRoute).toBe(mediaType === 'audio' ? 'speaker' : 'earpiece');
       if (mediaType === 'video') {
         VoipBridge.speaker(true);
-        await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
+        await flushPromises();
+        expect(VoipBridge.audioRoutePending).toBe(false);
         expect(VoipBridge.audioRoute).toBe('speaker');
         expect(kits.setDefaultOutputDevice.mock.calls).toEqual([['speaker'], ['earpiece'], ['speaker']]);
       } else {
@@ -386,7 +396,8 @@ describe('Harmony system call cold start', () => {
       expect(kits.activateAudioSession).toHaveBeenCalledOnce();
       expect(kits.selectOutputDevice).toHaveBeenCalledWith(expect.objectContaining({ deviceType: route }));
       VoipBridge.finish('ended', false);
-      await vi.waitFor(() => expect(kits.deactivateAudioSession).toHaveBeenCalledOnce());
+      await flushPromises();
+      expect(kits.deactivateAudioSession).toHaveBeenCalledOnce();
       expect(kits.setDefaultOutputDevice).toHaveBeenLastCalledWith('default');
       expect(kits.offOutputDeviceChange).toHaveBeenCalledExactlyOnceWith('currentOutputDeviceChanged', kits.onOutputDeviceChange.mock.lastCall?.[1]);
     },
@@ -402,13 +413,15 @@ describe('Harmony system call cold start', () => {
     kits.selectOutputDevice.mockImplementation(async device => { mediaDevice = device.deviceType; });
 
     VoipBridge.speaker(false);
-    await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
+    await flushPromises();
+    expect(VoipBridge.audioRoutePending).toBe(false);
     expect(voiceDevice).toBe('earpiece');
     expect(mediaDevice).toBe('earpiece');
     expect(VoipBridge.audioRoute).toBe('earpiece');
 
     VoipBridge.finish('ended', false);
-    await vi.waitFor(() => expect(mediaDevice).toBe('speaker'));
+    await flushPromises();
+    expect(mediaDevice).toBe('speaker');
   });
 
   it.each([['sco', 'bluetooth'], ['wired', 'headset']])(
@@ -418,7 +431,8 @@ describe('Harmony system call cold start', () => {
       VoipBridge.adopt(ringingCall('video'));
       kits.getOutputDevices.mockReturnValue([{ deviceType }]);
       VoipBridge.speaker(true, false);
-      await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
+      await flushPromises();
+      expect(VoipBridge.audioRoutePending).toBe(false);
       expect(kits.setCommunicationDevice).not.toHaveBeenCalled();
       expect(kits.selectOutputDevice).not.toHaveBeenCalled();
       expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'audioRoute', selected: route }));
@@ -472,10 +486,12 @@ describe('Harmony system call cold start', () => {
     expect(kits.reportState).toHaveBeenLastCalledWith(systemId, 'active', 'voice');
     expect(VoipBridge.current?.state).toBe('active');
     VoipBridge.speaker(true);
-    await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
+    await flushPromises();
+    expect(VoipBridge.audioRoutePending).toBe(false);
     expect(VoipBridge.audioRoute).toBe('speaker');
     VoipBridge.speaker(false);
-    await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
+    await flushPromises();
+    expect(VoipBridge.audioRoutePending).toBe(false);
     expect(VoipBridge.audioRoute).toBe('earpiece');
   });
 
@@ -531,9 +547,10 @@ describe('Harmony system call cold start', () => {
       await VoipBridge.incoming(push({ mediaType }));
       VoipBridge.context = { applicationInfo: { accessTokenId: 1 } } as any;
       VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: `answer-${event}` } as any);
-      await vi.waitFor(() => expect(VoipBridge.current?.state).toBe('connecting'));
+      await flushPromises();
+      expect(VoipBridge.current?.state).toBe('connecting');
       expect(VoipBridge.nativeVoiceCallId).toBe(callId);
-      await vi.waitFor(() => expect(nativeStart).toHaveBeenCalledOnce());
+      expect(nativeStart).toHaveBeenCalledOnce();
 
       VoipBridge.mediaForeground = true;
       VoipBridge.mediaContentLoaded = true;
@@ -564,8 +581,9 @@ describe('Harmony system call cold start', () => {
       const answer = { callId: systemId, voipCallUiEvent: `answer-${event}` } as any;
       VoipBridge.systemEvent(answer);
       VoipBridge.systemEvent(answer);
-      await vi.waitFor(() => expect(nativeStart).toHaveBeenCalledExactlyOnceWith(
-        VoipBridge.context, callId, 'wss://rtc.example.test', 'participant-token'));
+      await flushPromises();
+      expect(nativeStart).toHaveBeenCalledExactlyOnceWith(
+        VoipBridge.context, callId, 'wss://rtc.example.test', 'participant-token');
       expect(VoipBridge.current?.state).toBe('connecting');
       expect(permissions.mock.calls).toEqual([['audio']]);
       expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
@@ -579,13 +597,15 @@ describe('Harmony system call cold start', () => {
       VoipBridge.mediaForeground = true;
       VoipBridge.mediaContentLoaded = true;
       const first = VoipBridge.resumeNativeMedia();
-      await vi.waitFor(() => expect(nativeStop).toHaveBeenCalledOnce());
+      await flushPromises();
+      expect(nativeStop).toHaveBeenCalledOnce();
       await VoipBridge.resumeNativeMedia();
       expect(nativeStop).toHaveBeenCalledOnce();
       expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
       releaseNative();
       await first;
-      await vi.waitFor(() => expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(true));
+      await flushPromises();
+      expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(true);
       VoipBridge.mediaEvent(JSON.stringify({ type: 'connected', callId }));
       expect(joined).toHaveBeenCalledOnce();
       expect(VoipBridge.current?.state).toBe('active');
@@ -642,7 +662,8 @@ describe('Harmony push registration lifetime', () => {
   it('registers the actual bundle and explicit environment', async () => {
     token.get.mockResolvedValue('current-push-token');
     VoipBridge.initialize(session('alice'));
-    await vi.waitFor(() => expect(VoipBridge.request).toHaveBeenCalledOnce());
+    await flushPromises();
+    expect(VoipBridge.request).toHaveBeenCalledOnce();
     const [path, body] = vi.mocked(VoipBridge.request).mock.calls[0];
     expect(path).toBe('/devices');
     expect(JSON.parse(body!)).toEqual({

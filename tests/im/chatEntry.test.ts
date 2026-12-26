@@ -602,9 +602,10 @@ it("allows retrying failed older history pages without resetting the chat", asyn
   expect(timeline.messages.value).toEqual([]);
 });
 
-function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0) {
+function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0, preserve = vi.fn()) {
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
     ...chatTimelineImports,
+    preserveImPrependAnchor: preserve,
     nextTick: (fn: () => void) => Promise.resolve().then(fn),
     uni: { ...chatTimelineImports.uni, getElementById: (id: string) => {
       if (id === 'chat-window-origin') return { getBoundingClientRect: () => ({ top: 90 - rowOffset }) };
@@ -759,6 +760,27 @@ it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('keeps the visible tail after
   timeline.chatScrolling.value = true;
   timeline.updateChatWindow();
   expect(timeline.chatRenderWindow.value.start).toBe(0);
+});
+
+it('Android 首次上翻用新旧窗口共有的消息补偿顶部占位与实高之差，跳转前撤销', () => {
+  const stop = vi.fn();
+  const preserve = vi.fn(() => stop);
+  const { timeline: t } = firstPageFixture('APP-ANDROID', 640, 0, preserve);
+  t.entryFromCache.value = true;
+  t.putChatAnchorInWindow('chat-bottom');
+  const first = t.chatRenderWindow.value.start;
+  expect(preserve).not.toHaveBeenCalled();
+  t.listSettled.value = true;
+  t.entryUserTouched = true;
+  t.entryFollowLatest = false;
+  t.shouldPullHistoryFromTop();
+  t.chatScrolling.value = true;
+  t.chatLastScrollTop = t.chatRowOffsets.at(first) - 200;
+  t.updateChatWindow();
+  expect(t.chatRenderWindow.value.start).toBeLessThan(first);
+  expect(preserve).toHaveBeenCalledWith('im-chat-body', 'msg-' + (first + 1), expect.any(Function));
+  t.putChatAnchorInWindow('msg-2');
+  expect(stop).toHaveBeenCalledOnce();
 });
 
 it('Android 缓存进群从 40 条补到 43 条，原生未回传位置时保留末屏直到手势接管', () => {

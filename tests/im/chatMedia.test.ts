@@ -951,7 +951,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("晚到的缩略图不能覆�
   expect(row.imageLoading || row.imageFailed).toBe(false);
 });
 
-it("restores a cached width variant without creating a thumbnail", () => {
+it("restores a cached Harmony attachment after a miss and reuses it for a single image", () => {
   const ref = <T>(value: T) => ({ value });
   const original = "/api/f/s3/b/photo.jpg";
   const source = "unifile://usr/nuwax-media/photo.jpg";
@@ -963,16 +963,19 @@ it("restores a cached width variant without creating a thumbnail", () => {
   }, "APP-HARMONY");
   const view = { session: { convId: ref("conv"), isChatCurrent: () => true },
     timeline: { chatRenderProtected: ref(false), chatScrolling: ref(false), historyDiagnostics: { listInstance: "test" } } };
-  const row = Object.assign(new ImMsgRow(), { imageUrl: original });
+  const miss = Object.assign(new ImMsgAtt(), { url: "/api/f/s3/b/missing.jpg" });
+  const hit = Object.assign(new ImMsgAtt(), { url: original });
+  const row = Object.assign(new ImMsgRow(), { imageAtts: [miss, hit] });
   const media = new Media(view);
   media.restoreCachedChatWindowRow(row);
-  expect(row.imageThumbnailUrl).toBe(source);
-  expect(row.imageUrl).toBe(original);
+  expect([miss.thumbnailUrl, hit.thumbnailUrl]).toEqual(["", source]);
+  expect(hit.url).toBe(original);
+  peekLocalChatImage.mockClear();
   const refreshed = Object.assign(new ImMsgRow(), { imageUrl: original + "?ak=updated" });
   view.timeline.chatRenderProtected.value = true;
   media.restoreCachedChatWindowRow(refreshed);
   expect(refreshed.imageThumbnailUrl).toBe(source);
-  expect(peekLocalChatImage).toHaveBeenCalledOnce();
+  expect(peekLocalChatImage).not.toHaveBeenCalled();
 });
 
 it("reclaims cold entries for local Harmony hits while keeping the incoming window pinned", () => {

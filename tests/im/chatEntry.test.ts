@@ -731,8 +731,6 @@ function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0, prese
     msgId: String(i + 1), msgType: 'video', videoUrl: '/video/' + i, status: 1, videoAspect: 9 / 16,
   }));
   timeline.messages.value = rows;
-  // Harmony waits for first paint. The other apps may run onPageShow before the rows watcher.
-  if (platform === 'APP-HARMONY') timeline.syncChatWindowRows();
   return { timeline, rows, restore };
 }
 
@@ -816,7 +814,7 @@ it('窄屏切换后，屏外宽图按新气泡宽度估高，首屏仍挂满视�
 it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('mounts the latest viewport first and restores older rows on %s', platform => {
   const { timeline, rows, restore } = firstPageFixture(platform);
   // Cached onPageShow or a network watcher can update the list before the anchor is written.
-  timeline.updateChatWindow(platform === 'APP-HARMONY');
+  timeline.updateChatWindow();
   const { start, end } = timeline.chatRenderWindow.value;
   // 800px viewport plus overscan fits three tall videos. Avoid mounting another screenful.
   expect(end - start).toBe(3);
@@ -912,6 +910,23 @@ it('Android 缓存进群从 40 条补到 43 条，原生未回传位置时保留
   t.shouldPullHistoryFromTop();
   t.updateChatWindow(true);
   expect(t.chatRenderWindow.value.start).toBe(0);
+});
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 缓存进群时按单图和整条多图的实际尺寸挂载尾屏，首屏不提前恢复屏外媒体', platform => {
+  const { timeline, rows, restore } = firstPageFixture(platform, 0);
+  const single = Object.assign(new ImMsgRow(), {
+    msgId: 'single', msgType: 'image', imageUrl: '/last', imageNaturalWidth: 300, imageNaturalHeight: 600,
+  });
+  const gallery = Object.assign(new ImMsgRow(), {
+    msgId: 'gallery', msgType: 'rich_text',
+    imageAtts: ['a', 'b', 'c'].map(url => Object.assign(new ImMsgAtt(), { url, width: 200, height: 400 })),
+  });
+  timeline.messages.value = [...rows, gallery, single];
+  timeline.entryFromCache.value = true;
+  timeline.updateChatWindow();
+  timeline.putChatAnchorInWindow('chat-bottom');
+  expect(timeline.chatRenderWindow.value).toMatchObject({ start: rows.length, end: rows.length + 2 });
+  expect(restore.mock.calls.map(([row]) => row.msgId).sort()).toEqual(['gallery', 'single']);
 });
 
 it('鸿蒙缓存首帧前按整窗预算挂载末屏，不按未测量放大的 1.25 倍预算多挂行', () => {

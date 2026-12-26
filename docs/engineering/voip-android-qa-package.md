@@ -22,7 +22,7 @@ make base-android     # 生成 unpackage/debug/android_debug.apk
 
 旧的专用诊断包入口脚本（原 `scripts/voip-native/package-business-qa-android.sh`）已删除，统一使用 `make android-tester`，不再创建或导入 QA 项目。下文专用包路径、专用验包和安装工具属于历史记录；`android-qa-device.py install` 只接受旧的专用包及其元数据，不适用于新的标准测试包。日志、快照和进程检查仍可单独使用。
 
-签名配置从 `${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env` 加载；UniPush 客户端配置为同目录下 `android/unipush-client.json`，也可用 `NUWAX_ANDROID_UNIPUSH_CONFIG` 指向受控文件。结构为：
+签名配置从项目内 `scripts/local-secrets.env` 加载；Android 发行库位于 `local-signing/android/`。UniPush 客户端配置默认为 `config/android/unipush-client.json`，也可用 `NUWAX_ANDROID_UNIPUSH_CONFIG` 指向受控文件。结构为：
 
 ```json
 {

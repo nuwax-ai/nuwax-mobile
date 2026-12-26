@@ -16,7 +16,7 @@
 | DCloud／个推管理员 | 现有 DCloud 应用、UniPush 2.0 应用及云函数测试空间的访问权限 | 能查看本应用真实 VoIP 能力，不默认等同于普通 APNs |
 | Apple 账号管理员 | 现有 App ID、开发 profile 和统一签名目录的使用权限 | 不需要重新申请整套签名 |
 
-本机统一签名目录为 `/Users/apple/workspace/nuwax-signing`，配置入口 `local-secrets.env`。直接使用受控文件；不要把 P8、证书密码或完整 token 发到聊天、截图或 Git。
+本机统一签名目录为项目内 `local-signing/`，配置入口 `scripts/local-secrets.env`。直接使用受控文件；不要把 P8、证书密码或完整 token 发到聊天、截图或 Git。
 
 ## 1. 固定联调对象与环境【你＋开发，只读】
 

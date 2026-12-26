@@ -22,7 +22,7 @@ OUT=ROOT/('out/ios-host-production' if FORMAL else 'out/ios-host-tester' if STAN
 RES=ROOT/('unpackage/resources/app-ios' if FULL_APP else 'out/voip-device-project/unpackage/resources/app-ios')
 if QA_PROJECT: RES=QA_PROJECT/'unpackage/resources/app-ios'
 MANIFEST=json.loads((ROOT/'manifest.json').read_text())
-assert SDK.name == 'UniAppX-iOS@5.34' and (SDK/'SDK/Libs').is_dir(), 'Select the iOS 5.34 offline SDK via UNIAPPX_SDK_ROOT'
+assert (SDK/'SDK/Libs').is_dir(), 'Select the iOS offline SDK via UNIAPPX_SDK_ROOT'
 assert (RES/'__UNI__8BF05E4/www/app-service.js').is_file(), 'Export device project app resources in HBuilderX first'
 if HX_DEV:
  assert (HX_DEV_ROOT/'app-service.js').is_file(), 'HX development resources missing: finish the HBuilderX iOS compile before building the development host; never fall back to release resources'
@@ -122,7 +122,7 @@ info.update(CFBundleIdentifier='$(PRODUCT_BUNDLE_IDENTIFIER)',CFBundleExecutable
  NSLocalNetworkUsageDescription='连接您指定的局域网 VoIP 测试服务，验证两台手机之间的语音和视频通话。',
  UILaunchStoryboardName='LaunchScreen',
  UIBackgroundModes=['audio','remote-notification'])
-info['uniapp-x']={'appid':'__UNI__8BF05E4','uniRuntimeVersion':'5.34','ipatype':2,'dcloud_appkey':os.environ['DCLOUD_APPKEY']}
+info['uniapp-x']={'appid':'__UNI__8BF05E4','uniRuntimeVersion':info['uniapp-x']['uniRuntimeVersion'],'ipatype':2,'dcloud_appkey':os.environ['DCLOUD_APPKEY']}
 info['NSAppTransportSecurity']={'NSAllowsLocalNetworking':True,'NSAllowsArbitraryLoads':True}
 # UIKit uses the launch storyboard declaration to size the app on older iPhones.
 assert (APP/'Base.lproj'/f'{IOS_LAUNCH_STORYBOARD}.storyboard').is_file(), 'Missing SDK launch storyboard'

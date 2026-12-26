@@ -25,6 +25,10 @@ if (matched && (!baseVersion || !sdkVersion)) {
 }
 
 switch (process.argv[2]) {
+  case 'locked-sdk':
+    if (!sdkVersion) throw new Error('custom-base.lock.json 缺少 sdkVersion');
+    process.stdout.write(sdkVersion);
+    break;
   case 'publish-base':
     if (matched) process.stdout.write(baseVersion);
     break;
@@ -49,5 +53,5 @@ switch (process.argv[2]) {
     break;
   }
   default:
-    throw new Error('Usage: node scripts/resolve-package-profile.mjs base|publish-base|info|sdk [HX_VERSION]');
+    throw new Error('Usage: node scripts/resolve-package-profile.mjs base|publish-base|info|locked-sdk|sdk [HX_VERSION]');
 }

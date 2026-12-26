@@ -14,7 +14,7 @@ assert info['CFBundleDisplayName'] == json.loads((root/'manifest.json').read_tex
 if qa:
     assert info['NuwaxBuildFlavor'] == 'voip-business-qa'
     assert info['NuwaxAPIOrigin'] == 'https://testagent.xspaceagi.com'
-assert info['uniapp-x']['ipatype'] == 2 and info['uniapp-x']['uniRuntimeVersion'] == '5.34'
+assert info['uniapp-x']['ipatype'] == 2 and info['uniapp-x']['uniRuntimeVersion'] == json.loads((export/'manifest.json').read_text())['uni-app-x']['compilerVersion']
 assert 'NuwaxVoipDeviceTest' not in info
 assert not (app/'Frameworks/DCloudDebugServe.framework').exists(), 'Standalone QA must not depend on the HX debug service'
 
@@ -40,7 +40,7 @@ subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=T
 subprocess.run(['python3', str(root/'scripts/packaging/ios/ios_push_config.py'), str(app)], check=True)
 result = {'bundleId': info['CFBundleIdentifier'], 'version': info['CFBundleShortVersionString'], 'build': info['CFBundleVersion'],
           'flavor': info.get('NuwaxBuildFlavor', 'current-project'), 'apiOrigin': info.get('NuwaxAPIOrigin'), 'ipatype': 2,
-          'hxRuntime': '5.34', 'embeddedResourceFiles': len(files), 'nativeSources': native,
+          'hxRuntime': info['uniapp-x']['uniRuntimeVersion'], 'embeddedResourceFiles': len(files), 'nativeSources': native,
           'independentResources': True, 'realDeviceAcceptance': False}
 output = root/'out/ios-packages/ios-qa-verification.json'
 output.parent.mkdir(parents=True, exist_ok=True); output.write_text(json.dumps(result, indent=2))

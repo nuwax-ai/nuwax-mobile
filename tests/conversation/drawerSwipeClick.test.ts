@@ -2,15 +2,10 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { transformWithOxc } from "vite";
 import { describe, expect, it, vi } from "vitest";
+import * as gesture from "@/utils/horizontalGesture.uts";
 
 const drawer = readFileSync("components/project-task-drawer/project-task-drawer.uvue", "utf8");
 const tasks = readFileSync("components/conversation-history-list/conversation-history-list.uvue", "utf8");
-const gestureSource = readFileSync("utils/horizontalGesture.uts", "utf8").replace(/^export /gm, "");
-
-async function loadGesture() {
-  const { code } = await transformWithOxc(gestureSource, "gesture.ts", { lang: "ts" });
-  return runInNewContext(`${code}\n({ HorizontalGestureIntent, drawerGestureSlop, isDrawerCloseSwipe, isDrawerHorizontalSwipe })`);
-}
 
 async function bind(source: string, names: string[], state: Record<string, any>) {
   const functions = names.map(name => {
@@ -35,7 +30,6 @@ const endTouch = (x: number, y: number) => ({
 });
 
 async function createDrawerSwipe() {
-  const gesture = await loadGesture();
   const state: Record<string, any> = {
     ...gesture,
     gestureTouchSlop: () => 0,

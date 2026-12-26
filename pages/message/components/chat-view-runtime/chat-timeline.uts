@@ -1236,6 +1236,7 @@ export class ChatTimeline {
   // ★不挂「正在定位消息」遮罩（2026-10-30）：最高频的入口，铺一屏白底代价太大，
   //   改为 veiled 遮蔽下静默定位、落定直接揭幕（遮罩只留给搜索/引用/置顶带目标进页）。
   entryUnreadSnapshot = 0;
+  entryLastMsgSeq = 0;
 
   unreadViewportRead = false;
 
@@ -3088,6 +3089,21 @@ export class ChatTimeline {
     }
   }
 
+  /** 少量未读不画分隔线。仅当末尾每条未读都在缓存中，才可在增量同步之前贴底。 */
+  private cachedUnreadTailReady(): boolean {
+    const n = this.entryUnreadSnapshot;
+    const end = this.entryLastMsgSeq;
+    if (n < 1 || n > 3 || end < n || this.pendingJumpId.length > 0 || this.entryUserTouched ||
+        !this.entryFollowLatest || this.view.gestures.pullEntryDialog) return false;
+    const rows = this.messages.value;
+    if (rows.length < n) return false;
+    for (let i = 0; i < n; i++) {
+      const row = rows[rows.length - 1 - i];
+      if (row.local || row.seq != end - i) return false;
+    }
+    return true;
+  }
+
   /** 静默同步完成后：进页时在底部的场景补滚到真最新（同步可能追加了新消息）。 */
   private async settleAfterSync(needBottom: boolean): Promise<void> {
     // #ifdef APP
@@ -3246,13 +3262,19 @@ export class ChatTimeline {
       this.hasMore.value = this.source.entryHasMore(this.view.session.convId.value);
       this.historyDiagnostics.timedDataReady("cache", this.messages.value.length, dataStartedAt, dataReceivedAt, this.messages.value.length);
       // 重新进入会话始终展示最新消息，不恢复上次阅读的历史位置。
-      // 未读定位模式：不滚底（保持遮蔽，定位交给 onLoad 的 locateFirstUnread）。
+      // 需要定位分隔线或缓存尾部不完整时，先等同步，再由 onLoad 定位。
       // ★await 增量同步：缓存尾巴可能缺「上次离开后新到的消息」，不等同步落地就
       //   定位会把倒数法 idx 算在过期尾巴上——同步补齐后分隔线下面多出已读内容
       //   （线下条数=未读数+缓存缺条数）。等待全程 veiled 遮蔽，观感无差；同步
       //   失败静默放行，按旧尾巴定位（与现状一致，不更糟）。
       if (this.unreadViewportRead) {
-        await this.settleAfterSync(false);
+        // 只提前呈现已齐的尾屏。报读仍等同步完成，用户上滑后不再跟随。
+        const showCachedTail = this.cachedUnreadTailReady();
+        if (showCachedTail) {
+          this.unreadViewportRead = false;
+          this.scrollToBottom();
+        }
+        await this.settleAfterSync(showCachedTail);
         // 未读定位：同步补齐后重压基线，分隔线以下的内容仍由分隔线表达，不叠提示
         this.resetNewMsgTipForEntry();
       } else if (this.pendingJumpId.length > 0) {

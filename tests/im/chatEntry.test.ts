@@ -76,6 +76,34 @@ it('鸿蒙缓存重进不等首帧放行，未命中缓存的首进仍等待首�
   expect(network.timeline.entryFromCache.value).toBe(false);
   expect(network.timeline.loadHistory).toHaveBeenCalledWith(0);
 });
+it.each([
+  [1, 12, [10, 11, 12], true],
+  [3, 12, [10, 11, 12], true],
+  [4, 12, [9, 10, 11, 12], false],
+  [1, 13, [10, 11, 12], false],
+  [3, 12, [9, 10, 12], false],
+  [1, 0, [10, 11, 12], false],
+] as const)('未读 %i 条，列表最新序号 %i，缓存 %j，提前贴底 %s', async (count, latest, seqs, fast) => {
+  const f = fixture([{ msgId: 'cached' }]);
+  const t = f.timeline;
+  t.entryUnreadSnapshot = count;
+  t.entryLastMsgSeq = latest;
+  t.unreadViewportRead = true;
+  t.mergeSyncedMessages = () => {
+    t.messages.value = seqs.map(seq => Object.assign(new ImMsgRow(), { msgId: String(seq), seq }));
+  };
+  const pending = f.initHistory();
+  await Promise.resolve();
+  expect(f.bottom).toHaveBeenCalledTimes(fast ? 1 : 0);
+  expect(t.view.realtime.reportReadIfNeeded).not.toHaveBeenCalled();
+  f.finish();
+  await pending;
+  expect(t.unreadViewportRead).toBe(!fast);
+  expect(t.entryUnreadSnapshot).toBe(count);
+  expect(t.unreadDividerMsgId.value).toBe('');
+  expect(f.bottom).toHaveBeenCalledTimes(fast ? 1 : 0);
+  expect(t.view.realtime.reportReadIfNeeded).toHaveBeenCalledWith(12);
+});
 it('opens cached chats at the latest message, then follows fresh sync', async () => {
   const f = fixture([{msgId:'cached'}]);
   await f.initHistory();

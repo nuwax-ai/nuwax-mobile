@@ -8,94 +8,44 @@ import { canRecordLocalDiagnosticLogs, localDiagnosticSettingsRevision } from ".
 import type { DiagnosticEvent, DiagnosticEventSink } from "./types";
 
 // #ifdef APP
-// 只保留标量。采样区间随诊断开关重置，后台不启动额外定时器。
-let revision = -1;
-let started = 0;
-let owner = 0;
-let busy = false;
-let background = false;
+// 复用页面、前后台和内存告警事件，无定时器，不保留页面实例。
 let nextSample = 0;
-let resumes = 0;
-let opened = 0;
-let disposed = 0;
-let preloads = 0;
-let lastPreload = -1;
-let lastBurst = -1;
+let background = false;
+let revision = -1;
 
-async function snapshot(token: number, reason: string, route: string, now: number, sink: DiagnosticEventSink): Promise<void> {
-  const context = `run=${started} trigger=${reason} foregrounds=${resumes} chat_init=${opened} chat_dispose=${disposed} preloads=${preloads}`;
+async function snapshot(reason: string, route: string, time: number, generation: number, sink: DiagnosticEventSink): Promise<void> {
   try {
     const fields = await readDiagnosticChatMemory();
-    if (token != owner || revision != localDiagnosticSettingsRevision() || !canRecordLocalDiagnosticLogs()) return;
+    if (background || generation != localDiagnosticSettingsRevision() || !canRecordLocalDiagnosticLogs()) return;
     if (fields.length == 0 || fields.length > 180 || !/^([a-z_]+_kb=[0-9]+)( [a-z_]+_kb=[0-9]+)*$/.test(fields)) return;
-    sink({ name: "custom.perf.app_memory", time: now, route, status: 0, errorSummary: "",
-      measurements: `${context} read_ms=${Math.max(0, Date.now() - now)} ${fields}` } as DiagnosticEvent);
+    sink({ name: "custom.perf.app_memory", time, route, status: 0, errorSummary: "",
+      measurements: `trigger=${reason} ${fields}` } as DiagnosticEvent);
   } catch (_error) {
-    // 原生基座不支持时保留业务事件。
-  } finally {
-    if (token == owner) busy = false;
+    // 旧基座不支持时保留原业务事件。
   }
 }
 
 export function observeAppMemory(event: DiagnosticEvent, sink: DiagnosticEventSink): void {
   const name = event.name;
   if (name != "app_background" && name != "app_foreground" && name != "app_memory_warning" &&
-      name != "page_show" && name != "custom.perf.chat_lifecycle" && name != "custom.perf.chat_window") return;
-  const now = event.time;
+      name != "page_show" && name != "custom.perf.chat_window") return;
   const current = localDiagnosticSettingsRevision();
-  if (current != revision) {
-    owner++;
+  if (revision != current) {
     revision = current;
-    started = now;
-    busy = false;
-    background = false;
-    resumes = 0;
-    opened = 0;
-    disposed = 0;
-    preloads = 0;
-    lastPreload = -1;
-    lastBurst = -1;
     nextSample = 0;
+    background = false;
   }
   if (name == "app_background") {
     background = true;
-    lastPreload = -1;
-    owner++;
-    busy = false;
     return;
   }
-  let reason = "page";
-  if (name == "app_foreground") {
-    background = false;
-    resumes++;
-    reason = "resume";
-  } else if (name == "app_memory_warning") {
-    reason = "warning";
-  } else if (name == "custom.perf.chat_lifecycle") {
-    if (event.measurements.includes(" event=dispose ")) {
-      disposed++;
-      reason = "dispose";
-    } else if (event.measurements.includes(" event=init ")) {
-      opened++;
-      reason = "init";
-      if (event.measurements.includes(" entry=pull ")) {
-        preloads++;
-        if (lastPreload >= 0 && now - lastPreload <= 1500 && (lastBurst < 0 || now - lastBurst >= 10000)) {
-          reason = "preload_burst";
-          lastBurst = now;
-        }
-        lastPreload = now;
-      }
-    } else return;
-  } else if (name == "custom.perf.chat_window") {
-    reason = "window";
-  }
-  if (background) return;
-  const urgent = reason == "warning" || reason == "preload_burst";
-  if (!urgent && (busy || (reason != "resume" && now < nextSample))) return;
-  nextSample = now + 10000;
-  busy = true;
-  owner++;
-  void snapshot(owner, reason, event.route, now, sink);
+  if (name == "app_foreground") background = false;
+  // #ifdef APP-HARMONY
+  if (name == "custom.perf.chat_window") return; // 已有 chat_memory 周期采样
+  // #endif
+  if (background || (name != "app_memory_warning" && event.time < nextSample)) return;
+  nextSample = event.time + 15000;
+  const reason = name == "custom.perf.chat_window" ? "chat_window" : name;
+  void snapshot(reason, event.route, event.time, current, sink);
 }
 // #endif

@@ -169,17 +169,18 @@ it('短会话只在媒体撑满视口后补滚超出的部分', () => {
   expect(f.draw()).toBe(false);
   expect(f.scrollY).toBe(30);
 });
-it('滚动被最大滚动距离截断仍算贴底；滚动没生效或布局未完成时返回 null', () => {
+it('位移被旧高度截断、矩形尚未更新或布局未完成时不能确认贴底', () => {
   const clamped = pinFixture();
   clamped.clampScroll(800);
-  expect(clamped.install()).toBeTypeOf('function');
+  expect(clamped.install()).toBeNull();
   expect(clamped.scrollY).toBe(800);
-  expect(clamped.draw()).toBe(true); // 推不动就收手放行，不逐帧取消绘制
-  expect(clamped.observer.removeOnPreDrawListener).toHaveBeenCalledOnce();
+  clamped.clampScroll(900);
+  expect(clamped.install()).toBeTypeOf('function');
+  expect(clamped.scrollY).toBe(900);
 
   const stale = pinFixture(); // 同一拍内 rect 还没反映刚做的滚动，但滚动值确实动了
   stale.staleRects();
-  expect(stale.install()).toBeTypeOf('function');
+  expect(stale.install()).toBeNull();
 
   const frozen = pinFixture();
   frozen.breakScroll();
@@ -188,6 +189,18 @@ it('滚动被最大滚动距离截断仍算贴底；滚动没生效或布局未�
   unlaid.unlaid();
   expect(unlaid.install()).toBeNull();
   expect(frozen.pin('body', 'missing', () => true)).toBeNull();
+});
+it('媒体重排先于原生滚动范围更新时，放行本帧并在下一帧恢复贴底', () => {
+  const f = pinFixture();
+  f.clampScroll(900);
+  expect(f.install()).toBeTypeOf('function');
+  f.reflow(120);
+  expect(f.draw()).toBe(true);
+  expect(f.scrollY).toBe(900);
+  f.clampScroll(1020);
+  expect(f.draw()).toBe(false);
+  expect(f.scrollY).toBe(1020);
+  expect(f.draw()).toBe(true);
 });
 it('撤除时通知调用方一次：守卫自己撤了，调用方不能还当它在岗', () => {
   const stopped = vi.fn();

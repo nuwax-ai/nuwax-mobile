@@ -2049,6 +2049,50 @@ it('安卓初始布局未完成时等两次探测，贴底显示后仍保护后�
   }
 });
 
+it('安卓缓存首屏的锚点被旧滚动范围截断，等原生高度更新并贴底再显示', async () => {
+  vi.useFakeTimers();
+  try {
+    let top = 800;
+    const cancel = vi.fn();
+    const pin = vi.fn().mockReturnValue(null);
+    const timeline = entryLayout('APP-ANDROID', () => top, {}, () => ({ top: top - 90, height: 90 }),
+      { pinChatBottomBeforeDraw: pin });
+    timeline.view.gestures = { pullEntryDialog: false };
+    timeline.entryFromCache.value = true;
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(220);
+    expect(timeline.listSettled.value).toBe(false);
+    pin.mockImplementation(() => { top = 698; return cancel; });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(timeline.listSettled.value).toBe(true);
+    expect(top).toBe(698);
+    timeline.releaseEntryBottomPin();
+    expect(cancel).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['APP-ANDROID', 'APP-IOS'])('%s 首次布局晚于贴底超时时，核验后补滚', async platform => {
+  vi.useFakeTimers();
+  try {
+    let top: number | null = null;
+    const timeline = entryLayout(platform, () => top);
+    timeline.view.gestures = { pullEntryDialog: false };
+    timeline.scheduleChatWindowMeasure = vi.fn();
+    const reveal = vi.spyOn(timeline, 'revealChatList');
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(450);
+    expect(reveal).toHaveBeenCalledWith('timeout');
+    const follow = vi.spyOn(timeline, 'scrollToBottom');
+    top = 800;
+    timeline.noteChatListLaidOut();
+    expect(follow).toHaveBeenCalledExactlyOnceWith(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('这些进页不走原生贴底：网络首屏、未读或跳转定位、用户已触摸、预热实例、非安卓', () => {
   vi.useFakeTimers();
   const skip = (platform: string, setup: (timeline: any) => void) => {

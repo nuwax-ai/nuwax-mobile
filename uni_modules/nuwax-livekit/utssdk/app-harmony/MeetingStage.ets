@@ -81,6 +81,7 @@ interface BrowserEvent {
 export class MeetingStageSession {
   static host: MeetingStageHost | undefined
   private static mount: MeetingStageMount | undefined
+  private static pageMount: MeetingStageMount | undefined
   private static nextMountId: number = 0
   static pending: Command | undefined
   static id: number = 0
@@ -145,7 +146,7 @@ export class MeetingStageSession {
     return tap
   }
 
-  static attach(context: common.UIAbilityContext): MeetingStageMount {
+  static attach(context: common.UIAbilityContext, keeper: boolean = false): MeetingStageMount {
     MeetingStageSession.mount?.detach()
     MeetingStageSession.stageTap = ''
     const host = MeetingStageSession.host ?? new MeetingStageHost(context)
@@ -153,12 +154,27 @@ export class MeetingStageSession {
     MeetingStageSession.nextMountId += 1
     const mount = new MeetingStageMount(MeetingStageSession.nextMountId, host)
     MeetingStageSession.mount = mount
+    if (!keeper) MeetingStageSession.pageMount = mount
     return mount
   }
 
+  static restoreView(id: number): boolean {
+    const page = MeetingStageSession.pageMount
+    if (!page || page.id !== id || MeetingStageSession.mount === page) return false
+    MeetingStageSession.mount?.detach()
+    MeetingStageSession.stageTap = ''
+    MeetingStageSession.mount = page
+    page.reattach()
+    return true
+  }
+
   static releaseView(id: number): boolean {
+    if (MeetingStageSession.pageMount?.id === id) MeetingStageSession.pageMount = undefined
     const mount = MeetingStageSession.mount
-    if (!mount) return true
+    if (!mount) {
+      MeetingStageSession.releaseIdleHost()
+      return true
+    }
     if (mount.id !== id) return false
     MeetingStageSession.mount = undefined
     mount.detach()
@@ -167,7 +183,7 @@ export class MeetingStageSession {
   }
 
   static releaseIdleHost(): void {
-    if (MeetingStageSession.mount || MeetingStageSession.isConnected() ||
+    if (MeetingStageSession.mount || MeetingStageSession.pageMount || MeetingStageSession.isConnected() ||
         MeetingStageSession.connection === 'connecting' || MeetingStageSession.host?.leaving) return
     const host = MeetingStageSession.host
     MeetingStageSession.host = undefined
@@ -1073,6 +1089,12 @@ export class MeetingStageMount extends NodeController {
 
   aboutToAppear(): void {
     if (!this.attached) return
+    this.host.keepActive()
+  }
+
+  reattach(): void {
+    this.attached = true
+    this.rebuild()
     this.host.keepActive()
   }
 

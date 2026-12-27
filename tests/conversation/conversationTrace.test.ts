@@ -206,14 +206,6 @@ describe("工具类型识别", () => {
 // ---------------------------------------------------------------------------
 
 describe("最终回答分离", () => {
-  it("终态 outputText 优先作为最终回答", () => {
-    const p = project({
-      body: tag("e1", "ToolCall", "FINISHED", "读取文件 a.ts"),
-      finalResult: { outputText: "这是最终回答。", success: true },
-    });
-    expect(p.finalAnswerText).toBe("这是最终回答。");
-  });
-
   it("末段正文与 outputText 同源（outputText 包含末段）时移出轨迹", () => {
     const p = project({
       body:
@@ -226,7 +218,7 @@ describe("最终回答分离", () => {
         success: true,
       },
     });
-    expect(p.finalAnswerText).toContain("最终回答");
+    expect(p.finalAnswerText).toBe("这是最终回答的一部分。后续补充内容。");
     const narrations = p.items.filter((item) => item.kind == "narration");
     expect(narrations.map((item) => item.text)).toEqual(["\n\n前置说明。"]);
   });

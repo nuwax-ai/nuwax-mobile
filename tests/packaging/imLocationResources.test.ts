@@ -25,5 +25,5 @@ with tempfile.TemporaryDirectory() as temp:
   else:
    assert complete
 `;
-  expect(() => execFileSync('python3', ['-c', script])).not.toThrow();
+  expect(() => execFileSync(/* @test-inputs scripts/verify-im-location-resources.py */ 'python3', ['-c', script])).not.toThrow();
 });

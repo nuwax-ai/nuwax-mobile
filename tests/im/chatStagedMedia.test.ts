@@ -40,7 +40,7 @@ function chatHarness() {
       applyActiveMarks: (text: string) => text, scanMentions: () => ({ ids: [], all: false }), applyQuoteToRow() {},
     },
     gestures: { pageTapSwallowed: () => false },
-    // 发送成功后的资料库授权会读这几个会话字段（取值随意，断言里原样核对）。
+    // 发送时并行启动的资料库授权会读这几个会话字段（取值随意，断言里原样核对）。
     session,
     timeline: { messages, maxSeq: () => 20, appendOutgoingMessage(row: Row) { messages.value.push(row); }, scrollToBottom() {} },
     presentation: { applyRichToRow() {} },

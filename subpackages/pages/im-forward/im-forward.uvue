@@ -228,6 +228,7 @@
   import { getSafeAreaBottom } from "@/utils/system";
   // 单聊会话行展示名覆写（备注 > 昵称 > 账号）：与消息列表 displayConvName 同一索引
   import { getCachedContactNames } from "@/utils/im/contactNameCache";
+  import { grantRepoDocAccessAfterSend } from "@/utils/repoDocGrant";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
@@ -255,6 +256,8 @@
     userId: string = "";
     peerUserId: string = "";
     convType: number = 1;
+    /** 会话资料库空间 id（会话列表有则带上；搜索命中行可能为空，授权模块会再兜底）。 */
+    spaceId: string = "";
     name: string = "";
     sub: string = "";
     avatarRaw: string = "";
@@ -576,6 +579,8 @@
     row.convType = convType;
     const peerUserId = readString(obj, "peerUserId");
     row.peerUserId = peerUserId;
+    const spaceId = readString(obj, "spaceId");
+    row.spaceId = spaceId == "0" ? "" : spaceId;
     let name = "";
     if (convType == 1 && peerUserId.length > 0) {
       // 单聊：备注优先，其次模块索引，最后会话自带名（接口 name 对单聊恒为 null，
@@ -941,6 +946,42 @@
     return null;
   }
 
+  function findRowByConvId(convId: string): FwTarget | null {
+    const all = rows.value;
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].convId == convId) {
+        return all[i];
+      }
+    }
+    return null;
+  }
+
+  /** 转发/分享发出资料库文档链接时静默补授权，与发送并行。不 await、不提示。 */
+  function grantForwardRepoDocs(targetConvId: string, text: string): void {
+    if (targetConvId.length == 0 || text.length == 0) {
+      return;
+    }
+    const row = findRowByConvId(targetConvId);
+    const convType = row != null && row.convType > 0 ? row.convType : 0;
+    const spaceId = row != null ? row.spaceId : "";
+    const peerUserId = row != null ? row.peerUserId : "";
+    grantRepoDocAccessAfterSend(
+      text,
+      targetConvId,
+      convType,
+      spaceId,
+      peerUserId,
+      false,
+      convType == 3,
+    );
+  }
+
+  function grantForwardRepoDocsForItems(targetConvId: string, items: ImForwardItem[]): void {
+    for (let i = 0; i < items.length; i++) {
+      grantForwardRepoDocs(targetConvId, items[i].text);
+    }
+  }
+
   function activeIncomingShareId(): string {
     const s = session.value;
     return s != null && s.mode == "incoming_share" ? s.shareId : "";
@@ -1144,6 +1185,8 @@
           const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
           const convId = dataObj == null ? "" : readString(dataObj, "convId");
           if (convId.length > 0) {
+            row.convId = convId;
+            row.convType = 1;
             targetConvIds.push(convId);
             continue;
           }
@@ -1183,6 +1226,7 @@
     if (remark.length > 0) {
       for (let i = 0; i < targetConvIds.length; i++) {
         try {
+          grantForwardRepoDocs(targetConvIds[i], remark);
           const res = await apiImSendTextMsg(targetConvIds[i], remark, generateUUID());
           if (apiResCode(res) != SUCCESS_CODE) {
             anyFail = true;
@@ -1215,6 +1259,9 @@
         let sentAny = false;
         if (sendLinkCard) {
           try {
+            grantForwardRepoDocs(targetConvId, linkCardUrl.value);
+            grantForwardRepoDocs(targetConvId, content);
+            grantForwardRepoDocs(targetConvId, s.grantHint);
             const res = await apiImSendCardMsg(targetConvId, generateUUID(), buildLinkCardBody());
             if (apiResCode(res) != SUCCESS_CODE) {
               targetOk = false;
@@ -1227,6 +1274,8 @@
         } else {
           if (content.length > 0) {
             try {
+              grantForwardRepoDocs(targetConvId, content);
+              grantForwardRepoDocs(targetConvId, s.grantHint);
               const res = await apiImSendTextMsg(targetConvId, content, generateUUID());
               if (apiResCode(res) != SUCCESS_CODE) {
                 targetOk = false;
@@ -1297,6 +1346,8 @@
             }
           } else if (fav.kind == "card") {
             try {
+              grantForwardRepoDocs(targetConvId, fav.url);
+              grantForwardRepoDocs(targetConvId, fav.text);
               const res = await apiImSendCardMsg(targetConvId, generateUUID(), buildFavoriteCardBody(fav));
               ok = apiResCode(res) == SUCCESS_CODE;
             } catch (_error) {
@@ -1319,6 +1370,7 @@
             }
           } else if (fav.kind == "merge_forward" && fav.mergeItemsJson.length > 2) {
             try {
+              grantForwardRepoDocs(targetConvId, fav.mergeItemsJson);
               const res = await apiImSendMergeForwardMsg(targetConvId, fav.mergeTitle, fav.mergeItemsJson, generateUUID());
               ok = apiResCode(res) == SUCCESS_CODE;
             } catch (_error3) {
@@ -1330,6 +1382,7 @@
               continue;
             }
             try {
+              grantForwardRepoDocs(targetConvId, text);
               const res = await apiImSendTextMsg(targetConvId, text, generateUUID());
               ok = apiResCode(res) == SUCCESS_CODE;
             } catch (_error4) {
@@ -1356,6 +1409,7 @@
           continue;
         }
         try {
+          grantForwardRepoDocsForItems(targetConvIds[i], s.items);
           const res = await apiImSendMergeForwardMsg(targetConvIds[i], "", itemsJson, generateUUID());
           if (apiResCode(res) != SUCCESS_CODE) {
             anyFail = true;
@@ -1374,6 +1428,7 @@
             continue;
           }
           try {
+            grantForwardRepoDocs(targetConvIds[i], s.items[m].text);
             const res = await apiImForwardMsg(s.sourceConvId, msgId, [targetConvIds[i]]);
             if (apiResCode(res) != SUCCESS_CODE) {
               anyFail = true;
@@ -1428,8 +1483,9 @@
         row.kind = "conv";
         row.convId = loaded.lockedConvId;
         row.key = "c:" + loaded.lockedConvId;
-        row.convType = 1;
+        row.convType = 0;
         row.peerUserId = "";
+        row.spaceId = "";
         row.name = loaded.lockedName.length > 0 ? loaded.lockedName : t("Mobile.Message.forwardCurrentOnly");
         rows.value = [row];
         selectedKeys.value = [row.key];

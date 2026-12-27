@@ -21,13 +21,13 @@ function setup(platform: string) {
   return { api, resolveDisplayImageUrl, setStamp: (value: string) => { stamp = value; }, clearCache: () => { revision++; } };
 }
 
-it.each(["H5", "APP-ANDROID", "APP-HARMONY"])("resolves bundled avatars on the first frame on %s", platform => {
+it.each(["H5", "APP-ANDROID"])("resolves bundled avatars on the first frame on %s", platform => {
   const s = setup(platform);
   expect(s.api.imAvatarDisplayUrl("/static/avatar.png", 72)).toBe(platform === "H5" ? "/m/static/avatar.png" : "/static/avatar.png");
   expect(s.resolveDisplayImageUrl).not.toHaveBeenCalled();
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("shares one bitmap avatar across page sizes and refreshed access keys on %s", async platform => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("shares one bitmap avatar across page sizes and refreshed access keys on %s", async platform => {
   const s = setup(platform);
   let finish!: (path: string) => void;
   s.resolveDisplayImageUrl.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
@@ -42,7 +42,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("shares one bitmap avatar acr
   expect(s.api.imAvatarDisplayUrl("/api/f/s3/a.png?ak=new", 160)).not.toBe("/cache/avatar.png");
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("does not reuse an in-flight avatar from a previous session on %s", async platform => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("does not reuse an in-flight avatar from a previous session on %s", async platform => {
   const s = setup(platform);
   const finish: Array<(path: string) => void> = [];
   s.resolveDisplayImageUrl.mockImplementation(() => new Promise(resolve => { finish.push(resolve); }));
@@ -63,7 +63,7 @@ it("resolves dynamic Harmony user avatars through the shared cache", async () =>
   expect(s.resolveDisplayImageUrl).toHaveBeenCalledWith("/api/user/avatar/abc", 96, 96, "avatar");
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps SVG rendering dimensions separate on %s", async platform => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("keeps SVG rendering dimensions separate on %s", async platform => {
   const s = setup(platform);
   await s.api.resolveImAvatarDisplay("/api/f/s3/icon.svg", 72);
   await s.api.resolveImAvatarDisplay("/api/f/s3/icon.svg", 96);

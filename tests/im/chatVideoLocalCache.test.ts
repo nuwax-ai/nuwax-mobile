@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { loadVideoCovers, loadVideoMedia } from "./videoMediaHarness";
 import { loadUtsClass } from "./runtimeHarness";
@@ -6,7 +7,7 @@ const ImMsgRow = loadUtsClass("pages/message/components/chat-view-model/message-
 
 const ref = <T>(value: T) => ({ value });
 
-function setup(platform: string, complete = false) {
+function setup(platform: string, complete = false, overrides: Record<string, unknown> = {}) {
   let stamp = "account-a";
   const downloadFile = vi.fn();
   const showToast = vi.fn();
@@ -30,6 +31,9 @@ function setup(platform: string, complete = false) {
   const lookup = vi.fn(async () => "");
   const resolve = vi.fn((_url, _kind, _conv, fetch) => fetch());
   const sign = vi.fn(async (url: string, _forDownload?: boolean) => `https://example.com${url}?ak=stream`);
+  const overlayControl = loadUtsClass("utils/chatVideoControl.uts",
+    "({ openChatVideoOverlay, confirmChatVideoFullscreen, isChatVideoFullscreen, chatVideoFullscreen, startChatVideoBackSwipe, finishChatVideoBackSwipe, exitChatVideoFullscreenOnBack })",
+    { ref, getCurrentPages: () => [page], uni: { getWindowInfo: () => ({ windowHeight: 800 }) } }, platform);
   const Media = loadVideoMedia({
     recordDiagnosticMeasurements: trace, flushVideoBlockIndex: vi.fn(),
     ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
@@ -49,6 +53,7 @@ function setup(platform: string, complete = false) {
     updateChatVideoProgress: progress,
     finishAndroidVideoProgress: control.finishAndroidVideoProgress,
     keepAndroidChatVideoAwake: keepAwake, releaseAndroidChatVideoAwake: releaseAwake,
+    ...overlayControl, ...overrides,
   }, platform);
   const timer = vi.fn((_fn: () => void, _delay: number) => 1);
   const playing = new Set<string>();
@@ -62,7 +67,7 @@ function setup(platform: string, complete = false) {
   media.stopChatAudio = vi.fn();
   const row = Object.assign(new ImMsgRow(), { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024 });
   Object.assign(media.view.timeline, { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), setChatVideoPinned: vi.fn() });
-  return { media, row, control, showToast, trace, lookup, resolve, sign, downloadFile, address, play, pause, seek, requestFullScreen, element, timer, progress, keepAwake, releaseAwake, setKeepScreenOn, player, page, switchAccount: () => { stamp = "account-b"; } };
+  return { media, row, control, overlayControl, showToast, trace, lookup, resolve, sign, downloadFile, address, play, pause, seek, requestFullScreen, element, timer, progress, keepAwake, releaseAwake, setKeepScreenOn, player, page, switchAccount: () => { stamp = "account-b"; } };
 }
 
 it("holds the active Android video view awake only while playing", () => {
@@ -87,22 +92,49 @@ it.each(["APP-IOS", "APP-HARMONY"])("releases %s screen wake state on pause and 
   expect(s.setKeepScreenOn).toHaveBeenLastCalledWith({ keepScreenOn: false });
 });
 
-it.each(["APP-IOS", "APP-HARMONY"])("handles %s container fullscreen controls and restores its poster on exit", platform => {
-  vi.useFakeTimers();
-  try {
-    const s = setup(platform);
-    s.page.fullscreenElement = s.player;
-    s.media.handleContainerVideoShellChange(s.row.msgId);
-    s.media.handleVideoPlaying(s.row.msgId);
-    s.media.toggleContainerFullscreenVideo(s.row.msgId);
-    expect(s.pause).toHaveBeenCalledOnce();
-    s.page.fullscreenElement = null;
-    s.media.handleContainerVideoShellChange(s.row.msgId);
-    vi.advanceTimersByTime(250);
-    expect(s.row.videoPlayUrl).toBe("");
-  } finally {
-    vi.useRealTimers();
-  }
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 点播进入全屏，退出停播并还原同一张封面，允许再次点播", async platform => {
+  const s = setup(platform);
+  const id = s.row.msgId;
+  s.row.videoCoverUrl = "/cover.jpg";
+  s.media.handleVideoMsgTap(s.row);
+  await flushPromises();
+  expect(s.play).toHaveBeenCalledOnce();
+  expect(s.media.overlayVideoId.value).toBe(id);
+  expect(s.media.overlayVideoSrc.value).toBe("stream");
+  expect(s.requestFullScreen).not.toHaveBeenCalled();
+  s.media.handleVideoPlaying(id);
+  s.overlayControl.startChatVideoBackSwipe({ touches: [{ clientX: 100, clientY: 140 }] });
+  s.overlayControl.finishChatVideoBackSwipe({ type: "touchend", changedTouches: [{ clientX: 102, clientY: 370 }] });
+  expect(s.media.overlayVideoId.value).toBe("");
+  expect(s.overlayControl.exitChatVideoFullscreenOnBack()).toBe(false);
+  expect(s.pause).toHaveBeenCalledOnce();
+  if (platform === "APP-ANDROID") expect(s.releaseAwake).toHaveBeenCalledWith("chatVideoPlayer-v");
+  else expect(s.setKeepScreenOn).toHaveBeenLastCalledWith({ keepScreenOn: false });
+  await flushPromises();
+  expect(s.row.videoPlayUrl).toBe("");
+  expect(s.row.videoCoverUrl).toBe("/cover.jpg");
+  expect(s.media.videoStartId.value).toBe("");
+  s.media.handleVideoMsgTap(s.row);
+  await flushPromises();
+  expect(s.play).toHaveBeenCalledTimes(2);
+  s.media.pauseChatVideos();
+  expect(s.overlayControl.isChatVideoFullscreen()).toBe(false);
+  expect(s.row.videoPlayUrl).toBe("");
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 缓冲时关闭后，迟到的 waiting、挂载重试和播放事件不会重开视频或常亮", async platform => {
+  const s = setup(platform);
+  s.media.handleVideoMsgTap(s.row);
+  expect(s.overlayControl.exitChatVideoFullscreenOnBack()).toBe(true);
+  await Promise.resolve();
+  s.media.handleVideoWaiting(s.row.msgId);
+  for (const [fn] of s.timer.mock.calls) fn();
+  s.media.handleVideoPlaying(s.row.msgId);
+  expect(s.play).not.toHaveBeenCalled();
+  expect(s.setKeepScreenOn).not.toHaveBeenCalledWith({ keepScreenOn: true });
+  expect(s.keepAwake).not.toHaveBeenCalled();
+  expect(s.media.overlayVideoSrc.value).toBe("");
+  expect(s.media.videoStartId.value).toBe("");
 });
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible covers serially during pressure on %s", async (platform) => {
@@ -121,12 +153,15 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible co
       chatRenderProtected: ref(true), historyDiagnostics: { listInstance: "test" } } });
   media.scheduleChatMediaRefresh = vi.fn();
   media.refreshVideoCovers();
-  await vi.waitFor(() => expect(build).toHaveBeenCalledTimes(1));
+  await flushPromises();
+  expect(build).toHaveBeenCalledTimes(1);
   pending.shift()!("/tmp/cover-two.jpg", 12.5);
-  await vi.waitFor(() => expect(build).toHaveBeenCalledTimes(2));
+  await flushPromises();
+  expect(build).toHaveBeenCalledTimes(2);
   expect(rows[1].videoCoverUrl).toBe("/tmp/cover-two.jpg");
   pending.shift()!("/tmp/cover-one.jpg", 4);
-  await vi.waitFor(() => expect(rows[0].videoCoverUrl).toBe("/tmp/cover-one.jpg"));
+  await flushPromises();
+  expect(rows[0].videoCoverUrl).toBe("/tmp/cover-one.jpg");
   expect(rows.map(row => [row.videoDuration, row.videoPlayUrl])).toEqual([[4, ""], [12.5, ""]]);
   expect(build).toHaveBeenCalledTimes(2);
   rows[0].videoCoverUrl = "";
@@ -159,7 +194,8 @@ it("shows video loading only when preparation actually requests a remote source"
   s.sign.mockImplementationOnce(() => new Promise(resolve => { finishSigning.push(resolve); }));
   s.row.videoUrl = remote;
   const fromNetwork = s.media.preloadChatVideoRow(s.row.msgId, remote);
-  await vi.waitFor(() => expect(s.media.videoLoadingId.value).toBe(s.row.msgId));
+  await flushPromises();
+  expect(s.media.videoLoadingId.value).toBe(s.row.msgId);
   finishSigning[0]("https://example.com/other.mp4?ak=stream");
   await fromNetwork;
   expect(s.media.videoLoadingId.value).toBe("");
@@ -184,11 +220,13 @@ it("discards a cover completed after chat release", async () => {
       historyDiagnostics: { listInstance: "test" } } });
   media.scheduleChatMediaRefresh = vi.fn();
   media.refreshVideoCovers();
-  await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+  await flushPromises();
+  expect(finish).toBeTypeOf("function");
   media.releaseChatVideos();
   expect(trace).toHaveBeenCalledWith("chat_video", "/pages/message/chat", expect.stringContaining("stage=release"));
   finish("/tmp/old-cover.jpg");
-  await vi.waitFor(() => expect(remove).toHaveBeenCalledWith("/tmp/old-cover.jpg"));
+  await flushPromises();
+  expect(remove).toHaveBeenCalledWith("/tmp/old-cover.jpg");
   expect(row.videoCoverUrl).toBe("");
 });
 
@@ -226,12 +264,13 @@ it("finishes the Android clock on ended without rounding up a manual pause or se
   expect(clock.value).toBe(0.3);
 });
 
-it("delivers one iOS tap when the native element appears after nextTick without waiting", async () => {
-  const s = setup("APP-IOS");
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("delivers one %s tap when the native element appears after nextTick without waiting", async platform => {
+  const s = setup(platform);
   s.row.videoPlayUrl = "";
   s.element.mockReturnValueOnce(null);
   s.media.handleVideoMsgTap(s.row);
-  await vi.waitFor(() => expect(s.element).toHaveBeenCalledOnce());
+  await flushPromises();
+  expect(s.element).toHaveBeenCalledOnce();
   expect(s.play).not.toHaveBeenCalled();
   const mounted = s.timer.mock.calls.find(([, delay]) => delay < 1000)![0];
   mounted();
@@ -245,11 +284,13 @@ it("recovers a silent iOS range player once and ignores the timeout after play",
   const s = setup("APP-IOS");
   s.row.videoPlayUrl = "";
   s.media.handleVideoMsgTap(s.row);
-  await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+  await flushPromises();
+  expect(s.play).toHaveBeenCalledOnce();
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
     s.timer.mock.calls[0][0]();
-    await vi.waitFor(() => expect(s.play).toHaveBeenCalledTimes(2));
+    await flushPromises();
+    expect(s.play).toHaveBeenCalledTimes(2);
     expect(s.address).toHaveBeenCalledOnce();
     expect(s.row.videoPlayUrl).toContain("?ak=stream");
     s.media.handleVideoPlaying(s.row.msgId);
@@ -267,12 +308,15 @@ it("transfers a tap across upload confirmation and recovers a silent local playe
   s.media.view.timeline.chatScrolling = ref(true);
   s.media.videoStartId.value = "local-1";
   s.media.continueSentVideo("local-1", s.row);
-  await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+  await flushPromises();
+  expect(s.media.overlayVideoId.value).toBe(s.row.msgId);
+  expect(s.play).toHaveBeenCalledOnce();
   expect(s.media.videoStartId.value).toBe(s.row.msgId);
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
     s.timer.mock.calls[0][0]();
-    await vi.waitFor(() => expect(s.play).toHaveBeenCalledTimes(2));
+    await flushPromises();
+    expect(s.play).toHaveBeenCalledTimes(2);
     expect(s.address).toHaveBeenCalledOnce();
     s.media.handleVideoPlaying(s.row.msgId);
     expect(s.media.videoStartId.value).toBe("");
@@ -285,7 +329,8 @@ it("uses a qualified HEVC hint only after an unclassified Harmony playback retry
   s.media.videoServer = { address: s.address, isHevcPlayback: vi.fn(() => true) };
   s.media.videoStartId.value = s.row.msgId;
   s.media.handleVideoError(s.row.msgId, {});
-  await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+  await flushPromises();
+  expect(s.play).toHaveBeenCalledOnce();
   expect(s.showToast).not.toHaveBeenCalled();
   s.media.handleVideoError(s.row.msgId, {});
   expect(s.showToast).toHaveBeenCalledExactlyOnceWith({ title: "Mobile.Message.videoHevcFailed", icon: "none" });
@@ -304,7 +349,8 @@ it("unmounts the failed range player before retry and clears a silent retry", as
   expect(s.row.videoPlayUrl).toBe("");
   expect(s.lookup).not.toHaveBeenCalled();
   expect(s.media.preparingVideoRows.size).toBe(0);
-  await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+  await flushPromises();
+  expect(s.play).toHaveBeenCalledOnce();
   expect(s.row.videoPlayUrl).toContain("/play/1");
   s.timer.mock.calls.find(([, delay]) => delay === 15000)![0]();
   expect(s.row.videoPlayUrl).toBe("");
@@ -349,11 +395,10 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(await s.media.resolveChatVideo(s.row.videoUrl, null)).toContain("/play/1");
     s.lookup.mockResolvedValue("/local/video.mp4");
     expect(await s.media.resolveChatVideo(s.row.videoUrl, null)).toBe("/local/video.mp4");
-    // 微信式点按即全屏：挂载行直接 requestFullScreen + 起播（nextTick 异步）。
     s.media.handleVideoMsgTap(s.row);
-    await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
-    expect(s.requestFullScreen).toHaveBeenCalledWith(platform !== "APP-ANDROID"
-      ? { orientation: "portrait", navigationUI: "hide" } : { direction: 0 });
+    await flushPromises();
+    expect(s.play).toHaveBeenCalledOnce();
+    expect(s.overlayControl.isChatVideoFullscreen()).toBe(true);
     s.media.handleVideoPlaying(s.row.msgId);
     expect(s.sign).not.toHaveBeenCalled();
     expect(s.downloadFile).not.toHaveBeenCalled();
@@ -364,52 +409,56 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     s.row.videoPlayUrl = "";
     s.element.mockReturnValueOnce(null);
     s.media.handleVideoMsgTap(s.row);
-    await vi.waitFor(() => expect(s.element).toHaveBeenCalled());
+    await flushPromises();
+    expect(s.element).toHaveBeenCalled();
     expect(s.row.videoPlayUrl).toContain("/play/");
     // A missing element on the first render must not consume the tap.
     expect(s.media.videoStartId.value).toBe(s.row.msgId);
     expect(s.row.videoStarting).toBe(true);
-    if (platform === "APP-IOS") {
-      s.media.handleVideoWaiting(s.row.msgId);
-      s.media.handleVideoWaiting(s.row.msgId);
-      expect(s.play).toHaveBeenCalledOnce();
-      s.play.mockClear();
-    }
+    s.media.handleVideoWaiting(s.row.msgId);
+    s.media.handleVideoWaiting(s.row.msgId);
+    expect(s.play).toHaveBeenCalledOnce();
+    s.play.mockClear();
     s.media.handleVideoPlaying(s.row.msgId);
     expect(s.media.videoStartId.value).toBe("");
-    // pending 点击在首次 play 后接管全屏（requestFullScreen 经 nextTick 异步）。
-    await vi.waitFor(() => expect(s.requestFullScreen).toHaveBeenCalledOnce());
-    s.media.chatVideoFullscreenSettleTimer = setTimeout(s.play, 300);
+    expect(s.overlayControl.isChatVideoFullscreen()).toBe(true);
     s.media.handleVideoEnded(s.row.msgId);
-    if (platform === "APP-IOS") s.media.handleVideoWaiting(s.row.msgId);
-    expect(s.media.chatVideoFullscreenSettleTimer).toBe(0);
+    s.media.handleVideoWaiting(s.row.msgId);
     expect(s.pause).toHaveBeenCalledOnce();
     expect(s.seek).not.toHaveBeenCalled();
     expect(s.play).not.toHaveBeenCalled();
-    // 微信式再点：已结束的行重新全屏起播（iOS/Android 挂载时序不同，用相对计数）。
+    expect(s.media.overlayVideoId.value).toBe(s.row.msgId);
+    s.media.toggleOverlayPlayback(s.row.msgId);
+    expect(s.play).toHaveBeenCalledOnce();
+    s.media.handleVideoPlaying(s.row.msgId);
+    s.overlayControl.exitChatVideoFullscreenOnBack();
+    expect(s.row.videoPlayUrl).toBe("");
     const replays = s.play.mock.calls.length;
     s.media.handleVideoMsgTap(s.row);
-    await vi.waitFor(() => expect(s.play.mock.calls.length).toBeGreaterThan(replays));
+    await flushPromises();
+    expect(s.play.mock.calls.length).toBeGreaterThan(replays);
   });
 
-  it.each(["APP-ANDROID", "APP-HARMONY"])("enters fullscreen as soon as the player mounts on %s", async (platform) => {
+  it("keeps the overlay during scrubbing and cancels a partial swipe on close", async () => {
     const s = setup(platform);
-    s.row.videoPlayUrl = "";
-    // 播放器挂载当拍即接管全屏（requestFullScreen 与 play 同拍），不产生行内小窗播放。
+    const touch = (clientY: number) => [{ clientX: 90, clientY }];
+    const control = s.overlayControl;
     s.media.handleVideoMsgTap(s.row);
-    await vi.waitFor(() => expect(s.requestFullScreen).toHaveBeenCalledOnce());
+    await flushPromises();
     expect(s.play).toHaveBeenCalledOnce();
-    expect(s.media.videoFullscreenPendingId).toBe("");
-  });
-
-  it("restores the poster and replays from scratch after an inline end on %s", async () => {
-    const s = setup(platform);
-    // 微信式播完复位：行内回封面 + ▶（卸下 videoPlayUrl），再点重新预载起播。
-    s.media.handleVideoEnded(s.row.msgId);
-    expect(s.row.videoPlayUrl).toBe("");
+    s.media.handleVideoPlaying(s.row.msgId);
+    control.startChatVideoBackSwipe({ touches: touch(660) });
+    control.finishChatVideoBackSwipe({ type: "touchend", changedTouches: touch(760) });
+    expect(control.isChatVideoFullscreen()).toBe(true);
+    control.startChatVideoBackSwipe({ touches: touch(140) });
+    expect(control.exitChatVideoFullscreenOnBack()).toBe(true);
     s.media.handleVideoMsgTap(s.row);
-    await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
-    expect(s.row.videoPlayUrl).toContain("/play/");
+    await flushPromises();
+    expect(s.play).toHaveBeenCalledTimes(2);
+    control.finishChatVideoBackSwipe({ type: "touchend", changedTouches: touch(340) });
+    expect(control.isChatVideoFullscreen()).toBe(true);
+    s.media.releaseChatVideos();
+    expect(control.isChatVideoFullscreen()).toBe(false);
   });
 
   it("plays a just-sent video before its index or cover is ready and falls back on the same tap", async () => {
@@ -419,14 +468,16 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     s.media.view.timeline.chatRowIndices.clear();
     s.media.handleVideoMsgTap(s.row);
     expect(s.row.videoCoverLoading).toBe(false);
-    await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+    await flushPromises();
+    expect(s.play).toHaveBeenCalledOnce();
     expect(s.row.videoPlayUrl).toBe(path);
     expect(s.lookup).not.toHaveBeenCalled();
     expect(s.address).not.toHaveBeenCalled();
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       s.media.handleVideoError(s.row.msgId);
-      await vi.waitFor(() => expect(s.play).toHaveBeenCalledTimes(2));
+      await flushPromises();
+      expect(s.play).toHaveBeenCalledTimes(2);
       expect(s.row.videoPlayUrl).toContain(platform === "APP-IOS" ? "?ak=stream" : "/play/");
       expect(s.row.videoLocalSource).toBe("");
       s.media.handleVideoPlaying(s.row.msgId);
@@ -460,11 +511,13 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     const s = setup(platform);
     s.row.videoPlayUrl = "";
     s.media.handleVideoMsgTap(s.row);
-    await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+    await flushPromises();
+    expect(s.play).toHaveBeenCalledOnce();
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       s.media.handleVideoError(s.row.msgId, { detail: { errCode: 100001, errMsg: "network error" } });
-      await vi.waitFor(() => expect(s.play).toHaveBeenCalledTimes(2));
+      await flushPromises();
+      expect(s.play).toHaveBeenCalledTimes(2);
       expect(s.showToast).not.toHaveBeenCalled();
       expect(s.address).toHaveBeenCalledTimes(platform === "APP-IOS" ? 1 : 2);
       if (platform === "APP-IOS") expect(s.row.videoPlayUrl).toContain("?ak=stream");
@@ -479,7 +532,8 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     s.media.scheduleChatMediaRefresh = vi.fn();
     s.media.handleVideoMsgTap(s.row);
     s.media.pauseChatVideos();
-    await vi.waitFor(() => expect(s.row.videoPlayUrl).toContain("/play/"));
+    await flushPromises();
+    expect(s.row.videoPlayUrl).toContain("/play/");
     expect(s.media.videoStartId.value).toBe("");
     expect(s.play).not.toHaveBeenCalled();
   });
@@ -506,7 +560,8 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     s.play.mockClear();
     // 微信式点按即全屏：挂载行 tap 经 nextTick 异步起播。
     s.media.handleVideoMsgTap(s.row);
-    await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+    await flushPromises();
+    expect(s.play).toHaveBeenCalledOnce();
     expect(s.seek).not.toHaveBeenCalled();
     s.media.handleVideoPlaying(s.row.msgId);
     expect(s.progress).toHaveBeenLastCalledWith(key, 2.1, 8);
@@ -523,57 +578,6 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(s.address).not.toHaveBeenCalled();
     expect(s.downloadFile).not.toHaveBeenCalled();
   });
-});
-
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("pauses immediately on exit and restores the poster after native layout on %s", platform => {
-  vi.useFakeTimers();
-  try {
-    const s = setup(platform);
-    s.media.handleVideoPlaying(s.row.msgId);
-    s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: false } });
-    expect(s.pause).toHaveBeenCalledOnce();
-    expect(s.row.videoPlayUrl).toBe("stream");
-    if (platform == "APP-ANDROID") expect(s.releaseAwake).toHaveBeenCalledWith("chatVideoPlayer-v");
-    else expect(s.setKeepScreenOn).toHaveBeenLastCalledWith({ keepScreenOn: false });
-    vi.advanceTimersByTime(250);
-    expect(s.row.videoPlayUrl).toBe("");
-    expect(s.pause).toHaveBeenCalledOnce();
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
-it("keeps the player mounted while ending fullscreen and restores the poster after exit", async () => {
-  vi.useFakeTimers();
-  try {
-    const s = setup("APP-ANDROID");
-    // 全屏中播完：不立即拆 <video>（原生视图还在全屏容器里）。
-    s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: true } });
-    s.media.handleVideoEnded(s.row.msgId);
-    expect(s.row.videoPlayUrl).toBe("stream");
-    // 退出全屏：布局稳定后复位回封面 + ▶。
-    s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: false } });
-    vi.advanceTimersByTime(250);
-    expect(s.row.videoPlayUrl).toBe("");
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
-it("restores the poster when a replaying video exits fullscreen on Android", async () => {
-  vi.useFakeTimers();
-  try {
-    const s = setup("APP-ANDROID");
-    s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: true } });
-    s.media.handleVideoEnded(s.row.msgId);
-    // 全屏内重播后退出，仍回到原封面和待播放状态。
-    s.media.handleVideoPlaying(s.row.msgId);
-    s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: false } });
-    vi.advanceTimersByTime(250);
-    expect(s.row.videoPlayUrl).toBe("");
-  } finally {
-    vi.useRealTimers();
-  }
 });
 
 it("delays cover feedback, keeps metadata on frame failure and discards timed-out frames", async () => {
@@ -611,7 +615,8 @@ it.each([false, true])("uses a continuous Android stream for high bitrate unless
   Object.assign(s.row, { videoPlayUrl: "", videoSize: 30664821, videoDuration: 8.76 });
   s.media.scheduleChatMediaRefresh = vi.fn();
   s.media.handleVideoMsgTap(s.row);
-  await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+  await flushPromises();
+  expect(s.play).toHaveBeenCalledOnce();
   expect(s.row.videoPlayUrl).toContain(complete ? "/play/" : "?ak=stream");
   expect(s.sign).toHaveBeenCalledTimes(complete ? 0 : 1);
   expect(s.downloadFile).not.toHaveBeenCalled();

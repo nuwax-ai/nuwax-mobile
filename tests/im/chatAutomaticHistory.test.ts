@@ -1,17 +1,20 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
-import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
+import { loadUtsClass } from "./runtimeHarness";
+import { chatTimelineImports } from "./chatTimelineHarness";
 
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
-function fixture(platform: string, reply: unknown = { code: 503 }) {
+function fixture(platform: string, reply: unknown = { code: 503 }, contentId = "") {
   const apiImMessages = vi.fn(async () => reply);
   let deleteVersion = 0;
   const preserve = vi.fn((_body: string, _row: string, done: (reason: string) => void): (() => void) | null =>
     () => done("cancel"));
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
-    ...chatTimelineImports, nextTick: (fn: () => void) => Promise.resolve().then(fn),
+    ...chatTimelineImports,
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => id === contentId ? {} : null },
+    nextTick: (fn: () => void) => Promise.resolve().then(fn),
     apiImMessages, preserveImPrependAnchor: preserve, canRecordLocalDiagnosticLogs: () => false,
     chatDeleteVersion: () => deleteVersion,
     apiResCode: res => res.code, apiResData: res => res.data, SUCCESS_CODE: 0,
@@ -105,25 +108,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 靠近顶部提前请求�
   expect(preserve).toHaveBeenCalledOnce();
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 预取完成且停稳后不改变位置，触顶才锚定合并', async platform => {
-  const { timeline: t, apiImMessages, preserve } = fixture(platform, older);
-  t.view.media = { refreshChatWindowMedia: vi.fn(), harmonyAvaHeldIds: new Set() };
-  t.updateChatWindow = vi.fn();
-  t.listSettled.value = true;
-  t.shouldPullHistoryFromTop();
-  t.handleChatScroll({ detail: { scrollTop: 400, deltaY: -100 } });
-  await vi.advanceTimersByTimeAsync(100);
-  expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
-  await vi.advanceTimersByTimeAsync(60);
-  expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
-  t.handleChatScroll({ detail: { scrollTop: 0, deltaY: -400 } });
-  await vi.advanceTimersByTimeAsync(0);
-  expect(t.messages.value.map(row => row.msgId)).toEqual(["9", "10"]);
-  expect(apiImMessages).toHaveBeenCalledTimes(1);
-  expect(preserve).toHaveBeenCalledOnce();
-});
-
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 停稳后预取才返回仍不移动视口，触顶复用结果', async platform => {
+it.each(["停稳前", "停稳后"])("%s收到预取结果都不移动视口，触顶才合并", async timing => {
+  const platform = "APP-HARMONY";
   const { timeline: t, apiImMessages, preserve } = fixture(platform, older);
   let respond!: (value: unknown) => void;
   apiImMessages.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
@@ -132,10 +118,14 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 停稳后预取才返回�
   t.listSettled.value = true;
   t.shouldPullHistoryFromTop();
   t.handleChatScroll({ detail: { scrollTop: 400, deltaY: -100 } });
-  await vi.advanceTimersByTimeAsync(160);
+  if (timing === "停稳前") respond(older);
+  await vi.advanceTimersByTimeAsync(100);
   expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
-  respond(older);
-  await vi.advanceTimersByTimeAsync(0);
+  await vi.advanceTimersByTimeAsync(60);
+  if (timing === "停稳后") {
+    respond(older);
+    await vi.advanceTimersByTimeAsync(0);
+  }
   expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
   t.handleChatScroll({ detail: { scrollTop: 0, deltaY: -400 } });
   await vi.advanceTimersByTimeAsync(0);
@@ -144,9 +134,9 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 停稳后预取才返回�
   expect(preserve).toHaveBeenCalledOnce();
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 预取失败或数据版本变更时触顶重新请求', async platform => {
+it("预取失败或数据版本变更时触顶重新请求", async () => {
   for (const invalidated of [false, true]) {
-    const { timeline: t, apiImMessages, setDeleteVersion } = fixture(platform, older);
+    const { timeline: t, apiImMessages, setDeleteVersion } = fixture("APP-ANDROID", older);
     apiImMessages.mockResolvedValueOnce(invalidated ? older : { code: 503 });
     t.listSettled.value = true;
     t.shouldPullHistoryFromTop();
@@ -160,7 +150,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 预取失败或数据版�
   }
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 隐藏期间的上翻响应不前插，返回顶部后用新锚点重试', async platform => {
+function interruptLoad(platform: string) {
   const { timeline: t, apiImMessages, preserve, session } = fixture(platform, older);
   let respond!: (value: unknown) => void;
   apiImMessages.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
@@ -170,72 +160,56 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 隐藏期间的上翻响�
   t.releasePrependAnchor();
   if (platform === "APP-IOS") t.releaseHistoryLock("hide");
   session.pageVisible = false;
-  respond(older);
-  await first;
+  return { t, session, apiImMessages, preserve, finish: () => { respond(older); return first; } };
+}
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 隐藏期间的上翻响应不前插，返回顶部后用新锚点重试", async platform => {
+  const { t, session, apiImMessages, preserve, finish } = interruptLoad(platform);
+  await finish();
   expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
   expect(preserve).not.toHaveBeenCalled();
   expect(apiImMessages).toHaveBeenCalledTimes(1);
   session.pageVisible = true;
   t.resumeInterruptedHistory();
-  await vi.waitFor(() => expect(t.messages.value.map(row => row.msgId)).toEqual(["9", "10"]));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(t.messages.value.map(row => row.msgId)).toEqual(["9", "10"]);
   expect(apiImMessages).toHaveBeenCalledTimes(2);
   expect(preserve).toHaveBeenCalledOnce();
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 恢复后旧请求才返回，用户已滚离顶部时不重试', async platform => {
-  const { timeline: t, apiImMessages, preserve, session } = fixture(platform, older);
-  let respond!: (value: unknown) => void;
-  apiImMessages.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
-  t.listSettled.value = true;
-  const first = t.handleLoadOlder();
-  t.suspendHistoryForHide();
-  session.pageVisible = false;
-  if (platform === "APP-IOS") t.releaseHistoryLock("hide");
+it.each(["APP-ANDROID", "APP-IOS"])("%s 恢复后旧请求才返回，用户已滚离顶部时不重试", async platform => {
+  const { t, session, apiImMessages, preserve, finish } = interruptLoad(platform);
   session.pageVisible = true;
   t.chatLastScrollTop = 200;
   t.resumeInterruptedHistory();
-  respond(older);
-  await first;
+  await finish();
   expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
   expect(apiImMessages).toHaveBeenCalledTimes(1);
   expect(preserve).not.toHaveBeenCalled();
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 回到顶部后旧请求才返回时只用新请求前插', async platform => {
-  const { timeline: t, apiImMessages, preserve, session } = fixture(platform, older);
-  let respond!: (value: unknown) => void;
-  apiImMessages.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
-  t.listSettled.value = true;
-  const first = t.handleLoadOlder();
-  t.suspendHistoryForHide();
-  session.pageVisible = false;
-  if (platform === "APP-IOS") t.releaseHistoryLock("hide");
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 回到顶部后旧请求才返回时只用新请求前插", async platform => {
+  const { t, session, apiImMessages, preserve, finish } = interruptLoad(platform);
   session.pageVisible = true;
   t.resumeInterruptedHistory();
   expect(apiImMessages).toHaveBeenCalledTimes(1);
-  respond(older);
-  await first;
-  await vi.waitFor(() => expect(t.messages.value.map(row => row.msgId)).toEqual(["9", "10"]));
+  await finish();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(t.messages.value.map(row => row.msgId)).toEqual(["9", "10"]);
   expect(apiImMessages).toHaveBeenCalledTimes(2);
   expect(preserve).toHaveBeenCalledOnce();
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 等待搜索定位时不自动重试上翻', async platform => {
-  const { timeline: t, apiImMessages, session } = fixture(platform, older);
-  let respond!: (value: unknown) => void;
-  apiImMessages.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
-  t.listSettled.value = true;
-  const first = t.handleLoadOlder();
-  t.suspendHistoryForHide();
-  session.pageVisible = false;
-  if (platform === "APP-IOS") t.releaseHistoryLock("hide");
+it.each(["APP-ANDROID", "APP-IOS"])("%s 等待搜索定位时不自动重试上翻", async platform => {
+  const { t, session, apiImMessages, preserve, finish } = interruptLoad(platform);
   session.pageVisible = true;
   t.pendingJumpId = "target";
-  respond(older);
-  await first;
+  await finish();
   expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
   expect(apiImMessages).toHaveBeenCalledTimes(1);
+  expect(preserve).not.toHaveBeenCalled();
 });
+
 it.each([{ code: 503 }, { code: 0, data: null }, { code: 0, data: { records: [] } }])(
   "iOS 无需校正位置时，普通翻页和定位回翻均立即解锁 %j", async reply => {
     const { timeline: t, preserve } = fixture("APP-IOS", reply);
@@ -273,6 +247,27 @@ it("iOS 锚点节点不可用时退回普通定位，保留新增消息且不阻
   expect(t.historyLock.value).toBe(false);
 });
 
+it("iOS 快速退群时原生页已卸载，放弃位置快照并继续使在途翻页失效", () => {
+  const getElementById = vi.fn(() => { throw new TypeError("native page detached"); });
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getElementById },
+  }, "APP-IOS");
+  const scheduleChatUiTimeout = vi.fn();
+  const t = new Timeline({ session: { isChatActive: () => true, scheduleChatUiTimeout } });
+  t.listSettled.value = true;
+  t.messages.value = [Object.assign(new ImMsgRow(), { msgId: "10" })];
+  t.chatRenderWindow.value.end = 1;
+  t.chatLastScrollTop = 1032;
+  t.resumeRowId = "9";
+  const revision = t.historyVisibilityRevision;
+  t.suspendHistoryForHide();
+  expect(getElementById).toHaveBeenCalled();
+  expect(t.historyVisibilityRevision).toBeGreaterThan(revision);
+  t.restoreVisibleRow();
+  expect(scheduleChatUiTimeout).not.toHaveBeenCalled();
+});
+
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 恢复时只补偿原行的偏移，触摸后不再校正", platform => {
   const timers: (() => void)[] = [];
   const boxes = new Map([
@@ -304,4 +299,76 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 恢复时只补偿原行�
   timers[2]();
   timers[3]();
   expect(t.resumeScrollTop.value).toBe(1102);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 翻页中反向滚动，按回包时的首条可见消息安装守卫和渲染窗口", async platform => {
+  const { timeline: t, apiImMessages, preserve } = fixture(platform, older, "content-msg-11");
+  const second = Object.assign(new ImMsgRow(), { msgId: "11", seq: 11 });
+  t.messages.value.push(second);
+  let visible = t.messages.value[0];
+  t.firstVisibleRowKey = () => visible;
+  let reply!: (value: unknown) => void;
+  apiImMessages.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+  t.listSettled.value = true;
+  t.nearChatBottom.value = true;
+  const pending = t.handleLoadOlder();
+  expect(t.nearChatBottom.value).toBe(false);
+  visible = second;
+  reply(older);
+  await pending;
+  expect(t.messages.value.map(r => r.msgId)).toEqual(["9", "10", "11"]);
+  // 时间分隔条是行首子节点，插入同一时段的消息后会消失，正文锚点仍然保留。
+  expect(preserve.mock.calls[0][1]).toBe("content-msg-11");
+  expect(t.putChatAnchorInWindow).toHaveBeenCalledWith("msg-11");
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 主动返回最新以后，迟到的历史页不能再移动窗口", async platform => {
+  const { timeline: t, apiImMessages, preserve } = fixture(platform);
+  let reply!: (value: unknown) => void;
+  apiImMessages.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+  t.listSettled.value = true;
+  const pending = t.handleLoadOlder();
+  t.scrollToBottom();
+  reply(older);
+  await pending;
+  expect(preserve).not.toHaveBeenCalled();
+  expect(t.messages.value.map(r => r.msgId)).toEqual(["10"]);
+  expect(t.scrollAnchor.value).toBe("chat-bottom");
+  expect(t.historyLock.value).toBe(false);
+});
+
+it("鸿蒙前插随新窗口先补位，正文实测后修正；再次触摸取消剩余补偿", () => {
+  const boxes = new Map([
+    ["im-chat-body", { top: 100, height: 640 }],
+    ["content-msg-10", { top: 176, height: 120 }],
+    ["chat-window-origin", { top: 142, height: 0 }],
+  ]);
+  const timers: (() => void)[] = [];
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+    preserveImPrependAnchor: () => null,
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) =>
+      boxes.has(id) ? { getBoundingClientRect: () => boxes.get(id) } : null },
+  }, "APP-HARMONY");
+  const t = new Timeline({
+    session: { isChatActive: () => true, scheduleChatUiTimeout: (fn: () => void) => timers.push(fn) },
+    presentation: { dividerTimeOf: () => "" },
+  });
+  t.chatRowsOrigin = 42;
+  t.listSettled.value = true;
+  const after = t.engagePrependAnchor("msg-10");
+  // 新窗口前插两条，时间分隔条消失；真实排版比原先估计多出 30px。
+  t.chatRowIndices.set("10", 2);
+  t.chatRowOffsets.replace([500, 600, 120]);
+  after();
+  expect(t.resumeScrollTop.value).toBe(1066);
+  expect(t.scrollAnchor.value).toBe("");
+  boxes.get("chat-window-origin")!.top = 142 - 1066;
+  boxes.get("content-msg-10")!.top = 206;
+  timers[0]();
+  expect(t.resumeScrollTop.value).toBe(1096);
+  t.shouldPullHistoryFromTop();
+  boxes.get("content-msg-10")!.top += 400;
+  timers[1]();
+  expect(t.resumeScrollTop.value).toBe(1096);
 });

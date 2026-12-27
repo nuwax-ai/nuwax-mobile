@@ -2,6 +2,7 @@
 import { getAuthSessionIdentity } from "@/utils/authSessionIdentity";
 // #endif
 import { getApiBaseUrl } from "@/constants/config";
+import { IMAGE_CHAT_WIDTH } from "./imageWidthVariant";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { getCachedMyInfo } from "@/utils/im/myInfoCache";
 import { ensureMediaCacheIdentity } from "@/utils/im/mediaCacheIdentity";
@@ -10,6 +11,8 @@ import { LocalMediaEntry, LocalMediaIndex, localMediaResourceKey } from "./local
 import { LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia } from "./localMediaManagement";
 
 export const LOCAL_MEDIA_CACHE_CLEARED = "local-media-cache-cleared";
+export const CHAT_TALL_VARIANT = "chat-tall-v1-1152";
+export const CHAT_AVATAR_VARIANT = "chat-avatar-v1-192";
 let localMediaCacheRevision = 0;
 export function getLocalMediaCacheRevision(): number { return localMediaCacheRevision; }
 
@@ -26,6 +29,10 @@ let activeSlot = "";
 let indexGeneration = 0;
 const occupiedNames = new Set<string>();
 const unavailablePaths = new Set<string>();
+// Negative lookup only. A matching key must still pass all normal ownership and availability checks.
+const tallImageKeys = new Set<string>();
+// 只索引已展示的会话大图，滚动时按账号和原始资源直接取路径。
+const chatPreviews = new Map<string, LocalMediaEntry>();
 // New avatar files remain private until their shared index commit succeeds.
 const pendingAvatarPaths = new Set<string>();
 let batchedIndexTimer = 0;
@@ -157,9 +164,18 @@ function parseEntries(raw: string): LocalMediaEntry[] | null {
       entry.key = `${row["key"]}`;
       entry.path = `${row["path"]}`;
       entry.thumbnailSource = row["thumbnailSource"] != null ? `${row["thumbnailSource"]}` : "";
+      entry.chatPreviewed = row["chatPreviewed"] === true;
       if (row["videoDuration"] != null) {
         const duration = parseFloat(`${row["videoDuration"]}`);
         if (Number.isFinite(duration) && duration > 0) entry.videoDuration = duration;
+      }
+      if (row["imageWidth"] != null && row["imageHeight"] != null) {
+        const width = parseFloat(`${row["imageWidth"]}`);
+        const height = parseFloat(`${row["imageHeight"]}`);
+        if (width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height)) {
+          entry.imageWidth = width;
+          entry.imageHeight = height;
+        }
       }
       if (row["videoAspect"] != null) {
         const aspect = parseFloat(`${row["videoAspect"]}`);
@@ -230,7 +246,9 @@ function avatarFileNames(entries: LocalMediaEntry[], scope: string, includePendi
     // 旧下载器的缩略图可能串图，不能绕过隔离下载校验。
     if (entry.thumbnailSource != "isolated") continue;
     // #endif
-    names[entry.key.substring(prefix.length)] = entry.path.substring(offset);
+    const name = entry.key.substring(prefix.length);
+    if (name.endsWith("\n" + CHAT_AVATAR_VARIANT)) continue;
+    names[name] = entry.path.substring(offset);
   }
   return names;
 }
@@ -319,7 +337,12 @@ function saveIndex(refreshAvatars: boolean = false, includePendingAvatars: boole
       committedEntries.push(entry);
       const record = { key: entry.key, path: entry.path, kind: entry.kind, bytes: entry.bytes,
         storedAt: entry.storedAt, thumbnailSource: entry.thumbnailSource, conversations: entry.conversations, uses: entry.uses } as UTSJSONObject;
+      if (entry.imageWidth > 0 && entry.imageHeight > 0) {
+        record["imageWidth"] = entry.imageWidth;
+        record["imageHeight"] = entry.imageHeight;
+      }
       if (entry.videoDuration > 0) record["videoDuration"] = entry.videoDuration;
+      if (entry.chatPreviewed) record["chatPreviewed"] = true;
       if (entry.videoAspect > 0) record["videoAspect"] = entry.videoAspect;
       entries.push(record);
     }
@@ -420,6 +443,28 @@ function markLegacyThumbnailCollisions(): void {
 }
 // #endif
 
+function chatPreviewWidth(key: string): number {
+  const spec = key.split("?w=");
+  if (spec.length != 2 || !/^\d+$/.test(spec[1])) return 0;
+  return parseInt(spec[1]);
+}
+
+function indexChatPreview(entry: LocalMediaEntry): void {
+  if (!entry.chatPreviewed || entry.kind != "image" || entry.key.length == 0 ||
+      entry.thumbnailSource == "suspect" || unavailablePaths.has(entry.path)) return;
+  const key = entry.key.split("?w=")[0];
+  const current = chatPreviews.get(key);
+  // 原图始终优先，多个预览档保留较清晰的一个。
+  if (current == null || entry.key == key || (current.key != key && chatPreviewWidth(entry.key) > chatPreviewWidth(current.key))) {
+    chatPreviews.set(key, entry);
+  }
+}
+
+function rebuildChatPreviews(): void {
+  chatPreviews.clear();
+  for (let i = 0; i < index.entries.length; i++) indexChatPreview(index.entries[i]);
+}
+
 function loadIndex(): void {
   if (indexLoaded) return;
   indexLoaded = true;
@@ -474,6 +519,7 @@ function loadIndex(): void {
     for (let i = 0; i < index.entries.length; i++) {
       const entry = index.entries[i];
       indexedPaths.add(entry.path);
+      if (entry.key.endsWith("\n" + CHAT_TALL_VARIANT)) tallImageKeys.add(entry.key);
       // A missing or unreadable single file must not disable every other image.
       // Preserve its metadata and both snapshots; an actual lookup will miss and
       // replace the entry without deleting a file that may still be in use.
@@ -486,6 +532,7 @@ function loadIndex(): void {
     // #ifdef APP-ANDROID
     markLegacyThumbnailCollisions();
     // #endif
+    rebuildChatPreviews();
     // Count every cache-shaped file not in the selected snapshot, including files
     // protected by the older slot, legacy index, pending legacy .new and orphans.
     for (let i = 0; i < names.length; i++) {
@@ -599,7 +646,7 @@ function safeExtension(key: string): string {
 
 // Positions identify immutable byte blocks; never accept arbitrary query text as a variant.
 function supportedMediaVariant(variant: string): boolean {
-  return variant.length == 0 || variant == "chat-thumb-v1-448" || (variant == "video-cover-v1" || variant == "video-cover-v2") || /^video-block-v1-(0|[1-9][0-9]{0,15})$/.test(variant);
+  return variant.length == 0 || variant == "chat-thumb-v1-448" || variant == CHAT_TALL_VARIANT || variant == CHAT_AVATAR_VARIANT || (variant == "video-cover-v1" || variant == "video-cover-v2") || /^video-block-v1-(0|[1-9][0-9]{0,15})$/.test(variant);
 }
 
 /** Forget a failed resource without deleting a file that a mounted view may still use. */
@@ -618,7 +665,9 @@ export function invalidateLocalMediaFile(url: string, variant: string = ""): voi
   if (!indexWritable) { indexAvailable = false; return; }
   const entry = index.find(key);
   if (entry == null) return;
+  if (variant == CHAT_TALL_VARIANT) tallImageKeys.delete(key);
   entry.key = "";
+  if (entry.chatPreviewed) rebuildChatPreviews();
   if (!saveIndex(true)) {
     entry.key = key;
     // A failed commit is ambiguous; prevent the stale entry from being reused
@@ -679,6 +728,9 @@ export function clearLocalMedia(kind: string, conversation: string): number {
     next.key = entry.key; next.path = entry.path; next.bytes = entry.bytes; next.storedAt = entry.storedAt;
     next.thumbnailSource = entry.thumbnailSource;
     next.videoDuration = entry.videoDuration;
+    next.imageWidth = entry.imageWidth;
+    next.imageHeight = entry.imageHeight;
+    next.chatPreviewed = entry.chatPreviewed;
     next.videoAspect = entry.videoAspect;
     next.uses = remaining;
     next.kind = remaining[0].substring(0, remaining[0].indexOf("|"));
@@ -712,6 +764,7 @@ export function clearLocalMedia(kind: string, conversation: string): number {
     for (let i = 0; i < failed.length; i++) index.entries.push(failed[i]);
     if (!saveIndex(true) || !saveIndex()) indexAvailable = false;
   }
+  rebuildChatPreviews();
   localMediaCacheRevision++;
   try { uni.$emit(LOCAL_MEDIA_CACHE_CLEARED); } catch (_error) { /* Optional listeners. */ }
   return partial ? 3 : 0;
@@ -828,14 +881,112 @@ export function rememberLocalVideoMetadata(url: string, conversation: string, pa
   if (indexWritable) saveIndex();
 }
 
+// 存量消息缺尺寸时复用当前账号、当前 w 规格的解码结果。与缓存文件一起淘汰。
+function chatImageEntry(url: string): LocalMediaEntry | null {
+  if (!indexLoaded || !indexAvailable) return null;
+  const resource = localMediaResourceKey(url, getApiBaseUrl());
+  if (resource.length == 0) return null;
+  const scope = accountScope();
+  if (scope.length == 0) return null;
+  const entry = reusableMediaEntry(`${scope}\n${resource}`, resource);
+  return entry != null && !unavailablePaths.has(entry.path) ? entry : null;
+}
+
+function chatPreviewKey(original: string): string {
+  const resource = localMediaResourceKey(original, getApiBaseUrl());
+  if (!resource.startsWith("/api/f/s3/") || resource.indexOf("?") >= 0) return "";
+  const scope = accountScope();
+  return scope.length > 0 ? `${scope}\n${resource}` : "";
+}
+
+/** 查看器首帧成功后才登记。原图和高清预览仍各用自己的文件和缓存键。 */
+export function rememberLocalChatPreview(original: string, request: string, path: string): void {
+  const key = chatPreviewKey(original);
+  if (key.length == 0 || path.length == 0) return;
+  const entry = chatImageEntry(request);
+  if (entry == null || entry.path != path || entry.kind != "image" || entry.chatPreviewed) return;
+  if (entry.key != key && (!entry.key.startsWith(key + "?w=") || chatPreviewWidth(entry.key) <= IMAGE_CHAT_WIDTH)) return;
+  entry.chatPreviewed = true;
+  indexChatPreview(entry);
+  if (indexWritable) void commitIndexSoon((): void => {});
+}
+
+/** 仅供消息主图和附件读取。头像、预览、下载仍按各自请求的精确规格查找。 */
+export function peekLocalChatPreview(original: string, conversation: string): string {
+  if (chatPreviews.size == 0 || !indexAvailable) return "";
+  const entry = chatPreviews.get(chatPreviewKey(original));
+  if (entry == null || unavailablePaths.has(entry.path)) return "";
+  rememberPeekReference(entry, "image", conversation);
+  return entry.path;
+}
+
+/** 气泡可能无法整图解码查看器能分块显示的大图。保留文件供查看器使用。 */
+export function forgetLocalChatPreview(original: string, path: string): void {
+  const entry = chatPreviews.get(chatPreviewKey(original));
+  if (entry == null || entry.path != path) return;
+  entry.chatPreviewed = false;
+  rebuildChatPreviews();
+  if (indexWritable) void commitIndexSoon((): void => {});
+}
+
+export function peekLocalChatImageSize(url: string): number[] | null {
+  const entry = chatImageEntry(url);
+  if (entry == null || entry.imageWidth <= 0 || entry.imageHeight <= 0) return null;
+  return [entry.imageWidth, entry.imageHeight];
+}
+
+export function rememberLocalChatImageSize(url: string, width: number, height: number): void {
+  if (!(width > 0 && height > 0) || !Number.isFinite(width) || !Number.isFinite(height)) return;
+  const entry = chatImageEntry(url);
+  if (entry == null || entry.imageWidth > 0) return;
+  entry.imageWidth = width;
+  entry.imageHeight = height;
+  // 沿用索引空闲合并写，避免每张图片 onLoad 都同步持久化一次完整索引。
+  if (indexWritable) void commitIndexSoon((): void => {});
+}
+
+// #ifdef APP-ANDROID
+/** 换窗时只查已加载的当前账号索引，不读盘、不取原图，也不把头像记入聊天图片。 */
+export function peekLocalChatAvatar(url: string, conversation: string, originalOnly: boolean = false, minBytes: number = 0): string {
+  if (!indexLoaded || !indexAvailable) return "";
+  const resource = localMediaResourceKey(url, getApiBaseUrl());
+  if (resource.length == 0) return "";
+  const scope = accountScope();
+  if (scope.length == 0) return "";
+  const key = scope + "\n" + resource;
+  if (!originalOnly) {
+    const thumb = reusableMediaEntry(key + "\n" + CHAT_AVATAR_VARIANT, resource);
+    if (thumb != null && thumb.thumbnailSource == "isolated" && !unavailablePaths.has(thumb.path)) {
+      rememberPeekReference(thumb, "avatar", conversation);
+      hits++; scheduleReport();
+      return thumb.path;
+    }
+  }
+  const entry = reusableMediaEntry(key, resource);
+  if (entry == null || entry.bytes < minBytes || entry.thumbnailSource != "isolated" || unavailablePaths.has(entry.path)) return "";
+  rememberPeekReference(entry, "avatar", conversation);
+  hits++; scheduleReport();
+  return entry.path;
+}
+// #endif
+
 /** Row admission reuses the resource immediately and batches cleanup references. */
-export function peekLocalChatImage(url: string, conversation: string, variant: string = ""): string {
+export function peekLocalChatImage(url: string, conversation: string, variant: string = "", bubble: boolean = false): string {
   if (!indexLoaded || !indexAvailable || !supportedMediaVariant(variant)) return "";
   const resource = localMediaResourceKey(url, getApiBaseUrl());
   if (resource.length == 0) return "";
   const scope = accountScope();
   if (scope.length == 0) return "";
-  const entry = reusableMediaEntry(`${scope}\n${resource}${variant.length > 0 ? "\n" + variant : ""}`, resource);
+  const key = `${scope}\n${resource}`;
+  // Only the message bubble may substitute a smaller derivative. Preview and download stay exact.
+  let entry: LocalMediaEntry | null = null;
+  if (bubble && variant.length == 0 && tallImageKeys.size > 0) {
+    const tall = key + "\n" + CHAT_TALL_VARIANT;
+    if (tallImageKeys.has(tall)) entry = reusableMediaEntry(tall, resource);
+  }
+  if (entry == null || unavailablePaths.has(entry.path)) {
+    entry = reusableMediaEntry(key + (variant.length > 0 ? "\n" + variant : ""), resource);
+  }
   if (entry == null || unavailablePaths.has(entry.path)) return "";
   rememberPeekReference(entry, "image", conversation);
   hits++; scheduleReport();
@@ -937,7 +1088,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     const size = await fileSize(source);
     if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
     if (size <= 0) return source;
-    const extension = variant == "chat-thumb-v1-448" ? safeExtension(source) : (variant == "video-cover-v1" || variant == "video-cover-v2") ? "jpg" : (variant.startsWith("video-block-v1-") ? "blk" : safeExtension(resource));
+    const extension = (variant == "chat-thumb-v1-448" || variant == CHAT_TALL_VARIANT || variant == CHAT_AVATAR_VARIANT) ? safeExtension(source) : (variant == "video-cover-v1" || variant == "video-cover-v2") ? "jpg" : (variant.startsWith("video-block-v1-") ? "blk" : safeExtension(resource));
     let name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
     while (occupiedNames.has(name)) name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
     occupiedNames.add(name);
@@ -952,7 +1103,10 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
       return "";
     }
     // Keep old paths valid for currently mounted nodes until restart reconciliation.
-    if (entry != null) entry.key = "";
+    if (entry != null) {
+      entry.key = "";
+      if (entry.chatPreviewed) rebuildChatPreviews();
+    }
     const next = new LocalMediaEntry();
     // #ifdef APP-ANDROID
     if (source.indexOf("/nuwax-thumb-") >= 0) next.thumbnailSource = "isolated";
@@ -987,6 +1141,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
       return source;
     }
     if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
+    if (variant == CHAT_TALL_VARIANT) tallImageKeys.add(key);
     writes++; bytesWritten += size; scheduleReport();
     return path;
   })();

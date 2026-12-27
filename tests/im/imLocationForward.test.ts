@@ -72,6 +72,7 @@ function submitLocation(session: ImForwardSession, failures: unknown[] = [], ext
     apiResCode: (res: any) => res.code, apiResData: (res: any) => res.data, SUCCESS_CODE: "0000",
     readString: (obj: any, key: string) => String(obj[key] ?? ""),
     notifyConversationListRefresh: notify, uni: { showToast: toast }, t: (key: string) => key,
+    grantForwardRepoDocs: vi.fn(), grantForwardRepoDocsForItems: vi.fn(),
     setTimeout, handleBack: vi.fn(),
     ...extra,
   };

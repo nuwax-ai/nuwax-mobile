@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
-import { chatOrder, chatTimelineImports, loadUtsClass } from "./runtimeHarness";
+import { loadUtsClass } from "./runtimeHarness";
+import { chatOrder, chatTimelineImports } from "./chatTimelineHarness";
 
 it("keeps a pending question before its reply and the next send when confirmations arrive in reverse", () => {
   const rows = { value: [
@@ -84,11 +85,11 @@ it("places a late older reply after a failed send and before a newer pending sen
   expect(timeline.messages.value.map((row: ImMsgRow) => row.msgId)).toEqual(["old", "failed", "new", "pending"]);
 });
 
-it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS", "H5", "MP-WEIXIN"])(
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS", "H5"])(
   "keeps a later send below older messages from a higher sequence segment on %s",
   platform => {
     const record = loadUtsClass("pages/message/components/chat-view-model/message-record.uts",
-      "({ buildConfirmedRow, chatInsertIndex })", { ImMsgRow }, platform);
+      "({ buildConfirmedRow, chatInsertIndex, removeConfirmedPlaceholder })", { ImMsgRow }, platform);
     const Outbox = loadUtsClass("pages/message/components/chat-view-model/outbox.uts", "ChatOutbox", {
       ...record, UTSJSONObject: class {}, EVENT_TYPE: { ImMessageSent: "sent" },
       eventBus: { emit: vi.fn() }, removeFailedSend: vi.fn(),

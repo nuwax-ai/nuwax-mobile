@@ -42,6 +42,7 @@ object PullActionRegistry {
     private val sessions = HashMap<String, PullActionSession>()
 
     @JvmStatic
+    @JvmOverloads
     fun attach(
         key: String,
         target: View,
@@ -49,7 +50,8 @@ object PullActionRegistry {
         maxDragDp: Number,
         backgroundColor: String,
         enabled: Boolean,
-        callback: PullActionCallback
+        callback: PullActionCallback,
+        fillParent: Boolean = false
     ): Boolean {
         detach(key)
         val session = PullActionSession(
@@ -61,7 +63,7 @@ object PullActionRegistry {
             callback
         )
         return try {
-            if (!session.attach(enabled)) return false
+            if (!session.attach(enabled, fillParent)) return false
             sessions[key] = session
             true
         } catch (error: Throwable) {
@@ -200,7 +202,7 @@ private class PullActionSession(
         callback.onProgress(normalized, dragging)
     }
 
-    fun attach(enabled: Boolean): Boolean {
+    fun attach(enabled: Boolean, fillParent: Boolean): Boolean {
         val parent = target.parent as? ViewGroup ?: return false
         val index = parent.indexOfChild(target)
         if (index < 0) return false
@@ -325,9 +327,13 @@ private class PullActionSession(
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             wrapper.addView(target, contentParams)
-            val outerParams = originalLayoutParams
+            // 消息列表独占 im-body。换页时原参数可能仍为 0，之后 uni 只更新内层
+            // scroll-view 的参数，外壳会一直裁掉整张列表。让壳随父视口重新测量。
+            val outerParams = originalLayoutParams?.takeUnless { fillParent }
                 ?: ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             parent.addView(wrapper, index, outerParams)
+            // 挂载成功后才能换掉回滚参数。正常解除时也不能把列表恢复到初始零高。
+            if (fillParent) originalLayoutParams = wrapper.layoutParams
         } catch (error: Throwable) {
             try {
                 if (target.parent === wrapper) wrapper.removeView(target)

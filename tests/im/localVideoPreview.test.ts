@@ -1,11 +1,10 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-function previewResolver(android = true) {
+function previewResolver() {
   const source = readFileSync("utils/fileUploader.uts", "utf8");
-  let code = source.slice(source.indexOf("export function resolveLocalVideoPreviewPath("), source.indexOf("/** 上传体积闸门"));
-  if (!android) code = code.replace(/\/\/ #ifdef APP-ANDROID[\s\S]*?\/\/ #endif/, "");
+  const code = source.slice(source.indexOf("export function resolveLocalVideoPreviewPath("), source.indexOf("/** 上传体积闸门"));
   const queues = { io: [] as Function[], main: [] as Function[] };
   const cachedPaths = new Map<string, string>();
   const files = new Set<string>();
@@ -18,7 +17,7 @@ function previewResolver(android = true) {
   };
   const js = transformSync(code.replace("export function", "function"), { loader: "ts" }).code;
   const resolve = new Function("scope", `with(scope){${js};return resolveLocalVideoPreviewPath;}`)(scope);
-  return { resolve, prepare, queues, files, cachedPaths };
+  return { resolve, prepare, queues, cachedPaths };
 }
 
 describe("local video playback paths", () => {
@@ -48,46 +47,39 @@ describe("local video playback paths", () => {
 });
 
 function previewPage() {
+  let load!: (query: { src: string }) => void;
   const source = readFileSync("subpackages/pages/im-video-preview/im-video-preview.uvue", "utf8");
   const script = source.split('<script setup lang="uts">')[1].split("</script>")[0]
     .replace(/^\s*import .+;\s*$/gm, "")
     .replace(/\/\/ #ifdef MP-WEIXIN[\s\S]*?\/\/ #endif/g, "");
-  const hooks: Record<string, Function> = {};
-  let finish: (path: string) => void = () => {};
   const scope = {
     ref: (value: any) => ({ value }),
     nextTick: (callback: Function) => { callback(); },
-    onLoad: (f: Function) => { hooks.load = f; }, onReady: (f: Function) => { hooks.ready = f; },
-    onHide: (f: Function) => { hooks.hide = f; }, onUnload: (f: Function) => { hooks.unload = f; },
-    onShow: (f: Function) => { hooks.show = f; },
+    onLoad: (fn: typeof load) => { load = fn; },
+    onReady: vi.fn(), onHide: vi.fn(), onUnload: vi.fn(), onShow: vi.fn(),
     emptyI18nParams: () => ({}), t: (key: string) => key,
     uni: { getElementById: vi.fn((): any => null), showToast: vi.fn() },
-    resolveLocalVideoPreviewPath: vi.fn(() => new Promise<string>(resolve => { finish = resolve; })),
+    resolveLocalVideoPreviewPath: vi.fn(() => new Promise<string>(() => {})),
   };
   const js = transformSync(script, { loader: "ts" }).code;
-  const state = new Function("scope", `with(scope){${js};return {src,ready,loading,preparePreviewPlayer};}`)(scope);
-  return { state, hooks, scope, finish: (path: string) => finish(path) };
+  new Function("scope", `with(scope){${js}}`)(scope);
+  return { load, resolve: scope.resolveLocalVideoPreviewPath };
 }
 
-describe("staged video preview lifecycle", () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
-
+describe("staged video preview paths", () => {
   it.each([
-    "content://com.android.providers.media.documents/document/video%3A161040",
     "content://com.android.providers.media.documents/document/primary%3AMovies%2F100%25.mp4",
     "/var/mobile/tmp/视频 100%25.mov",
   ])("preserves the authorized URI after the router decodes its query: %s", path => {
     const h = previewPage();
-    h.hooks.load({ src: decodeURIComponent(encodeURIComponent(path)) });
-    expect(h.scope.resolveLocalVideoPreviewPath).toHaveBeenCalledWith(path);
+    h.load({ src: path });
+    expect(h.resolve).toHaveBeenCalledWith(path);
   });
 
   it("also preserves URI escapes when a platform supplies an encoded query value", () => {
     const h = previewPage();
     const path = "content://com.android.providers.media.documents/document/video%3A161040";
-    h.hooks.load({ src: encodeURIComponent(path) });
-    expect(h.scope.resolveLocalVideoPreviewPath).toHaveBeenCalledWith(path);
+    h.load({ src: encodeURIComponent(path) });
+    expect(h.resolve).toHaveBeenCalledWith(path);
   });
-
 });

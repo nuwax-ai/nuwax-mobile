@@ -19,6 +19,32 @@ class MainActivity : Activity() {
         override fun onSettled(triggered: Boolean) {}
     }
     private fun attach(key: String, view: View): Boolean = PullActionRegistry.attach(key, view, 100, 200, "#ffffff", true, callback)
+
+    private fun checkViewportResize() {
+        val parent = FrameLayout(this)
+        val list = ScrollView(this).apply { addView(TextView(this@MainActivity).apply { text = "会话" }) }
+        parent.addView(list, FrameLayout.LayoutParams(0, 0))
+        val key = "conversation-viewport"
+        check(PullActionRegistry.attach(key, list, 100, 200, "#ffffff", true, callback, fillParent = true))
+        val wrapper = list.parent as View
+        check(wrapper !== parent)
+        // 模拟 uni 在下拉壳挂载后才更新列表尺寸，随后可用视口再次变化。
+        for (viewportHeight in listOf(720, 960)) {
+            val widthSpec = View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY)
+            val heightSpec = View.MeasureSpec.makeMeasureSpec(viewportHeight, View.MeasureSpec.EXACTLY)
+            list.measure(widthSpec, heightSpec)
+            list.layout(0, 0, 480, viewportHeight)
+            list.layoutParams = list.layoutParams.apply { width = 480; height = viewportHeight }
+            parent.measure(widthSpec, heightSpec)
+            parent.layout(0, 0, 480, viewportHeight)
+            check(wrapper.height == viewportHeight && wrapper.width == 480 && list.height == viewportHeight) {
+                "expected 480x$viewportHeight, wrapper ${wrapper.width}x${wrapper.height}, list ${list.width}x${list.height}"
+            }
+        }
+        PullActionRegistry.detach(key)
+        check(list.parent === parent && list.layoutParams.height != 0) { "restored zero height" }
+    }
+
     private class FailOnceParent(activity: Activity) : FrameLayout(activity) {
         var failNext = false
         override fun addView(child: View?, index: Int, params: ViewGroup.LayoutParams?) {
@@ -29,6 +55,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         try {
+            checkViewportResize()
             val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             val header = TextView(this).apply { textSize = 24f; text = "消息：Android 列表交接验证" }
             root.addView(header)
@@ -58,7 +85,7 @@ class MainActivity : Activity() {
             failingParent.failNext = true
             check(!attach("partner-conv-stage-pull-C", failedList)) { "injected failure not reported" }
             check(failedList.parent === failingParent && failingParent.indexOfChild(failedList) == 0) { "failed attach lost list" }
-            Log.i("PullHandoffQA", "PASS old detach preserves new wrapper; failed attach restores original parent")
+            Log.i("PullHandoffQA", "PASS viewport resize; old detach preserves new wrapper; failed attach restores original parent")
             header.text = "验证通过：旧实例卸载后新列表仍可见"
         } catch (error: Throwable) {
             Log.e("PullHandoffQA", "FAIL", error)

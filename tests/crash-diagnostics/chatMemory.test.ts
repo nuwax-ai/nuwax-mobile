@@ -3,6 +3,37 @@ import { loadUtsClass } from "../im/runtimeHarness";
 
 afterEach(() => vi.useRealTimers());
 
+it.each(["APP-HARMONY", "APP-IOS", "APP-ANDROID"])("throttles page samples but captures memory warnings on %s", async platform => {
+  vi.useFakeTimers();
+  let revision = 1;
+  const sink = vi.fn();
+  const read = vi.fn(async () => "rss_kb=2000");
+  const observe = loadUtsClass("utils/diagnostics/appMemory.uts", "observeAppMemory", {
+    readDiagnosticChatMemory: read, canRecordLocalDiagnosticLogs: () => true,
+    localDiagnosticSettingsRevision: () => revision,
+  }, platform);
+  const emit = (name: string) =>
+    observe({ name, measurements: "secret", route: "pages/message/message", time: Date.now() }, sink);
+  emit("page_show");
+  await vi.advanceTimersByTimeAsync(100);
+  emit("page_show");
+  emit("app_memory_warning");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sink).toHaveBeenCalledTimes(2);
+  expect(sink.mock.lastCall![0].measurements).toBe("trigger=app_memory_warning rss_kb=2000");
+  emit("app_background");
+  await vi.advanceTimersByTimeAsync(20000);
+  emit("page_show");
+  expect(read).toHaveBeenCalledTimes(2);
+  emit("app_foreground");
+  revision++;
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sink).toHaveBeenCalledTimes(2);
+  emit("page_show");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sink).toHaveBeenCalledTimes(3);
+});
+
 function sampler(read: () => Promise<string>) {
   const samples: string[] = [];
   return loadUtsClass("utils/diagnostics/portable.uts", `(() => {

@@ -18,6 +18,11 @@ test('本机签名目录默认优先，显式设置仍生效', () => {
     fs.mkdirSync(path.join(root, 'local-signing'));
     assert.equal(run({}).stdout, fs.realpathSync(path.join(root, 'local-signing')));
     assert.equal(run({ NUWAX_SIGNING_HOME: '/custom/signing' }).stdout, '/custom/signing');
+    fs.mkdirSync(path.join(root, 'workspace/nuwax-signing'), { recursive: true });
+    fs.rmSync(path.join(root, 'local-signing'), { recursive: true, force: true });
+    fs.rmSync(path.join(root, '.local-signing'), { recursive: true, force: true });
+    assert.equal(path.basename(run({}).stdout), 'local-signing');
+    assert.equal(run({}).stdout.includes(`${path.sep}workspace${path.sep}nuwax-signing`), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

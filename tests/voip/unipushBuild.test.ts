@@ -5,17 +5,12 @@ import { describe, expect, it } from 'vitest';
 
 describe('UniPush native call adapter packaging', () => {
   it('keeps the DCloud receiver and wraps its callbacks for headless delivery', () => {
-    const root = resolve(import.meta.dirname, '../..');
-    const plugin = resolve(root, 'uni_modules/nuwax-push-keepalive/utssdk/app-android');
-    const appManifest = readFileSync(resolve(root, 'AndroidManifest.xml'), 'utf8');
-    const manifest = readFileSync(resolve(plugin, 'AndroidManifest.xml'), 'utf8');
-    const config = JSON.parse(readFileSync(resolve(plugin, 'config.json'), 'utf8'));
-    const headless = readFileSync(resolve(plugin,
-      'src/com/nuwax/pushkeepalive/ImHeadlessPush.kt'), 'utf8');
-    const runtime = readFileSync(resolve(plugin,
-      'src/com/nuwax/pushkeepalive/PushRuntime.kt'), 'utf8');
-    const bootstrap = readFileSync(resolve(plugin,
-      'src/com/nuwax/pushkeepalive/PushBootstrapProvider.kt'), 'utf8');
+    const appManifest = readFileSync('AndroidManifest.xml', 'utf8');
+    const manifest = readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/AndroidManifest.xml', 'utf8');
+    const config = JSON.parse(readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/config.json', 'utf8'));
+    const headless = readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/ImHeadlessPush.kt', 'utf8');
+    const runtime = readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushRuntime.kt', 'utf8');
+    const bootstrap = readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushBootstrapProvider.kt', 'utf8');
     expect(manifest).not.toContain('DCloudUniPush.UniPushIntentService');
     expect(manifest).not.toContain('NuwaxUniPushIntentService');
     expect(appManifest).not.toContain('DCloudUniPush.UniPushIntentService');
@@ -37,7 +32,7 @@ describe('UniPush native call adapter packaging', () => {
   });
 
   it('preserves the SDK receiver while rebuilding optional vendor adapters', () => {
-    const result = execFileSync('python3', ['-c', `
+    const result = execFileSync(/* @test-inputs scripts/voip-native/device uni_modules/nuwax-voip/native/android-unipush */ 'python3', ['-c', `
 import json, os, runpy, shutil, sys, tempfile
 from pathlib import Path
 import xml.etree.ElementTree as ET

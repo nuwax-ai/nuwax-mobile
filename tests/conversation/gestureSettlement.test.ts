@@ -2,15 +2,10 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { transformWithOxc } from "vite";
 import { describe, expect, it, vi } from "vitest";
+import { HorizontalGestureIntent, drawerGestureSlop, isDrawerHorizontalSwipe, isDrawerCloseSwipe } from "@/utils/horizontalGesture.uts";
+import { HorizontalTabSwipeTracker } from "@/utils/horizontalTabSwipe.uts";
 
-async function gestureModule() {
-  const source = readFileSync("utils/horizontalGesture.uts", "utf8").replace(/^export /gm, "");
-  const { code } = await transformWithOxc(source, "gesture.ts", { lang: "ts" });
-  return runInNewContext(`${code}\n({ HorizontalGestureIntent, resolveHorizontalIntent, resolveDrawerOpen })`);
-}
-
-async function gesture() {
-  const { HorizontalGestureIntent } = await gestureModule();
+function gesture() {
   const tracker = new HorizontalGestureIntent();
   tracker.begin(8);
   return tracker;
@@ -21,9 +16,6 @@ async function createPager() {
     .split('<script setup lang="uts">')[1].split('</script>')[0]
     .replace(/import .* from .*;/g, '');
   const { code } = await transformWithOxc(source, "pager.ts", { lang: "ts" });
-  const trackerSource = readFileSync("utils/horizontalTabSwipe.uts", "utf8").replace(/^export /gm, "");
-  const trackerCode = (await transformWithOxc(trackerSource, "swipe.ts", { lang: "ts" })).code;
-  const { HorizontalTabSwipeTracker } = runInNewContext(`${trackerCode}\n({ HorizontalTabSwipeTracker })`);
   const props = { current: 1, count: 3, enabled: true };
   const emit = vi.fn();
   const result = runInNewContext(`${code}\n({ handleTouchStart, handleTouchEnd, handleTouchCancel })`, {
@@ -51,15 +43,30 @@ describe("受控分页方向", () => {
   });
 });
 
-async function getDirectionResolver() {
-  return (await gestureModule()).resolveHorizontalIntent;
-}
-
 describe("按位移主轴判定手势方向", () => {
-  it("纵向累计位移大于横向时交给列表滚动", async () => {
-    const resolve = await getDirectionResolver();
-    expect(resolve(2, 3)).toBe(-1);
-    expect(resolve(-4, -5)).toBe(-1);
+  it("越过容差后纵向锁定，后续横向位移不改轴", () => {
+    const tracker = gesture();
+    expect(tracker.move(2, 10)).toBe(-1);
+    expect(tracker.move(40, 12)).toBe(-1);
+  });
+  it("越过容差后横向锁定，交给原生分页跟手", () => {
+    const tracker = gesture();
+    expect(tracker.move(10, 2)).toBe(1);
+    expect(tracker.move(12, 30)).toBe(1);
+  });
+});
+
+describe("抽屉横滑与点按分流", () => {
+  it("系统容差为 0 时可抬到下限，已有容差保持原值", () => {
+    expect(drawerGestureSlop(0, 8)).toBe(8);
+    expect(drawerGestureSlop(12, 8)).toBe(12);
+    expect(drawerGestureSlop(0, 0)).toBe(0);
+  });
+  it("位移未过容差或纵向更大时不算横滑", () => {
+    expect(isDrawerHorizontalSwipe(3, 1, 8)).toBe(false);
+    expect(isDrawerHorizontalSwipe(-4, 10, 8)).toBe(false);
+    expect(isDrawerCloseSwipe(-40, 6, 8)).toBe(true);
+    expect(isDrawerCloseSwipe(40, 6, 8)).toBe(false);
   });
 });
 

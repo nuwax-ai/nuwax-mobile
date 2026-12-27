@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { ImMsgRow } from "@/pages/message/components/chat-view-model/message-types.uts";
-import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
+import { loadUtsClass } from "./runtimeHarness";
+import { chatTimelineImports } from "./chatTimelineHarness";
 
 function scenario(deleted: (seq: number) => boolean = () => false) {
   const rows = Array.from({ length: 1000 }, (_, i) => Object.assign(new ImMsgRow(), {

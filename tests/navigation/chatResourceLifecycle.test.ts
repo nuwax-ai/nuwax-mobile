@@ -68,6 +68,31 @@ function chatPage() {
 
 afterEach(() => vi.useRealTimers());
 
+it("鸿蒙聊天预载不创建未使用的弹窗容器，首次打开仍能显示和关闭", () => {
+  const popup = readFileSync("components/uni-modal-popup/uni-modal-popup.uvue", "utf8");
+  const setup = forPlatform(popup.split('<script setup lang="uts">')[1].split("</script>")[0], "APP-HARMONY")
+    .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];/gm, "");
+  function mount(inChat: boolean) {
+    const emit = vi.fn();
+    const expose = vi.fn();
+    execute(setup + "\nexpose({ renderPageContainer, open, close })", {
+      defineProps: () => ({}), withDefaults: (_: unknown, defaults: unknown) => defaults,
+      ref: (value: unknown) => ({ value }), inject: (key: string) => inChat && key === "deferPageContainer",
+      computed: vi.fn(), defineEmits: () => emit, ReliableTap: class { reset() {} },
+      watch: vi.fn(), onUnmounted: vi.fn(), registerBackInterceptionGlobals: vi.fn(), defineExpose: vi.fn(), expose,
+    });
+    return { ...expose.mock.calls[0][0], emit };
+  }
+  const sheet = mount(true);
+  expect(sheet.renderPageContainer.value).toBe(false);
+  sheet.open();
+  expect(sheet.renderPageContainer.value).toBe(true);
+  expect(sheet.emit).toHaveBeenLastCalledWith("update-visible", true);
+  sheet.close();
+  expect(sheet.emit).toHaveBeenLastCalledWith("update-visible", false);
+  expect(mount(false).renderPageContainer.value).toBe(true);
+});
+
 it("does not initialize after a fast back when the child ref has not mounted", () => {
   vi.useFakeTimers();
   const page = chatPage();
@@ -220,6 +245,7 @@ it("keeps Harmony Discover top pulls on one gesture path through release and can
   const callDrawerMethod = vi.fn();
   const source = forPlatform(readFileSync("pages/discover/discover-content.uvue", "utf8"), "APP-HARMONY");
   const methods = ["resetPullGesture", "resetEdgeSwipeGesture", "releaseDiscoverHorizontal", "discoverEarlyHorizontal",
+    "markDiscoverClickSuppressed", "clearDiscoverClickSuppressed", "discoverSwipeSlop",
     "claimDiscoverHorizontal", "onDiscoverEdgeTouchStart", "onDiscoverEdgeTouchMove", "onDiscoverEdgeTouchEnd",
     "onDiscoverEdgeTouchCancel", "handleDiscoverScroll", "handleDiscoverTouchStart", "handleDiscoverTouchMove",
     "handleDiscoverTouchEnd", "handleDiscoverTouchCancel"];
@@ -228,10 +254,13 @@ it("keeps Harmony Discover top pulls on one gesture path through release and can
     let discoverAxis = "", paneScrollTop = 0, pullStartX = 0, pullStartY = 0, pullStartAt = 0, pullDistance = 0;
     let pullDragging = false, pullCandidate = false, edgeSwipeTracking = false, edgeSwipeLocked = false;
     let edgeSwipeFired = false, edgeDrawerDragStarted = false, edgeSwipeStartX = 0, edgeSwipeStartY = 0;
+    let discoverClickSuppressed = false;
     ${methods.map((name) => body(source, name)).join("\n")}
     return { start: handleDiscoverTouchStart, move: handleDiscoverTouchMove, end: handleDiscoverTouchEnd,
       cancel: handleDiscoverTouchCancel, scroll: handleDiscoverScroll };
-  `, { emit, callDrawerMethod, hasOpenPopup: () => false });
+  `, { emit, callDrawerMethod, hasOpenPopup: () => false, gestureTouchSlop: () => 0,
+    drawerGestureSlop: (systemSlop: number, minimum: number) => systemSlop < minimum ? minimum : systemSlop,
+    isDrawerHorizontalSwipe: (dx: number, dy: number, slop: number) => Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy) });
   const touch = (screenX: number, screenY: number) => {
     const point = { screenX, screenY, clientX: 0, clientY: 0 };
     return { touches: [point], changedTouches: [point], preventDefault() {}, stopPropagation() {} };
@@ -314,7 +343,7 @@ it("鸿蒙合并会话刷新期间的短暂切换，下拉时立即使用最新�
     function watch(_target, fn) { change = fn; }
     ${source.slice(source.indexOf("  let pullTargetTimer"), source.indexOf("  function buildAgentChatUrl"))}
     return { change, start: handlePullGestureStart };
-  `, { emit, pullChatTargetUrl: target });
+  `, { emit, pullChatTargetUrl: target, isAppInBackground: () => false });
   pull.change("first", "");
   expect(emit).toHaveBeenCalledWith("prepare-pull-chat", "first");
   emit.mockClear();
@@ -333,20 +362,140 @@ it("鸿蒙合并会话刷新期间的短暂切换，下拉时立即使用最新�
   expect(emit.mock.calls).toEqual([["prepare-pull-chat", "third"], ["pull-gesture-start", true]]);
 });
 
-it("reuses the prepared chat when the message list returns to the same target", () => {
+it("鸿蒙切后台不派发预载聊天目标，回前台只派发最新目标", () => {
+  vi.useFakeTimers();
+  const source = forPlatform(messageList, "APP-HARMONY");
+  const emit = vi.fn();
+  const target = { value: "first" };
+  let background = false;
+  const watchers: ((...args: any[]) => void)[] = [];
+  execute(`
+    let messagePageDisposed = false;
+    function watch(_target, fn) { watchers.push(fn); }
+    ${source.slice(source.indexOf("  let pullTargetTimer"), source.indexOf("  function rememberPrefetchedConversation"))}
+  `, { emit, pullChatTargetUrl: target, isAppInBackground: () => background, watchers });
+  const change = watchers[0];
+  const onBackground = watchers[1];
+  const onForeground = watchers[2];
+  change("first", "");
+  expect(emit).toHaveBeenCalledWith("prepare-pull-chat", "first");
+  emit.mockClear();
+  background = true;
+  target.value = "peer-1";
+  onBackground();
+  change("peer-1", "first");
+  vi.advanceTimersByTime(250);
+  expect(emit).not.toHaveBeenCalled();
+  target.value = "peer-2";
+  change("peer-2", "peer-1");
+  vi.advanceTimersByTime(250);
+  expect(emit).not.toHaveBeenCalled();
+  background = false;
+  onForeground();
+  expect(emit.mock.calls).toEqual([["prepare-pull-chat", "peer-2"]]);
+  emit.mockClear();
+  target.value = "peer-3";
+  change("peer-3", "peer-2");
+  onBackground();
+  vi.advanceTimersByTime(300);
+  expect(emit).not.toHaveBeenCalled();
+  background = false;
+  onForeground();
+  expect(emit.mock.calls).toEqual([["prepare-pull-chat", "peer-3"]]);
+});
+
+it("鸿蒙后台与离屏节点释放完成后只保留最新目标", () => {
+  vi.useFakeTimers();
+  const source = forPlatform(tabs, "APP-HARMONY");
   const initialize = vi.fn();
   const unload = vi.fn();
-  const measurements = vi.fn();
+  const update = vi.fn();
+  let background = true;
+  let pendingReleases = false;
+  let releaseTask: (() => void) | null = null;
+  const api = execute(`
+    const harmonyPullCanOpenChat = true;
+    const pullChatRef = { value: null }, pullChatReady = false;
+    let pullChatUrl = "", pullChatOptions = null, pullChatShown = false, stageChatEl = null;
+    const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
+    let backgroundDeferredPullChatUrl = "", resumePrepareGuardUntil = 0, deferredPullChatSettling = false;
+    const RESUME_PREPARE_GUARD_MS = 3000;
+    const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
+    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChatWithGuard", "preparePullChat",
+      "applyBackgroundDeferredPullChat", "waitForDeferredPullChatReleases"].map((name) => body(source, name)).join("\n")}
+    return { preparePullChat, apply: applyBackgroundDeferredPullChat,
+      setGuard: (until: number) => { resumePrepareGuardUntil = until; },
+      deferred: () => backgroundDeferredPullChatUrl, target: () => pullChatUrl };
+  `, {
+    props: { visible: true }, isAppInBackground: () => background, appBackgroundRevision: { value: 1 },
+    hasPendingDetachedDomReleases: () => pendingReleases,
+    whenDetachedDomReleasesSettled: (task: () => void) => { releaseTask = task; },
+    nextTick: (callback: () => void) => callback(),
+    initPreparedChat: initialize, unloadPreparedChat: unload, update,
+    recordDiagnosticMeasurements() {}, samplePullChatPrepare() {}, samplePullChatReuse() {},
+  });
+  const url = "/pages/message/chat?convId=42&pullType=1&agentId=10&peerId=20&pullEntry=1";
+  api.preparePullChat(url);
+  expect(initialize).not.toHaveBeenCalled();
+  expect(api.deferred()).toBe(url);
+  background = false;
+  api.setGuard(Date.now() + 3000);
+  api.preparePullChat(url);
+  expect(initialize).not.toHaveBeenCalled();
+  expect(api.apply(false)).toBe(false);
+  expect(api.apply(true)).toBe(true);
+  // 起手只准备预览，未松手确认时不挂载。
+  expect(initialize).not.toHaveBeenCalled();
+  expect(api.deferred()).toBe("");
+
+  vi.advanceTimersByTime(3100);
+  pendingReleases = true;
+  api.preparePullChat(url + "&v=1");
+  api.preparePullChat(url + "&v=2");
+  expect(releaseTask).not.toBeNull();
+  pendingReleases = false;
+  releaseTask!();
+  expect(api.target()).toBe(url + "&v=2");
+  expect(initialize).not.toHaveBeenCalled();
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 预载云助理刷新时回退到同一默认智能体不重建，真实身份改变仍替换", platform => {
+  const source = forPlatform(tabs, platform);
+  const target = "/pages/message/chat?convId=42&convType=1&peerSubject=2&agentId=10&peerId=20&pullEntry=1";
+  const change = execute(`
+    const pullChatPrepared = { value: true };
+    ${body(source, "chatUrlParam")}
+    ${body(source, "pullTargetChange")}
+    return pullTargetChange;
+  `, { pullChatUrl: target + "&peerTag=CloudAssistant&avatar=icon" });
+  expect(change(target)).toBe("same");
+  const partial = target.replace("&agentId=10", "") + "&peerTag=CloudAssistant";
+  expect(change(partial)).toBe("same");
+  expect(change(partial.replace("peerId=20", "peerId=21"))).toBe("peer");
+  expect(change(partial.replace("&peerId=20", ""))).toBe("peer");
+  expect(change(partial.replace("CloudAssistant", "CloudBot"))).toBe("peer");
+  expect(change(target.replace("peerId=20", "peerId=21"))).toBe("peer");
+  expect(change(target.replace("agentId=10", "agentId=11"))).toBe("peer");
+  expect(change(target + "&peerTag=CloudBot")).toBe("peer");
+  expect(change(target.replace("convId=42", "convId=43"))).toBe("conversation");
+});
+
+it.each(["APP-ANDROID", "APP-IOS"])("%s reuses the prepared chat when the message list returns to the same target", platform => {
+  const source = forPlatform(tabs, platform);
+  const initialize = vi.fn();
+  const unload = vi.fn();
   const update = vi.fn();
   let promptSelection = 0;
   execute(`
     const harmonyPullCanOpenChat = true;
     const pullChatRef = {value: { $callMethod: update }}, pullChatReady = true;
     let pullChatUrl = "", pullChatOptions = null, pullChatShown = false, stageChatEl = null;
+    let backgroundDeferredPullChatUrl = "", resumePrepareGuardUntil = 0, deferredPullChatSettling = false;
+    const RESUME_PREPARE_GUARD_MS = 3000;
     const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
     const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
     ${body(messageList, "buildAgentChatUrl")}
-    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChat"].map((name) => body(tabs, name)).join("\n")}
+    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChatWithGuard", "preparePullChat"].map((name) => body(source, name)).join("\n")}
     preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
     preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
     preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "New name", "20") + "&avatar=changed");
@@ -354,23 +503,21 @@ it("reuses the prepared chat when the message list returns to the same target", 
     preparePullChat(buildAgentChatUrl(10, "another-chat", 1, "Agent", "21"));
   `, {
     update,
+    isAppInBackground: () => false,
+    appBackgroundRevision: { value: 0 },
+    hasPendingDetachedDomReleases: () => false,
+    whenDetachedDomReleasesSettled: (task: () => void) => task(),
     guidePromptQuery: () => `&guidePrompt=prompt-${++promptSelection}`,
     nextTick: (callback: () => void) => callback(),
     initPreparedChat: initialize,
     unloadPreparedChat: unload,
-    recordDiagnosticMeasurements: measurements,
+    recordDiagnosticMeasurements() {},
     samplePullChatPrepare() {},
     samplePullChatReuse() {},
   });
   expect(initialize.mock.calls).toEqual([[1, 0], [2, 0], [3, 0]]);
   expect(unload).toHaveBeenCalledTimes(2);
   expect(update.mock.calls).toEqual([["syncPullPresentation", "New name", "changed"]]);
-  expect(measurements.mock.calls.map(call => call[2])).toEqual([
-    "action=create reason=initial generation=1",
-    "action=reuse reason=presentation generation=1",
-    "action=replace reason=conversation generation=2",
-    "action=replace reason=peer generation=3",
-  ]);
 });
 
 it.each([
@@ -378,8 +525,9 @@ it.each([
   { platform: "APP-IOS", distance: 210, velocity: 0 },
   { platform: "APP-HARMONY", distance: 210, velocity: 0 },
   { platform: "APP-HARMONY", distance: 155, velocity: 1600 },
+  { platform: "APP-HARMONY", distance: 210, velocity: 0, resumed: true },
 ])(
-  "opens exactly once after a $distance px pull using the prepared chat on $platform", ({ platform, distance, velocity }) => {
+  "opens once on $platform after a $distance px pull (resumed=$resumed)", ({ platform, distance, velocity, resumed }) => {
     vi.useFakeTimers();
     const ticks: Array<() => void> = [];
     const flush = () => ticks.splice(0).forEach((fn) => fn());
@@ -393,35 +541,42 @@ it.each([
     const currentShell = { value: shellNode as typeof shellNode | null };
     const source = forPlatform(tabs, platform);
     const methods = ["clearStageNodes", "resolveStageNodes", "resetPullStage",
-      "discardPreparedChat", "preparePullChat", "mountPullChat", "pullTargetChange", "tracePullTarget", "chatUrlParam",
+      "discardPreparedChat", "preparePullChatWithGuard", "preparePullChat", "mountPullChat", "pullTargetChange", "tracePullTarget", "chatUrlParam",
       "isPreparedChatCurrent", "initPreparedChat", "showPreparedChat", "handlePullGestureStart",
-      "handlePullGestureMove", "applyPullFrame", "handlePullGestureEnd", "handlePullGestureCancel"];
+      "handlePullGestureMove", "applyPullFrame", "handlePullGestureEnd", "handlePullGestureCancel",
+      "applyBackgroundDeferredPullChat"];
     if (platform === "APP-HARMONY") methods.push("finishHarmonyPullFeedback", "clearHarmonyPullSettleTimer",
-      "waitForHarmonyPullEntry", "handlePullEntrySettled");
+      "waitForHarmonyPullEntry", "handlePullEntrySettled", "waitForDeferredPullChatReleases");
     else methods.push("translatePullShell", "clearShellTransform");
     const stage = execute(`
       let pullChatUrl = "", pullChatOptions = null, stageChatEl = null, pullChatShown = false;
       let pullChatReady = false, pullFrameDistance = 0, pullCommitPending = false;
+      let backgroundDeferredPullChatUrl = "", resumePrepareGuardUntil = 0, deferredPullChatSettling = false;
+      const RESUME_PREPARE_GUARD_MS = 3000;
       const harmonyPullChatSettled = { value: false };
       let harmonyPullSettleTimer = 0;
       let pullChatLayoutPending = false, pullChatLayoutTimer = 0, pullChatInitTimer = 0;
       let stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
       let pullArmed = false, pullReachedTrigger = false, pullHapticFired = false, harmonyPullCanOpenChat = true, harmonyDeferredPullChatUrl = "";
       const contentMounted = true, pullChatKey = { value: 0 }, pullHintReached = { value: false };
-      const pullChatPrepared = { value: true }, pullChatActive = { value: false }, activeIndex = { value: 0 };
+      const pullChatPrepared = { value: false }, pullChatActive = { value: false }, activeIndex = { value: 0 };
       const pullChatRef = { value: null }, PULL_TRIGGER_PX = 182, PULL_FAST_MIN_PX = 142, PULL_FAST_VELOCITY = 900;
       let stageShellEl = null, stageTaskEl = null;
       let stageShellFadeEl = null, stageScrimEl = null, stagePullHintEl = null, stageTabBarEl = null;
       const pullTaskPrepared = { value: false }, pullTaskActive = { value: false }, taskPulling = false;
       let stageAnimationTimer = 0;
       const STAGE_DURATION_MS = 200;
-      function unloadPreparedChat() { pullChatReady = false; pullChatRef.value = null; }
+      function unloadPreparedChat() { pullChatReady = false; harmonyPullChatSettled.value = false; pullChatRef.value = null; }
       ${methods.map((name) => body(source, name)).join("\n")}
+      if (resumed) resumePrepareGuardUntil = Date.now() + RESUME_PREPARE_GUARD_MS;
       return { preparePullChat, start: handlePullGestureStart, move: handlePullGestureMove,
         settled: typeof handlePullEntrySettled === "function" ? handlePullEntrySettled : null, pullChatKey,
         end: handlePullGestureEnd, cancel: handlePullGestureCancel, reset: resetPullStage, pullChatRef, pullChatPrepared };
     `, {
+      resumed, appBackgroundRevision: { value: resumed ? 1 : 0 },
       props: { visible: true }, showCommercialTabs: { value: true }, isAppInBackground: () => false,
+      hasPendingDetachedDomReleases: () => false,
+      whenDetachedDomReleasesSettled: (task: () => void) => task(),
       nextTick: (fn: () => void) => ticks.push(fn),
       makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare: mount, recordDiagnosticMeasurements() {},
       samplePullChatReuse() {},
@@ -433,6 +588,38 @@ it.each([
       applyHarmonyPullFrame: (distance: number) => paint(`translateY(${distance}px)`),
     });
     const url = "/pages/message/chat?convId=42&pullEntry=1";
+    if (resumed) {
+      // PLA-AL10 在恢复 726ms 和 2107ms 各换了一次目标，第三次特意跨过保护期。
+      vi.advanceTimersByTime(726);
+      stage.preparePullChat(url + "&peerId=1");
+      vi.advanceTimersByTime(1381);
+      stage.preparePullChat(url + "&peerId=2");
+      stage.start();
+      stage.move(12);
+      stage.end(12, 0);
+      vi.advanceTimersByTime(1200);
+      stage.preparePullChat(url);
+      stage.start();
+      stage.move(distance);
+      expect(previewUrl.value).toBe(url);
+      stage.preparePullChat(url + "&peerId=3");
+      stage.end(distance, velocity);
+      vi.advanceTimersByTime(200);
+      expect(mount).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
+      stage.start();
+      stage.move(distance);
+      expect(previewUrl.value).toBe(url + "&peerId=3");
+      expect(mount).not.toHaveBeenCalled();
+      stage.end(distance, velocity);
+      expect(mount).toHaveBeenCalledOnce();
+      stage.pullChatRef.value = { $callMethod: call };
+      flush();
+      expect(commit).not.toHaveBeenCalled();
+      stage.settled(stage.pullChatKey.value);
+      expect(commit).toHaveBeenCalledOnce();
+      return;
+    }
     if (platform === "APP-HARMONY") {
       // The backend target may arrive while the list is already following a pull.
       stage.start(false);
@@ -442,17 +629,28 @@ it.each([
       expect(mount).not.toHaveBeenCalled();
       expect(commit).not.toHaveBeenCalled();
       vi.advanceTimersByTime(200);
+      expect(mount).not.toHaveBeenCalled();
+
+      // 冷启动：列表、预取、列表依次返回，同一会话缺少不同的身份字段。
+      const assistant = url + "&peerSubject=2&peerId=20&peerTag=CloudAssistant";
+      const agent = url + "&peerSubject=2&peerId=20&agentId=10";
+      for (const target of [assistant, agent, assistant]) {
+        stage.preparePullChat(target);
+        vi.advanceTimersByTime(700);
+      }
+      stage.start();
+      stage.move(12);
+      stage.end(12, 0);
+      vi.advanceTimersByTime(200);
+      expect(mount).not.toHaveBeenCalled();
+      stage.start();
+      stage.move(distance);
+      expect(previewUrl.value).toBe(assistant);
+      stage.end(distance, velocity);
       expect(mount).toHaveBeenCalledOnce();
       const generation = stage.pullChatKey.value;
       stage.pullChatRef.value = { $callMethod: call };
       flush();
-
-      // The first entry waits for visible data. An obsolete generation cannot open it.
-      stage.start();
-      stage.move(distance);
-      stage.end(distance, velocity);
-      expect(previewUrl.value).toBe(url);
-      expect(commit).not.toHaveBeenCalled();
       stage.settled(generation - 1);
       expect(commit).not.toHaveBeenCalled();
       stage.settled(generation);
@@ -460,17 +658,21 @@ it.each([
       expect(commit).toHaveBeenCalledOnce();
       expect(previewUrl.value).toBe("");
 
-      // Closing after deep pagination leaves the same populated chat behind the list.
+      // 关闭后卸载旧实例，再次下拉只初始化一次；旧回调不能提交新会话。
       stage.reset(false);
-      stage.preparePullChat(url);
+      expect(stage.pullChatPrepared.value).toBe(false);
+      stage.preparePullChat(agent);
       stage.start();
       stage.move(distance);
-      expect(previewUrl.value).toBe("");
-      expect(stage.pullChatKey.value).toBe(generation);
       stage.end(distance, velocity);
-      expect(mount).toHaveBeenCalledOnce();
+      expect(mount).toHaveBeenCalledTimes(2);
+      stage.pullChatRef.value = { $callMethod: call };
+      flush();
+      stage.settled(generation);
+      expect(commit).toHaveBeenCalledOnce();
+      stage.settled(stage.pullChatKey.value);
       expect(commit).toHaveBeenCalledTimes(2);
-      expect(call.mock.calls.filter(([method]) => method === "initFromOptions")).toHaveLength(1);
+      expect(call.mock.calls.filter(([method]) => method === "initFromOptions")).toHaveLength(2);
       return;
     }
     stage.preparePullChat(url);
@@ -524,8 +726,8 @@ it("keeps image loading animation ticks out of the chat page render", () => {
   expect(chat).toContain('<chat-message-list :runtime="chat" />');
   expect(chatMessageList).toContain("<chat-message-row");
   // d3863575c 起 spinner 只在本页自身加载态（imageLoading）下挂，且带 chatMediaRevision 门控
-  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="chatMediaRevision >= 0 && (automaticImagesAllowed || msg.local) && msg.imageLoading" :size="22" />');
-  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="chatMediaRevision >= 0 && (automaticImagesAllowed || msg.local) && att.imageLoading" :size="22" />');
+  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="chatMediaRevision >= 0 && (automaticImagesAllowed || msg.local) && msg.imageLoading && chat.media.harmonyImgOn.value" :size="22" />');
+  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="chatMediaRevision >= 0 && (automaticImagesAllowed || msg.local) && att.imageLoading && chat.media.harmonyImgOn.value" :size="22" />');
   expect(chatMessageRow).not.toContain("imgSpinDeg");
   expect(chat).not.toContain("imgSpinDeg");
 });

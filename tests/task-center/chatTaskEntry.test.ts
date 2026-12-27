@@ -63,19 +63,14 @@ it("从右上角抽屉开关点击任务，收起引导浮层并按 peerAgentId 
   expect(view.showToast).not.toHaveBeenCalled();
 });
 
-it("个人助理右侧菜单显示 AI 任务", async () => {
-  const view = chat({ peerTag: "CloudAssistant", peerUserId: "10000000001" });
-  await view.session.loadConvInfo();
-  expect(view.navigation.subpageTabs.value[0].label).toBe("Mobile.TaskCenter.taskAi");
-});
-
 it.each([
-  [{ peerTag: "CloudAssistant", peerUserId: "10000000001" }, 1596],
-  [{ peerTag: "CloudAssistant", peerUserId: "10000000001", peerAgentId: 4175 }, 4175],
-  [{ peerAgentId: 1596 }, 1596],
-])("主助理保留个人自动化入口，执行列表优先使用对端 Agent ID，缺失时仅匹配同一 IM 身份 %o", async (detail, agentId) => {
+  [{ peerTag: "CloudAssistant", peerUserId: "10000000001" }, 1596, "Mobile.TaskCenter.taskAi"],
+  [{ peerTag: "CloudAssistant", peerUserId: "10000000001", peerAgentId: 4175 }, 4175, "Mobile.TaskCenter.taskAi"],
+  [{ peerAgentId: 1596 }, 1596, "Mobile.Common.tasks"],
+])("主助理保留个人自动化入口，执行列表优先使用对端 Agent ID，缺失时仅匹配同一 IM 身份 %o", async (detail, agentId, label) => {
   const view = chat(detail);
   await view.session.loadConvInfo();
+  expect(view.navigation.subpageTabs.value[0].label).toBe(label);
   view.tap();
   expect(view.navigateTo).toHaveBeenCalledExactlyOnceWith({ url: `/pages/task-center/task-center?executionAgentId=${agentId}` });
 });

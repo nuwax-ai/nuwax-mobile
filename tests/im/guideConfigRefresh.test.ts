@@ -4,19 +4,17 @@ import { loadUtsClass } from "./runtimeHarness";
 const guides = [
   {
     bizType: "LightApp",
-    source: "utils/guideLightAppStore.uts",
-    exports: "({ invalidate: invalidateGuideLightApps, prefetch: prefetchGuideLightApps, load: loadGuideLightApps })",
+    create: (scope: Record<string, unknown>) => loadUtsClass("utils/guideLightAppStore.uts", "({ invalidate: invalidateGuideLightApps, prefetch: prefetchGuideLightApps, load: loadGuideLightApps })", scope),
     expected: [{ name: "日程助理", prompt: "新提示词", icon: "https://example.com/new.png" }],
   },
   {
     bizType: "BotScene",
-    source: "utils/guidePromptStore.uts",
-    exports: "({ invalidate: invalidateGuidePrompts, prefetch: prefetchGuidePrompts, load: loadGuidePrompts })",
+    create: (scope: Record<string, unknown>) => loadUtsClass("utils/guidePromptStore.uts", "({ invalidate: invalidateGuidePrompts, prefetch: prefetchGuidePrompts, load: loadGuidePrompts })", scope),
     expected: [{ name: "日程助理", prompt: "新提示词" }],
   },
 ];
 
-it.each(guides)("$bizType 重新进页预取最新配置，旧请求回包不会覆盖", async ({ bizType, source, exports, expected }) => {
+it.each(guides)("$bizType 重新进页预取最新配置，旧请求回包不会覆盖", async ({ bizType, create, expected }) => {
   const response = (name: string, prompt: string, icon: string) => ({
     code: "0000",
     data: { records: [{ name, prompt, icon }] },
@@ -26,7 +24,7 @@ it.each(guides)("$bizType 重新进页预取最新配置，旧请求回包不会
     .mockResolvedValueOnce(response("旧应用", "旧配置", ""))
     .mockReturnValueOnce(stale.promise)
     .mockResolvedValueOnce(response("日程助理", "新提示词", "https://example.com/new.png"));
-  const guides = loadUtsClass(source, exports, {
+  const guides = create({
     apiGuideConfigPage,
     GUIDE_BIZ_LIGHT_APP: "LightApp",
     SUCCESS_CODE: "0000",

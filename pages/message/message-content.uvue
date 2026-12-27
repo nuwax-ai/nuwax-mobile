@@ -41,6 +41,7 @@
           @pane-touchmove="handlePageTouchMove"
           @retry="handleConvRetry"
           @scroll="handleListScroll"
+          @window-restored="handleWindowRestored"
           @scroll-lower="handleConvScrollLower"
           @pull-gesture-start="handlePullGestureStart"
           @pull-gesture-move="handlePullGestureMove"
@@ -240,9 +241,8 @@
   import eventBus from "@/utils/eventBus";
   import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
-  // #ifndef APP-HARMONY
-  import { chatDeleteVersion, setCachedChatRecords } from "@/utils/im/imChatCache";
-  // #endif
+  import { invalidateCachedConvMembers } from "@/utils/im/convMembersCache";
+  import { CHAT_ENTRY_PAGE_SIZE, chatDeleteVersion, invalidateCachedChatRecords, setCachedChatRecords } from "@/utils/im/imChatCache";
   import { contactNameCacheRevision } from "@/utils/im/contactNameCache";
   import { getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
   // #ifdef APP-ANDROID || APP-IOS
@@ -257,7 +257,7 @@
   import { resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
   import { ConversationAvatarThumbnails } from "@/utils/im/conversationAvatarThumbnails";
   // #endif
-  import { isAppInBackground } from "@/utils/appLifecycle";
+  import { appBackgroundRevision, appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { CUSTOM_TAB_BAR_ENABLED } from "@/constants/customTabBar.constants";
   import { emptyI18nParams, getCurrentLanguage, t as translateFn, toI18nParams } from "@/utils/i18n";
@@ -494,6 +494,10 @@
   const sampleAvatarResolve = createImWorkSampler("/pages/message/message", "avatar_resolve", listDiagnostics.listInstance);
 
   let firstVisibleConvIndex = 0;
+  // 恢复虚拟窗口时同步头像范围，不触发滚动手势、收菜单或性能采样。
+  function handleWindowRestored(firstVisibleIndex: number): void {
+    firstVisibleConvIndex = firstVisibleIndex;
+  }
   function handleListScroll(firstVisibleIndex: number): void {
     firstVisibleConvIndex = firstVisibleIndex;
     lastScrollEventAt = Date.now();
@@ -2152,27 +2156,46 @@
   // 刷新会话列表时云助理可能短暂消失，再由缓存或下一批数据补齐。
   // 鸿蒙只合并后续变更。首次预热、用户实际下拉均立即使用当前目标。
   let pullTargetTimer = 0;
+  let pendingPullChatUrl = "";
   function cancelPullTargetTimer(): void {
     if (pullTargetTimer != 0) clearTimeout(pullTargetTimer);
     pullTargetTimer = 0;
   }
+  function emitPullChatTarget(url: string): void {
+    if (url.length == 0 || messagePageDisposed) return;
+    if (isAppInBackground()) {
+      pendingPullChatUrl = url;
+      return;
+    }
+    pendingPullChatUrl = "";
+    emit("prepare-pull-chat", url);
+  }
+  function flushPendingPullChatTarget(): void {
+    if (messagePageDisposed || isAppInBackground()) return;
+    const url = pendingPullChatUrl;
+    if (url.length == 0) return;
+    pendingPullChatUrl = "";
+    if (url == pullChatTargetUrl.value) emit("prepare-pull-chat", url);
+  }
   watch(pullChatTargetUrl, (url: string, previous: string): void => {
     cancelPullTargetTimer();
+    if (url != pendingPullChatUrl) pendingPullChatUrl = "";
     if (url.length == 0 || messagePageDisposed) return;
     // #ifdef APP-HARMONY
     if (previous.length > 0) {
       pullTargetTimer = setTimeout((): void => {
         pullTargetTimer = 0;
-        if (!messagePageDisposed && pullChatTargetUrl.value == url) emit("prepare-pull-chat", url);
+        if (!messagePageDisposed && pullChatTargetUrl.value == url) emitPullChatTarget(url);
       }, 250);
       return;
     }
     // #endif
-    emit("prepare-pull-chat", url);
+    emitPullChatTarget(url);
   });
 
   function handlePullGestureStart(): void {
     cancelPullTargetTimer();
+    pendingPullChatUrl = "";
     const url = pullChatTargetUrl.value;
     // 目标可能在上一轮手势或会话打开期间更新，起手前同步给会话层。
     if (url.length > 0) emit("prepare-pull-chat", url);
@@ -2187,6 +2210,14 @@
       (peerUserId.length > 0 ? "&peerId=" + encodeURIComponent(peerUserId) : "") +
       "&pullEntry=1";
   }
+
+  watch((): number => appBackgroundRevision.value, (): void => {
+    cancelPullTargetTimer();
+    if (pullChatTargetUrl.value.length > 0) pendingPullChatUrl = pullChatTargetUrl.value;
+  });
+  watch((): number => appForegroundRevision.value, (): void => {
+    flushPendingPullChatTarget();
+  });
 
   function rememberPrefetchedConversation(agentId: number, data: UTSJSONObject): void {
     const convId = readString(data, "convId");
@@ -2221,7 +2252,7 @@
     const version = chatDeleteVersion(convId);
     const session = getImSessionStamp();
     try {
-      const response = await apiImMessages(convId, 0, 20);
+      const response = await apiImMessages(convId, 0, CHAT_ENTRY_PAGE_SIZE);
       if (messagePageDisposed || session != getImSessionStamp() || version != chatDeleteVersion(convId) || apiResCode(response) != "0000") return;
       const dataRaw = apiResData<any>(response);
       const data = dataRaw != null ? dataRaw as UTSJSONObject : null;
@@ -2714,16 +2745,6 @@
       return;
     }
     recoverMessagePageVisibilityOnTouch();
-    const ticket = trace.length > 0 ? conversationNavigation.beginTraced("conversation", trace) : conversationNavigation.begin("conversation");
-    if (ticket == 0) {
-      if (trace.length > 0) {
-        recordConversationTap(trace, "navigation_guard",
-          `visible=${messagePageVisible.value ? 1 : 0} disposed=${messagePageDisposed ? 1 : 0}` +
-          ` background=${isAppInBackground() ? 1 : 0} session_current=${messagePageSession == getImSessionStamp() ? 1 : 0}` +
-          ` shell_visible=${mainTabShellVisible.value ? 1 : 0} tab_active=${mainTabActivePath.value == "/pages/message/message" ? 1 : 0}`);
-      }
-      return;
-    }
     // 单聊对端主体类型：从本地联系人缓存同步算好带过去，详情页首帧就能定合规提示显隐
     // （否则要等两条异步回包，文案晚到会把输入坞顶高 22px）；0=未知，详情页回落异步判定
     const peerSubject = conv.convType == 1
@@ -2736,10 +2757,22 @@
       `&name=${encodeURIComponent(displayConvName(conv))}` +
       `&avatar=${encodeURIComponent(conv.avatarUrl)}` +
       `&unread=${conv.unreadCount}` +
+      (conv.unreadCount > 0 && conv.lastMsgSeq > 0 ? `&entryLastSeq=${conv.lastMsgSeq}` : "") +
       (peerSubject > 0 ? `&peerSubject=${peerSubject}` : ``) +
       (conv.tag.length > 0 ? `&peerTag=${encodeURIComponent(conv.tag)}` : ``) +
       (conv.convType == 1 && conv.peerAgentId > 0 ? `&agentId=${conv.peerAgentId}` : ``) +
       (conv.convType == 1 && conv.peerUserId.length > 0 ? `&peerId=${encodeURIComponent(conv.peerUserId)}` : ``);
+    // 同步读缓存和组装地址完成后再占用跳转名额，避免准备异常影响后续会话。
+    const ticket = trace.length > 0 ? conversationNavigation.beginTraced("conversation", trace) : conversationNavigation.begin("conversation");
+    if (ticket == 0) {
+      if (trace.length > 0) {
+        recordConversationTap(trace, "navigation_guard",
+          `visible=${messagePageVisible.value ? 1 : 0} disposed=${messagePageDisposed ? 1 : 0}` +
+          ` background=${isAppInBackground() ? 1 : 0} session_current=${messagePageSession == getImSessionStamp() ? 1 : 0}` +
+          ` shell_visible=${mainTabShellVisible.value ? 1 : 0} tab_active=${mainTabActivePath.value == "/pages/message/message" ? 1 : 0}`);
+      }
+      return;
+    }
     conversationNavigation.open(ticket, chatUrl);
   }
 
@@ -3185,8 +3218,8 @@
     }
     const ticket = conversationNavigation.begin("contact");
     if (ticket == 0) return;
-    flashRowPressed(`ct-${contact.userId}`);
     try {
+      flashRowPressed(`ct-${contact.userId}`);
       const res = await apiImCreateP2pConversation(contact.userId);
       if (!conversationNavigation.canContinue(ticket)) return;
       const dataRaw = apiResData<any>(res);
@@ -3222,8 +3255,8 @@
     }
     const ticket = conversationNavigation.begin("space");
     if (ticket == 0) return;
-    flashRowPressed(`sp-${space.spaceId}`);
     try {
+      flashRowPressed(`sp-${space.spaceId}`);
       const res = await apiImSpaceEnter(space.spaceId);
       if (!conversationNavigation.canContinue(ticket)) return;
       const dataRaw = apiResData<any>(res);
@@ -3510,6 +3543,8 @@
         uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
         return;
       }
+      invalidateCachedChatRecords(group.convId);
+      invalidateCachedConvMembers(group.convId);
       uni.showToast({ title: t("Mobile.Message.dissolveGroupSuccess"), icon: "none" });
       loadConversations();
       refreshImUnreadBadge();
@@ -3545,6 +3580,8 @@
         uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
         return;
       }
+      invalidateCachedChatRecords(group.convId);
+      invalidateCachedConvMembers(group.convId);
       uni.showToast({ title: t("Mobile.Message.leaveGroupSuccess"), icon: "none" });
       loadConversations();
       refreshImUnreadBadge();

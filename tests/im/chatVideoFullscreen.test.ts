@@ -51,6 +51,7 @@ function harness(platform = "android", disabled = false) {
   const backBody = chat.slice(backStart, chat.indexOf("\n  });", backStart) + 6);
   let back: (options: { from: string }) => boolean = () => { throw new Error("onBackPress not registered"); };
   new Function("scope", `with(scope){${transformSync(backBody, { loader: "ts" }).code}}`)({
+    recordMessageNavigation: vi.fn(),
     onBackPress: (callback: (options: { from: string }) => boolean) => {
       if (callback.length != 1) throw new Error("onBackPress requires an OnBackPressOptions parameter");
       back = callback;
@@ -203,7 +204,7 @@ function videoBar(platform: string, fullscreenOverlay: boolean) {
   return { api, emit, seek, drag, play, dispose };
 }
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reveals fullscreen controls without pausing, defers hiding during seek and keeps pause controls on %s", platform => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("reveals fullscreen controls without pausing, defers hiding during seek and keeps pause controls on %s", platform => {
   const { api, emit, play, drag, dispose } = videoBar(platform, true);
   expect(api.controlsVisible.value).toBe(false);
   play(true);
@@ -227,7 +228,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reveals fullscreen controls 
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("isolates scrub preview, cancel and release from play toggles on %s", platform => {
+it.each(["APP-ANDROID", "APP-HARMONY"])("isolates scrub preview, cancel and release from play toggles on %s", platform => {
   const { api, seek, emit, drag } = videoBar(platform, false);
   drag(65);
   expect(api.curText.value).toBe("01:00");

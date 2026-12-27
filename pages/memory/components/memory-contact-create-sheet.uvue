@@ -1,5 +1,5 @@
 <template>
-  <!-- 添加记忆联系人底部弹窗：可手动填写，也可从智联录选人 / Bot -->
+  <!-- 添加记忆联系人底部弹窗：可手动填写，也可从智联录选真人 -->
   <uni-modal-popup
     ref="popupRef"
     position="bottom"
@@ -20,10 +20,10 @@
 
         <scroll-view class="contact-create__scroll" direction="vertical" :show-scrollbar="false">
           <view class="contact-create__content">
-            <view v-if="editingContactId.length == 0" class="contact-create__field">
+            <view class="contact-create__field">
               <view class="contact-create__label-row">
                 <text class="contact-create__label contact-create__label--inline">{{ t("Mobile.Memory.contactName") }}</text>
-                <view class="contact-create__pick" @click="switchToPicker">
+                <view v-if="editingContactId.length == 0" class="contact-create__pick" @click="switchToPicker">
                   <text class="contact-create__pick-text">{{ t("Mobile.Memory.pickerTitle") }} ›</text>
                 </view>
               </view>
@@ -75,7 +75,6 @@
       <!-- 从智联录选 -->
       <template v-if="viewMode == 'picker'">
         <text class="contact-create__title">{{ t("Mobile.Memory.pickerTitle") }}</text>
-        <text class="contact-create__subtitle">{{ t("Mobile.Memory.pickerHint") }}</text>
 
         <scroll-view class="contact-create__scroll" direction="vertical" :show-scrollbar="false">
           <view v-if="pickerLoading" class="contact-create__picker-state">
@@ -97,9 +96,6 @@
               <view class="contact-create__picker-main">
                 <view class="contact-create__picker-name-line">
                   <text class="contact-create__picker-name text-ellipsis" :lines="1">{{ row.name }}</text>
-                  <view v-if="row.tag.length > 0" class="contact-create__picker-tag">
-                    <text class="contact-create__picker-tag-text">{{ row.tag }}</text>
-                  </view>
                 </view>
                 <text v-if="row.description.length > 0" class="contact-create__picker-desc text-ellipsis" :lines="1">{{ row.description }}</text>
               </view>
@@ -127,10 +123,10 @@
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { apiMemoryContactCreate, apiMemoryContactUpdate } from "@/servers/memory.uts";
   import { apiImContacts } from "@/servers/im";
-  import { apiPersonalAgentList } from "@/servers/personalAgent";
   import { MemoryContactCreateDTO, MemoryContactUpdateDTO } from "@/types/interfaces/memory";
   import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { readCloudAssistantInfo } from "@/utils/im/cloudAssistant";
   import { getSafeAreaBottom } from "@/utils/system.uts";
   import { cnPinyinFull } from "@/utils/cn-pinyin";
 
@@ -138,7 +134,6 @@
     key: string = "";
     name: string = "";
     description: string = "";
-    tag: string = "";
   }
 
   const emit = defineEmits<{
@@ -169,9 +164,6 @@
   const popupHeight = computed((): string => {
     if (viewMode.value != "form") {
       return "80%";
-    }
-    if (editingContactId.value.length > 0) {
-      return "320px";
     }
     return `${formHeightPx}px`;
   });
@@ -219,6 +211,21 @@
     return "";
   }
 
+  /** 云助理不是记忆联系人，不能从智联录添加。 */
+  function isCloudAssistantContact(tag: string, userId: string): boolean {
+    if (tag == "CloudAssistant" || tag == "LocalAssistant") {
+      return true;
+    }
+    const assistant = readCloudAssistantInfo();
+    if (assistant == null || userId.length == 0) {
+      return false;
+    }
+    if (assistant.uid.length > 0 && assistant.uid == userId) {
+      return true;
+    }
+    return assistant.id > 0 && `${assistant.id}` == userId;
+  }
+
   function sortPickerRows(rows: PickerRow[]): void {
     rows.sort((a: PickerRow, b: PickerRow): number => {
       const ka = cnPinyinFull(a.name);
@@ -238,7 +245,6 @@
     pickerLoading.value = true;
     pickerFailed.value = false;
     const rows: PickerRow[] = [];
-    const seenNames: string[] = [];
     let anySuccess = false;
 
     try {
@@ -273,67 +279,28 @@
               if (display.length == 0) {
                 continue;
               }
+              const userId = readText(obj, "userId");
+              const subjectType = readNumber(obj, "subjectType", 1);
+              const tag = readText(obj, "tag");
+              // 联系人只选真人：Bot / 云助理 / 其它智能体一律过滤。
+              if (subjectType != 1 || tag.length > 0 || isCloudAssistantContact(tag, userId)) {
+                continue;
+              }
               const row = new PickerRow();
-              row.key = "contact:" + (readText(obj, "userId").length > 0 ? readText(obj, "userId") : `${i}`);
+              row.key = "contact:" + (userId.length > 0 ? userId : `${i}`);
               row.name = display;
               let desc = firstNonEmpty(obj, ["description", "bio", "signature", "remark"]);
               if (desc == display) {
                 desc = "";
               }
               row.description = desc;
-              const subjectType = readNumber(obj, "subjectType", 1);
-              const tag = readText(obj, "tag");
-              row.tag = subjectType != 1 || tag.length > 0 ? t("Mobile.Message.contactBot") : "";
               rows.push(row);
-              seenNames.push(display);
             }
           }
         }
       }
     } catch (_e) {
-      // 联系人列表失败时继续尝试个人智能体
-    }
-    if (seq != pickerSeq) {
-      return;
-    }
-
-    try {
-      const res = await apiPersonalAgentList(null);
-      if (seq != pickerSeq) {
-        return;
-      }
-      if (apiResCode(res) == SUCCESS_CODE) {
-        anySuccess = true;
-        const dataRaw = apiResData<any>(res);
-        if (dataRaw != null && Array.isArray(dataRaw)) {
-          const agents = dataRaw as any[];
-          for (let i = 0; i < agents.length; i++) {
-            const item = agents[i];
-            if (item == null || typeof item != "object" || Array.isArray(item)) {
-              continue;
-            }
-            const obj = item as UTSJSONObject;
-            let agentName = readText(obj, "name");
-            if (agentName.length == 0) {
-              continue;
-            }
-            if (seenNames.indexOf(agentName) >= 0) {
-              continue;
-            }
-            const row = new PickerRow();
-            const id = readText(obj, "id").length > 0 ? readText(obj, "id") : readText(obj, "agentId");
-            row.key = "agent:" + (id.length > 0 ? id : `${i}`);
-            row.name = agentName;
-            row.description = readText(obj, "description");
-            const paType = readText(obj, "paType");
-            row.tag = paType == "assistant" ? t("Mobile.Memory.grantCloudAssistant") : t("Mobile.Message.contactBot");
-            rows.push(row);
-            seenNames.push(agentName);
-          }
-        }
-      }
-    } catch (_e) {
-      // 个人智能体列表失败不阻断联系人展示
+      // 通讯录失败时列表为空，由下方失败态提示重试
     }
     if (seq != pickerSeq) {
       return;
@@ -414,11 +381,12 @@
     }
     saving.value = true;
     let ok = false;
+    let savedName = trimmedName;
     try {
       if (editingContactId.value.length > 0) {
         const req = new MemoryContactUpdateDTO();
         req.id = editingContactId.value;
-        req.name = trimmedName;
+        req.name = trimmedName.length > 0 ? trimmedName : null;
         req.remark = trimmedRemark;
         const res = await apiMemoryContactUpdate(req);
         ok = apiResCode(res) == SUCCESS_CODE;
@@ -428,6 +396,15 @@
         req.remark = trimmedRemark.length > 0 ? trimmedRemark : null;
         const res = await apiMemoryContactCreate(req);
         ok = apiResCode(res) == SUCCESS_CODE;
+        if (ok) {
+          const dataRaw = apiResData<any>(res);
+          if (dataRaw != null && typeof dataRaw == "object" && !Array.isArray(dataRaw)) {
+            const createdName = readText(dataRaw as UTSJSONObject, "name");
+            if (createdName.length > 0) {
+              savedName = createdName;
+            }
+          }
+        }
       }
     } catch (_e) {
       ok = false;
@@ -435,7 +412,7 @@
     saving.value = false;
     if (ok) {
       close();
-      emit("saved", trimmedName, trimmedRemark);
+      emit("saved", savedName, trimmedRemark);
       // 等底部弹窗退场后再提示，避免 Toast 被弹窗层级遮挡
       setTimeout((): void => {
         uni.showToast({ title: t("Mobile.Memory.saveSuccess"), icon: "none" });
@@ -694,20 +671,6 @@
     font-size: 16px;
     line-height: 22px;
     color: #1a1a1a;
-  }
-
-  .contact-create__picker-tag {
-    flex-shrink: 0;
-    margin-left: 8px;
-    padding: 1px 6px;
-    border-radius: 4px;
-    background-color: #efeaff;
-  }
-
-  .contact-create__picker-tag-text {
-    font-size: 11px;
-    line-height: 16px;
-    color: #5949df;
   }
 
   .contact-create__picker-desc {

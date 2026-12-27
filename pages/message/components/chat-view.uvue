@@ -119,17 +119,14 @@
         <text v-if="loadingOlder != true" class="chat-foot__text">{{ t(hasMore ? "Mobile.Common.loadMore" : "Mobile.Message.noMore") }}</text>
       </view>
 
-      <view v-if="loading && messageCount == 0" class="chat-state">
-        <text class="chat-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
-      </view>
       <view
-        v-else-if="loadFailed && messageCount == 0"
+        v-if="loadFailed && !loading && messageCount == 0"
         class="chat-state"
         @click="handleRetry"
       >
         <text class="chat-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
       </view>
-      <view v-else-if="messageCount == 0 && showGroupWelcome != true" class="chat-state">
+      <view v-else-if="!loading && messageCount == 0 && showGroupWelcome != true && chat.timeline.entryResolved.value == true" class="chat-state">
         <text class="chat-state__text">{{ t("Mobile.Message.emptyMessages") }}</text>
       </view>
 
@@ -169,6 +166,12 @@
       <!-- 底部锚点：scroll-into-view 定位用 -->
       <view id="chat-bottom" class="chat-bottom-anchor" />
     </scroll-view>
+
+    <!-- 请求和首屏排版共用一个提示。放在滚动区外，切换状态不改变原生滚动范围。
+         显示条件只在 timeline.entryLoadingVisible 一处，进页记录按它统计「加载中…」的可见时长。 -->
+    <view v-if="chat.timeline.entryLoadingVisible.value" class="chat-entry-loading">
+      <text class="chat-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
+    </view>
 
     <!-- 翻页加载浮层：悬浮于列表顶部、不占布局——出现/消失零位移，翻页锚定只须补偿
          「插入消息」这一次高度变化（原内嵌 chat-foot 会造成两次位移；微信同款观感）。
@@ -1194,6 +1197,7 @@
       :actions-visible="harmonyPreviewActionsVisible"
       @close="closeHarmonyPreview"
       @change="changeHarmonyPreview"
+      @displayed="onHarmonyPreviewDisplayed"
       @hold="openHarmonyPreviewActions"
       @select-action="selectHarmonyPreviewAction"
       @dismiss-actions="dismissHarmonyPreviewActions"
@@ -1219,12 +1223,23 @@
     <todo-create-sheet ref="chatTodoCreateRef" @submit="onChatTodoCreated" @open-due="onChatTodoOpenDue" />
     <todo-due-picker ref="chatTodoDuePickerRef" @confirm="onChatTodoDueConfirm" />
 
+    <!-- #ifdef APP -->
+    <chat-video-player v-if="overlayVideoId.length > 0" :key="overlayVideoId"
+      :runtime="chat" :msg-id="overlayVideoId" :src="overlayVideoSrc" :cover="overlayVideoCover" />
+    <!-- #endif -->
+
     <!-- 合并转发聊天记录详情页：点卡片经 imMergeRecordSession 暂存跳转（openMergeDetail） -->
   </view>
 </template>
 
 <script setup lang="uts">
+  // #ifdef APP-IOS
+  import { IosScrollGesture } from "@/utils/diagnostics/iosScrollGesture";
+  // #endif
   import { computed, nextTick, ref, onUnmounted, provide, watch, type ComponentPublicInstance } from "vue";
+  // #ifdef APP-HARMONY
+  import { useReleaseUnmountedDom } from "@/utils/harmonyDomRelease.uts";
+  // #endif
   // #ifdef APP-IOS || APP-HARMONY || WEB
   import { ReleasableResizeCallback } from "@/utils/releasable-resize-callback";
   // #endif
@@ -1233,6 +1248,9 @@
   // #endif
   // #ifdef APP-HARMONY || APP-IOS
   import HarmonyChatImagePreview from "./harmony-chat-image-preview/harmony-chat-image-preview.uvue";
+  // #endif
+  // #ifdef APP
+  import ChatVideoPlayer from "./chat-video-player.uvue";
   // #endif
   import ChatMessageList from "./chat-message-list.uvue";
   import ChatDockToolIcon from "./chat-dock-tool-icon.uvue";
@@ -1266,6 +1284,15 @@
   );
   provide("chatGuidePromptComposer", chat.composer);
   provide("chatViewRuntime", chat);
+  // #ifdef APP-HARMONY
+  // 下拉预载与主页面共用根实例。未使用的弹窗不应把返回钩子注册到常驻主页。
+  provide("deferPageContainer", true);
+  // #endif
+  // #ifdef APP
+  const overlayVideoId = chat.media.overlayVideoId;
+  const overlayVideoSrc = chat.media.overlayVideoSrc;
+  const overlayVideoCover = chat.media.overlayVideoCover;
+  // #endif
   chat.observe();
   // 新建待办弹层与截止日期选择器（加号面板「待办 → 自定义创建」在当前聊天页内直接打开）。
   const chatTodoCreateRef = ref<any | null>(null);
@@ -1282,6 +1309,8 @@
   const convDisbanded = chat.session.convDisbanded;
   // #ifdef APP-HARMONY
   let pullEntryGeneration = 0;
+  // 普通聊天由页面销毁负责。下拉聊天换代后，主页面仍然存活。
+  useReleaseUnmountedDom("chat-window-origin", (): boolean => chat.gestures.pullEntryDialog);
   watch((): boolean => chat.timeline.listSettled.value, (settled: boolean): void => {
     if (settled && pullEntryGeneration > 0) emit("pull-entry-settled", pullEntryGeneration);
   }, { flush: "post" });
@@ -1337,6 +1366,9 @@
   }
 
   // 触摸跟踪、Stage 手势和消息长按的实例状态。
+  // #ifdef APP-IOS
+  const scrollGesture = new IosScrollGesture("/pages/message/chat", "im-chat-body");
+  // #endif
   const moreDrawerRef = chat.gestures.moreDrawerRef;
   function handlePageTouchStart(eventValue: Any): void {
     chat.gestures.handlePageTouchStart(eventValue);
@@ -1348,13 +1380,22 @@
     chat.gestures.handlePageTouchEnd(eventValue);
   }
   function handlePageTouchCancel(eventValue: Any, fromBody: boolean): void {
+    // #ifdef APP-IOS
+    if (fromBody) scrollGesture.end(eventValue, true, false);
+    // #endif
     chat.gestures.handlePageTouchCancel(eventValue, fromBody);
   }
   function handleBodyTouchStart(eventValue: Any): void {
+    // #ifdef APP-IOS
+    scrollGesture.start(eventValue, false);
+    // #endif
     chat.gestures.handleBodyTouchStart(eventValue);
   }
 
   function handleBodyTouchEnd(eventValue: Any): void {
+    // #ifdef APP-IOS
+    scrollGesture.end(eventValue, false, false);
+    // #endif
     chat.gestures.handleBodyTouchEnd(eventValue);
   }
   function handleBodyTap(): void {
@@ -1385,6 +1426,9 @@
   }
   const historyLock = chat.timeline.historyLock;
   function handleChatScroll(e: UniScrollEvent): void {
+    // #ifdef APP-IOS
+    scrollGesture.scroll();
+    // #endif
     chat.timeline.handleChatScroll(e);
   }
   function handleLoadOlder(fromScroll: boolean): Promise<void> {
@@ -1715,6 +1759,7 @@
   const harmonyPreviewActionsVisible = chat.preview.harmonyPreviewActionsVisible;
   function closeHarmonyPreview(): void { chat.preview.closeHarmonyPreview(); }
   function changeHarmonyPreview(index: number): void { chat.preview.showHarmonyPreviewImage(index); }
+  function onHarmonyPreviewDisplayed(path: string): void { chat.preview.onHarmonyPreviewDisplayed(path); }
   function openHarmonyPreviewActions(): void { chat.preview.openHarmonyPreviewActions(); }
   function selectHarmonyPreviewAction(index: number): void { chat.preview.selectHarmonyPreviewAction(index); }
   function dismissHarmonyPreviewActions(): void { chat.preview.dismissHarmonyPreviewActions(); }

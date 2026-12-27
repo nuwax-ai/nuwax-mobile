@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { transformSync } from "esbuild";
@@ -132,11 +133,13 @@ it("仅轮询当前页的执行中任务，页面失效后不再调度", async (
   const schedule = runInNewContext(transformSync(method + "\n;scheduleTaskPoll;", { loader: "ts" }).code, ctx);
   schedule(1);
   timers.shift()!();
-  await vi.waitFor(() => expect(timers).toHaveLength(1));
+  await flushPromises();
+  expect(timers).toHaveLength(1);
   expect(ctx.loadRuns).toHaveBeenCalledWith(false, 1, true);
   ctx.tab.value = 1;
   timers.shift()!();
-  await vi.waitFor(() => expect(timers).toHaveLength(1));
+  await flushPromises();
+  expect(timers).toHaveLength(1);
   expect(ctx.loadRules).toHaveBeenCalledWith(1);
   ctx.pageEpoch++;
   timers.shift()!();

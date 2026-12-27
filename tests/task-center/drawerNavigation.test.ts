@@ -17,6 +17,7 @@ function drawer(inTaskPage: boolean, currentPath: string) {
     uni: { navigateTo },
     close,
     scheduleDismissAfterNavigation: dismiss,
+    shouldIgnoreDrawerClick: () => false,
   }) as () => void;
   return { open, close, navigateTo, dismiss };
 }

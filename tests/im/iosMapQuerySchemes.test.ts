@@ -11,6 +11,6 @@ manifest = {'app-ios': {'urlschemewhitelist': ['iosamap', 'baidumap', 'qqmap']}}
 merge_query_schemes(info, manifest)
 print(json.dumps(info['LSApplicationQueriesSchemes']))
 `;
-  const schemes = JSON.parse(execFileSync("python3", ["-c", script], { encoding: "utf8" }));
+  const schemes = JSON.parse(execFileSync(/* @test-inputs scripts/packaging/ios/ios_url_schemes.py */ "python3", ["-c", script], { encoding: "utf8" }));
   expect(schemes).toEqual(["weixin", "iosamap", "baidumap", "qqmap"]);
 });

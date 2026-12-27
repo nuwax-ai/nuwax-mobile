@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as temp:
  assert {p.get(android+'name') for p in permissions} == {'android.permission.ACCESS_FINE_LOCATION', 'android.permission.ACCESS_COARSE_LOCATION'}
  assert all(p.get(tools+'remove') == 'android:maxSdkVersion' and p.get(android+'maxSdkVersion') is None for p in permissions)
 `;
-  expect(() => execFileSync('python3', ['-c', script], {
+  expect(() => execFileSync(/* @test-inputs scripts/packaging/android/configure_app.py scripts/local_base_paths.py manifest.json */ 'python3', ['-c', script], {
     cwd: resolve(import.meta.dirname, '../..'), env: { ...process.env, DCLOUD_APPKEY: 'fixture' },
   })).not.toThrow();
 });
@@ -36,7 +36,7 @@ permissions = ET.parse(path).getroot().findall('uses-permission')
 fine = [p for p in permissions if p.get(android+'name') == 'android.permission.ACCESS_FINE_LOCATION']
 assert len(fine) == 1 and fine[0].get(android+'maxSdkVersion') is None
 `;
-  expect(() => execFileSync('python3', ['-c', script], {
+  expect(() => execFileSync(/* @test-inputs uni_modules/nuwax-esp-provisioning/utssdk/app-android/AndroidManifest.xml */ 'python3', ['-c', script], {
     cwd: resolve(import.meta.dirname, '../..'),
   })).not.toThrow();
 });

@@ -77,7 +77,6 @@ it("群聊投票草稿保留群名称，且不再带入群内 @ 提及", async (
   await h.composer.applyImQuickCreate("vote", "", true);
   const draftText = h.setChatDraft.mock.calls[0][1];
   expect(draftText).toBe("vote:设计组:");
-  expect(draftText).not.toContain("@");
   expect(h.setChatDraft.mock.calls[0][4]).toBe("vote");
 });
 
@@ -102,25 +101,12 @@ it("云助理会话草稿写入失败时仍进入会话，不中断创建流程"
   expect(h.showToast).not.toHaveBeenCalled();
 });
 
-it.each(["todo", "schedule"] as const)("私聊 %s 快速创建同样跳转云助理会话并写入草稿", async (kind) => {
-  const h = harness({ id: 22, uid: "assistant-1", name: "小云" }, { convType: 1, convId: "88", isGroupLike: false, titleName: "小明" });
+it.each(["schedule", "vote"] as const)("私聊 %s 快速创建使用通用提示词并跳转云助理会话", async kind => {
+  const h = harness({ id: 22, uid: "assistant-1", name: "小云" }, { convType: 1, convId: "88", isGroupLike: false, titleName: "" });
   await h.composer.applyImQuickCreate(kind, "", true);
+  expect(h.showToast).not.toHaveBeenCalled();
   expect(h.request).toHaveBeenCalledWith("22", "", true);
   expect(h.setChatDraft).toHaveBeenCalledWith("9001", `Mobile.ImCreate.${kind}Lead`, [], [], kind);
-  const [nav] = h.navigateTo.mock.calls[0];
-  expect(nav.url).toContain("/pages/message/chat?convId=9001&convType=1");
-  expect(nav.url).toContain("peerTag=CloudAssistant");
-  expect(nav.url).toContain("agentId=22");
-  expect(nav.url).toContain("peerId=3001");
-  expect(h.showToast).not.toHaveBeenCalled();
-});
-
-it("私聊投票快速创建使用通用提示词并跳转云助理会话", async () => {
-  const h = harness({ id: 22, uid: "assistant-1", name: "小云" }, { convType: 1, convId: "88", isGroupLike: false, titleName: "" });
-  await h.composer.applyImQuickCreate("vote", "", true);
-  expect(h.showToast).not.toHaveBeenCalled();
-  expect(h.request).toHaveBeenCalledWith("22", "", true);
-  expect(h.setChatDraft).toHaveBeenCalledWith("9001", "Mobile.ImCreate.voteLead", [], [], "vote");
   expect(h.navigateTo).toHaveBeenCalledOnce();
 });
 

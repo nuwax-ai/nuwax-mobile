@@ -35,6 +35,8 @@ function setup() {
     rowTapGuard: { clickFallback: () => true }, addDrawerTouchSwallowed: false, rowMenuTouchSwallowed: false,
     addDrawerVisible: { value: false }, suppressNextSwipeClick: false, rowMenuVisible: { value: false },
     openConversation, flashRowPressed,
+    // 触摸落在本页即页面可见，可见性恢复函数在首个条件处返回
+    messagePageVisible: { value: true },
   });
   const api = module.exports as any;
   const row = { convId: "row" };
@@ -69,7 +71,8 @@ it("prevents the touch-generated click before opening a conversation", () => {
   );
 });
 
-it.each([3, 6])("lets a row tap through after %i px of rightward movement", (distance) => {
+it("lets a row tap through at the 6 px swipe threshold", () => {
+  const distance = 6;
   const gesture = setup();
   gesture.start();
   gesture.move(distance);

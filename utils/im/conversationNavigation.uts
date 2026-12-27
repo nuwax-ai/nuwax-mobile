@@ -1,6 +1,21 @@
+import { API_TIMEOUT } from "@/constants/api.constants";
 import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
 
 const ROUTE_RETRY_DELAY_MS = 80;
+const ROUTE_GUARD_MS = 2000;
+
+// navigateTo 成功时聊天页可能已经入栈，但底层列表的显隐监听还没执行。
+// 这段时间用实际栈顶防重复进页，避免把请求锁的释放交给异步 onHide。
+function chatOnTop(): boolean {
+  const pages = getCurrentPages();
+  if (pages.length == 0) return false;
+  const route = pages[pages.length - 1].route;
+  return route == "pages/message/chat" || route == "/pages/message/chat";
+}
+
+function needsConversationLookup(origin: string): boolean {
+  return origin == "contact" || origin == "space" || origin == "team";
+}
 
 type ConversationNavigation = {
   begin: (origin: string) => number;
@@ -16,6 +31,7 @@ export function createConversationNavigation(source: string, isActive: () => boo
   let sequence = 0;
   let pending = 0;
   let startedAt = 0;
+  let routeStartedAt = -1;
   let entry = "";
   let interaction = "";
   let retryTimer = 0;
@@ -39,7 +55,11 @@ export function createConversationNavigation(source: string, isActive: () => boo
   }
 
   function canContinue(ticket: number): boolean {
-    return ticket != 0 && ticket == pending && isActive();
+    if (ticket == 0 || ticket != pending) return false;
+    if (isActive()) return true;
+    // 异步请求、重试或失败回调到达时，来源可能刚退后台且列表未收到 onHide。
+    cancel();
+    return false;
   }
 
   function begin(origin: string, trace: string): number {
@@ -47,15 +67,30 @@ export function createConversationNavigation(source: string, isActive: () => boo
       if (trace.length > 0) record("blocked", origin, Date.now(), 0, trace, "source_inactive");
       return 0;
     }
-    if (pending != 0) {
-      if (trace.length > 0 || !blockedLogged) {
-        blockedLogged = true;
-        record("blocked", origin, startedAt, 0, trace, "navigation_pending");
-      }
+    if (chatOnTop()) {
+      if (trace.length > 0) record("blocked", origin, Date.now(), 0, trace, "chat_on_top");
       return 0;
     }
+    const now = Date.now();
+    if (pending != 0) {
+      // 仅兜底所有回调均未到达的异常，不自动重跳。
+      const routing = routeStartedAt >= 0;
+      const resolving = !routing && needsConversationLookup(entry);
+      const elapsed = now - (routing ? routeStartedAt : startedAt);
+      if (elapsed >= 0 && elapsed < (resolving ? API_TIMEOUT : ROUTE_GUARD_MS)) {
+        if (trace.length > 0 || !blockedLogged) {
+          blockedLogged = true;
+          record("blocked", origin, startedAt, 0, trace, "navigation_pending");
+        }
+        return 0;
+      }
+      const reason = routing ? "route_timeout" : "prepare_timeout";
+      record("recovered", entry, startedAt, 0, interaction, reason);
+      cancel();
+    }
     pending = ++sequence;
-    startedAt = Date.now();
+    startedAt = now;
+    routeStartedAt = -1;
     entry = origin;
     interaction = trace;
     blockedLogged = false;
@@ -80,19 +115,25 @@ export function createConversationNavigation(source: string, isActive: () => boo
         if (trace.length > 0) record("cancelled", origin, start, attempt, trace, "source_inactive");
         return;
       }
+      if ((attempt > 1 || needsConversationLookup(origin)) && chatOnTop()) {
+        cancel();
+        record("cancelled", origin, start, attempt, trace, "chat_on_top");
+        return;
+      }
+      // 联系人和团队可能先等接口，跳转防重从实际调用 navigateTo 起算。
+      routeStartedAt = Date.now();
       let settled = false;
       const fail = (error: string): void => {
         if (settled) return;
+        settled = true;
         const locked = error.indexOf("locked") >= 0;
         const reason = locked ? "route_locked" : "navigate_failed";
         if (!canContinue(ticket)) {
           if (trace.length > 0) {
-            settled = true;
             record("failed", origin, start, attempt, trace, reason);
           }
           return;
         }
-        settled = true;
         if (attempt == 1 && locked) {
           record("retry", origin, start, attempt, trace, reason);
           retryTimer = setTimeout((): void => {
@@ -111,10 +152,17 @@ export function createConversationNavigation(source: string, isActive: () => boo
           success: () => {
             if (settled) return;
             settled = true;
-            // The source page may already be hidden when success arrives.
+            if (ticket == pending) cancel();
             record("opened", origin, start, attempt, trace);
           },
           fail: (error) => { fail(`${error}`); },
+          complete: () => {
+            // fail 已安排重试时，本次 complete 不得取消它。
+            if (settled) return;
+            settled = true;
+            if (ticket == pending) cancel();
+            record("cancelled", origin, start, attempt, trace, "complete_without_result");
+          },
         });
       } catch (error) {
         fail(`${error}`);

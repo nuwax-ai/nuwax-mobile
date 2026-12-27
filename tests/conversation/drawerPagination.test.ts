@@ -5,7 +5,6 @@ import { describe, expect, it, vi } from "vitest";
 import { clearDrawerTitles, beginDrawerTitleRead, protectConversationTitles, recordDrawerTitle, resolveDrawerTitle } from "@/utils/drawerTitleState.uts";
 
 const drawer = readFileSync("components/project-task-drawer/project-task-drawer.uvue", "utf8");
-const tasks = readFileSync("components/conversation-history-list/conversation-history-list.uvue", "utf8");
 const cache = readFileSync("utils/conversationListCache.uts", "utf8");
 
 // 执行组件的真实函数，模拟请求顺序与滚动状态；不模拟原生布局。
@@ -43,11 +42,11 @@ describe("抽屉分页与刷新", () => {
     expect(state.prefetchConversationList).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["", "project", "task"])("项目折叠时，吸顶状态 %s 不影响任务分页", async floating => {
+  it("项目折叠时只加载任务，任务折叠后按项目状态分页", async () => {
     const state = {
       refreshInFlight: false, drawerVisible: { value: true },
       taskSectionCollapsed: { value: false }, projectSectionCollapsed: { value: true },
-      floatingHeaderKey: { value: floating }, projectHasMore: true,
+      floatingHeaderKey: { value: "project" }, projectHasMore: true,
       taskListHasMore: { value: true }, taskListRef: { value: {} },
       callRefMethod: vi.fn(), loadMoreProjects: vi.fn(),
     };

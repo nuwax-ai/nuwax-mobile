@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import { loadUtsClass } from "../im/runtimeHarness";
 import { buildImQuickCreateDraft, ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
@@ -27,9 +28,9 @@ function harness() {
     buildConfirmedRow: (_data: unknown, row: unknown) => row, grantRepoDocAccessAfterSend: vi.fn(),
     apiResMessage: () => "",
   };
-  const runtime = "pages/message/components/chat-view-runtime/";
-  const Composer = loadUtsClass(runtime + "chat-composer.uts", "ChatComposer", scope, "APP-ANDROID");
-  const Delivery = loadUtsClass(runtime + "chat-delivery.uts", "ChatDelivery", scope, "APP-ANDROID");
+  const Composer = loadUtsClass("pages/message/components/chat-view-runtime/chat-composer.uts", "ChatComposer", scope, "APP-ANDROID");
+  const Delivery = loadUtsClass("pages/message/components/chat-view-runtime/chat-delivery.uts", "ChatDelivery", scope, "APP-ANDROID");
+  const messages = ref([] as any[]);
   const view: any = {
     session: {
       convType: ref(1), convId: ref("42"), peerTag: ref("CloudAssistant"), isAgentPeerConversation: () => true,
@@ -39,7 +40,11 @@ function harness() {
     },
     gestures: { pageTapSwallowed: () => false }, presentation: { applyRichToRow: vi.fn() },
     attachments: { stagedImages: ref([]) }, keyboard: { focusChatInput: focus },
-    timeline: { messages: ref([]), maxSeq: () => 42, scrollToBottom: vi.fn() },
+    timeline: {
+      messages, maxSeq: () => 42,
+      appendOutgoingMessage: (row: unknown) => { messages.value.push(row); },
+      scrollToBottom: vi.fn(),
+    },
     realtime: { reportReadIfNeeded: vi.fn(), refreshReadStatus: vi.fn() },
   };
   const composer = new Composer(view);
@@ -91,7 +96,8 @@ it("投递失败按原客户端消息 ID 重发 Task 文本，后续草稿不受
   h.request.mockRejectedValueOnce(new Error("offline"));
   h.view.delivery.handleSend();
   h.composer.inputText.value = "下一条消息";
-  await vi.waitFor(() => expect(h.failed).toHaveBeenCalledWith("key"));
+  await flushPromises();
+  expect(h.failed).toHaveBeenCalledWith("key");
   await h.view.delivery.sendWithRow(h.journal.mock.calls[0][0]);
   expect(h.request).toHaveBeenCalledTimes(2);
   expect(h.request.mock.calls[1]).toEqual(h.request.mock.calls[0]);
@@ -103,7 +109,8 @@ it("切换快速创建直接替换原草稿，已有回复和附件不会被示�
   h.composer.inputText.value = "已有草稿";
   h.composer.openGuidePromptSheet("Task", "title");
   h.composer.handleGuidePromptSelected("工作汇总");
-  await vi.waitFor(() => expect(h.composer.inputText.value).toBe("工作汇总"));
+  await flushPromises();
+  expect(h.composer.inputText.value).toBe("工作汇总");
   expect(h.uni.showModal).not.toHaveBeenCalled();
   h.composer.quoteTarget.value = { msgId: "reply" };
   h.view.attachments.stagedImages.value = ["local-image"];

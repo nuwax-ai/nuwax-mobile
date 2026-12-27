@@ -1,0 +1,128 @@
+// #ifdef APP-IOS
+import { onUnmounted } from "vue";
+import { appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
+import { readDiagnosticScrollState } from "@/uni_modules/nuwax-diagnostic-logs";
+import { recordDiagnosticMeasurements } from "./events";
+import { canRecordLocalDiagnosticLogs, localDiagnosticSettingsRevision } from "./reports";
+
+function snapshot(id: string): Promise<string> {
+  return new Promise<string>((resolve, _reject) => {
+    try {
+      readDiagnosticScrollState(id, (value: string): void => {
+        const valid = /^([01]_[01]_[0-9]_-?[0-9]{1,10}_[0-9]{1,10}|missing|thread|detached|invalid)$/.test(value);
+        resolve(valid ? value : "unavailable");
+      });
+    } catch (_error) { resolve("unavailable"); }
+  });
+}
+
+// 主线程快照可能晚于下一次按下。只保留本次的标量和异步结果，不持有事件或页面。
+async function report(route: string, fields: string, foreground: number, revision: number,
+  before: Promise<string>, during: Promise<string> | null, after: Promise<string>): Promise<void> {
+  try {
+    const startState = await before;
+    const dragState = during == null ? "short" : await during;
+    const endState = await after;
+    if (isAppInBackground() || foreground != appForegroundRevision.value ||
+        revision != localDiagnosticSettingsRevision() || !canRecordLocalDiagnosticLogs()) return;
+    recordDiagnosticMeasurements("ios_scroll_gesture", route,
+      `${fields} before=${startState} during=${dragState} after=${endState}`);
+  } catch (_error) {}
+}
+
+// 每个列表单独配对，只在现有触摸回调采样。自动定位不能代替手动拖动的证据。
+export class IosScrollGesture {
+  private route: string;
+  private id: string;
+  private finger = -1;
+  private startX = 0;
+  private startY = 0;
+  private startedAt = 0;
+  private revision = 0;
+  private foreground = 0;
+  private locked = false;
+  private before: Promise<string> | null = null;
+  private during: Promise<string> | null = null;
+  private timer = 0;
+  private events = 0;
+  private nextSample = 0;
+
+  constructor(route: string, id: string) {
+    this.route = route;
+    this.id = id;
+    onUnmounted((): void => { this.clear(); });
+  }
+
+  private clear(): void {
+    if (this.timer != 0) clearTimeout(this.timer);
+    this.timer = 0;
+    this.before = null;
+    this.during = null;
+    this.finger = -1;
+    this.startX = 0;
+    this.startY = 0;
+  }
+
+  private current(): boolean {
+    return this.finger >= 0 && !isAppInBackground() && this.foreground == appForegroundRevision.value &&
+      this.revision == localDiagnosticSettingsRevision() && canRecordLocalDiagnosticLogs();
+  }
+
+  start(eventValue: Any, locked: boolean): void {
+    this.clear();
+    try {
+      const e = eventValue as UniTouchEvent;
+      if (e.touches.length != 1 || isAppInBackground() || !canRecordLocalDiagnosticLogs()) return;
+      const now = Date.now();
+      if (this.foreground == appForegroundRevision.value && now < this.nextSample) return;
+      this.foreground = appForegroundRevision.value;
+      this.revision = localDiagnosticSettingsRevision();
+      this.startedAt = now;
+      this.finger = e.touches[0].identifier;
+      this.startX = e.touches[0].screenX;
+      this.startY = e.touches[0].screenY;
+      this.locked = locked;
+      this.events = 0;
+      this.before = snapshot(this.id);
+      // 松手时 UIKit 可能已经恢复滚动开关，在拖动途中额外读一次。
+      this.timer = setTimeout((): void => {
+        this.timer = 0;
+        try {
+          if (this.current()) this.during = snapshot(this.id);
+        } catch (_error) {}
+      }, 120);
+    } catch (_error) { this.clear(); }
+  }
+
+  scroll(): void {
+    if (this.finger >= 0) this.events++;
+  }
+
+  end(eventValue: Any, cancelled: boolean, locked: boolean): void {
+    try {
+      const before = this.before;
+      if (before == null || !this.current()) return;
+      const e = eventValue as UniTouchEvent;
+      let direction = "unknown";
+      if (e.changedTouches != null && e.changedTouches.length > 0) {
+        const point = e.changedTouches[0];
+        if (point.identifier != this.finger) return;
+        const dy = point.screenY - this.startY;
+        if (Math.abs(dy) >= 20 && Math.abs(dy) > Math.abs(point.screenX - this.startX)) {
+          direction = dy < 0 ? "up" : "down";
+        } else if (!cancelled) return;
+      }
+      const now = Date.now();
+      this.nextSample = now + 600;
+      const fields =
+        `foreground=${this.foreground} direction=${direction} cancel=${cancelled ? 1 : 0} elapsed_ms=${now - this.startedAt}` +
+        ` locks=${this.locked ? 1 : 0}_${locked ? 1 : 0} events=${this.events}`;
+      void report(this.route, fields, this.foreground, this.revision, before, this.during, snapshot(this.id));
+    } catch (_error) {
+      // 诊断不可用时不影响页面手势。
+    } finally {
+      this.clear();
+    }
+  }
+}
+// #endif

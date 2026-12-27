@@ -22,7 +22,7 @@ import { EVENT_TYPE } from "@/constants/event.constants";
 import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
 import { getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
-import { getCachedConvMembers, setCachedConvMembers } from "@/utils/im/convMembersCache";
+import { getCachedConvMembers, readLocalConvMembers, setCachedConvMembers } from "@/utils/im/convMembersCache";
 import { readImConvCache } from "@/utils/im/imListCache";
 import { invalidateGuidePrompts, prefetchGuidePrompts } from "@/utils/guidePromptStore.uts";
 import { invalidateGuideInspiration, prefetchGuideInspiration } from "@/utils/guideInspirationStore.uts";
@@ -33,10 +33,8 @@ import { generateUUID } from "@/utils/common";
 import { setAiContentHintVisible } from "@/utils/chatAiHint.uts";
 import { setChatNewMsgTipCount, setChatNewMsgTipJumpHandler, clearChatNewMsgTipJumpHandler } from "@/utils/chatNewMsgTip.uts";
 import { setChatVideoFullscreen, exitChatVideoFullscreenOnBack } from "@/utils/chatVideoControl.uts";
-// #ifdef APP-ANDROID
-import { cancelAndroidChatVideoInlineLayout } from "@/utils/androidChatVideoLayout.uts";
-// #endif
 import { VOIP_AUDIO_CLAIM } from "@/features/voip/audioFocus";
+import { diagnosticPageShownAt } from "@/utils/diagnostics/events";
 // #ifdef H5 || WEB
 import { observeChatInputPaste } from "@/utils/webClipboardImage.uts";
 // #endif
@@ -153,6 +151,9 @@ export class ChatSession {
   // #endif
   pageVisible = false;
 
+  /** 本页首次 onPageShow 时页面 onShow 钩子的时刻，供进页记录取「页面显示」作起点。 */
+  private pageShownAt = 0;
+
   /** 是否已走过 onShow 之后的 onHide（被压在栈下或被 Stage 收起）。首次显示前为 false，
    *  供 applyAiContentHint 区分「首次进页尚未 onShow」与「曾经可见、现已隐藏」。 */
   private pageHiddenAfterShow = false;
@@ -199,7 +200,15 @@ export class ChatSession {
   }
 
   isChatActive(): boolean {
-    return this.isChatCurrent() && this.pageVisible && !isAppInBackground();
+    // 首屏装配期间大量窗口和媒体检查都在首次 show 前，隐藏页无需反复读登录态。
+    return this.pageVisible && this.isChatCurrent() && !isAppInBackground();
+  }
+
+  // 缓存列表可能先于宿主转发的首次 onPageShow 完成布局。仅允许首屏定位，
+  // 不提前激活已读、订阅等前台行为，也不处理压栈后隐藏的旧页。
+  canLayoutBeforeFirstShow(): boolean {
+    return this.chatInitialized && this.pageShownAt == 0 && !this.pageHiddenAfterShow &&
+      !this.view.gestures.pullEntryDialog && this.isChatCurrent() && !isAppInBackground();
   }
 
   /**
@@ -601,8 +610,10 @@ export class ChatSession {
         const cachedRecords = getCachedConvMembers(this.convId.value);
         let records: UTSJSONObject[] | null = cachedRecords;
         if (records == null) {
+          const local = readLocalConvMembers(this.convId.value);
+          if (local != null && local.length > 0) this.applyCachedMembers(local);
           records = await apiImConvMembersAll(this.convId.value);
-      if (!this.isChatCurrent()) return;
+          if (!this.isChatCurrent()) return;
           if (records != null) {
             setCachedConvMembers(this.convId.value, records);
           }
@@ -644,8 +655,9 @@ export class ChatSession {
           }
         }
       }
-      this.members.value = out;
       this.membersLoaded = true;
+      if (this.isGroupLike.value && this.sameMembers(out)) return;
+      this.members.value = out;
       this.membersTick.value += 1;
       // 已渲染消息的 @提及高亮依赖成员 token，补扫一次
       this.view.presentation.rebuildRichAll();
@@ -666,6 +678,22 @@ export class ChatSession {
     if (records == null) {
       return;
     }
+    this.applyCachedMembers(records);
+  }
+
+  // 本地展示字段与接口一致时，不重复刷新消息中的 @ 高亮和成员头像。
+  private sameMembers(next: ImMember[]): boolean {
+    const current = this.members.value;
+    if (current.length != next.length) return false;
+    for (let i = 0; i < next.length; i++) {
+      const a = current[i];
+      const b = next[i];
+      if (a.userId != b.userId || a.name != b.name || a.nickName != b.nickName || a.avatar != b.avatar) return false;
+    }
+    return true;
+  }
+
+  private applyCachedMembers(records: UTSJSONObject[]): void {
     const out: ImMember[] = [];
     for (let i = 0; i < records.length; i++) {
       const m = this.parseImMember(records[i]);
@@ -673,7 +701,7 @@ export class ChatSession {
         out.push(m);
       }
     }
-    if (out.length > 0) {
+    if (out.length > 0 && !this.sameMembers(out)) {
       this.members.value = out;
       this.membersTick.value += 1;
       // 提及高亮 token 可能随新快照变化（改名片），补扫一次
@@ -944,6 +972,8 @@ export class ChatSession {
     const parsedUnread = parseFloat(unreadRaw);
     this.view.timeline.entryUnreadSnapshot = isNaN(parsedUnread) || parsedUnread <= 0 ? 0 : Math.floor(parsedUnread);
     this.view.timeline.unreadViewportRead = this.view.timeline.entryUnreadSnapshot > 0 && jumpMsgId.length == 0;
+    const entryLastSeq = parseFloat(this.readOption(options, "entryLastSeq"));
+    this.view.timeline.entryLastMsgSeq = isNaN(entryLastSeq) || entryLastSeq <= 0 ? 0 : Math.floor(entryLastSeq);
     if (this.convId.value.length > 0) {
       this.view.timeline.myInfoPending = this.loadMyInfo();
       // 进页即拉 @ 数据源（群聊=群成员 / 单聊=联系人；@面板与提及高亮依据，不阻塞首屏）
@@ -1147,10 +1177,6 @@ export class ChatSession {
     if (this.chatInitialized) this.view.timeline.recordChatLifecycle("dispose");
     this.view.timeline.historyDiagnostics.dispose();
     if (!this.chatInitialized) return;
-    // #ifdef APP-ANDROID
-    cancelAndroidChatVideoInlineLayout();
-    // #endif
-    this.view.media.cancelChatVideoFullscreenSettle();
     // 顶部页签：解除本页对模块级 store 的注册（清链接列表与「打开链接」回调）。
     // ★只在这里清、不在 onHide 清：进子页（Pin/文件/资料库）会走 onHide，那时清掉
     //   就等于每次返回都重拉一遍，标签行还会先空一帧。串会话由 convId 守卫兜住。
@@ -1259,6 +1285,11 @@ export class ChatSession {
     if (!this.isChatCurrent() || !this.chatInitialized) return;
     this.pageVisible = true;
     this.pageHiddenAfterShow = false;
+    if (this.pageShownAt == 0) {
+      const shownAt = diagnosticPageShownAt("/pages/message/chat");
+      this.pageShownAt = shownAt > 0 ? shownAt : Date.now();
+      this.view.timeline.noteChatPageShown(this.pageShownAt);
+    }
     const mediaRevision = getLocalMediaCacheRevision();
     if (this.localMediaRevision != mediaRevision) {
       this.localMediaRevision = mediaRevision;
@@ -1385,13 +1416,10 @@ export class ChatSession {
   }
 
   onPageHide(): void {
+    if (this.pageShownAt == 0) this.pageHiddenAfterShow = true;
     if (this.pageDisposed || !this.pageVisible) return;
     this.view.composer.closeGuidePromptSheet();
     this.view.gestures.callMoreDrawer("dismiss");
-    // #ifdef APP-ANDROID
-    cancelAndroidChatVideoInlineLayout();
-    // #endif
-    this.view.media.cancelChatVideoFullscreenSettle();
     // 顶部页签：只摘上下文、不清链接列表（token 守卫，见 unbindChatTabsContext 注释）。
     // ★必须在下面 pageVisible=false 之前做也无所谓，它只改模块级注册。
     unbindChatTabsContext(this.convId.value);
@@ -1400,8 +1428,7 @@ export class ChatSession {
     // 首帧前无条件写自己的值。
     // 定位等待遮罩同上：模块级 ref 跨页存活，不复位会让下一个聊天页首帧先画遮罩
     this.view.timeline.endLocateLoading();
-    // 退后台也可能发生在视频全屏中。先归还原生全屏容器，再复位共享状态；
-    // 否则回到页面时容器仍覆盖屏幕，而控制条已被卸载。
+    // 退后台也可能发生在视频全屏中。先通过公共退出回调停播，再复位共享状态。
     exitChatVideoFullscreenOnBack();
     setChatVideoFullscreen(false);
     this.view.timeline.suspendHistoryForHide();

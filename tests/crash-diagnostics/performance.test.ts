@@ -31,7 +31,6 @@ vi.mock("@/utils/diagnostics/events", () => ({
 }));
 
 const message = "/pages/message/message";
-const contacts = "/pages/union-record/union-record";
 let now = 1000;
 
 beforeEach(() => {

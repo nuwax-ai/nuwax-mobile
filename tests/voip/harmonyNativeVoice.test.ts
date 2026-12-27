@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import vm from 'node:vm';
@@ -103,7 +104,8 @@ describe('Harmony native voice hangup', () => {
     kits.startBackground.mockReturnValueOnce(backgroundTask.promise);
     const opening = startCall();
     try {
-      await vi.waitFor(() => expect(kits.startBackground).toHaveBeenCalledOnce());
+      await flushPromises();
+      expect(kits.startBackground).toHaveBeenCalledOnce();
       kits.bridge.microphone = false;
       backgroundTask.resolve();
       await opening;
@@ -183,9 +185,11 @@ describe('Harmony native voice hangup', () => {
     kits.createRenderer.mockReturnValueOnce(creatingRenderer.promise);
     const opening = startCall();
     try {
-      await vi.waitFor(() => expect(kits.createRenderer).toHaveBeenCalledOnce());
+      await flushPromises();
+      expect(kits.createRenderer).toHaveBeenCalledOnce();
       HarmonyNativeVoice.stop();
-      await vi.waitFor(() => expect(capturer.release).toHaveBeenCalledOnce());
+      await flushPromises();
+      expect(capturer.release).toHaveBeenCalledOnce();
     } finally {
       const cleanup = HarmonyNativeVoice.cleanup;
       creatingRenderer.resolve(renderer);
@@ -203,7 +207,8 @@ describe('Harmony native voice hangup', () => {
     kits.startBackground.mockReturnValueOnce(startingTask.promise);
     const opening = startCall();
     try {
-      await vi.waitFor(() => expect(kits.startBackground).toHaveBeenCalledOnce());
+      await flushPromises();
+      expect(kits.startBackground).toHaveBeenCalledOnce();
       expect(kits.createCapturer).not.toHaveBeenCalled();
       kits.bridge.nativeVoiceCallId = '';
       await HarmonyNativeVoice.stop();

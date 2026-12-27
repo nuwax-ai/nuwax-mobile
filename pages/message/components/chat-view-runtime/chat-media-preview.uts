@@ -13,12 +13,13 @@ import { openImFileOnTap } from "@/utils/imFileAction";
 import { previewImageCompat } from "@/utils/appWebViewImagePreview";
 // #ifdef APP-ANDROID
 import { openNativeImageViewer } from "@/uni_modules/nuwax-image-viewer";
+import { peekLocalChatImage } from "@/utils/im/localMediaCache";
 // #endif
 import { formatFileSize, imFileCardStatusKey, isFileCardAtt } from "@/utils/imFileCard";
 // #ifdef APP
-import { lookupLocalMediaFile, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
+import { getLocalMediaCacheRevision, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
 // #ifdef APP-HARMONY || APP-IOS
-import { getLocalMediaCacheRevision, peekVerifiedLocalChatImage } from "@/utils/im/localMediaCache";
+import { peekVerifiedLocalChatImage } from "@/utils/im/localMediaCache";
 import { IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
 // #endif
 import { favoriteResource } from "@/utils/share/favoriteResource";
@@ -119,6 +120,7 @@ export class ChatMediaPreview {
   private harmonyPreviewImages: string[] = [];
   private chatPreviewRequest = 0;
   private harmonyOriginalReady = false;
+  private harmonyPreviewVariant = "";
   private harmonyPreviewPaths = new Map<string, string>();
   private harmonyPreviewPathOrder: string[] = [];
   private harmonyPreviewScope = "";
@@ -168,7 +170,6 @@ export class ChatMediaPreview {
     if (!this.harmonyPreviewVisible.value || index < 0 || index >= this.harmonyPreviewImages.length) return;
     this.dismissHarmonyPreviewActions();
     const request = ++this.chatPreviewRequest;
-    this.harmonyOriginalReady = false;
     const stamp = getImSessionStamp();
     const conversation = this.view.session.convId.value;
     const scope = `${stamp}|${conversation}|${getLocalMediaCacheRevision()}`;
@@ -188,6 +189,8 @@ export class ChatMediaPreview {
     const originalCached = this.harmonyMemoryPath(original) || peekVerifiedLocalChatImage(original, conversation);
     const previewCached = this.harmonyMemoryPath(variant) || peekVerifiedLocalChatImage(variant, conversation);
     const bubbleCached = this.harmonyMemoryPath(thumb) || peekVerifiedLocalChatImage(thumb, conversation);
+    this.harmonyPreviewVariant = previewCached.length > 0 ? variant : "";
+    this.harmonyOriginalReady = originalCached.length > 0;
     this.harmonyPreviewIndex.value = index;
     this.harmonyPreviewUpgrade.value = "";
     this.harmonyPreviewBase.value = originalCached.length > 0 ? originalCached : (previewCached.length > 0 ? previewCached : bubbleCached);
@@ -205,7 +208,10 @@ export class ChatMediaPreview {
           scope == `${stamp}|${conversation}|${getLocalMediaCacheRevision()}`) this.rememberHarmonyPreviewPath(variant, path);
       if (!this.harmonyPreviewIsCurrent(request, stamp, conversation)) return;
       if (path.length > 0) {
-        if (!this.harmonyOriginalReady) this.harmonyPreviewUpgrade.value = path;
+        if (!this.harmonyOriginalReady) {
+          this.harmonyPreviewVariant = variant;
+          this.harmonyPreviewUpgrade.value = path;
+        }
       } else if (this.harmonyPreviewBase.value.length == 0) uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
     }).catch((_error: any | null): void => {
       if (this.harmonyPreviewIsCurrent(request, stamp, conversation) && this.harmonyPreviewBase.value.length == 0) {
@@ -219,9 +225,21 @@ export class ChatMediaPreview {
       this.view.session.isChatCurrent() && this.view.session.convId.value == conversation;
   }
 
+  onHarmonyPreviewDisplayed(path: string): void {
+    const index = this.harmonyPreviewIndex.value;
+    const conversation = this.view.session.convId.value;
+    if (!this.harmonyPreviewVisible.value || !this.view.session.isChatCurrent() ||
+        this.harmonyPreviewScope != `${getImSessionStamp()}|${conversation}|${getLocalMediaCacheRevision()}` ||
+        index < 0 || index >= this.harmonyPreviewImages.length || path.length == 0 ||
+        path != (this.harmonyPreviewUpgrade.value || this.harmonyPreviewBase.value)) return;
+    const original = this.harmonyPreviewImages[index];
+    const request = this.harmonyOriginalReady ? original : this.harmonyPreviewVariant;
+    if (request.length > 0) this.view.media.onChatPreviewDisplayed(original, request, path);
+  }
+
   loadHarmonyPreviewOriginal(): void {
     const index = this.harmonyPreviewIndex.value;
-    if (!this.harmonyPreviewVisible.value || index < 0 || index >= this.harmonyPreviewImages.length) return;
+    if (this.harmonyOriginalReady || !this.harmonyPreviewVisible.value || index < 0 || index >= this.harmonyPreviewImages.length) return;
     const original = this.harmonyPreviewImages[index];
     if (!isAuthProtectedFileUrl(original)) return;
     const stamp = getImSessionStamp();
@@ -327,6 +345,17 @@ export class ChatMediaPreview {
     });
   }
 
+  private androidPreviewRequest = 0;
+
+  private resolveAndroidPreviewFile(url: string, stamp: string, conversation: string): Promise<string> {
+    return resolveLocalMediaFile(url, "image", conversation, (): Promise<string> => {
+      if (stamp != getImSessionStamp() || !this.view.session.isChatCurrent() || this.view.session.convId.value != conversation) return Promise.resolve("");
+      return new Promise<string>((resolve, reject) => {
+        downloadPreviewImageToTemp(url, resolve, (message: string): void => reject(new Error(message)));
+      });
+    });
+  }
+
   /** 原生查看器取图（Android）。
    *  命中 Fresco 主磁盘缓存（缩略图刚由 <image> 加载过同一 URL）的快速路径在原生侧做
    *  （见 nuwax-image-viewer 的 FrescoCacheAdapter），这里只兜底：
@@ -356,12 +385,7 @@ export class ChatMediaPreview {
       this.deliverViewerPath(url, onOk);
       return;
     }
-    resolveLocalMediaFile(url, "image", conversation, (): Promise<string> => {
-      if (stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return Promise.resolve("");
-      return new Promise<string>((resolve, reject) => {
-        downloadPreviewImageToTemp(url, resolve, (message: string): void => reject(new Error(message)));
-      });
-    }).then((path: string): void => {
+    this.resolveAndroidPreviewFile(url, stamp, conversation).then((path: string): void => {
       if (stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation) || path.length == 0) {
         onFail("");
         return;
@@ -381,12 +405,29 @@ export class ChatMediaPreview {
     const purls = this.collectChatPreviewImages();
     const pidx = purls.indexOf(url);
     const urls = pidx >= 0 ? purls : [url];
-    if (url.split("?")[0].toLowerCase().endsWith(".gif")) {
-      previewImageCompat(urls, url);
-      return;
-    }
+    const request = ++this.androidPreviewRequest;
     const stamp = getImSessionStamp();
     const conversation = this.view.session.convId.value;
+    const revision = getLocalMediaCacheRevision();
+    const current = (): boolean => request == this.androidPreviewRequest && stamp == getImSessionStamp() &&
+      revision == getLocalMediaCacheRevision() && this.view.session.isChatCurrent() && this.view.session.convId.value == conversation;
+    // 系统预览无法获知滑动后的页码，只为用户点开的那张图取本地文件。收藏仍取原址。
+    const openSystem = (): void => {
+      if (!isAuthProtectedFileUrl(url)) { previewImageCompat(urls, url); return; }
+      this.resolveAndroidPreviewFile(url, stamp, conversation).then((path: string): void => {
+        if (!current() || !this.view.session.isChatActive()) return;
+        if (path.length == 0) { previewImageCompat(urls, url); return; }
+        const display = urls.slice();
+        display[pidx >= 0 ? pidx : 0] = path;
+        previewImageCompat(display, path, true, urls, (): void => {
+          if (current()) this.view.media.onChatPreviewDisplayed(url, url, path);
+        });
+      }).catch((_error: any | null): void => { if (current() && this.view.session.isChatActive()) previewImageCompat(urls, url); });
+    };
+    if (url.split("?")[0].toLowerCase().endsWith(".gif")) {
+      openSystem();
+      return;
+    }
     const opened = openNativeImageViewer(
       urls,
       pidx >= 0 ? pidx : 0,
@@ -414,11 +455,22 @@ export class ChatMediaPreview {
           },
         });
       },
+      (source: string, file: string): void => {
+        if (!current() || !isAuthProtectedFileUrl(source)) return;
+        // 常规取图命中已有的 unifile 文件。原生 Fresco 直接命中时也需纳入账号缓存。
+        const cached = peekLocalChatImage(source, conversation);
+        if (cached.length > 0) {
+          this.view.media.onChatPreviewDisplayed(source, source, cached);
+          return;
+        }
+        resolveLocalMediaFile(source, "image", conversation, (): Promise<string> => Promise.resolve(file))
+          .then((path: string): void => {
+            if (current() && path.length > 0) this.view.media.onChatPreviewDisplayed(source, source, path);
+          }).catch((_error: any | null): void => {});
+      },
     );
     // 原生查看器没起来（基座未打进分块解码 aar，如标准基座调试）：回退系统预览，别让点图没反应
-    if (!opened) {
-      previewImageCompat(urls, url);
-    }
+    if (!opened) openSystem();
   }
 
   /** 打开原生查看器（点击→直接打开，不量落点）。

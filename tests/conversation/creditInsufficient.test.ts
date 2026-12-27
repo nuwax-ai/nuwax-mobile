@@ -110,30 +110,6 @@ describe("积分不足判定工具", () => {
     expect(hasCreditDeductionInsufficientError([], "积分不足")).toBe(false);
   });
 
-  it("历史积分不足只看最后一条消息", () => {
-    expect(
-      lastMessageIndicatesCreditExhausted(
-        [{ text: "积分已用完" }, { text: "好的" }],
-        "积分已用完",
-        "积分不足",
-      ),
-    ).toBe(false);
-    expect(
-      lastMessageIndicatesCreditExhausted(
-        [{ text: "旧消息" }, { text: "抱歉，积分已用完" }],
-        "积分已用完",
-        "积分不足",
-      ),
-    ).toBe(true);
-    expect(
-      lastMessageIndicatesCreditExhausted(
-        [{ text: "当前积分不足" }],
-        "积分已用完",
-        "积分不足",
-      ),
-    ).toBe(true);
-  });
-
   it("安全读取积分总览 totalCredit", () => {
     expect(readCreditSummaryTotalCredit({ totalCredit: 12 })).toBe(12);
     expect(readCreditSummaryTotalCredit({ totalCredit: "0" })).toBe(0);
@@ -144,20 +120,6 @@ describe("积分不足判定工具", () => {
 });
 
 describe("积分不足提示状态", () => {
-  it("条件 A 默认展示，余额查询为正时收起", async () => {
-    const fetchSummary = trackSuccess(100);
-    const options = createOptions(fetchSummary);
-    options.messageList.value = [
-      { finalResult: { errorReason: "CREDIT_INSUFFICIENT" } },
-    ];
-    const controller = createController(options);
-    controller.evaluateNow();
-    expect(controller.visible.value).toBe(true);
-    await flushAll();
-    expect(fetchSummary).toHaveBeenCalledTimes(1);
-    expect(controller.visible.value).toBe(false);
-  });
-
   it("条件 A 余额查询失败时仍展示", async () => {
     const fetchSummary = vi.fn(async () => {
       throw new Error("network");
@@ -321,7 +283,7 @@ describe("积分不足提示状态", () => {
     expect(controller.visible.value).toBe(true);
   });
 
-  it("轮询仅在页面前台时运行，余额归零后可重新展示", async () => {
+  it("余额归零后重新展示，页面隐藏暂停轮询，再次显示立即刷新", async () => {
     vi.useFakeTimers();
     const fetchSummary = vi
       .fn()
@@ -345,23 +307,9 @@ describe("积分不足提示状态", () => {
     controller.handlePageHide();
     await vi.advanceTimersByTimeAsync(120000);
     expect(fetchSummary).toHaveBeenCalledTimes(2);
-  });
-
-  it("回到前台立即刷新总览", async () => {
-    const fetchSummary = trackSuccess(100);
-    const options = createOptions(fetchSummary);
-    options.messageList.value = [
-      { finalResult: { errorReason: "CREDIT_INSUFFICIENT" } },
-    ];
-    const controller = createController(options);
-    controller.evaluateNow();
-    await flushAll();
-    expect(fetchSummary).toHaveBeenCalledTimes(1);
-
-    controller.handlePageHide();
     controller.handlePageShow();
     await flushAll();
-    expect(fetchSummary).toHaveBeenCalledTimes(2);
+    expect(fetchSummary).toHaveBeenCalledTimes(3);
   });
 
   it("App 退后台跳过总览请求，回前台立即刷新并恢复轮询", async () => {
@@ -391,32 +339,7 @@ describe("积分不足提示状态", () => {
     expect(fetchSummary).toHaveBeenCalledTimes(3);
   });
 
-  it("增购成功后刷新总览并收起提示", async () => {
-    vi.useFakeTimers();
-    const fetchSummary = vi
-      .fn()
-      .mockResolvedValueOnce({ code: "0000", data: { totalCredit: 0 } })
-      .mockResolvedValueOnce({ code: "0000", data: { totalCredit: 50 } });
-    const options = createOptions(fetchSummary);
-    options.messageList.value = [
-      { id: 1, finalResult: { errorReason: "CREDIT_INSUFFICIENT" } },
-    ];
-    const controller = createController(options);
-    controller.evaluateNow();
-    await flushAll();
-    expect(controller.visible.value).toBe(true);
-
-    controller.handlePurchaseSuccess();
-    await flushAll();
-    expect(fetchSummary).toHaveBeenCalledTimes(2);
-    expect(controller.visible.value).toBe(false);
-
-    // 余额恢复后停止轮询
-    await vi.advanceTimersByTimeAsync(180000);
-    expect(fetchSummary).toHaveBeenCalledTimes(2);
-  });
-
-  it("购后停止轮询时出现新的积分不足错误会恢复查询", async () => {
+  it("购后收起提示并停轮询，出现新积分错误后恢复查询", async () => {
     vi.useFakeTimers();
     const fetchSummary = vi
       .fn()
@@ -432,8 +355,13 @@ describe("积分不足提示状态", () => {
     const controller = createController(options);
     controller.evaluateNow();
     await flushAll();
+    expect(controller.visible.value).toBe(true);
     controller.handlePurchaseSuccess();
     await flushAll();
+    expect(controller.visible.value).toBe(false);
+    expect(fetchSummary).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(180000);
     expect(fetchSummary).toHaveBeenCalledTimes(2);
 
     options.messageList.value = [
@@ -451,7 +379,7 @@ describe("积分不足提示状态", () => {
     expect(fetchSummary).toHaveBeenCalledTimes(4);
   });
 
-  it("hook 创建后立即判定当前消息", async () => {
+  it("创建时立即提示积分不足，查到正余额后收起", async () => {
     const fetchSummary = trackSuccess(100);
     const options = createOptions(fetchSummary);
     options.messageList.value = [

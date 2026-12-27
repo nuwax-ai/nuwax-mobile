@@ -1,3 +1,4 @@
+import { dropChatSnapshot, readChatSnapshot, saveChatSnapshot } from "./chatSnapshots";
 import { getImSessionStamp } from "./imSessionScope";
 /**
  * 聊天页首屏消息缓存（模块级，页面销毁不丢）。
@@ -17,7 +18,25 @@ import { getImSessionStamp } from "./imSessionScope";
  * 同会话同淘汰（没有 records 窗口的位置记忆无意义）。
  */
 
-const chatRecordsCache = new Map<string, UTSJSONObject[]>();
+class CachedEntryPage {
+  records: UTSJSONObject[];
+  receivedAt: number;
+  constructor(records: UTSJSONObject[], receivedAt: number) {
+    this.records = records;
+    this.receivedAt = receivedAt;
+  }
+}
+const chatRecordsCache = new Map<string, CachedEntryPage>();
+
+/** 仅限刚取回的同一批服务端数据，不给磁盘回填、旧账号或失效页面提供跳号依据。 */
+export function isRecentServerChatPage(convId: string, records: UTSJSONObject[]): boolean {
+  ensureCacheSession();
+  const page = chatRecordsCache.get(convId);
+  if (page == null || page.records !== records || page.receivedAt <= 0) return false;
+  const age = Date.now() - page.receivedAt;
+  return age >= 0 && age <= 60000;
+}
+
 const chatDeleteVersions = new Map<string, number>();
 // 只在请求在途期间记录删除和表情快照，回包时按消息合并。
 export class ChatReadChanges {
@@ -57,6 +76,8 @@ const chatScrollMemoCache = new Map<string, ChatScrollMemo>();
 /** 访问顺序（队尾最新），用于超量淘汰最久未访问的会话。 */
 const chatCacheOrder: string[] = [];
 const CHAT_CACHE_MAX_CONVS = 3;
+// 缓存、预热和首屏请求共用同一页大小，避免静默刷新只补旧消息却改变顶部占位。
+export const CHAT_ENTRY_PAGE_SIZE = 40;
 export const IM_LOCAL_MESSAGE_DELETED = "im_local_message_deleted";
 
 /** 阅读位置记忆：anchorId=离开时首可见行 msgId；distBottom=视口底距内容底的余量（在底部≈0）。 */
@@ -95,6 +116,7 @@ export function invalidateCachedChatRecords(convId: string): void {
   ensureCacheSession();
   if (convId.length == 0) return;
   chatDeleteVersions.set(convId, chatDeleteVersion(convId) + 1);
+  dropChatSnapshot("page", convId);
   // 丢弃旧页并在下次进入时重拉，避免编辑、撤回或删除后显示旧快照。
   chatRecordsCache.delete(convId);
   chatHasMoreCache.delete(convId);
@@ -111,17 +133,34 @@ function ensureCacheSession(): void {
   if (cacheSession != getImSessionStamp()) clearImChatCache();
 }
 
+let entryReadFromDisk = false;
+
+/** 最近一次 getCachedChatRecords 命中是否来自磁盘快照（杀进程后重开）；未命中时为 false。 */
+export function cachedChatRecordsFromDisk(): boolean {
+  return entryReadFromDisk;
+}
+
 /** 取缓存的 records 原文；无缓存或空返回 null（调用方走正常网络路径）。 */
 export function getCachedChatRecords(convId: string): UTSJSONObject[] | null {
   ensureCacheSession();
+  entryReadFromDisk = false;
   if (convId.length == 0) {
     return null;
   }
   const cached = chatRecordsCache.get(convId);
-  if (cached == null || cached.length == 0) {
-    return null;
+  if (cached != null && cached.records.length > 0) return cached.records;
+  const page = readChatSnapshot("page", convId);
+  if (page == null || !Array.isArray(page["records"])) return null;
+  const records = page["records"] as UTSJSONObject[];
+  if (records.length == 0 || records.length > CHAT_ENTRY_PAGE_SIZE) return null;
+  for (let i = 0; i < records.length; i++) {
+    const row = records[i];
+    if (row == null || `${row["convId"]}` != convId || row["msgId"] == null) return null;
   }
-  return cached;
+  const more = page["hasMore"];
+  rememberPage(convId, records, typeof more == "boolean" ? more as boolean : null);
+  entryReadFromDisk = true;
+  return records;
 }
 
 /** 写/刷新缓存并挪到 LRU 队尾；超量淘汰队头。 */
@@ -129,6 +168,7 @@ export function setCachedChatRecords(convId: string, records: UTSJSONObject[], h
   ensureCacheSession();
   if (convId.length == 0) return;
   if (records.length == 0) {
+    dropChatSnapshot("page", convId);
     chatRecordsCache.delete(convId);
     chatHasMoreCache.delete(convId);
     chatScrollMemoCache.delete(convId);
@@ -136,12 +176,19 @@ export function setCachedChatRecords(convId: string, records: UTSJSONObject[], h
     if (index >= 0) chatCacheOrder.splice(index, 1);
     return;
   }
+  const page = records.slice(0, CHAT_ENTRY_PAGE_SIZE);
+  const more = records.length > CHAT_ENTRY_PAGE_SIZE ? true : hasMore;
+  rememberPage(convId, page, more, Date.now());
+  saveChatSnapshot("page", convId, { records: page, hasMore: more } as UTSJSONObject);
+}
+
+function rememberPage(convId: string, records: UTSJSONObject[], hasMore: boolean | null, receivedAt: number = 0): void {
   const existedIdx = chatCacheOrder.indexOf(convId);
   if (existedIdx >= 0) {
     chatCacheOrder.splice(existedIdx, 1);
   }
   chatCacheOrder.push(convId);
-  chatRecordsCache.set(convId, records.slice(0, 20));
+  chatRecordsCache.set(convId, new CachedEntryPage(records, receivedAt));
   if (hasMore == null) chatHasMoreCache.delete(convId);
   else chatHasMoreCache.set(convId, hasMore);
   while (chatCacheOrder.length > CHAT_CACHE_MAX_CONVS) {
@@ -163,10 +210,8 @@ export function patchCachedChatReaction(convId: string, msgId: string, reactions
   }
   const snapshot = reactions ?? ([] as any[]);
   pendingReads.forEach((changes: ChatReadChanges): void => { changes.reactions.set(`${convId}:${msgId}`, snapshot); });
-  const cached = chatRecordsCache.get(convId);
-  if (cached == null) {
-    return;
-  }
+  const cached = getCachedChatRecords(convId);
+  if (cached == null) return;
   for (let i = 0; i < cached.length; i++) {
     const record = cached[i];
     if (record == null) {
@@ -177,6 +222,7 @@ export function patchCachedChatReaction(convId: string, msgId: string, reactions
       continue;
     }
     record["reactions"] = snapshot;
+    saveChatSnapshot("page", convId, { records: cached, hasMore: getCachedChatHasMore(convId) } as UTSJSONObject);
     return;
   }
 }

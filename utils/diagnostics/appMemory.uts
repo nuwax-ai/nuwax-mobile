@@ -1,0 +1,51 @@
+// #ifdef APP-ANDROID
+import { readDiagnosticChatMemory } from "./android";
+// #endif
+// #ifdef APP-IOS || APP-HARMONY
+import { readDiagnosticChatMemory } from "@/uni_modules/nuwax-diagnostic-logs";
+// #endif
+import { canRecordLocalDiagnosticLogs, localDiagnosticSettingsRevision } from "./reports";
+import type { DiagnosticEvent, DiagnosticEventSink } from "./types";
+
+// #ifdef APP
+// 复用页面、前后台和内存告警事件，无定时器，不保留页面实例。
+let nextSample = 0;
+let background = false;
+let revision = -1;
+
+async function snapshot(reason: string, route: string, time: number, generation: number, sink: DiagnosticEventSink): Promise<void> {
+  try {
+    const fields = await readDiagnosticChatMemory();
+    if (background || generation != localDiagnosticSettingsRevision() || !canRecordLocalDiagnosticLogs()) return;
+    if (fields.length == 0 || fields.length > 180 || !/^([a-z_]+_kb=[0-9]+)( [a-z_]+_kb=[0-9]+)*$/.test(fields)) return;
+    sink({ name: "custom.perf.app_memory", time, route, status: 0, errorSummary: "",
+      measurements: `trigger=${reason} ${fields}` } as DiagnosticEvent);
+  } catch (_error) {
+    // 旧基座不支持时保留原业务事件。
+  }
+}
+
+export function observeAppMemory(event: DiagnosticEvent, sink: DiagnosticEventSink): void {
+  const name = event.name;
+  if (name != "app_background" && name != "app_foreground" && name != "app_memory_warning" &&
+      name != "page_show" && name != "custom.perf.chat_window") return;
+  const current = localDiagnosticSettingsRevision();
+  if (revision != current) {
+    revision = current;
+    nextSample = 0;
+    background = false;
+  }
+  if (name == "app_background") {
+    background = true;
+    return;
+  }
+  if (name == "app_foreground") background = false;
+  // #ifdef APP-HARMONY
+  if (name == "custom.perf.chat_window") return; // 已有 chat_memory 周期采样
+  // #endif
+  if (background || (name != "app_memory_warning" && event.time < nextSample)) return;
+  nextSample = event.time + 15000;
+  const reason = name == "custom.perf.chat_window" ? "chat_window" : name;
+  void snapshot(reason, event.route, event.time, current, sink);
+}
+// #endif

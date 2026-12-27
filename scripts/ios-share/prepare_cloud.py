@@ -35,7 +35,7 @@ DEV_PROFILE = 'NuwaxShareDevelopment.mobileprovision'
 DIST_PROFILE = 'NuwaxShareDistribution.mobileprovision'
 CLOUD_PROFILE = 'NuwaxShare.mobileprovision'
 BUILD_DIR = ROOT / 'out/ios-share-build'
-SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or (ROOT / 'local-signing' if (ROOT / 'local-signing').is_dir() else ROOT / '.local-signing' if (ROOT / '.local-signing').is_dir() else Path.home() / 'workspace/nuwax-signing'))
+SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or (ROOT / 'local-signing' if (ROOT / 'local-signing').is_dir() else ROOT / '.local-signing' if (ROOT / '.local-signing').is_dir() else ROOT / 'local-signing'))
 
 
 def fail(message):

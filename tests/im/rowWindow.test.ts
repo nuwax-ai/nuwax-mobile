@@ -1,18 +1,14 @@
+import assert from "node:assert/strict";
 import { describe, expect, it } from "vitest";
 import { buildContactDirectory, ContactPaneWindow, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT } from "@/pages/message/components/contact-directory-window.uts";
-import { IM_CONTACT_ROW_HEIGHT } from "@/utils/im/rowWindow.uts";
+import { fixedImRowWindow, ImRowOffsets, ImRowSlots, IM_CONTACT_ROW_HEIGHT } from "@/utils/im/rowWindow.uts";
 import { ImContactRow } from "@/pages/message/components/im-row-models.uts";
-import { loadUtsClass } from "./runtimeHarness";
-
-const source = "utils/im/rowWindow.uts";
-const fixedImRowWindow = loadUtsClass(source, "fixedImRowWindow", {});
-const ImRowOffsets = loadUtsClass(source, "ImRowOffsets", {});
-const ImRowSlots = loadUtsClass(source, "ImRowSlots", {});
 
 function spacerHeight(style: string): number {
   return Number(style.match(/height: (\d+(?:\.\d+)?)px/)?.[1]);
 }
 
+// 密集滚动循环用原生断言，保留每个偏移量的校验和失败位置。
 describe("IM row windows", () => {
   it("reuses the same text slots while paging and scrolling both ways through 1,000 messages", () => {
     const slots = new ImRowSlots();
@@ -23,11 +19,11 @@ describe("IM row windows", () => {
     for (const start of [...Array.from({ length: 196 }, (_, index) => 975 - index * 5), 650, 975]) {
       const visibleText = ids.slice(start, start + 25).filter((id) => Number(id) % 5 !== 0);
       const active = slots.assign(visibleText);
-      expect(new Set(active.keys())).toEqual(new Set(visibleText));
-      expect(new Set(active.values()).size).toBe(active.size);
+      assert.deepEqual(new Set(active.keys()), new Set(visibleText), `start=${start}`);
+      assert.equal(new Set(active.values()).size, active.size, `start=${start}`);
       for (const [id, slot] of active) {
         totalSlots.add(slot);
-        if (previous.has(id)) expect(slot).toBe(previous.get(id));
+        if (previous.has(id)) assert.equal(slot, previous.get(id), `start=${start}, id=${id}`);
       }
       previous = new Map(active);
     }
@@ -62,20 +58,21 @@ describe("IM row windows", () => {
     expect(directory.entries[end.end - 1].showDivider).toBe(true);
   });
 
-  it.each([500, 1000])("keeps directory row coverage and extent stable for %i records", (count) => {
+  it("keeps directory row coverage and extent stable across 1,000 records", () => {
+    const count = 1000;
     const rowHeight = IM_CONTACT_ROW_HEIGHT;
     const viewport = 711;
     for (let offset = 0; offset <= count * rowHeight - viewport; offset += 33) {
       const window = fixedImRowWindow(count, rowHeight, viewport, offset);
-      expect(window.start * rowHeight).toBeLessThanOrEqual(offset);
-      expect(window.end * rowHeight).toBeGreaterThanOrEqual(offset + viewport);
+      const top = window.start * rowHeight;
+      const bottom = window.end * rowHeight;
+      assert(top <= offset, `top=${top}, offset=${offset}`);
+      assert(bottom >= offset + viewport, `bottom=${bottom}, offset=${offset}`);
       // 挂载窗口（可见行 + 步进 + 两侧缓冲）始终不超过 3 个视口的高度。
-      expect((window.end - window.start) * rowHeight).toBeLessThanOrEqual(3 * viewport);
-      expect(
-        spacerHeight(window.beforeStyle) +
-        (window.end - window.start) * rowHeight +
-        spacerHeight(window.afterStyle),
-      ).toBe(count * rowHeight);
+      const height = bottom - top;
+      assert(height <= 3 * viewport, `height=${height}, offset=${offset}`);
+      assert.equal(spacerHeight(window.beforeStyle) + height + spacerHeight(window.afterStyle),
+        count * rowHeight, `offset=${offset}`);
     }
   });
 
@@ -105,7 +102,8 @@ describe("IM row windows", () => {
     expect(window.end).toBe(3);
   });
 
-  it.each([500, 1000])("covers a viewport and distant anchors for %i mixed-height messages", (count) => {
+  it("covers a viewport and distant anchors for 1,000 mixed-height messages", () => {
+    const count = 1000;
     const heights = Array.from({ length: count }, (_, i) => [44, 68, 178, 310, 80, 92][i % 6]);
     const rows = new ImRowOffsets();
     rows.replace(heights);
@@ -139,11 +137,12 @@ describe("IM row windows", () => {
     const total = rows.at(1000);
     for (let offset = 0; offset <= total; offset += 37) {
       const window = rows.range(offset, viewport);
-      expect(rows.at(window.start)).toBeLessThanOrEqual(offset);
-      expect(rows.at(window.end)).toBeGreaterThanOrEqual(Math.min(offset + viewport, total));
+      const top = rows.at(window.start);
+      const bottom = rows.at(window.end);
+      assert(top <= offset, `top=${top}, offset=${offset}`);
+      assert(bottom >= Math.min(offset + viewport, total), `bottom=${bottom}, offset=${offset}`);
       // The two boundary rows can extend past the requested pixel interval.
-      expect(rows.at(window.end) - rows.at(window.start))
-        .toBeLessThanOrEqual(2.75 * viewport + 2 * 250);
+      assert(bottom - top <= 2.75 * viewport + 2 * 250, `height=${bottom - top}, offset=${offset}`);
     }
   });
 

@@ -1,3 +1,4 @@
+import { dropChatSnapshot, readChatSnapshot, saveChatSnapshot } from "./chatSnapshots";
 import { nextTick, ref } from "vue";
 import { apiImVoteDetail, apiImVoteSubmit, buildImVoteIdBody, buildImVoteSubmitBody, validateImVoteId } from "@/servers/imVote/imVote";
 import { apiResData, apiResMessage, isApiSuccess } from "@/utils/apiResponse";
@@ -33,6 +34,7 @@ export class ImVoteCardState {
   private readonly instance: number;
   private cards = 0;
   private started = false;
+  private showingSnapshot = false;
   private running = false;
   private submitting = false;
   private pending: number[] = [];
@@ -62,10 +64,23 @@ export class ImVoteCardState {
   attach(deferLoad: boolean = false): void {
     this.cards++;
     this.trace("mount", this.cards == 1 ? "first" : "shared");
+    // 快滑只延迟远程刷新，命中的选项和标题从首帧就参与布局。
+    if (this.cards == 1 && validateImVoteId(this.id)) this.restoreSnapshot();
     if (!deferLoad) this.startDetail();
   }
 
-  // 滚动窗口里的新卡片先占位。停稳后只启动还挂载的首查，已有详情和提交队列不受滚动影响。
+  private restoreSnapshot(): void {
+    const cached = readChatSnapshot("vote", this.id);
+    if (cached != null && `${cached["id"]}` == this.id && Array.isArray(cached["options"])) {
+      const model = parseImVoteCard(cached, Date.now());
+      this.view.value = model;
+      this.selected.value = model.myVotes.slice();
+      this.showingSnapshot = true;
+      this.loading.value = false;
+    }
+  }
+
+  // 无快照时保留占位，停稳后只启动仍挂载的首查。
   startDetail(): void {
     if (this.started || !this.current()) return;
     this.started = true;
@@ -119,6 +134,10 @@ export class ImVoteCardState {
 
   cast(no: number): void {
     if (this.loading.value || this.failed.value || !this.current()) return;
+    if (this.showingSnapshot) {
+      if (this.started && !this.running) this.retry();
+      return;
+    }
     const model = this.view.value;
     if (model.ended) { this.trace("tap", "ended"); return; }
     if (model.deadline > 0 && model.deadline <= Date.now()) {
@@ -177,10 +196,13 @@ export class ImVoteCardState {
         const key = isApiSuccess(res) && raw == null ? "Mobile.Message.voteMissing" : "Mobile.Message.cardLoadFailed";
         this.failureMessage.value = message.length > 0 ? message : t(key, emptyI18nParams(), "");
         this.failed.value = true;
+        dropChatSnapshot("vote", this.id);
         this.trace("detail", "rejected", started);
         return;
       }
       const model = parseImVoteCard(data, Date.now());
+      this.showingSnapshot = false;
+      saveChatSnapshot("vote", this.id, data);
       this.trace("detail", "ok", started);
       const applied = Date.now();
       this.view.value = model;
@@ -190,7 +212,7 @@ export class ImVoteCardState {
         if (this.cards > 0) this.trace("flush", "done", applied);
       });
     } catch (_error) {
-      if (this.current() && this.pending.length == 0) {
+      if (this.current() && this.pending.length == 0 && !this.showingSnapshot) {
         this.failureMessage.value = t("Mobile.Message.cardLoadFailed", emptyI18nParams(), "");
         this.failed.value = true;
       }

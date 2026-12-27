@@ -91,7 +91,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS", "H5"])(
     const record = loadUtsClass("pages/message/components/chat-view-model/message-record.uts",
       "({ buildConfirmedRow, chatInsertIndex, removeConfirmedPlaceholder })", { ImMsgRow }, platform);
     const Outbox = loadUtsClass("pages/message/components/chat-view-model/outbox.uts", "ChatOutbox", {
-      ...record, UTSJSONObject: class {}, EVENT_TYPE: { ImMessageSent: "sent" },
+      carrySentVideoPreview: chatOrder.carrySentVideoPreview, ...record, UTSJSONObject: class {}, EVENT_TYPE: { ImMessageSent: "sent" },
       eventBus: { emit: vi.fn() }, removeFailedSend: vi.fn(),
     }, platform);
     const draft = Object.assign(new ImMsgRow(), {

@@ -5,6 +5,7 @@ import { ChatStagedMedia, readStagedMedia, serializeStagedMedia, stagedMediaMime
 import { classifyKind, extOf, urlExtOf } from "../../utils/imChatAttachments.uts";
 import { findImCreationEntry, imMessageBizType } from "@/utils/im/imCreationEntries.uts";
 import { buildImQuickCreateDraft, ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
+import { videoAspectRatio, videoBoxStyle } from "@/pages/message/components/chat-view-model/video-layout.uts";
 import { loadUtsClass } from "./runtimeHarness";
 
 vi.mock("@/utils/i18n", () => ({ t: (key: string) => key, emptyI18nParams: () => ({}) }));
@@ -68,10 +69,10 @@ function chatHarness() {
     "pages/message/components/chat-view-runtime/chat-delivery.uts", "ChatDelivery",
     {
       ...shared, ...api, ImMsgRow: Row, ImMsgAtt, classifyKind, extOf, urlExtOf, stagedMediaName, stagedMediaMime,
-      imMessageBizType,
+      imMessageBizType, videoAspectRatio,
       SUCCESS_CODE: "0", apiResCode: (res: { code: string }) => res.code,
       apiResData: () => null, apiResMessage: () => "",
-      buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, msgId: "confirmed", videoCoverUrl: "", outgoingMedia: [], status: 1 }),
+      buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, msgId: "confirmed", videoCoverUrl: "", videoAspect: 0, outgoingMedia: [], status: 1 }),
       ChatOutbox: class {
         journalOutgoingRow() {}
         beginMediaSend() { return true; }
@@ -146,11 +147,16 @@ describe("media send lifecycle", () => {
     const h = chatHarness();
     const video = media("content://media/external/video/123", "video");
     video.poster = "/tmp/thumb.jpg";
+    video.width = 1920;
+    video.height = 1080;
     h.attachments.stagedImages.value = [video];
     expect(h.delivery.dispatchStagedSend(caption)).toBe(true);
     expect(h.messages.value[0].videoCoverUrl).toBe(video.poster);
+    const aspect = h.messages.value[0].videoAspect;
+    expect(aspect).toBe(16 / 9);
     await h.delivery.mediaSendChain;
     const confirmed = h.messages.value[0];
+    expect(videoBoxStyle(confirmed.videoAspect, false)).toEqual(videoBoxStyle(aspect, false));
     expect(confirmed.status).toBe(1);
     expect(confirmed.videoUrl).toBe("/api/f/" + encodeURIComponent(video.localPath));
     expect(confirmed.videoLocalSource).toBe("/cache/upload.mp4");

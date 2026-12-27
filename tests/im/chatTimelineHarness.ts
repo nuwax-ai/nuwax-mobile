@@ -4,7 +4,7 @@ import { videoBoxHeight } from "@/pages/message/components/chat-view-model/video
 import { pictureContentHeight } from "@/pages/message/components/chat-view-model/picture-layout.uts";
 
 export const chatOrder = loadUtsClass("pages/message/components/chat-view-model/message-record.uts",
-  "({ msgRowPosKey, compareChatRows, chatInsertIndex, chatSortTime, anchorLaterSends, removeConfirmedPlaceholder })", {});
+  "({ msgRowPosKey, compareChatRows, chatInsertIndex, chatSortTime, anchorLaterSends, removeConfirmedPlaceholder, carrySentVideoPreview })", {});
 
 export const chatTimelineImports = {
   ...chatOrder,

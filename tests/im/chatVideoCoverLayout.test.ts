@@ -103,6 +103,17 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("updates a new video's unknow
   expect(videoBoxStyle(row.videoAspect, false)).toEqual({ width: "200px", height: "112.5px" });
 });
 
+it("keeps the sender's established bubble size when the cached cover has a different ratio", async () => {
+  const { media, row, read, cached } = cachedVideo("APP-ANDROID");
+  row.videoLocalSource = "/cache/upload.mp4";
+  row.videoAspect = 9 / 16;
+  read.mockImplementation(({ success }) => success({ width: 320, height: 180 }));
+  media.refreshVideoCovers();
+  await flushPromises();
+  expect(row.videoCoverUrl).toBe(cached);
+  expect(row.videoAspect).toBe(9 / 16);
+});
+
 it("keeps the message aspect when probing the JPEG fails", async () => {
   const { media, row, read, cached } = cachedVideo("APP-HARMONY");
   row.videoAspect = 16 / 9;

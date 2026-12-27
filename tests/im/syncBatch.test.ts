@@ -25,7 +25,7 @@ function fixture(platform = "APP-ANDROID") {
   const view = {
     timeline: null as any, realtime: null as any, gestures: { pullEntryDialog: false },
     session: { convId: { value: "a" }, myUserId: { value: "me" }, myDisplayName: { value: "Me" }, myAvatar: { value: "" }, isChatActive: () => true, isChatCurrent: () => true, isAgentP2p: { value: false }, chatUiTimerCount: () => 0 },
-    media: { scheduleChatMediaRefresh },
+    media: { scheduleChatMediaRefresh, queueIncomingVideo: vi.fn() },
     presentation: {
       isMine: (row: ImMsgRow) => row.local || row.senderId === "me",
       readMsgRow: (obj: any) => Object.assign(new ImMsgRow(), { senderId: "peer", revisionAt: Math.max(obj.editTime ?? 0, obj.revokeTime ?? 0), revoked: obj.msgStatus === 2, ...obj }),
@@ -229,6 +229,27 @@ describe("IM snapshot revisions", () => {
     outbox.replaceByClientMsgId(Object.assign(new ImMsgRow(), accepted, { local: true }));
     expect(ids()).toEqual(["old", "m2", "m3"]);
     expect(f.messages.value[1]).toMatchObject({ status: 1, bodyText: "edited" });
+  });
+});
+
+it.each(["echo", "sync"])("keeps the outgoing video preview when %s arrives before the HTTP response", source => {
+  const f = fixture("APP-ANDROID");
+  const draft = Object.assign(new ImMsgRow(), {
+    msgId: "local-video", clientMsgId: "video", senderId: "me", local: true, status: 0,
+    videoUrl: "/tmp/video.mp4", videoLocalSource: "/tmp/video.mp4",
+    videoCoverUrl: "/tmp/poster.jpg", videoAspect: 9 / 16,
+  });
+  f.messages.value = [draft];
+  const confirmed = {
+    ...record(2), senderId: "me", clientMsgId: "video", msgType: "video", videoUrl: "/remote/video.mp4",
+    videoLocalSource: "", videoCoverUrl: "", videoAspect: 0, videoDuration: 0,
+  };
+  if (source === "echo") f.timeline.insertTimelineMessage(Object.assign(new ImMsgRow(), confirmed), false);
+  else f.timeline.mergeSyncedMessages([confirmed]);
+  expect(f.messages.value).toHaveLength(1);
+  expect(f.messages.value[0]).toMatchObject({
+    msgId: confirmed.msgId, videoUrl: confirmed.videoUrl,
+    videoCoverUrl: draft.videoCoverUrl, videoLocalSource: draft.videoLocalSource, videoAspect: draft.videoAspect,
   });
 });
 

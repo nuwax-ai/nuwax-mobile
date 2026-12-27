@@ -57,6 +57,19 @@ it.each(["APP-ANDROID", "APP-HARMONY"])("does not reuse an in-flight avatar from
   expect(s.api.imAvatarDisplayUrl("/api/f/s3/a.png", 72)).toBe("/cache/new.png");
 });
 
+it.each(["APP-ANDROID", "APP-IOS"])("keeps call avatars separate from list thumbnails on %s", async platform => {
+  const s = setup(platform);
+  s.resolveDisplayImageUrl.mockResolvedValueOnce("/cache/list.png").mockResolvedValueOnce("/cache/call.png");
+  const url = "/api/f/s3/partner.png?ak=old";
+  const refreshed = "https://app.test/api/f/s3/partner.png?ak=new";
+  expect(await s.api.resolveImAvatarDisplay(url, 72)).toBe("/cache/list.png");
+  expect(await s.api.resolveImAvatarDisplay(url, 208, 448)).toBe("/cache/call.png");
+  expect(await s.api.resolveImAvatarDisplay(refreshed, 208, 448)).toBe("/cache/call.png");
+  expect(s.api.imAvatarDisplayUrl(refreshed, 72)).toBe("/cache/list.png");
+  expect(s.resolveDisplayImageUrl).toHaveBeenCalledTimes(2);
+  expect(s.resolveDisplayImageUrl).toHaveBeenLastCalledWith("/api/f/s3/partner.png?ak=old&w=448", 208, 208, "avatar");
+});
+
 it("resolves dynamic Harmony user avatars through the shared cache", async () => {
   const s = setup("APP-HARMONY");
   expect(await s.api.resolveImAvatarDisplay("/api/user/avatar/abc", 96)).toBe("/cache/avatar.png");

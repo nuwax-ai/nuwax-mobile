@@ -229,7 +229,8 @@ struct NuwaxVoipMedia {
     const request = ++this.avatarRequest
     this.avatar = undefined
     if (!reference) return
-    VoipBridge.loadCallAvatar(reference).then((picture: image.PixelMap | null) => {
+    // 通话头像为 104vp，按高密度屏幕保留足够的解码像素。
+    VoipBridge.loadCallAvatar(reference, 448).then((picture: image.PixelMap | null) => {
       if (request !== this.avatarRequest || VoipBridge.current?.callId !== callId) {
         picture?.release().catch(() => {})
         return

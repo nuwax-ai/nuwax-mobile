@@ -55,7 +55,7 @@ function harness() {
   return { view, composer, request, journal, failed, focus, uni: scope.uni };
 }
 
-it("任务选词只预填，发送时向原会话提交一条携带 Task 的文本消息", () => {
+it("任务选词只预填且不主动聚焦，发送时向原会话提交 Task 文本", () => {
   const h = harness();
   expect(h.composer.guidePromptBizType.value).toBe("Task");
   expect(h.composer.quickCreateLabel.value).toBe("Mobile.TaskCenter.taskAi");
@@ -64,7 +64,7 @@ it("任务选词只预填，发送时向原会话提交一条携带 Task 的文�
   expect(h.composer.inputText.value).toBe("汇总本周工作");
   expect(h.composer.quickCreateLabel.value).toBe("Mobile.TaskCenter.taskAi");
   expect(h.composer.guidePromptVisible.value).toBe(false);
-  expect(h.focus).toHaveBeenCalledOnce();
+  expect(h.focus).not.toHaveBeenCalled();
   expect(h.request).not.toHaveBeenCalled();
   const text = '汇总本周“项目”进展\n列出 "风险"';
   h.composer.inputText.value = text;
@@ -130,7 +130,7 @@ it("切换快速创建直接替换原草稿，已有回复和附件不会被示�
   h.composer.quoteTarget.value = { msgId: "reply" };
   h.view.attachments.stagedImages.value = ["local-image"];
   h.composer.openGuidePromptSheet("Task", "title");
-  h.composer.handleGuidePromptSelected("工作汇总");
+  h.composer.handleGuidePromptSelected("另一条任务");
   await Promise.resolve();
   expect(h.composer.inputText.value).toBe("工作汇总");
   expect(h.composer.quickCreateKind.value).toBe("task");

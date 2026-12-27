@@ -4,8 +4,7 @@
     - 内容：大头像 + 姓名 + 用户名（人）/ 简介（智能体；查不到则该行不渲染）
     - 修改备注行：仅互为联系人（status=1）出（用户/智能体同等），点击弹消息页同款
       底部弹窗，留空保存=清除
-    - 按钮：发消息（convCreateP2p 幂等建会话后进消息详情页）/ 加为联系人
-      （人需对方同意；智能体即时生效，im-add-buddy 智能体 tab 同口径）
+    - 投诉下方展示发消息和通话入口；加为联系人等操作保留在页底
     - 已是联系人（status=1）不出加为联系人；对方申请待我确认（status=2）出「同意」；
       我已申请待对方同意（status=3）只出灰字提示；本人资料仅展示无按钮
     - 无按 userId 直取资料的接口：入参带聊天页已知姓名/头像先出首帧，通讯录命中补全
@@ -88,7 +87,7 @@
         </view>
       </view>
       <!-- 投诉入口行：非本人资料均出（陌生人/申请流转中也可投诉）；与修改备注行的
-           status=1 条件相互独立，谁满足谁渲染；排在页面最后 -->
+           status=1 条件相互独立，谁满足谁渲染 -->
       <view
         v-if="showComplaintRow"
         class="ui-remark"
@@ -99,6 +98,30 @@
         <view class="ui-remark__space" />
         <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#c0bec8" />
       </view>
+      <view
+        v-if="showMessageRow"
+        class="ui-remark"
+        :class="{ 'ui-btn--disabled': busy }"
+        hover-class="ui-remark--active"
+        @click="handleSendMsg"
+      >
+        <text class="ui-remark__label">{{ t("Mobile.Message.sendMessage") }}</text>
+        <view class="ui-remark__space" />
+        <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#c0bec8" />
+      </view>
+      <!-- #ifdef APP -->
+      <view
+        v-if="showCallRow"
+        class="ui-remark"
+        :class="{ 'ui-btn--disabled': busy }"
+        hover-class="ui-remark--active"
+        @click="handleCallTap"
+      >
+        <text class="ui-remark__label">{{ t(callLabelKey) }}</text>
+        <view class="ui-remark__space" />
+        <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#c0bec8" />
+      </view>
+      <!-- #endif -->
       <view class="ui-tail" />
     </scroll-view>
 
@@ -106,7 +129,33 @@
          留空保存=清除；saved 后重拉通讯录对齐展示名与备注值） -->
     <remark-sheet ref="remarkSheetRef" @saved="handleRemarkSaved" />
 
-    <!-- 底部操作区：本人无按钮；按钮互斥按联系人状态出（见 computed 注释） -->
+    <!-- #ifdef APP -->
+    <uni-modal-popup
+      ref="callSheetRef"
+      position="bottom"
+      height="auto"
+      :duration="callSheetDuration"
+      :show-header="false"
+      :body-scroll="false"
+      round
+      @afterleave="finishCallSelection"
+    >
+      <view class="ui-call-sheet">
+        <view class="ui-call-sheet__row" hover-class="ui-remark--active" @click="selectVideoCall">
+          <text class="ui-call-sheet__label">{{ t("Mobile.Chat.videoCall") }}</text>
+        </view>
+        <view class="ui-call-sheet__row" hover-class="ui-remark--active" @click="selectVoiceCall">
+          <text class="ui-call-sheet__label">{{ t("Mobile.Chat.voiceCall") }}</text>
+        </view>
+        <view class="ui-call-sheet__row ui-call-sheet__cancel" hover-class="ui-remark--active" @click="closeCallSheet">
+          <text class="ui-call-sheet__label">{{ t("Mobile.Common.cancel") }}</text>
+        </view>
+        <view :style="callSheetSafeBottomStyle" />
+      </view>
+    </uni-modal-popup>
+    <!-- #endif -->
+
+    <!-- 底部操作区：按联系人状态展示 -->
     <view v-if="footerVisible" class="ui-footer" :style="footerStyle">
       <view
         v-if="showAccept"
@@ -125,15 +174,6 @@
       >
         <text class="ui-btn__text ui-btn__text--sec">{{ t("Mobile.Message.addAsContact") }}</text>
       </view>
-      <view
-        v-if="showSend"
-        class="ui-btn ui-btn--ok"
-        :class="{ 'ui-btn--disabled': busy }"
-        hover-class="ui-btn-ok--active"
-        @click="handleSendMsg"
-      >
-        <text class="ui-btn__text ui-btn__text--ok">{{ t("Mobile.Message.sendMessage") }}</text>
-      </view>
       <view v-if="showWait" class="ui-wait">
         <text class="ui-wait__text">{{ t("Mobile.Message.statusWaitAccept") }}</text>
       </view>
@@ -148,6 +188,14 @@
 
   import { computed, ref, type ComponentPublicInstance } from "vue";
   import { onLoad } from "@dcloudio/uni-app";
+  // #ifdef APP
+  import { onUnload } from "@dcloudio/uni-app";
+  import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
+  import { isNativeImVoipEnabled, startVoipCall } from "@/features/voip/integration";
+  import { startOutgoingImCall } from "@/utils/im/imCallSession";
+  import { getSafeAreaBottom } from "@/utils/system.uts";
+  import { isTenantFeatureEnabled } from "@/utils/tenantFeatures";
+  // #endif
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
@@ -532,8 +580,23 @@
     return true;
   });
 
+  const showMessageRow = computed((): boolean => {
+    return loading.value != true && loadFailed.value != true && showSend.value;
+  });
+
+  // #ifdef APP
+  const showCallRow = computed((): boolean => showMessageRow.value && isTenantFeatureEnabled("videoEnabled"));
+  const callLabelKey = computed((): string => isAgent.value ? "Mobile.Chat.voiceCall" : "Mobile.Chat.audioVideoCall");
+  const callSheetRef = ref<ComponentPublicInstance | null>(null);
+  const callSheetDuration = 180;
+  const callSheetSafeBottomStyle = "height: " + getSafeAreaBottom().toString() + "px;";
+  let pendingCallMedia = "";
+  let callSheetFallbackTimer = 0;
+  let profileUnloaded = false;
+  // #endif
+
   const footerVisible = computed((): boolean => {
-    return loading.value != true && loadFailed.value != true && isSelf.value != true;
+    return loading.value != true && loadFailed.value != true && (showAccept.value || showAdd.value || showWait.value);
   });
 
   /** 修改备注行：仅互为联系人（status=1）出——接口挂在联系人域（非联系人 data=false），
@@ -548,6 +611,14 @@
     return loading.value != true && loadFailed.value != true && isSelf.value != true;
   });
 
+  async function getPeerConversationId(): Promise<string> {
+    const res = await apiImCreateP2pConversation(userId);
+    if (apiResCode(res) != SUCCESS_CODE) return "";
+    const dataRaw = apiResData<any>(res);
+    const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+    return dataObj != null ? readString(dataObj, "convId") : "";
+  }
+
   /** 发消息：convCreateP2p（幂等）建/取会话——从本会话点进来的退回即回该会话
    *  （redirectTo 会堆出重复 chat 页）；否则 redirectTo 消息详情页替换本页
    *  （返回直达上一页，im-add-buddy 同栈序）。 */
@@ -557,14 +628,7 @@
     }
     busy.value = true;
     try {
-      const res = await apiImCreateP2pConversation(userId);
-      if (apiResCode(res) != SUCCESS_CODE) {
-        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
-        return;
-      }
-      const dataRaw = apiResData<any>(res);
-      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
-      const convId = dataObj != null ? readString(dataObj, "convId") : "";
+      const convId = await getPeerConversationId();
       if (convId.length == 0) {
         uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
         return;
@@ -587,6 +651,92 @@
       busy.value = false;
     }
   }
+
+  // #ifdef APP
+  async function callPeer(media: string): Promise<void> {
+    if (busy.value || profileUnloaded || !showCallRow.value || !isTenantFeatureEnabled("videoEnabled")) return;
+    if (isAgent.value && !isNativeImVoipEnabled()) {
+      uni.showToast({ title: t("Mobile.Voip.unsupportedConversation"), icon: "none" });
+      return;
+    }
+    busy.value = true;
+    try {
+      // fromConvId 可能来自群聊头像，始终为当前资料对象建取单聊。
+      const convId = await getPeerConversationId();
+      if (profileUnloaded) return;
+      if (convId.length == 0) {
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        return;
+      }
+      if (!isTenantFeatureEnabled("videoEnabled")) return;
+      if (isNativeImVoipEnabled()) {
+        await startVoipCall(convId, media);
+      } else if (!isAgent.value) {
+        const peerName = displayName.value.length > 0 ? displayName.value : userName.value;
+        startOutgoingImCall(convId, peerName, avatarRaw.value, media);
+      } else {
+        uni.showToast({ title: t("Mobile.Voip.unsupportedConversation"), icon: "none" });
+      }
+    } catch (_e) {
+      if (!profileUnloaded) uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+    } finally {
+      busy.value = false;
+    }
+  }
+
+  function clearCallSheetFallback(): void {
+    if (callSheetFallbackTimer == 0) return;
+    clearTimeout(callSheetFallbackTimer);
+    callSheetFallbackTimer = 0;
+  }
+
+  function finishCallSelection(): void {
+    clearCallSheetFallback();
+    const media = pendingCallMedia;
+    pendingCallMedia = "";
+    if (media.length > 0) callPeer(media);
+  }
+
+  function selectCallMedia(media: string): void {
+    if (busy.value || pendingCallMedia.length > 0) return;
+    const popup = callSheetRef.value;
+    if (popup == null) return;
+    pendingCallMedia = media;
+    // iOS 偶尔漏掉 afterleave，保留弹窗退场后的兜底。
+    callSheetFallbackTimer = setTimeout(finishCallSelection, callSheetDuration + 100) as number;
+    popup.$callMethod("close");
+  }
+
+  function selectVideoCall(): void {
+    selectCallMedia("video");
+  }
+
+  function selectVoiceCall(): void {
+    selectCallMedia("audio");
+  }
+
+  function closeCallSheet(): void {
+    if (pendingCallMedia.length > 0) return;
+    const popup = callSheetRef.value;
+    if (popup != null) popup.$callMethod("close");
+  }
+
+  function handleCallTap(): void {
+    if (busy.value || pendingCallMedia.length > 0 || !showCallRow.value) return;
+    if (isAgent.value) {
+      callPeer("audio");
+      return;
+    }
+    const popup = callSheetRef.value;
+    if (popup != null) popup.$callMethod("open");
+  }
+
+  onUnload(() => {
+    profileUnloaded = true;
+    pendingCallMedia = "";
+    clearCallSheetFallback();
+  });
+  // #endif
 
   /** 加为联系人（contactAdd）：按 ContactAddResult 的 alreadyContact/accepted 决定
    *  文案与本地状态迁移（服务端为权威，下次进页以通讯录为准）。 */
@@ -968,6 +1118,31 @@
   .ui-tail {
     height: 20px;
   }
+
+  /* #ifdef APP */
+  .ui-call-sheet {
+    background-color: #ffffff;
+  }
+
+  .ui-call-sheet__row {
+    min-height: 52px;
+    padding: 12px 16px;
+    align-items: center;
+    justify-content: center;
+    border-bottom: 1px solid #f1f0f6;
+  }
+
+  .ui-call-sheet__cancel {
+    border-top: 6px solid #f5f4f7;
+    border-bottom-width: 0;
+  }
+
+  .ui-call-sheet__label {
+    font-size: 16px;
+    line-height: 22px;
+    color: #17171a;
+  }
+  /* #endif */
 
   /* ===== 底部操作区（按钮规范同 im-add-buddy：次要=浅灰填充、主操作=品牌紫） ===== */
   .ui-footer {

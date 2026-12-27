@@ -745,7 +745,7 @@ it("loads an older page after one downward pull starting at the message boundary
     ref: (value: unknown) => ({ value }),
     resetChatSwipeClickGuard: vi.fn(),
     startChatVideoBackSwipe: vi.fn(),
-    setChatBodyTouchLocked: vi.fn(), stopChatBodyFling: () => false,
+    AndroidChatBodyTouchLock: { setLocked: vi.fn(), stopFling: () => false },
   }, "APP-ANDROID");
   const gestures = new Gestures({
     timeline: { shouldPullHistoryFromTop: () => true, handleLoadOlder: load },
@@ -769,7 +769,7 @@ function loadChatGestures() {
     startChatVideoBackSwipe: vi.fn(),
     finishChatVideoBackSwipe: vi.fn(),
     markChatSwipeClickSwallowed: vi.fn(),
-    setChatBodyTouchLocked: setBodyTouchLocked, stopChatBodyFling: stopBodyFling,
+    AndroidChatBodyTouchLock: { setLocked: setBodyTouchLocked, stopFling: stopBodyFling },
     chatMoreDrawerShown: { value: false },
     uni: { hideKeyboard: vi.fn() },
   }, "APP-ANDROID");
@@ -921,7 +921,7 @@ it.each(platforms)("%s 隐藏时立即移除透明抽屉的触摸拦截，恢复
 it("iOS 仅列表收到取消事件时结束抽屉跟手，下一次单指仍可翻页", () => {
   const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {
     ref: (value: unknown) => ({ value }), resetChatSwipeClickGuard: vi.fn(), startChatVideoBackSwipe: vi.fn(),
-    finishChatVideoBackSwipe: vi.fn(), markChatSwipeClickSwallowed: vi.fn(), uni: { hideKeyboard: vi.fn() }, setChatBodyTouchLocked: vi.fn(), stopChatBodyFling: () => false,
+    finishChatVideoBackSwipe: vi.fn(), markChatSwipeClickSwallowed: vi.fn(), uni: { hideKeyboard: vi.fn() }, AndroidChatBodyTouchLock: { setLocked: vi.fn(), stopFling: () => false },
   }, "APP-IOS");
   const load = vi.fn(), drawer = vi.fn();
   const g = new Gestures({

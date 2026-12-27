@@ -498,7 +498,7 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('resumes the pending first an
     });
     const Gestures = loadUtsClass('pages/message/components/chat-view-runtime/chat-gestures.uts', 'ChatGestures', {
       ...chatTimelineImports, startChatVideoBackSwipe: noop, finishChatVideoBackSwipe: noop,
-      resetChatSwipeClickGuard: noop, markChatSwipeClickSwallowed: noop, setChatBodyTouchLocked: noop, stopChatBodyFling: () => false,
+      resetChatSwipeClickGuard: noop, markChatSwipeClickSwallowed: noop, AndroidChatBodyTouchLock: { setLocked: noop, stopFling: () => false },
     }, platform);
     const longPress = vi.fn();
     const gestures = new Gestures({ timeline, messageActions: { handleMsgLongPress: longPress } });

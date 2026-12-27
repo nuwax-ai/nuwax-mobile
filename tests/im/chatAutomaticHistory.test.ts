@@ -42,7 +42,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 无手势的触顶和零�
   const { timeline: t, apiImMessages } = fixture(platform);
   const scroll = (scrollTop: number, deltaY: number) => t.handleChatScroll({ detail: { scrollTop, deltaY } });
   const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {
-    ...chatTimelineImports, resetChatSwipeClickGuard: vi.fn(), startChatVideoBackSwipe: vi.fn(), setChatBodyTouchLocked: vi.fn(), stopChatBodyFling: () => false,
+    ...chatTimelineImports, resetChatSwipeClickGuard: vi.fn(), startChatVideoBackSwipe: vi.fn(), AndroidChatBodyTouchLock: { setLocked: vi.fn(), stopFling: () => false },
   }, platform);
   const gestures = new Gestures({ timeline: t, keyboard: { dismissInputLift: vi.fn() } });
   const cancel = vi.spyOn(t, "cancelSettle");

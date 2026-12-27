@@ -328,7 +328,7 @@ export class ChatMedia {
   isChatMediaBelowLowWater(): boolean {
     if (this.chatImageWorkers > 0 || this.avatars.requests.size > 0 || this.chatVideoPreloadBusy) return false;
     // #ifdef APP
-    if (this.videoCoverBusy) return false;
+    if (this.loadingVideoCoverUrl.length > 0) return false;
     // #endif
     // #ifdef APP-HARMONY
     return this.pendingAvatarThumbnails.size == 0 &&
@@ -648,7 +648,10 @@ export class ChatMedia {
     this.overlayVideoSrc.value = src;
     this.overlayVideoCover.value = row.videoCoverUrl;
     this.overlayVideoId.value = msgId;
-    openChatVideoOverlay(this.chatVideoKeyOf(msgId), (): void => { this.closeVideoOverlay(); });
+    openChatVideoOverlay(this.chatVideoKeyOf(msgId), (): void => {
+      this.closeVideoOverlay();
+      this.recoverVideoCoverAfterFullscreen(msgId);
+    });
     this.traceVideo("fs_overlay");
     this.waitingStartId = msgId;
     if (row.videoStarting) this.armMountedPlay(row, src);
@@ -819,7 +822,7 @@ export class ChatMedia {
   private readonly incomingVideoIds: string[] = [];
   private readonly videoCoverAttempts = new Set<string>();
   private readonly temporaryVideoCovers = new Set<string>();
-  private videoCoverBusy = false;
+  private loadingVideoCoverUrl = "";
   private videoCoverGeneration = 0;
 
   private restoreVideoCover(row: ImMsgRow): boolean {
@@ -881,7 +884,7 @@ export class ChatMedia {
         candidate = row;
       }
     }
-    if (this.videoCoverBusy) return;
+    if (this.loadingVideoCoverUrl.length > 0) return;
     while (candidate == null && this.incomingVideoIds.length > 0) {
       const incoming = this.videoRow(this.incomingVideoIds.splice(0, 1)[0]);
       if (incoming != null && !incoming.revoked && incoming.videoUrl.length > 0 && !this.videoCoverAttempts.has(incoming.videoUrl)) {
@@ -892,7 +895,7 @@ export class ChatMedia {
     const url = candidate.videoUrl;
     const generation = this.videoCoverGeneration;
     this.videoCoverAttempts.add(url);
-    this.videoCoverBusy = true;
+    this.loadingVideoCoverUrl = url;
     const localSource = candidate.videoLocalSource.length > 0 ? candidate.videoLocalSource : (candidate.local ? candidate.localPath : "");
     const localCover = this.videoCovers.get(localSource);
     const poster = localCover != null ? localCover.path : candidate.videoCoverUrl;
@@ -924,7 +927,7 @@ export class ChatMedia {
       }
     }).finally((): void => {
       if (generation != this.videoCoverGeneration) return;
-      this.videoCoverBusy = false;
+      this.loadingVideoCoverUrl = "";
       this.refreshVideoCovers();
     });
   }
@@ -933,6 +936,18 @@ export class ChatMedia {
     if (row.videoUrl.length == 0 || row.revoked || this.videoCoverAttempts.has(row.videoUrl) || this.incomingVideoIds.includes(row.msgId)) return;
     this.incomingVideoIds.push(row.msgId);
     this.refreshVideoCovers();
+  }
+
+  private recoverVideoCoverAfterFullscreen(msgId: string): void {
+    if (!this.view.session.isChatCurrent()) return;
+    const row = this.videoRow(msgId);
+    if (row == null || row.revoked || row.videoUrl.length == 0 || row.videoCoverUrl.length > 0) return;
+    if (this.restoreVideoCover(row)) this.scheduleChatMediaRefresh();
+    const url = row.videoUrl;
+    if (row.videoCoverUrl.length > 0 || this.loadingVideoCoverUrl == url) return;
+    // 全屏返回给已失败的取帧一次重试机会。仍由原队列串行处理，失败后不自动重试。
+    this.videoCoverAttempts.delete(url);
+    this.queueIncomingVideo(row);
   }
 
   private pruneTemporaryVideoCovers(): void {
@@ -1111,7 +1126,7 @@ export class ChatMedia {
     this.videoLoadPercent.value = -1;
     // #ifdef APP
     this.videoCoverGeneration++;
-    this.videoCoverBusy = false;
+    this.loadingVideoCoverUrl = "";
     this.videoCovers.clear();
     this.videoCoverAttempts.clear();
     this.incomingVideoIds.splice(0, this.incomingVideoIds.length);

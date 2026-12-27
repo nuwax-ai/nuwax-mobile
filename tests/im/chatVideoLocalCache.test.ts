@@ -36,12 +36,13 @@ function setup(platform: string, complete = false, overrides: Record<string, unk
     { ref, getCurrentPages: () => [page], uni: { getWindowInfo: () => ({ windowHeight: 800 }) } }, platform);
   const Media = loadVideoMedia({
     recordDiagnosticMeasurements: trace, flushVideoBlockIndex: vi.fn(),
-    ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
+    ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class { size() { return 0; } }, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     nextTick, t: (key: string) => key, getCurrentPages: () => [page],
     uni: { downloadFile, getElementById: element, showToast, setKeepScreenOn },
     hasCompleteVideoBlocks: () => complete,
-    ChatVideoRangeServer: class { address = address; close() {} },
+    ChatVideoRangeServer: class { address = address; close() {} releaseCover() {} },
+    buildVideoCover: (_source: string, done: (path: string, seconds: number) => void) => done("", 0),
     lookupLocalMediaFile: lookup, resolveLocalMediaFile: resolve,
     localMediaResourceKey: (url: string) => url.startsWith("/api/f/s3/") ? url : "",
     getApiBaseUrl: () => "https://example.com", getImSessionStamp: () => stamp,
@@ -62,9 +63,10 @@ function setup(platform: string, complete = false, overrides: Record<string, unk
       scheduleChatUiTimeout: timer, cancelChatUiTimeout: vi.fn() },
     gestures: { rowPressFired: false, pageTapSwallowed: () => false },
     messageActions: { multiGuard: () => false },
-    timeline: { historyDiagnostics: { listInstance: "test" } },
+    timeline: { historyDiagnostics: { listInstance: "test" }, chatScrolling: ref(false), chatRenderWindow: ref({ start: 0, end: 1 }) },
   });
   media.stopChatAudio = vi.fn();
+  media.scheduleChatMediaRefresh = vi.fn();
   const row = Object.assign(new ImMsgRow(), { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024 });
   Object.assign(media.view.timeline, { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), setChatVideoPinned: vi.fn() });
   return { media, row, control, overlayControl, showToast, trace, lookup, resolve, sign, downloadFile, address, play, pause, seek, requestFullScreen, element, timer, progress, keepAwake, releaseAwake, setKeepScreenOn, player, page, switchAccount: () => { stamp = "account-b"; } };
@@ -120,6 +122,38 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 点播进入全屏，退�
   s.media.pauseChatVideos();
   expect(s.overlayControl.isChatVideoFullscreen()).toBe(false);
   expect(s.row.videoPlayUrl).toBe("");
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 全屏返回时从缓存恢复被清空的封面", async platform => {
+  const s = setup(platform, false, { peekLocalVideoCover: () => "/cached-cover.jpg" });
+  s.row.videoCoverUrl = "/cached-cover.jpg";
+  s.media.handleVideoMsgTap(s.row);
+  await flushPromises();
+  s.media.releaseChatWindowRow(s.row);
+  expect(s.row.videoCoverUrl).toBe("");
+  expect(s.overlayControl.exitChatVideoFullscreenOnBack()).toBe(true);
+  expect(s.row.videoCoverUrl).toBe("/cached-cover.jpg");
+  expect(s.resolve).not.toHaveBeenCalled();
+  expect(s.pause).toHaveBeenCalledOnce();
+});
+
+it.each([true, false])("全屏返回只重试一次缺失封面（取帧成功：%s）", async success => {
+  const s = setup("APP-ANDROID", false, { peekLocalVideoAspect: () => 16 / 9 });
+  s.row.videoDuration = 10;
+  const retriedCover = success ? "/recovered-cover.jpg" : "";
+  s.resolve.mockResolvedValueOnce("").mockResolvedValueOnce(retriedCover);
+  await s.media.preloadChatVideos();
+  await flushPromises();
+  expect(s.row.videoCoverUrl).toBe("");
+  expect(s.resolve).toHaveBeenCalledOnce();
+  s.media.handleVideoMsgTap(s.row);
+  await flushPromises();
+  expect(s.overlayControl.exitChatVideoFullscreenOnBack()).toBe(true);
+  await flushPromises();
+  await s.media.preloadChatVideos();
+  expect(s.row.videoCoverUrl).toBe(retriedCover);
+  expect(s.resolve).toHaveBeenCalledTimes(2);
+  expect(s.play).toHaveBeenCalledOnce();
 });
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 缓冲时关闭后，迟到的 waiting、挂载重试和播放事件不会重开视频或常亮", async platform => {

@@ -58,6 +58,8 @@ function harness() {
 it("任务选词只预填，发送时向原会话提交一条携带 Task 的文本消息", () => {
   const h = harness();
   expect(h.composer.guidePromptBizType.value).toBe("Task");
+  expect(h.composer.quickCreateLabel.value).toBe("Mobile.TaskCenter.taskAi");
+  expect(h.composer.inputText.value).toBe("");
   h.composer.handleGuidePromptSelected("汇总本周工作");
   expect(h.composer.inputText.value).toBe("汇总本周工作");
   expect(h.composer.quickCreateLabel.value).toBe("Mobile.TaskCenter.taskAi");
@@ -78,6 +80,19 @@ it("任务选词只预填，发送时向原会话提交一条携带 Task 的文�
   expect(h.view.timeline.scrollToBottom).toHaveBeenCalled();
   expect(h.journal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ bodyText: text, bizType: "Task" }));
   expect(h.uni.showToast).not.toHaveBeenCalled();
+});
+
+it.each(["关闭浮窗", "点掉标签", "直接发送"])("未选提示词时%s，原草稿按原类型发送", (action) => {
+  const h = harness();
+  h.composer.inputText.value = "已有草稿";
+  h.composer.quickCreateKind.value = "lightApp";
+  expect(h.composer.quickCreateLabel.value).toBe("Mobile.TaskCenter.taskAi");
+  if (action == "关闭浮窗") h.composer.closeGuidePromptSheet();
+  if (action == "点掉标签") h.composer.removeQuickCreateLabel();
+  if (action != "直接发送") expect(h.composer.quickCreateLabel.value).toBe("Mobile.ImCreate.lightApp");
+  h.view.delivery.handleSend();
+  expect(h.composer.guidePromptVisible.value).toBe(false);
+  expect(JSON.parse(h.request.mock.calls[0][0].data)).toMatchObject({ bizType: "lightApp", body: { text: "已有草稿" } });
 });
 
 it("关闭任务标签后同一段文字按无 bizType 的普通消息发送", () => {

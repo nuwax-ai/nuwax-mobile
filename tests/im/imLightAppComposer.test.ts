@@ -40,7 +40,7 @@ it.each([
   { action: "lightApp", bizType: "LightApp", titleKey: "Mobile.ImCreate.lightApp", label: "Mobile.ImCreate.lightApp" },
   { action: "bot", bizType: "BotScene", titleKey: "Mobile.ImCreate.botFormTitle", label: "Mobile.ImCreate.bot" },
   { action: "inspiration", bizType: "Inspiration", titleKey: "Mobile.Chat.inspiration", label: "" },
-])("按住说话态选择 $bizType 的提示词后回填文案和对应标签", ({ action, bizType, titleKey, label }) => {
+])("按住说话态打开 $bizType 引导并选择提示词", ({ action, bizType, titleKey, label }) => {
   const Composer = loadUtsClass("pages/message/components/chat-view-runtime/chat-composer.uts", "ChatComposer", {
     ref: (value: unknown) => ({ value }),
     computed: (read: () => unknown) => ({ get value() { return read(); } }),
@@ -85,10 +85,12 @@ it.each([
   } else {
     composer.handleImCreation(action, "guide", "");
   }
-  if (action == "lightApp") expect(composer.voiceMode.value).toBe(false);
+  expect(composer.voiceMode.value).toBe(action == "inspiration");
   expect(composer.guidePromptVisible.value).toBe(true);
   expect(composer.guidePromptBizType.value).toBe(bizType);
   expect(composer.guidePromptTitleKey.value).toBe(titleKey);
+  expect(composer.quickCreateLabel.value).toBe(label);
+  expect(composer.inputText.value).toBe("");
   const prompt = "帮我整理近一周的收支并按分类汇总。";
   composer.handleGuidePromptSelected(prompt);
   expect(composer.guidePromptVisible.value).toBe(false);

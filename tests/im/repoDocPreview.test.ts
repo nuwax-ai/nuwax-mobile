@@ -100,6 +100,28 @@ it("打开已缓存会话时只提前检查末屏最近一个文档，过期的�
   finish({ title: "旧文档", excerpt: "", owner: "", iconFileName: "", permissionKey: "", inaccessible: false });
   await Promise.resolve();
   expect(latest.repoDocLinks[0].title).toBe("");
+  expect(timeline.repoDocTick.value).toBe(0);
+});
+
+it("缓存文档预览回包应用后递增卡片版本号，驱动 Android 重建卡片", async () => {
+  let finish!: (preview: unknown) => void;
+  const load = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, parseImRepoDocLinks, applyImRepoDocPreview,
+    resolveRepoRequestOrigin: () => origin, loadImRepoDocPreview: load,
+    createListDiagnosticPerformance: () => ({}),
+  }, "APP-ANDROID");
+  const timeline = new Timeline({
+    session: { isChatCurrent: () => true, pageSessionStamp: "user-a" },
+    gestures: { pullEntryDialog: false },
+  });
+  const latest = Object.assign(new ImMsgRow(), { msgId: "latest", bodyText: "/repo/doc/second" });
+  timeline.messages.value = [latest];
+  timeline.prepareCachedEntryRepoDoc();
+  finish({ title: "已授权文档", excerpt: "摘要", owner: "作者", iconFileName: "doc.docx", permissionKey: "Mobile.ImDocCard.view", inaccessible: false });
+  await Promise.resolve();
+  expect(latest.repoDocLinks[0]).toMatchObject({ resolving: false, title: "已授权文档", excerpt: "摘要" });
+  expect(timeline.repoDocTick.value).toBe(1);
 });
 
 describe("聊天资料库卡片权限", () => {

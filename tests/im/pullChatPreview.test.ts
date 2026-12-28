@@ -1,18 +1,26 @@
 import { expect, it, vi } from "vitest";
 import { loadUtsClass } from "./runtimeHarness";
+import { IMAGE_AVATAR_WIDTH, imageWidthVariant } from "../../utils/im/imageWidthVariant.uts";
 
 function fixture() {
   let session = "a";
   const readChatSnapshot = vi.fn();
+  const resolved = new Map<string, string>();
+  const paths = new Map<string, string>();
+  const peekLocalChatAvatar = vi.fn((url: string) => paths.get(url) ?? "");
+  const me = { userId: "self", displayName: "用户", avatar: "" };
   const cache = loadUtsClass("utils/im/imChatCache.uts",
     "({peekPullChatRecords, getCachedChatRecords, setCachedChatRecords, invalidateCachedChatRecords, rememberReceivedChatRecord})",
     { getImSessionStamp: () => session, readChatSnapshot }, "APP-HARMONY");
   const preview = loadUtsClass("pages/message/components/pull-chat-preview.uts", "pullChatPreview", {
     peekPullChatRecords: cache.peekPullChatRecords,
-    getCachedMyInfo: () => ({ userId: "self", displayName: "用户" }),
+    getCachedMyInfo: () => me,
+    currentListAvatars: () => ({ resolved }), peekLocalChatAvatar, imageWidthVariant, IMAGE_AVATAR_WIDTH,
+    isLocalAvatarPath: loadUtsClass("utils/im/useAvatarFallback.uts", "isLocalAvatarPath", {}),
+    isBundledStaticPath: (url: string) => url.startsWith("/static/"), isRemoteSvgUrl: (url: string) => url.endsWith(".svg"),
     ...loadUtsClass("utils/im/defaultAvatar.uts", "({defaultAvatarInitial, defaultAvatarTone})", {}),
   }, "APP-HARMONY");
-  return { cache, preview, readChatSnapshot, switchAccount() { session = "b"; } };
+  return { cache, preview, readChatSnapshot, resolved, paths, me, peekLocalChatAvatar, switchAccount() { session = "b"; } };
 }
 
 const target = { convId: "c", lastMsgSeq: 7, lastMsgDigest: "会话的最新摘要" };
@@ -55,4 +63,35 @@ it("撤回、不可见内容和失效快照不会进入预览", () => {
   expect(preview("c", target)).toMatchObject([{ text: "消息4" }]);
   cache.invalidateCachedChatRecords("c");
   expect(preview("c", target)).toEqual([]);
+});
+
+it("下拉时对端借用列表本地图，本人同步取 192 缓存，重复行只查一次", () => {
+  const f = fixture();
+  const agent = { ...target, convType: 1, peerUserId: "assistant", avatarUrl: "/api/user/avatar/1/agent" };
+  f.me.avatar = "/api/f/s3/user.jpg";
+  f.resolved.set(agent.avatarUrl, "file:///data/agent.jpg");
+  f.paths.set(f.me.avatar + "?w=192", "/data/user.jpg");
+  f.cache.setCachedChatRecords("c", [4, 5, 6, 7].map(message));
+  const rows = f.preview("c", agent);
+  expect(rows.map((row: any) => row.avatarPath)).toEqual([
+    "/data/user.jpg", "file:///data/agent.jpg", "/data/user.jpg", "file:///data/agent.jpg",
+  ]);
+  expect(f.peekLocalChatAvatar).toHaveBeenCalledExactlyOnceWith(f.me.avatar + "?w=192", "c");
+  expect(JSON.stringify(rows)).not.toContain("/api/");
+  expect(f.readChatSnapshot).not.toHaveBeenCalled();
+});
+
+it("未命中的发送者头像只留位置，不把远程地址或群头像带进手势预览", () => {
+  const f = fixture();
+  const raw = "/api/user/avatar/1/snapshot";
+  f.resolved.set(raw, "https://example.org/remote.jpg");
+  f.cache.setCachedChatRecords("c", [
+    { ...message(5), senderAvatar: raw }, { ...message(6), senderAvatar: "/static/me.jpg" }, message(7),
+  ]);
+  const rows = f.preview("c", { ...target, convType: 2, peerUserId: "assistant", avatarUrl: "/static/group.jpg" });
+  expect(rows).toMatchObject([
+    { avatarPath: "", pendingAvatar: true }, { avatarPath: "/static/me.jpg", pendingAvatar: false },
+    { avatarPath: "", pendingAvatar: false, initial: "智" },
+  ]);
+  expect(JSON.stringify(rows)).not.toMatch(/snapshot|remote\.jpg|group\.jpg/);
 });

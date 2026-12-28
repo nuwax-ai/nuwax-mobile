@@ -8,7 +8,11 @@ vi.mock('../constants/config.uts', () => ({
   getApiBaseUrl: () => state.base, getVoxBaseUrl: () => state.base,
   LOGIN_WHITELIST_URL: [], clearStoragePreservingApiBaseUrl: state.clear,
 }));
-vi.mock('../utils/authSession.uts', () => ({ bootstrapH5AccessTokenFromUrl: vi.fn(), applyBearerAuthorization: state.bearer }));
+vi.mock('../utils/authSession.uts', () => ({
+  bootstrapH5AccessTokenFromUrl: vi.fn(),
+  applyBearerAuthorization: state.bearer,
+  hasH5CookieLoginSession: () => false,
+}));
 vi.mock('../utils/system.uts', () => ({ handleExternalLink: vi.fn() }));
 vi.mock('../utils/common.uts', () => ({ getCurrentPageFullPath: () => '/pages/message/message' }));
 vi.mock('../utils/authNavigation.uts', () => ({

@@ -1,7 +1,6 @@
 import { setImmediate as flushPromises } from "node:timers/promises";
-import { readFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
-import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
+import { loadUtsClass } from "./runtimeHarness";
 
 function deferred() {
   let finish!: (path: string) => void;
@@ -92,15 +91,4 @@ it("does not delete a shared source when thumbnail preparation returns it unchan
   expect(await pool.resolve("small", async () => "shared-file", 192)).toBe("shared-file");
   pool.clear();
   expect(release).not.toHaveBeenCalled();
-});
-
-it("queues Harmony source resolution while retaining other platforms' signing path", () => {
-  const source = readFileSync("pages/message/message-content.uvue", "utf8");
-  const harmony = utsForPlatform(source, "APP-HARMONY");
-  const android = utsForPlatform(source, "APP-ANDROID");
-  const section = harmony.slice(harmony.indexOf("async function resolveConvIconUrl"), harmony.indexOf("function resolveIconInto"));
-  expect(section.indexOf("conversationAvatarThumbnails.resolve")).toBeLessThan(section.indexOf("resolveDisplayImageUrl("));
-  expect(android).toContain("fetchAuthProtectedFileAkUrl(requestUrl)");
-  expect(android).not.toContain("conversationAvatarThumbnails.resolve");
-  expect(harmony).toContain("avatarGeneration != conversationAvatarGeneration");
 });

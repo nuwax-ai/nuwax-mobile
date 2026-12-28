@@ -1,0 +1,119 @@
+import { getImSessionStamp } from "./imSessionScope";
+import { getLocalMediaCacheRevision } from "./localMediaCache";
+import { IMAGE_AVATAR_WIDTH, imageWidthVariant } from "./imageWidthVariant";
+import { fetchAuthProtectedFileAkUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl } from "@/utils/authProtectedFileUrl";
+import { isRemoteSvgUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+// #ifdef APP-ANDROID || APP-IOS
+import { localMediaResourceKey } from "./localMediaIndex";
+import { getApiBaseUrl } from "@/constants/config";
+// #endif
+// #ifdef APP-HARMONY
+import { resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+import { ConversationAvatarThumbnails } from "./conversationAvatarThumbnails";
+// #endif
+
+export function conversationAvatarUrl(convType: number, peerAvatar: string, avatar: string): string {
+  return convType == 1 && peerAvatar.length > 0 ? peerAvatar : avatar;
+}
+
+export function showFirstListAvatar(path: string): boolean {
+  // #ifdef APP-ANDROID || APP-IOS
+  return path.startsWith(`${uni.env.USER_DATA_PATH}/nuwax-media/`);
+  // #endif
+  // #ifndef APP-ANDROID || APP-IOS
+  return false;
+  // #endif
+}
+
+/** resolveDisplayImageUrl 回退原地址（resolved==rawUrl）时是否按失败处理（负缓存重试）。
+ * App 两端：svg 已直连透传（remoteSvgImage），回退原址是直连结果而非失败——注意
+ * /api/f/ 的 svg 会同时命中受保护条件，不排除就会掉进重试环导致 avatarDisplay
+ * 永远绑不上（2026-10-23 实测踩过：svg 行零 @load/@error、直落文案兜底）；仅非
+ * svg 受保护地址仍按失败走有限重试。其余平台：仅受保护地址按失败。 */
+export function iconResolveFallbackIsFailure(rawUrl: string): boolean {
+  // #ifdef APP-ANDROID || APP-IOS
+  return isAuthProtectedFileUrl(rawUrl) && !isRemoteSvgUrl(rawUrl);
+  // #endif
+  // #ifndef APP-ANDROID || APP-IOS
+  if (isAuthProtectedFileUrl(rawUrl)) return true;
+  return false;
+  // #endif
+}
+
+// 仅借用仍在栈中的消息页缓存。搜索页不能释放列表持有的缩略图和 blob。
+let activeList: ListAvatarCache | null = null;
+
+export function currentListAvatars(): ListAvatarCache | null {
+  const list = activeList;
+  return list != null && list.isCurrent() ? list : null;
+}
+
+export class ListAvatarCache {
+  readonly resolved = new Map<string, string>();
+  readonly requests = new Map<string, Promise<string>>();
+  private readonly session = getImSessionStamp();
+  private revision = getLocalMediaCacheRevision();
+  private disposed = false;
+  // #ifdef APP-HARMONY
+  private readonly thumbnails = new ConversationAvatarThumbnails();
+  // #endif
+
+  shareWithSearch(): void {
+    activeList = this;
+  }
+
+  isCurrent(): boolean {
+    return !this.disposed && this.session == getImSessionStamp() && this.revision == getLocalMediaCacheRevision();
+  }
+
+  clear(): void {
+    // #ifdef APP-HARMONY
+    this.thumbnails.clear();
+    // #endif
+    this.resolved.forEach((url: string): void => { releaseDisplayImageUrl(url); });
+    this.resolved.clear();
+    this.requests.clear();
+    this.revision = getLocalMediaCacheRevision();
+  }
+
+  dispose(): void {
+    if (activeList == this) activeList = null;
+    this.disposed = true;
+    this.clear();
+  }
+
+  /** 位图先取持久缓存。Android/iOS 未命中可换签名直链，鸿蒙鉴权下载与缩略解码共用限流队列。 */
+  async resolve(rawUrl: string, size: number): Promise<string> {
+    const requestUrl = imageWidthVariant(rawUrl, IMAGE_AVATAR_WIDTH);
+    // #ifdef APP-ANDROID || APP-IOS
+    const cached = await resolveCachedDisplayImageUrl(requestUrl, size, size, "avatar");
+    if (cached.length > 0) return cached;
+    // 动态头像刚才已走过下载与完整性检查，失败后交给逐地址退避，不立即再下载一次。
+    if (!isRemoteSvgUrl(rawUrl) && localMediaResourceKey(rawUrl, getApiBaseUrl()).startsWith("/api/user/avatar/")) return "";
+    // #endif
+    // #ifdef APP-HARMONY
+    return await this.thumbnails.resolve(rawUrl, async (): Promise<string> => {
+      const resolved = await resolveDisplayImageUrl(requestUrl, size, size, "avatar");
+      if (resolved == requestUrl && isAuthProtectedFileUrl(rawUrl) && !isRemoteSvgUrl(rawUrl)) return "";
+      if (isRemoteSvgUrl(rawUrl)) return resolved;
+      let source = resolved;
+      if (source.startsWith("/") && !source.startsWith("/data/") && !source.startsWith("/static/")) {
+        source = resolveAuthProtectedFileFetchUrl(source);
+      }
+      return source;
+    }, IMAGE_AVATAR_WIDTH, !isRemoteSvgUrl(rawUrl));
+    // #endif
+    // #ifndef APP-HARMONY
+    if (isAuthProtectedFileUrl(rawUrl) && !isRemoteSvgUrl(rawUrl)) {
+      try {
+        return await fetchAuthProtectedFileAkUrl(requestUrl);
+      } catch (_e) {
+        // 换链失败时继续走鉴权下载。
+      }
+    }
+    const resolved = await resolveDisplayImageUrl(requestUrl, size, size, "avatar");
+    if (resolved == requestUrl && isAuthProtectedFileUrl(rawUrl) && !isRemoteSvgUrl(rawUrl)) return rawUrl;
+    return resolved;
+    // #endif
+  }
+}

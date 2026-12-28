@@ -82,3 +82,48 @@ it("retains the group-member cursor after a rejected request and resumes without
   expect(fetch.mock.calls).toEqual([["g", "page2"], ["g", "page2"]]);
   expect(chainFailed.value).toBe(false);
 });
+
+it("matches search rows by conversation id and type, and never borrows a personal avatar for a group", () => {
+  const convBriefs = ref([]);
+  const scope = { convBriefs, ConvBrief: class {}, readString: (obj, key) => obj[key] ?? "",
+    readNumber: (obj, key, fallback) => obj[key] ?? fallback,
+    conversationAvatarUrl: loadUtsClass("utils/im/listAvatar.uts", "conversationAvatarUrl", {}, "APP-ANDROID") };
+  const page = handlers(readFileSync("subpackages/pages/im-search/im-search.uvue", "utf8"),
+    ["readBriefs", "briefOf", "briefAvatar", "convAvatar", "msgAvatarSrc", "groupAvatar", "contactAvatar"], scope);
+  const row = {convId: "1", convType: 1, avatarRaw: "", name: "taskagent1110"};
+  expect(page.convAvatar(row)).toBe("");
+  convBriefs.value = page.readBriefs([
+    {convId: "1", peerName: row.name, peerAvatar: "flower", avatar: "generic"},
+    {convId: "2", name: row.name, convType: 2, peerAvatar: "wrong", avatar: "group"},
+  ]);
+  expect(page.convAvatar(row)).toBe("flower");
+  expect(page.contactAvatar({avatarRaw: "", p2pConvId: "1"})).toBe("flower");
+  expect(page.msgAvatarSrc(row)).toBe("flower");
+  expect(page.convAvatar({...row, avatarRaw: "new"})).toBe("new");
+  expect(page.groupAvatar({...row, kind: "group"})).toBe("");
+  expect(page.groupAvatar({...row, kind: "group", convId: "2"})).toBe("group");
+  expect(page.groupAvatar({...row, kind: "team", convId: "2"})).toBe("");
+});
+
+it("shows a cached search avatar immediately and ignores the previous row's late result", async () => {
+  let finish!: (path: string) => void;
+  const resolve = vi.fn(() => new Promise<string>(done => { finish = done; }));
+  const avatars = { cached: raw => raw === "flower" ? "/cache/flower" : "", blocked: raw => raw === "missing", resolve };
+  const display = ref(""), failed = ref(false), props = {source: "rabbit"};
+  const {bind} = handlers(readFileSync("subpackages/pages/im-search/search-avatar.uvue", "utf8"), ["bind"],
+    { avatars, props, display, failed, version: 0 });
+  bind(props.source);
+  props.source = "flower";
+  bind(props.source);
+  expect(display.value).toBe("/cache/flower");
+  finish("/cache/rabbit");
+  await flushPromises();
+  expect(display.value).toBe("/cache/flower");
+  props.source = "missing";
+  bind(props.source);
+  expect(display.value).toBe("");
+  expect(failed.value).toBe(true);
+  bind("");
+  expect(failed.value).toBe(false);
+  expect(resolve).toHaveBeenCalledExactlyOnceWith("rabbit");
+});

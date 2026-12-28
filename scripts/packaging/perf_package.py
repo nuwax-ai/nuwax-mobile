@@ -3,6 +3,8 @@ import argparse
 import fcntl
 import json
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -103,6 +105,15 @@ def build(platforms, export, version, serial):
         summary["totalSeconds"] = round(time.monotonic() - started, 2)
         (folder / "timings.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, ensure_ascii=False), flush=True)
+        if os.environ.get("NUWAX_OUT_SKIP_AUTO_CLEAN") != "1":
+            keep = max(1, int(os.environ.get("NUWAX_OUT_KEEP_PACKAGES") or "2"))
+            runs = sorted(
+                (p for p in OUT.iterdir() if p.is_dir() and re.match(r"^\d{8}-\d{6}-", p.name) and p != folder),
+                key=lambda p: (p.stat().st_mtime, p.name),
+                reverse=True,
+            )
+            for old in runs[max(0, keep - 1):]:
+                shutil.rmtree(old, ignore_errors=True)
 
 
 if __name__ == "__main__":

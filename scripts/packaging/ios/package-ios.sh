@@ -148,3 +148,6 @@ else
 fi
 shasum -a 256 "$package_dir/$ipa_name" > "$package_dir/$ipa_name.sha256"
 echo "Signed full Nuwax App: $package_dir/$ipa_name (not installed or uploaded)"
+if [[ "${NUWAX_OUT_SKIP_AUTO_CLEAN:-0}" != 1 && -f "$repo_root/scripts/clean-out.mjs" ]] && command -v node >/dev/null 2>&1; then
+  node "$repo_root/scripts/clean-out.mjs" --auto --quiet || true
+fi

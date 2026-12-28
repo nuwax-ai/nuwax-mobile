@@ -10,6 +10,7 @@ uni-app x（Vue 3 + UTS），入口为 `main.uts`、`App.uvue`、`pages.json`。
 - 跨端与 PC Web 同步，以两端最新 `feat-YYYY.MM[.DD]` 需求线为准。可在当前 feat 分支直接提交，无需另开分支或 PR。保留 dev 和旧分支。未经确认不得直接提交到 main、master、dev、release/*。
 - 产品分支按[分支规范](docs/engineering/mobile-branch-policy.md)从对应 release 派生、合回。开源 nuwa-basic 可合 main 和生产线 nuwa-zhuoda，桌搭专属提交禁止进入 basic / main。临时排查用 `codex/<type>-<slug>`，用完删除。
 - 默认在主工作区开发。确需隔离时最多建 1 个临时 worktree，用完立即 `git worktree remove`。禁止将 /tmp 或临时 worktree 导入 HBuilderX。
+- 禁止在 `out/` 滞留临时验证、抓包或源码副本目录，用完立即删除；`pnpm out:clean` 可回收过期产物和旧包（自动保护活跃进程、离线 SDK 和音频库缓存）。
 - 只提交源码和文档，构建产物仅允许 `unpackage/dist/build/web/`。勿提交日志、.env*、证书。提交用 `type(scope): 中文描述`，type 取 feat、fix、perf、refactor、docs、test、build、chore、revert，修复尽量带编号。
 - 每次提交或合并后都要先 fetch 两端，保留双方提交，推送对应分支到两端并回读核对 HEAD。单端失败保留现场并补齐，未同步不得报完成。共享分支禁止强推或改写历史。误提交或误推到错误分支立即告知用户，勿自行 reset 或强推。
 

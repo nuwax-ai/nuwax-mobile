@@ -294,7 +294,7 @@ it("keeps Harmony Discover top pulls on one gesture path through release and can
 
 it("opens the cloud assistant from the message pull and falls back when it is absent", () => {
   const source = forPlatform(messageList, "APP-ANDROID");
-  const start = source.indexOf("  const pullChatTargetUrl =");
+  const start = source.indexOf("  const pullCloudAssistant =");
   const targetSelection = source.slice(start, source.indexOf("  function buildAgentChatUrl", start));
   const defaultUrl = "/pages/message/chat?convId=default&convType=1&agentId=10&pullEntry=1";
   const cloud = { convId: "9123456789123456789", convType: 1, tag: "CloudAssistant",
@@ -337,13 +337,16 @@ it("鸿蒙合并会话刷新期间的短暂切换，下拉时立即使用最新�
   const source = forPlatform(messageList, "APP-HARMONY");
   const emit = vi.fn();
   const target = { value: "first" };
+  const assistant = { convId: "third", lastMsgDigest: "当前智能体的消息" };
+  let session = "user";
   const pull = execute(`
     let messagePageDisposed = false;
     let change;
     function watch(_target, fn) { change = fn; }
     ${source.slice(source.indexOf("  let pullTargetTimer"), source.indexOf("  function buildAgentChatUrl"))}
     return { change, start: handlePullGestureStart };
-  `, { emit, pullChatTargetUrl: target, isAppInBackground: () => false });
+  `, { emit, pullChatTargetUrl: target, isAppInBackground: () => false,
+    pullCloudAssistant: { value: assistant }, messagePageSession: session, getImSessionStamp: () => session });
   pull.change("first", "");
   expect(emit).toHaveBeenCalledWith("prepare-pull-chat", "first");
   emit.mockClear();
@@ -359,7 +362,11 @@ it("鸿蒙合并会话刷新期间的短暂切换，下拉时立即使用最新�
   pull.change(target.value, "second");
   pull.start();
   vi.advanceTimersByTime(300);
-  expect(emit.mock.calls).toEqual([["prepare-pull-chat", "third"], ["pull-gesture-start", true]]);
+  expect(emit.mock.calls).toEqual([["prepare-pull-chat", "third"], ["pull-gesture-start", true, assistant]]);
+  emit.mockClear();
+  session = "another";
+  pull.start();
+  expect(emit).not.toHaveBeenCalled();
 });
 
 it("鸿蒙切后台不派发预载聊天目标，回前台只派发最新目标", () => {
@@ -536,6 +543,7 @@ it.each([
     const paint = vi.fn();
     const mount = vi.fn();
     const previewUrl = { value: "" };
+    const previewRows = { value: [] };
     const fallback = { value: "" };
     const shellNode = { style: { setProperty: (_: string, value: string) => paint(value) } };
     const currentShell = { value: shellNode as typeof shellNode | null };
@@ -581,6 +589,7 @@ it.each([
       makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare: mount, recordDiagnosticMeasurements() {},
       samplePullChatReuse() {},
       pullPreviewUrl: previewUrl, pullPreviewEl: { value: null }, pullShellEl: currentShell,
+      pullPreviewRows: previewRows, pullChatPreview: (convId: string) => [convId],
       pullDiagnostics: { start() {}, move() {}, record() {}, reject() {} }, pullShellFallback: fallback, uni: { getElementById: () => null },
       invalidateShellHome() {}, placeShellHome() {}, clearStageAnimationTimer() {}, setStageTransition() {},
       setStageHitTesting() {}, setAndroidScrollInteractionEnabled() {}, hidePreparedChat() {}, resetHarmonyStageStyles() {},
@@ -640,8 +649,10 @@ it.each([
       }
       stage.start();
       stage.move(12);
+      expect(previewRows.value).toEqual(["42"]);
       stage.end(12, 0);
       vi.advanceTimersByTime(200);
+      expect(previewRows.value).toEqual([]);
       expect(mount).not.toHaveBeenCalled();
       stage.start();
       stage.move(distance);
@@ -652,11 +663,13 @@ it.each([
       stage.pullChatRef.value = { $callMethod: call };
       flush();
       stage.settled(generation - 1);
+      expect(previewRows.value).toEqual(["42"]);
       expect(commit).not.toHaveBeenCalled();
       stage.settled(generation);
       stage.settled(generation);
       expect(commit).toHaveBeenCalledOnce();
       expect(previewUrl.value).toBe("");
+      expect(previewRows.value).toEqual([]);
 
       // 关闭后卸载旧实例，再次下拉只初始化一次；旧回调不能提交新会话。
       stage.reset(false);

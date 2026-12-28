@@ -416,8 +416,8 @@ import LiveKitClient
         }
     }
     private func wireString(_ value: Any?) -> String { value.map { String(describing: $0) } ?? "" }
-    private func frame(_ op: Int, _ body: [String: Any] = [:]) -> String {
-        let data = try? JSONSerialization.data(withJSONObject: ["v": 1, "op": op, "reqId": UUID().uuidString, "ts": Int64(Date().timeIntervalSince1970 * 1000), "body": body])
+    private func frame(_ op: Int, _ body: [String: Any] = [:], reqId: String = UUID().uuidString) -> String {
+        let data = try? JSONSerialization.data(withJSONObject: ["v": 1, "op": op, "reqId": reqId, "ts": Int64(Date().timeIntervalSince1970 * 1000), "body": body])
         return String(data: data ?? Data(), encoding: .utf8) ?? ""
     }
     /** Separate IM tab keeps the app's ordinary device route and push registration intact. */
@@ -433,6 +433,8 @@ import LiveKitClient
                 self.trace("control opening")
                 socket.resume()
                 var heartbeat: Task<Void, Never>?
+                var pongTimeout: Task<Void, Never>?
+                var pendingPingId: String?
                 var rejected = false
                 let handshake = Task { @MainActor in
                     do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
@@ -448,19 +450,46 @@ import LiveKitClient
                         let body = env["body"] as? [String: Any] ?? [:]
                         switch env["op"] as? Int ?? 0 {
                         case 1001:
+                            guard heartbeat == nil else { continue receive }
                             self.trace("control authenticated")
-                            handshake.cancel(); heartbeat?.cancel(); retry = 1_000_000_000
-                            let interval = UInt64(max(5, min(60, body["heartbeatInterval"] as? Int ?? 30))) * 1_000_000_000
+                            handshake.cancel()
+                            retry = 1_000_000_000
+                            let interval = UInt64(max(5, min(300, body["heartbeatInterval"] as? Int ?? 30))) * 1_000_000_000
                             heartbeat = Task { @MainActor in
                                 while !Task.isCancelled {
-                                    do { try await Task.sleep(nanoseconds: interval); try await socket.send(.string(self.frame(2000))); socket.sendPing { error in if error != nil { socket.cancel(with: .goingAway, reason: nil) } } }
-                                    catch { socket.cancel(with: .goingAway, reason: nil); return }
+                                    do {
+                                        try await Task.sleep(nanoseconds: interval)
+                                        try Task.checkCancellation()
+                                        guard pendingPingId == nil else { continue }
+                                        let reqId = UUID().uuidString
+                                        pendingPingId = reqId
+                                        pongTimeout = Task { @MainActor in
+                                            do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
+                                            guard !Task.isCancelled, pendingPingId == reqId, self.imSocket === socket else { return }
+                                            self.diagnostic("control", "heartbeat_timeout", category: "error")
+                                            socket.cancel(with: .goingAway, reason: nil)
+                                        }
+                                        try await socket.send(.string(self.frame(2000, reqId: reqId)))
+                                    } catch {
+                                        if !Task.isCancelled { self.trace("control heartbeat send failed") }
+                                        socket.cancel(with: .goingAway, reason: nil)
+                                        return
+                                    }
                                 }
+                            }
+                        case 2001:
+                            if let reqId = pendingPingId, env["reqId"] as? String == reqId {
+                                pendingPingId = nil
+                                pongTimeout?.cancel()
+                                pongTimeout = nil
                             }
                         case 1002, 9000:
                             rejected = true; self.trace("control rejected")
                             let kicked = (env["op"] as? Int) == 9000
-                            if kicked || config["accessToken"] as? String == self.configuration["accessToken"] as? String {
+                            // Keep retryable CONNECT_REJECT codes aligned with utils/im/imProtocol.uts.
+                            let code = body["code"] as? String ?? env["code"] as? String
+                            let retryable = code == "IM_90002" || code == "IM_10503"
+                            if kicked || (!retryable && config["accessToken"] as? String == self.configuration["accessToken"] as? String) {
                                 self.invalidateSession(kicked ? "sessionReplaced" : "sessionExpired")
                             }
                             socket.cancel(with: .normalClosure, reason: nil)
@@ -476,7 +505,10 @@ import LiveKitClient
                         if rejected { break }
                     }
                 } catch { self.trace("control connection failed") }
-                handshake.cancel(); heartbeat?.cancel(); socket.cancel(with: .goingAway, reason: nil)
+                handshake.cancel()
+                heartbeat?.cancel()
+                pongTimeout?.cancel()
+                socket.cancel(with: .goingAway, reason: nil)
                 if self.imSocket === socket { self.imSocket = nil }
                 if Task.isCancelled || (rejected && run != self.generation) { return }
                 try? await Task.sleep(nanoseconds: retry); retry = min(30_000_000_000, retry * 2)

@@ -1180,35 +1180,68 @@ object VoipBridge {
                 val closed = CompletableDeferred<Unit>()
                 var rejected = false
                 var heartbeat: Job? = null
-                var lastFrame = System.currentTimeMillis()
-                fun frame(op: Int, body: JSONObject = JSONObject()) = JSONObject().put("v", 1).put("op", op).put("reqId", UUID.randomUUID().toString()).put("ts", System.currentTimeMillis()).put("body", body).toString()
+                var pongTimeout: Job? = null
+                var pendingPingId: String? = null
+                fun frame(op: Int, body: JSONObject = JSONObject(), reqId: String = UUID.randomUUID().toString()) =
+                    JSONObject().put("v", 1).put("op", op).put("reqId", reqId)
+                        .put("ts", System.currentTimeMillis()).put("body", body).toString()
                 val base = settings.getString("apiBaseUrl").replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
                 val request = Request.Builder().url(base + "/instant-message/ws").header("Sec-WebSocket-Protocol", "im-v1").build()
                 val socket = streamHttp.newWebSocket(request, object : WebSocketListener() {
                     override fun onOpen(ws: WebSocket, response: Response) {
                         trace("control socket opened")
                         if (run == generation) scope.launch { if (run == generation) diagnostic("control", "opened") }
-                        ws.send(frame(1000, JSONObject().put("token", settings.getString("accessToken")).put("deviceId", settings.getString("deviceId").substringBefore('#') + "#voip").put("platform", "android").put("lastAckSeq", 0)))
+                        val connect = JSONObject().put("token", settings.getString("accessToken"))
+                            .put("deviceId", settings.getString("deviceId").substringBefore('#') + "#voip")
+                            .put("platform", "android").put("lastAckSeq", 0)
+                        if (!ws.send(frame(1000, connect))) closed.complete(Unit)
                     }
                     override fun onMessage(ws: WebSocket, text: String) { scope.launch {
                         if (run != generation || imSocket !== ws) return@launch
                         try {
-                            lastFrame = System.currentTimeMillis()
                             val envelope = JSONObject(text); val body = envelope.optJSONObject("body") ?: JSONObject()
                             when (envelope.optInt("op")) {
                                 1001 -> {
                                     trace("control authenticated")
                                     diagnostic("control", "authenticated")
                                     noteRingingOverdue("overdue_control")
-                                    retry = 1000L; heartbeat?.cancel()
-                                    val interval = body.optLong("heartbeatInterval", 30).coerceIn(5, 60) * 1000
-                                    heartbeat = launch { while (isActive) { delay(interval); if (System.currentTimeMillis() - lastFrame > interval * 2) { diagnostic("control", "heartbeat_timeout", "none", "error"); ws.cancel(); closed.complete(Unit); break }; ws.send(frame(2000)) } }
+                                    if (heartbeat != null) return@launch
+                                    retry = 1000L
+                                    val interval = body.optLong("heartbeatInterval", 30).coerceIn(5, 300) * 1000
+                                    heartbeat = launch {
+                                        while (isActive) {
+                                            delay(interval)
+                                            if (pendingPingId != null) continue
+                                            val reqId = UUID.randomUUID().toString()
+                                            pendingPingId = reqId
+                                            if (!ws.send(frame(2000, reqId = reqId))) {
+                                                trace("control heartbeat send failed")
+                                                closed.complete(Unit)
+                                                break
+                                            }
+                                            pongTimeout = launch {
+                                                delay(10_000L)
+                                                diagnostic("control", "heartbeat_timeout", "none", "error")
+                                                closed.complete(Unit)
+                                            }
+                                        }
+                                    }
+                                }
+                                2001 -> {
+                                    if (pendingPingId != null && envelope.optString("reqId") == pendingPingId) {
+                                        pendingPingId = null
+                                        pongTimeout?.cancel()
+                                        pongTimeout = null
+                                    }
                                 }
                                 1002, 9000 -> {
                                     trace("control rejected")
                                     val op = envelope.optInt("op")
                                     diagnostic("control", "rejected", "none", "error", op.toLong())
-                                    rejected = op == 9000 || settings.optString("accessToken") == config.optString("accessToken")
+                                    // Keep retryable CONNECT_REJECT codes aligned with utils/im/imProtocol.uts.
+                                    val code = body.optString("code", envelope.optString("code"))
+                                    val retryable = code == "IM_90002" || code == "IM_10503"
+                                    rejected = op == 9000 || (!retryable && settings.optString("accessToken") == config.optString("accessToken"))
                                     if (rejected) emit("error", "code", "CALL_CONTROL_REJECTED")
                                     ws.close(1000, null); closed.complete(Unit)
                                 }
@@ -1237,7 +1270,12 @@ object VoipBridge {
                 })
                 imSocket = socket
                 try { withTimeoutOrNull(10000) { while (heartbeat == null && !closed.isCompleted) delay(100) }; if (heartbeat == null) socket.cancel(); else closed.await() }
-                finally { heartbeat?.cancel(); socket.cancel(); if (imSocket === socket) imSocket = null }
+                finally {
+                    heartbeat?.cancel()
+                    pongTimeout?.cancel()
+                    socket.cancel()
+                    if (imSocket === socket) imSocket = null
+                }
                 if (rejected) return@launch
                 if (run == generation) diagnostic("control", "retry", "none", "other", retry)
                 delay(retry); retry = (retry * 2).coerceAtMost(30000)

@@ -54,10 +54,14 @@ it.each(["短按", "滑动", "触摸取消"])("鸿蒙头像%s不会插入提及�
   expect(focusChatInput).not.toHaveBeenCalled();
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "H5"])("%s 长按头像满 500ms 即触发提及", async platform => {
+it.each(["APP-ANDROID", "APP-IOS", "H5"])("%s 长按满 500ms 即提及，抬手后无须原生指针事件", async platform => {
   const { gestures, appendMentionText, focusChatInput } = fixture(platform);
   gestures.handleAvatarPress(0, sender, touch());
   await vi.advanceTimersByTimeAsync(500);
+  expect(appendMentionText).toHaveBeenCalledOnce();
+  gestures.handleAvatarPress(2, sender, {});
+  gestures.handleAvatarTap(sender, {});
+  await vi.advanceTimersByTimeAsync(0);
   expect(appendMentionText).toHaveBeenCalledExactlyOnceWith("昵称");
   expect(focusChatInput).toHaveBeenCalledOnce();
 });

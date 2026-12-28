@@ -531,6 +531,30 @@ it.each(["APP-ANDROID", "APP-IOS"])("%s reuses the prepared chat when the messag
   expect(update.mock.calls).toEqual([["syncPullPresentation", "New name", "changed"]]);
 });
 
+
+it("鸿蒙下拉等首帧时已经滑动，首帧完成后只等剩余动画", () => {
+  vi.useFakeTimers();
+  const shell = { value: "" };
+  const stage = execute(`
+    const PULL_COMMIT_DURATION_MS = 340, harmonyChatHiddenForTask = false;
+    let pullSlideEndsAt = 0;
+    const harmonyShellFadeStyle = {}, harmonyChatStyle = {}, harmonyTabBarStyle = {}, harmonyPullHintStyle = {};
+    const pullHintTopPx = 0, PULL_HINT_BACKGROUND_COLOR = "";
+    ${body(tabs,"harmonyTransition")}
+    ${body(forPlatform(tabs,"APP-HARMONY"),"startPullSlide")}
+    ${body(tabs,"remainingPullSlide")}
+    return { begin: startPullSlide, remaining: remainingPullSlide };
+  `, { harmonyShellStyle: shell, uni: { getWindowInfo: () => ({ windowHeight: 800 }) } });
+  stage.begin();
+  expect(shell.value).toContain("translateY(800px)");
+  vi.advanceTimersByTime(210);
+  expect(stage.remaining()).toBe(130);
+  stage.begin();
+  vi.advanceTimersByTime(600);
+  expect(stage.remaining()).toBe(0);
+  expect(stage.remaining()).toBe(0);
+});
+
 it.each([
   { platform: "APP-ANDROID", distance: 210, velocity: 0 },
   { platform: "APP-IOS", distance: 210, velocity: 0 },
@@ -546,6 +570,7 @@ it.each([
     const commit = vi.fn();
     const paint = vi.fn();
     const mount = vi.fn();
+    const slide = vi.fn();
     const previewUrl = { value: "" };
     const previewRows = { value: [] };
     const fallback = { value: "" };
@@ -566,7 +591,7 @@ it.each([
       let backgroundDeferredPullChatUrl = "", resumePrepareGuardUntil = 0, deferredPullChatSettling = false;
       const RESUME_PREPARE_GUARD_MS = 3000;
       const harmonyPullChatSettled = { value: false };
-      let harmonyPullSettleTimer = 0;
+      let harmonyPullSettleTimer = 0, pullSlideEndsAt = 0;
       let pullChatLayoutPending = false, pullChatLayoutTimer = 0, pullChatInitTimer = 0;
       let stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
       let pullArmed = false, pullReachedTrigger = false, pullHapticFired = false, harmonyPullCanOpenChat = true, harmonyDeferredPullChatUrl = "";
@@ -598,7 +623,7 @@ it.each([
       pullDiagnostics: { start() {}, move() {}, record() {}, reject() {} }, pullShellFallback: fallback, uni: { getElementById: () => null },
       invalidateShellHome() {}, placeShellHome() {}, clearStageAnimationTimer() {}, setStageTransition() {},
       setStageHitTesting() {}, setAndroidScrollInteractionEnabled() {}, hidePreparedChat() {}, resetHarmonyStageStyles() {},
-      firePullHaptic() {}, commitPullStage: commit, paint,
+      firePullHaptic() {}, commitPullStage: commit, startPullSlide: slide, paint,
       applyHarmonyPullFrame: (distance: number) => paint(`translateY(${distance}px)`),
     });
     const url = "/pages/message/chat?convId=42&pullEntry=1";
@@ -626,6 +651,9 @@ it.each([
       expect(previewUrl.value).toBe(url + "&peerId=3");
       expect(mount).not.toHaveBeenCalled();
       stage.end(distance, velocity);
+      expect(slide).toHaveBeenCalledOnce();
+      expect(mount).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(16);
       expect(mount).toHaveBeenCalledOnce();
       stage.pullChatRef.value = { $callMethod: call };
       flush();
@@ -662,11 +690,23 @@ it.each([
       stage.start();
       stage.move(distance);
       expect(previewUrl.value).toBe(assistant);
+      expect(slide).not.toHaveBeenCalled();
       stage.end(distance, velocity);
+      stage.reset(false);
+      vi.advanceTimersByTime(32);
+      expect(mount).not.toHaveBeenCalled();
+      slide.mockClear();
+      stage.start();
+      stage.move(distance);
+      stage.end(distance, velocity);
+      expect(slide).toHaveBeenCalledOnce();
+      expect(mount).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(16);
       expect(mount).toHaveBeenCalledOnce();
       const generation = stage.pullChatKey.value;
       stage.pullChatRef.value = { $callMethod: call };
       flush();
+      expect(slide).toHaveBeenCalledOnce();
       stage.settled(generation - 1);
       expect(previewRows.value).toEqual(["42"]);
       expect(commit).not.toHaveBeenCalled();
@@ -683,6 +723,8 @@ it.each([
       stage.start();
       stage.move(distance);
       stage.end(distance, velocity);
+      expect(slide).toHaveBeenCalledTimes(2);
+      vi.advanceTimersByTime(16);
       expect(mount).toHaveBeenCalledTimes(2);
       stage.pullChatRef.value = { $callMethod: call };
       flush();
@@ -714,6 +756,8 @@ it.each([
     expect(paint).toHaveBeenCalledWith("translateY(" + distance + "px)");
     expect(previewUrl.value).toBe("");
     stage.end(distance, velocity);
+    expect(slide).toHaveBeenCalledOnce();
+    expect(slide.mock.invocationCallOrder[0]).toBeLessThan(commit.mock.invocationCallOrder[0]);
     expect(commit).toHaveBeenCalledOnce();
 
     stage.reset(false);

@@ -661,6 +661,30 @@ describe("useReleaseDetachedDom on Harmony", () => {
     expect(settled).toHaveBeenCalledTimes(1);
   });
 
+  it("下拉预览连同后代回收，聊天外壳不重复扫描内容，重新接回的节点保留", () => {
+    const page = pageDocument();
+    const bubble = element("bubble", "TEXT");
+    const preview = element("preview", "VIEW", [bubble]);
+    const chat = element("chat", "VIEW");
+    const layer = element("layer", "VIEW", [chat]);
+    const scrim = element("scrim", "VIEW");
+    const disposed: string[] = [];
+    disposable([preview, bubble, layer, chat, scrim], disposed);
+    const release = loadUtsClass("utils/harmonyDomRelease.uts", "releaseDetachedLayer", {}, "APP-HARMONY");
+    for (const node of [preview, layer, scrim]) {
+      node.page = page.page;
+      detach(node);
+      release(node, "chat-window-origin", node === preview);
+    }
+    expect(disposed).toEqual([]);
+    scrim.isConnected = true;
+    page.pass();
+    page.frame();
+    expect(disposed).toEqual(["bubble", "preview", "layer"]);
+    release(scrim, "chat-window-origin", true);
+    expect(page.renders).toHaveLength(0);
+  });
+
   it("预载聊天换代后清理整页其它节点，已排队的消息行不重复释放，仍连接的节点不动", () => {
     const page = pageDocument();
     const disposed: string[] = [];

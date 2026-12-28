@@ -21,7 +21,7 @@
       </view>
       <!-- #endif -->
     </view>
-    <view v-if="pullChatPrepared" id="partner-pull-chat" class="tab-shell__chat-layer" :style="pullChatLayerStyle">
+    <view v-if="pullChatPrepared" ref="pullChatLayerEl" id="partner-pull-chat" class="tab-shell__chat-layer" :style="pullChatLayerStyle">
       <chat-view
         :key="pullChatKey"
         ref="pullChatRef"
@@ -41,7 +41,7 @@
     </view>
     <!-- 鸿蒙拖动期保留与 Android/iOS 一致的薄灰蒙层；提交时通过 v-if 直接卸载，
          不依赖原生 opacity 终态，避免蒙层残留为全屏灰色。 -->
-    <view v-if="showPullScrim" id="partner-pull-scrim" class="tab-shell__pull-scrim" :style="pullScrimStyle" />
+    <view v-if="showPullScrim" ref="pullScrimEl" id="partner-pull-scrim" class="tab-shell__pull-scrim" :style="pullScrimStyle" />
     <view ref="pullShellEl" id="partner-pull-shell" class="tab-shell__shell" :style="pullShellStyle">
       <!-- 录音抽屉（横滑）+ 主界面。录音层是盖在消息页上的绝对定位层，
            消息页和底栏不跟着平移。外层 shell 只管 Stage 下拉/上滑的纵向位移。 -->
@@ -172,7 +172,7 @@
   import { MAIN_TAB_BAR_ITEMS_HEIGHT_PX, mainTabBarTotalHeight } from "@/utils/mainTabBarMetrics";
   import { appBackgroundRevision, appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
   // #ifdef APP-HARMONY
-  import { hasPendingDetachedDomReleases, whenDetachedDomReleasesSettled } from "@/utils/harmonyDomRelease.uts";
+  import { hasPendingDetachedDomReleases, releaseDetachedLayer, whenDetachedDomReleasesSettled } from "@/utils/harmonyDomRelease.uts";
   import { PullPreviewRow, pullChatPreview } from "@/pages/message/components/pull-chat-preview";
   // #endif
   import type { ImConvRow } from "@/pages/message/components/im-row-models";
@@ -568,6 +568,7 @@
   let pullChatReady = false;
   let pullFrameDistance = 0;
   let pullCommitPending = false;
+  let pullSlideEndsAt = 0;
   let stageAnimating = false;
   let pullGestureActive = false;
   let closeGestureActive = false;
@@ -592,6 +593,21 @@
   // #endif
   const pullShellEl = ref<UniElement | null>(null);
   const pullPreviewEl = ref<UniElement | null>(null);
+  const pullChatLayerEl = ref<UniElement | null>(null);
+  const pullScrimEl = ref<UniElement | null>(null);
+  // #ifdef APP-HARMONY
+  // 三个图层都在 chat-view 之外。只监听模板引用的替换，不在拖动或滚动时扫节点。
+  function watchPullLayer(read: () => UniElement | null, includeChildren: boolean): void {
+    watch(read, (_current: UniElement | null, previous: UniElement | null): void => {
+      if (previous == null) return;
+      // 等 chat-view 的 onUnmounted 先把内容入队，外壳排在子节点之后。
+      nextTick((): void => { releaseDetachedLayer(previous, "chat-window-origin", includeChildren); });
+    }, { flush: "post" });
+  }
+  watchPullLayer((): UniElement | null => pullPreviewEl.value, true);
+  watchPullLayer((): UniElement | null => pullChatLayerEl.value, false);
+  watchPullLayer((): UniElement | null => pullScrimEl.value, false);
+  // #endif
   const pullShellFallback = ref<string>("");
   let stageShellEl: UniElement | null = null;
   let stageShellFadeEl: UniElement | null = null;
@@ -682,17 +698,6 @@
     harmonyScrimStyle.value = "opacity: " + SCRIM_DIM_OPACITY + ";";
     harmonyPullHintStyle.value = "top: " + pullHintTopPx + "px; transform: translateY(-2px); background-color: " + PULL_HINT_BACKGROUND_COLOR + "; opacity: 0; " + harmonyTransition(duration, "opacity");
     harmonyTabBarStyle.value = "transform: translateY(0px); " + harmonyTransition(duration, "transform");
-  }
-
-  function commitHarmonyStageStyles(): void {
-    const height = Math.max(1, uni.getWindowInfo().windowHeight);
-    harmonyShellStyle.value = "transform: translateY(" + height + "px); pointer-events: auto; " + harmonyTransition(PULL_COMMIT_DURATION_MS, "transform");
-    harmonyShellFadeStyle.value = "opacity: 0.14; " + harmonyTransition(PULL_COMMIT_DURATION_MS, "opacity");
-    if (!harmonyChatHiddenForTask) {
-      harmonyChatStyle.value = "transform: translateY(0px) scale(1); opacity: 1; pointer-events: none; " + harmonyTransition(PULL_COMMIT_DURATION_MS, "transform");
-    }
-    harmonyTabBarStyle.value = "transform: translateY(0px); " + harmonyTransition(PULL_COMMIT_DURATION_MS, "transform");
-    harmonyPullHintStyle.value = "top: " + pullHintTopPx + "px; transform: translateY(-2px); background-color: " + PULL_HINT_BACKGROUND_COLOR + "; opacity: 0; " + harmonyTransition(PULL_COMMIT_DURATION_MS, "opacity");
   }
 
   function finishHarmonyStageCommit(height: number): void {
@@ -1011,6 +1016,7 @@
     harmonyPullChatSettled.value = false;
     // #endif
     pullChatReady = false;
+    pullSlideEndsAt = 0;
     pullCommitPending = false;
     if (pullChatInitTimer != 0) clearTimeout(pullChatInitTimer);
     if (pullChatLayoutTimer != 0) clearTimeout(pullChatLayoutTimer);
@@ -1051,6 +1057,11 @@
     // #ifdef APP-HARMONY
     clearHarmonyPullSettleTimer();
     // #endif
+    pullSlideEndsAt = 0;
+    if (!pullChatPrepared.value && pullChatInitTimer != 0) {
+      clearTimeout(pullChatInitTimer);
+      pullChatInitTimer = 0;
+    }
     pullDiagnostics.record("cancel");
     pullCommitPending = false;
     clearStageAnimationTimer();
@@ -1163,35 +1174,26 @@
     // #endif
   }
 
-  function commitPullStage(): void {
-    const reportOutcome = pullDiagnostics.outcomeReporter();
-    pullDiagnostics.record("commit");
-    clearStageAnimationTimer();
-    invalidateShellHome();
-    pullChatActive.value = true;
-    // Android 原生 scroll-view 在隐藏期禁用，先恢复交互，再把本次下拉可能带偏的列表
-    // 强制归到最新消息；归位发生在前层滑出前，用户进入时直接看到终态。
-    setAndroidScrollInteractionEnabled("im-chat-body", true);
-    showPreparedChat();
-    const proxy = pullChatRef.value as ComponentPublicInstance | null;
-    if (proxy != null) {
-      // 输入框与草稿对齐：背层实例跨「进入/退出」复用，别的实例（点行进入的普通会话页）
-      // 可能已经改过草稿。放在这里而不是只靠 onPageShow——后者在 pullChatShown 残留为真时
-      // 会被 showPreparedChat 短路掉，对齐就永远不会发生。
-      proxy.$callMethod("syncComposerFromDraft");
-      proxy.$callMethod("preparePullEntryCommit");
+  // 松手确认就启动前层动画。预览和点击权限仍等真实聊天就绪才交接。
+  function startPullSlide(): void {
+    pullSlideEndsAt = Date.now() + PULL_COMMIT_DURATION_MS;
+    // #ifdef APP-HARMONY
+    const height = Math.max(1, uni.getWindowInfo().windowHeight);
+    harmonyShellStyle.value = "transform: translateY(" + height + "px); pointer-events: auto; " + harmonyTransition(PULL_COMMIT_DURATION_MS, "transform");
+    harmonyShellFadeStyle.value = "opacity: 0.14; " + harmonyTransition(PULL_COMMIT_DURATION_MS, "opacity");
+    if (!harmonyChatHiddenForTask) {
+      harmonyChatStyle.value = "transform: translateY(0px) scale(1); opacity: 1; pointer-events: none; " + harmonyTransition(PULL_COMMIT_DURATION_MS, "transform");
     }
-    stageAnimating = true;
+    harmonyTabBarStyle.value = "transform: translateY(0px); " + harmonyTransition(PULL_COMMIT_DURATION_MS, "transform");
+    harmonyPullHintStyle.value = "top: " + pullHintTopPx + "px; transform: translateY(-2px); background-color: " + PULL_HINT_BACKGROUND_COLOR + "; opacity: 0; " + harmonyTransition(PULL_COMMIT_DURATION_MS, "opacity");
+    // #endif
+    // #ifndef APP-HARMONY
     setStageTransition(PULL_COMMIT_DURATION_MS);
     const shellFade = stageShellFadeEl;
     const chat = stageChatEl;
     const scrim = stageScrimEl;
     const pullHint = stagePullHintEl;
     const tabBar = stageTabBarEl;
-    // #ifdef APP-HARMONY
-    commitHarmonyStageStyles();
-    // #endif
-    // #ifndef APP-HARMONY
     translatePullShell(screenHeight(), PULL_COMMIT_DURATION_MS);
     if (shellFade != null) shellFade.style.setProperty("opacity", "0.14");
     if (chat != null) {
@@ -1202,6 +1204,33 @@
     if (tabBar != null) tabBar.style.setProperty("transform", "translateY(0px)");
     if (pullHint != null) pullHint.style.setProperty("opacity", "0");
     // #endif
+  }
+
+  function remainingPullSlide(): number {
+    const delay = Math.min(PULL_COMMIT_DURATION_MS, Math.max(0, pullSlideEndsAt - Date.now()));
+    pullSlideEndsAt = 0;
+    return delay;
+  }
+
+  function commitPullStage(): void {
+    const reportOutcome = pullDiagnostics.outcomeReporter();
+    pullDiagnostics.record("commit");
+    clearStageAnimationTimer();
+    invalidateShellHome();
+    pullChatActive.value = true;
+    stageAnimating = true;
+    // 前层已开始滑出，交接前仍须同步草稿并归位到最新消息。
+    setAndroidScrollInteractionEnabled("im-chat-body", true);
+    showPreparedChat();
+    const proxy = pullChatRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      // 输入框与草稿对齐：背层实例跨「进入/退出」复用，别的实例（点行进入的普通会话页）
+      // 可能已经改过草稿。放在这里而不是只靠 onPageShow——后者在 pullChatShown 残留为真时
+      // 会被 showPreparedChat 短路掉，对齐就永远不会发生。
+      proxy.$callMethod("syncComposerFromDraft");
+      proxy.$callMethod("preparePullEntryCommit");
+    }
+    const remainingMs = remainingPullSlide();
     stageAnimationTimer = setTimeout((): void => {
       stageAnimationTimer = 0;
       stageAnimating = false;
@@ -1213,7 +1242,7 @@
       setStageTransition(0);
       syncRestingStage();
       if (reportOutcome != null) reportOutcome(props.visible && !isAppInBackground() ? "entered" : "entry_interrupted");
-    }, PULL_COMMIT_DURATION_MS);
+    }, remainingMs);
   }
 
   function handleChatSwipeStart(): void {
@@ -1818,12 +1847,14 @@
         resetPullStage(false);
         return;
       }
-      // 首帧可能先于背层节点到达。即使手指停住，也要同步缩放及显示生命周期。
-      setStageTransition(0);
+      // 松手后组件才到达时，不能再把正在展开的列表拉回手指离开的位置。
+      if (!pullCommitPending) {
+        setStageTransition(0);
+        applyPullFrame(pullFrameDistance);
+      }
       // #ifdef APP-HARMONY
       showPreparedChat();
       // #endif
-      applyPullFrame(pullFrameDistance);
       if (pullCommitPending) {
         // #ifdef APP-HARMONY
         if (!harmonyPullChatSettled.value) return;
@@ -2108,12 +2139,33 @@
           return;
         }
         pullFrameDistance = distance;
-        mountPullChat(pullChatUrl);
+      }
+      startPullSlide();
+      firePullHaptic();
+      if (!pullChatPrepared.value) {
+        // #ifdef APP-HARMONY
+        // 先把样式交给渲染层，下一帧再挂载。取消、切后台或换目标都不能穿透到旧会话。
+        const target = pullChatUrl;
+        pullCommitPending = true;
+        pullDiagnostics.record("wait", "reason=component_pending");
+        pullChatInitTimer = setTimeout((): void => {
+          pullChatInitTimer = 0;
+          if (!pullCommitPending || !pullGestureActive) return;
+          if (!contentMounted || pullChatUrl != target || pullPreviewUrl.value != target ||
+              !props.visible || isAppInBackground() || activeIndex.value != 0 || !showCommercialTabs.value) {
+            resetPullStage(false);
+            return;
+          }
+          mountPullChat(target);
+          waitForHarmonyPullEntry();
+        }, 16);
+        return;
+        // #endif
         // #ifndef APP-HARMONY
+        mountPullChat(pullChatUrl);
         pullPreviewUrl.value = "";
         // #endif
       }
-      firePullHaptic();
       // #ifdef APP-HARMONY
       if (pullChatReady && harmonyPullChatSettled.value) commitPullStage();
       // #endif

@@ -17,11 +17,12 @@ function script(page: string, expose: string) {
 }
 const content = script(readFileSync('subpackages/pages/login/login-content.uvue', 'utf8'), 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,cancelDomainValidation,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
 const form = script(readFileSync('subpackages/pages/login/components/login-form/login-form.uvue', 'utf8'),
-  'editionSwitchText,handleLoginEditionSwitch,showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
+  'handleInputFocus,handleLoginWindowResize,editionSwitchText,handleLoginEditionSwitch,showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
 const enabled = { openCaptcha: 1, captchaPrefix: 'a+b', captchaSceneId: 'scene', authType: 1 };
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
-function mount() {
+function mount(autofill = (_accountId: string, _passwordId: string) => true) {
+  const configureLoginAutofill = vi.fn(autofill);
   const ensureLangList = vi.fn();
   const apiTenantConfig = vi.fn();
   const apiTenantConfigWithUrl = vi.fn();
@@ -53,7 +54,7 @@ function mount() {
   }
   const flush = () => updates.forEach(fn => fn());
   const env = {
-    getCurrentInstance: noop, appLoginPolicy, appCaptchaResult, isImageCaptchaEnabled, imageCaptchaValidationKey,
+    configureLoginAutofill, nextTick: queueMicrotask, getCurrentInstance: noop, appLoginPolicy, appCaptchaResult, isImageCaptchaEnabled, imageCaptchaValidationKey,
     apiResCode, apiResData, apiResMessage, LoginFieldType, SendCode, CodeLogin, apiTenantConfig, apiTenantConfigWithUrl, apiSendCode, apiLogin, apiLoginCode,
     SUCCESS_CODE: '0000', TENANT_CONFIG_INFO: 'config',
     appForegroundRevision, isAppInBackground, setTimeout, clearTimeout, setInterval, clearInterval, Date,
@@ -93,7 +94,7 @@ function mount() {
   const foreground = () => { appForegroundRevision.value++; flush(); };
   const online = (isConnected: boolean) => network({ isConnected });
   const unmount = () => cleanup.forEach(fn => fn());
-  return { start, page, child, ensureLangList, post, round, flush, online, unmount, foreground, isAppInBackground, offNetworkStatusChange,
+  return { start, page, child, configureLoginAutofill, ensureLangList, post, round, flush, online, unmount, foreground, isAppInBackground, offNetworkStatusChange,
     apiTenantConfig, apiTenantConfigWithUrl, apiSendCode, apiLogin, apiLoginCode, clearAccessToken, saveAccessToken, redirectTo, showToast, emitted,
     getBaseUrl: () => baseUrl, setBaseUrl: (value: string) => { baseUrl = value; } };
 }
@@ -200,6 +201,103 @@ describe('企业登录入口', () => {
     await pending;
     expect(f.page.domainReady.value).toBe(true);
     f.unmount();
+  });
+});
+
+// 运行两个原生入口的实际分支，只替换系统控件。系统是否会提供和写入凭据须真机确认。
+function nativeFields(platform: 'ios' | 'android') {
+  const source = platform === 'ios'
+    ? readFileSync('uni_modules/nuwax-login-autofill/utssdk/app-ios/index.uts', 'utf8')
+    : readFileSync('uni_modules/nuwax-login-autofill/utssdk/app-android/index.uts', 'utf8');
+  const code = transformSync(source.replace(/^import .+;$/gm, '').replace('export function', 'function')
+    + '\nconfigureLoginAutofill;', { loader: 'ts' }).code;
+  class Field {
+    textContentType = '';
+    setAutofillHints(role: string) { this.textContentType = role; }
+  }
+  const account = new Field();
+  const password = new Field();
+  const fields = new Map([['login-account', account], ['login-password', password]]);
+  const getElementById = (id: string) => ({
+    getIOSView: () => fields.get(id), getAndroidView: () => fields.get(id),
+  });
+  const configure = runInNewContext(code, {
+    uni: { getElementById }, UITextField: Field, UITextContentType: { username: 'username', password: 'password' },
+    uniGetElementById: getElementById, Build: { VERSION: { SDK_INT: 26 } },
+    View: { AUTOFILL_HINT_USERNAME: 'username', AUTOFILL_HINT_PASSWORD: 'password' },
+  });
+  return { configure, account, password, fields };
+}
+
+describe('从手机验证码切换到账号密码', () => {
+  it('新建的账号和密码框在首次聚焦前完成配对，回前台保留首填并等待用户提交', async () => {
+    const native = nativeFields('ios');
+    const f = mount(native.configure);
+    f.apiTenantConfig.mockResolvedValue(ok({ openCaptcha: 0 }));
+    f.apiLogin.mockResolvedValue({ code: '0001' });
+    f.start();
+    await settle();
+    f.flush();
+    expect(f.configureLoginAutofill).not.toHaveBeenCalled();
+    f.child.toggleLoginType();
+    f.flush();
+    await settle();
+    expect(native.account.textContentType).toBe('username');
+    expect(native.password.textContentType).toBe('password');
+    f.child.handleInputFocus();
+    f.foreground();
+    f.child.account.value = 'fixture';
+    f.child.password.value = 'example';
+    await settle();
+    f.flush();
+    expect(f.configureLoginAutofill).toHaveBeenCalledOnce();
+    expect(f.child.loginButtonReady.value).toBe(true);
+    expect(f.apiLogin).not.toHaveBeenCalled();
+    f.child.submitCurrentLogin();
+    expect(f.apiLogin).toHaveBeenCalledOnce();
+    expect(f.apiLogin.mock.calls[0][0]).toMatchObject({ phoneOrEmail: 'fixture', password: 'example' });
+    f.unmount();
+  });
+
+  it('原生框延迟挂载时首次聚焦补配对，键盘高度变化不干扰，宽屏重建后重新配对', async () => {
+    const native = nativeFields('android');
+    native.fields.delete('login-password');
+    const f = mount(native.configure);
+    f.child.toggleLoginType();
+    f.flush();
+    await settle();
+    expect(native.account.textContentType).toBe('');
+    native.fields.set('login-password', native.password);
+    f.child.handleInputFocus();
+    expect(native.account.textContentType).toBe('username');
+    expect(native.password.textContentType).toBe('password');
+    const resize = (windowWidth: number, windowHeight: number) => {
+      f.child.handleLoginWindowResize({ size: { windowWidth, windowHeight } });
+      f.flush();
+    };
+    resize(390, 800);
+    resize(390, 460);
+    await settle();
+    expect(f.configureLoginAutofill).toHaveBeenCalledTimes(2);
+    resize(760, 460);
+    await settle();
+    expect(f.configureLoginAutofill).toHaveBeenCalledTimes(3);
+    f.unmount();
+  });
+
+  it('未挂载就切回手机号或退出页面，旧回调不能处理其他表单', async () => {
+    const f = mount();
+    f.child.toggleLoginType();
+    f.flush();
+    f.child.toggleLoginType();
+    f.flush();
+    await settle();
+    f.child.handleInputFocus();
+    f.child.toggleLoginType();
+    f.flush();
+    f.unmount();
+    await settle();
+    expect(f.configureLoginAutofill).not.toHaveBeenCalled();
   });
 });
 

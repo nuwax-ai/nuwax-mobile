@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate isolated iOS 5.34 test or full App hosts; never print signing material."""
+"""Generate isolated iOS test or full App hosts; never print signing material."""
 import os, json, plistlib, re, shutil, subprocess
 from pathlib import Path
 from ios_push_config import IOS_INVITATION_RINGTONE, IOS_LAUNCH_STORYBOARD, selected_profile, selected_push_configuration
@@ -18,11 +18,12 @@ if QA_PROJECT:
  assert qa['flavor']=='voip-business-qa' and qa['apiOrigin']=='https://testagent.xspaceagi.com', 'Invalid QA source variant'
 HX_DEV_ROOT=ROOT/'unpackage/dist/dev/app-ios'
 PROJECT='NuwaxApp' if FULL_APP else 'VoipDeviceTest'
-OUT=ROOT/('out/ios-host-production' if FORMAL else 'out/ios-host-tester' if STANDALONE else 'out/ios-host' if FULL_APP else 'out/voip-device-ios')
+PERF=STANDALONE and os.environ.get('NUWAX_IOS_PERF')=='1'
+OUT=ROOT/('out/ios-host-production' if FORMAL else 'out/ios-host-perf' if PERF else 'out/ios-host-tester' if STANDALONE else 'out/ios-host' if FULL_APP else 'out/voip-device-ios')
 RES=ROOT/('unpackage/resources/app-ios' if FULL_APP else 'out/voip-device-project/unpackage/resources/app-ios')
 if QA_PROJECT: RES=QA_PROJECT/'unpackage/resources/app-ios'
 MANIFEST=json.loads((ROOT/'manifest.json').read_text())
-assert SDK.name == 'UniAppX-iOS@5.34' and (SDK/'SDK/Libs').is_dir(), 'Select the iOS 5.34 offline SDK via UNIAPPX_SDK_ROOT'
+assert (SDK/'SDK/Libs').is_dir(), 'Select the iOS offline SDK via UNIAPPX_SDK_ROOT'
 assert (RES/'__UNI__8BF05E4/www/app-service.js').is_file(), 'Export device project app resources in HBuilderX first'
 if HX_DEV:
  assert (HX_DEV_ROOT/'app-service.js').is_file(), 'HX development resources missing: finish the HBuilderX iOS compile before building the development host; never fall back to release resources'
@@ -122,7 +123,7 @@ info.update(CFBundleIdentifier='$(PRODUCT_BUNDLE_IDENTIFIER)',CFBundleExecutable
  NSLocalNetworkUsageDescription='连接您指定的局域网 VoIP 测试服务，验证两台手机之间的语音和视频通话。',
  UILaunchStoryboardName='LaunchScreen',
  UIBackgroundModes=['audio','remote-notification'])
-info['uniapp-x']={'appid':'__UNI__8BF05E4','uniRuntimeVersion':'5.34','ipatype':2,'dcloud_appkey':os.environ['DCLOUD_APPKEY']}
+info['uniapp-x']={'appid':'__UNI__8BF05E4','uniRuntimeVersion':info['uniapp-x']['uniRuntimeVersion'],'ipatype':2,'dcloud_appkey':os.environ['DCLOUD_APPKEY']}
 info['NSAppTransportSecurity']={'NSAllowsLocalNetworking':True,'NSAllowsArbitraryLoads':True}
 # UIKit uses the launch storyboard declaration to size the app on older iPhones.
 assert (APP/'Base.lproj'/f'{IOS_LAUNCH_STORYBOARD}.storyboard').is_file(), 'Missing SDK launch storyboard'

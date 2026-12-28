@@ -33,7 +33,7 @@ class PrepareLocalTests(unittest.TestCase):
         profile_path = Path('/profile')
         with patch.dict(os.environ, {}, clear=True), patch.object(local, 'find_profile', return_value=profile_path), \
              patch.object(local.share, 'validate_profile', return_value={'UUID': 'test'}) as validate, \
-             patch.object(local.share, 'build_share_appex', return_value=Path('/share.appex')) as build, \
+             patch.object(local.share, 'ensure_share_appex', return_value=Path('/share.appex')) as build, \
              patch.object(local.share, 'validate_appex') as verify:
             local.prepare('development', check_only=True)
             build.assert_not_called()
@@ -41,6 +41,18 @@ class PrepareLocalTests(unittest.TestCase):
             validate.assert_called_with(profile_path, 'development')
             build.assert_called_once_with('development', profile_path, {'UUID': 'test'})
             verify.assert_called_once_with(Path('/share.appex'), {'UUID': 'test'})
+
+    def test_perf_share_uses_development_profile_and_separate_release_cache(self):
+        with patch.dict(os.environ, {'NUWAX_IOS_PERF': '1'}, clear=True), \
+             patch.object(local, 'find_profile', return_value=Path('/profile')), \
+             patch.object(local.share, 'validate_profile', return_value={}) as validate, \
+             patch.object(local.share, 'ensure_share_appex', return_value=Path('/share.appex')) as build, \
+             patch.object(local.share, 'validate_appex'):
+            local.prepare('development')
+            validate.assert_called_once_with(Path('/profile'), 'development')
+            build.assert_called_once_with('performance', Path('/profile'), {})
+            self.assertEqual(local.share.share_configuration('performance'), 'Release')
+            self.assertNotEqual(local.share.share_build_dir('performance'), local.share.BUILD_DIR)
 
     def test_finds_valid_xcode_profile_by_app_id(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -61,7 +73,7 @@ class PrepareLocalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {'NUWAX_IOS_SHARE_APPEX': temp}, clear=True), \
              patch.object(local, 'find_profile', return_value=Path('/profile')), \
              patch.object(local.share, 'validate_profile', return_value={'UUID': 'test'}), \
-             patch.object(local.share, 'build_share_appex') as build, \
+             patch.object(local.share, 'ensure_share_appex') as build, \
              patch.object(local.share, 'validate_appex') as verify:
             local.prepare('distribution')
             build.assert_not_called()

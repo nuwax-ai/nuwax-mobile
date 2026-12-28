@@ -1,0 +1,93 @@
+name: 移动端手动打包
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 平台（请等本分支上一次打包结束，重复触发会取消进行中的任务）
+        type: choice
+        options: [android, ios, harmony]
+        default: android
+        required: true
+      kind:
+        description: 操作（release 打包，base 调试基座，appstore 仅 iOS，select 仅指定已打好的鸿蒙分发版本）
+        type: choice
+        options: [release, base, appstore, select]
+        default: release
+        required: true
+      signing:
+        description: 证书（auto 自动匹配，鸿蒙仅指定设备发布）
+        type: choice
+        options: [auto, android-release, android-debug, ios-development, ios-distribution, harmony-internaltesting]
+        default: auto
+        required: true
+      version:
+        description: 版本号，例如 1.5.0
+        type: string
+        required: true
+      build:
+        description: Build 号，例如 150
+        type: string
+        required: true
+
+jobs:
+  package:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'ci/nuwax-mobile'
+    runs-on: nuwax-mobile-macos
+    env:
+      MOBILE_PLATFORM: ${{ inputs.platform }}
+      MOBILE_KIND: ${{ inputs.kind }}
+      MOBILE_SIGNING: ${{ inputs.signing }}
+      MOBILE_VERSION: ${{ inputs.version }}
+      MOBILE_BUILD: ${{ inputs.build }}
+    steps:
+      - name: 检出手动指定的提交
+        shell: bash
+        env:
+          JOB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$HOME/nuwax-mobile-ci/environment.sh"
+          cd "$NUWAX_CI_HOME"
+          git init -q source
+          cd source
+          auth=$(printf 'oauth2:%s' "${JOB_TOKEN:?}" | base64 | tr -d '\r\n')
+          GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+            git fetch --no-tags --depth 1 "${CI_GITEA_BASE:-$GITHUB_SERVER_URL}/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          # 同一提交补打基座时保留离线 H5。版本变更、指纹不符或文件损坏由 prepare-offline-h5 自动重建。
+          keep=(-e node_modules/ -e out/perf-packages/)
+          if [[ "$(git rev-parse --verify -q HEAD)" == "$GITHUB_SHA" ]]; then
+            keep+=(-e unpackage/offline-h5/)
+          fi
+          git checkout -qf --detach FETCH_HEAD
+          git clean -ffdqx "${keep[@]}"
+          git log -1 --format='%H %s'
+      - name: 打包验签或选择鸿蒙版本并部署下载页
+        env:
+          HARMONY_DOWNLOAD_URL: ${{ vars.HARMONY_DOWNLOAD_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$HOME/nuwax-mobile-ci/environment.sh"
+          dest="$PWD/artifacts"
+          cd "$NUWAX_CI_HOME/source"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$MOBILE_KIND" == select ]]; then
+            exec python3 scripts/packaging/mobile_ci.py "$dest"
+          fi
+          pnpm install --frozen-lockfile --ignore-scripts --store-dir "$NUWAX_CI_HOME/cache/pnpm"
+          python3 scripts/packaging/mobile_ci.py "$dest"
+      - name: 校验并上传 Actions 产物，登记 Tag 并同步 Release
+        if: inputs.kind != 'select'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          source "$HOME/nuwax-mobile-ci/environment.sh"
+          dest="$PWD/artifacts"
+          (cd "$dest" && shasum -a 256 -c SHA256SUMS)
+          cd "$NUWAX_CI_HOME/source"
+          python3 scripts/packaging/mobile_ci.py "$dest" --publish

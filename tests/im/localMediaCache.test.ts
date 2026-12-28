@@ -374,21 +374,19 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("commits concurrent avatars t
   const pending = urls.map((url, i) => api.resolveLocalMediaFile(url, "avatar", "g", async () => sources[i]));
   await expectPendingCopies(h.files, 2);
   expect(await api.lookupLocalMediaFile(urls[0], "avatar", "g")).toBe("");
-  if (platform == "APP-ANDROID") expect(api.peekLocalChatAvatar(urls[0], "g")).toBe("");
+  expect(api.peekLocalChatAvatar(urls[0], "g")).toBe("");
   if (platform != "APP-HARMONY") expect(api.readLocalAvatarPaths(urls, "").size).toBe(0);
   expect(api.clearLocalMedia("*", "*")).toBe(2);
   await vi.advanceTimersToNextTimerAsync();
   const paths = await Promise.all(pending);
   expect(paths[0]).not.toBe(paths[1]);
-  if (platform == "APP-ANDROID") {
-    const stat = vi.spyOn(h.fs, "stat");
-    expect(api.peekLocalChatAvatar(urls[0], "g")).toBe(paths[0]);
-    expect(stat).not.toHaveBeenCalled();
-    const user = h.identity.user;
-    h.identity.user = "other-user";
-    expect(api.peekLocalChatAvatar(urls[0], "g")).toBe("");
-    h.identity.user = user;
-  }
+  const stat = vi.spyOn(h.fs, "stat");
+  expect(api.peekLocalChatAvatar(urls[0], "g")).toBe(paths[0]);
+  expect(stat).not.toHaveBeenCalled();
+  const user = h.identity.user;
+  h.identity.user = "other-user";
+  expect(api.peekLocalChatAvatar(urls[0], "g")).toBe("");
+  h.identity.user = user;
   expect(write.mock.calls.filter(([path]) => path.includes("index-v2-")).length).toBe(1);
   const restarted = h.open();
   expect(await restarted.lookupLocalMediaFile(urls[0], "avatar", "g")).toBe(paths[0]);

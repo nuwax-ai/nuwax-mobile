@@ -9,7 +9,7 @@ import { loadUtsClass } from "./runtimeHarness";
 function mediaScope(scope: Record<string, unknown>) {
   return {
     getImSessionStamp: () => "session", getApiBaseUrl: () => "", localMediaResourceKey, CHAT_THUMBNAIL_VARIANT: "chat-thumb-v1-448",
-    peekLocalChatImage: () => "", peekLocalChatPreview: () => "", lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
+    peekLocalChatAvatar: () => "", peekLocalChatImage: () => "", peekLocalChatPreview: () => "", lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     resolveCachedDisplayImageUrl: async () => "",
     isBundledStaticPath: (url: string) => url.startsWith("/static/"),
@@ -1012,6 +1012,7 @@ it("restores a cached Harmony attachment after a miss and reuses it for a single
   const hit = Object.assign(new ImMsgAtt(), { url: original });
   const row = Object.assign(new ImMsgRow(), { imageAtts: [miss, hit] });
   const media = new Media(view);
+  vi.spyOn(media, "avatarRawOfRow").mockReturnValue("");
   media.restoreCachedChatWindowRow(row);
   expect([miss.thumbnailUrl, hit.thumbnailUrl]).toEqual(["", source]);
   expect(hit.url).toBe(original);
@@ -1155,7 +1156,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("行高估算前只补缺失�
   expect(lookup).toHaveBeenCalledTimes(2);
 });
 
-it("Android 滚动保护期间直接绑定已缓存头像，文件失效后停稳只修复一次", async () => {
+it.each(["APP-ANDROID", "APP-IOS"])("%s 滚动保护期间直接绑定已缓存头像，文件失效后停稳只修复一次", async platform => {
   const ref = <T>(value: T) => ({ value });
   const raw = "/api/user/avatar/1/user";
   const row = Object.assign(new ImMsgRow(), { msgId: "a", senderAvatar: raw });
@@ -1167,7 +1168,7 @@ it("Android 滚动保护期间直接绑定已缓存头像，文件失效后停�
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, peekLocalChatAvatar: peek, invalidateLocalMediaFile: invalidate,
     resolveDisplayImageUrl: load,
-  }, "APP-ANDROID");
+  }, platform);
   const timeline = { chatScrolling: ref(true), chatRenderProtected: ref(true), historyDiagnostics: { listInstance: "test" },
     chatRowIndices: new Map([["a", 0], ["b", 1]]), messages: ref([row, duplicate]) };
   const media = new Media({ timeline, session: { convId: ref("room"), isChatCurrent: () => true, isChatActive: () => true } });
@@ -1277,4 +1278,28 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("冷却中的头像不发起�
   expect(avatar.begin(raw)).toBe(false);
   expect(avatar.display(raw)).toBe("");
   expect(avatar.begin("/api/user/avatar/1/new")).toBe(true);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("单聊预取和群成员首帧先用本人已缓存的头像，不等待异步回填 %s", platform => {
+  const ref = <T>(value: T) => ({ value });
+  const urls = ["/api/f/s3/flower.jpg", "/api/user/avatar/2/rabbit"];
+  const paths = new Map([[urls[0] + "?w=192", "/cache/flower"], [urls[1], "/cache/rabbit"]]);
+  const peek = vi.fn((url: string) => paths.get(url) ?? "");
+  const load = vi.fn(async () => "/remote");
+  const scope = {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    ChatThumbnailCache, createImWorkSampler: () => () => {}, peekLocalChatAvatar: peek, resolveDisplayImageUrl: load,
+  };
+  const Media = loadChatMedia(scope, platform);
+  const session = { convId: ref("room"), isChatCurrent: () => true, isChatActive: () => true,
+    isGroupLike: ref(true), peerAvatar: ref("/group") };
+  const timeline = { chatScrolling: ref(false), chatRenderProtected: ref(false), historyDiagnostics: {listInstance: "test"} };
+  const media = new Media({timeline, session, presentation: {isMine: () => false}});
+  const rows = [...urls, urls[0], ""].map((senderAvatar, i) => Object.assign(new ImMsgRow(), { msgId: String(i), senderAvatar }));
+  media.resolveChatAvatarUrl(urls[0]);
+  for (const row of rows) media.restoreCachedChatWindowRow(row);
+  expect(rows.map(row => media.avatarSrcOf(row))).toEqual(["/cache/flower", "/cache/rabbit", "/cache/flower", ""]);
+  expect(peek).toHaveBeenCalledTimes(2);
+  expect(load).not.toHaveBeenCalled();
+  if (platform === "APP-HARMONY") expect(media.chatThumbnailCacheSize()).toBe(2);
 });

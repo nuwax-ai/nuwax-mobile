@@ -35,11 +35,11 @@ import { finishAndroidVideoProgress } from "@/utils/chatVideoControl.uts";
 import { defaultAvatarInitial, defaultAvatarTone } from "@/utils/im/defaultAvatar.uts";
 // #ifdef APP
 // #ifdef APP-ANDROID
-import { CHAT_AVATAR_VARIANT, hasCompleteVideoBlocks, peekLocalChatAvatar } from "@/utils/im/localMediaCache";
+import { CHAT_AVATAR_VARIANT, hasCompleteVideoBlocks } from "@/utils/im/localMediaCache";
 import { cacheChatAvatar } from "@/utils/im/androidChatAvatar";
 // #endif
 import { cacheTallChatImage } from "@/utils/im/chatTallImage";
-import { forgetLocalChatPreview, peekLocalChatPreview, rememberLocalChatPreview } from "@/utils/im/localMediaCache";
+import { forgetLocalChatPreview, peekLocalChatAvatar, peekLocalChatPreview, rememberLocalChatPreview } from "@/utils/im/localMediaCache";
 import { CHAT_TALL_VARIANT, flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, rememberLocalChatImageSize, peekLocalVideoAspect, peekLocalVideoCover, peekLocalVideoDuration, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
@@ -1321,6 +1321,31 @@ export class ChatMedia {
   }
 
   // #endif
+  // #ifdef APP
+  // 详情入口的对端预取早于消息行挂载。先查已提交的账号索引，避免在途标记挡住本地命中。
+  private restoreChatAvatar(raw: string, next: ImRowWindow | null = null): boolean {
+    if (raw.length == 0 || this.avatars.displayCache.has(raw) || this.avatars.attempted.has(raw) ||
+        this.avatars.remounts.has(raw) || this.avatars.blocked(raw) || isRemoteSvgUrl(raw)) return false;
+    const path = peekLocalChatAvatar(imageWidthVariant(raw, IMAGE_AVATAR_WIDTH), this.view.session.convId.value);
+    if (path.length == 0) return false;
+    // #ifdef APP-HARMONY
+    // 复用本地头像仍计入窗口的图片预算，离屏时沿用相同的回收逻辑。
+    const edge = IMAGE_AVATAR_WIDTH;
+    const key = this.chatThumbnailKey(raw, edge, 0);
+    if (!this.chatThumbnails.canResolve(key, edge, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)) {
+      this.trimChatThumbnailCache(1, edge * edge * 4, next);
+    }
+    const hit = this.chatThumbnails.restore(key, edge, path, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES);
+    if (hit.length == 0) return false;
+    this.avatars.displayCache.set(raw, hit);
+    // #endif
+    // #ifndef APP-HARMONY
+    this.avatars.displayCache.set(raw, path);
+    // #endif
+    return true;
+  }
+  // #endif
+
   resolveChatAvatarUrl(url: string): void {
     // Native cacheable bitmaps are resolved locally; other Android/iOS sources keep their direct path.
     // #ifdef H5 || WEB || APP
@@ -1328,6 +1353,12 @@ export class ChatMedia {
     // Under pressure, keep only one avatar request in flight and do not load for a hidden chat.
     if (this.view.timeline.chatRenderProtected.value &&
         (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value || this.avatars.requests.size > 0)) return;
+    // #ifdef APP
+    if (this.restoreChatAvatar(url)) {
+      this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+      return;
+    }
+    // #endif
     const epoch = this.chatWindowMediaEpoch;
     if (!this.avatars.begin(url)) return;
     // #ifdef APP-HARMONY
@@ -1727,18 +1758,11 @@ export class ChatMedia {
   // #endif
 
   restoreCachedChatWindowRow(row: ImMsgRow, next: ImRowWindow | null = null): void {
-    // #ifdef APP-ANDROID
-    // 首次绑定就提供本地头像，纯文本消息也要在下面的图片早退之前恢复。
-    if (!row.revoked && row.msgType != "system" && this.view.session.isChatCurrent()) {
-      const raw = this.avatarRawOfRow(row);
-      if (raw.length > 0 && !this.avatars.displayCache.has(raw) && !this.avatars.attempted.has(raw) &&
-          !this.avatars.remounts.has(raw) && !isRemoteSvgUrl(raw)) {
-        const path = peekLocalChatAvatar(imageWidthVariant(raw, IMAGE_AVATAR_WIDTH), this.view.session.convId.value);
-        if (path.length > 0) this.avatars.displayCache.set(raw, path);
-      }
-    }
-    // #endif
     // #ifdef APP
+    // 纯文本消息也要在图片早退之前恢复头像，群成员按各自的发送者快照取图。
+    if (!row.revoked && row.msgType != "system" && this.view.session.isChatCurrent()) {
+      this.restoreChatAvatar(this.avatarRawOfRow(row), next);
+    }
     // 随行恢复已就绪的封面和比例，滚动期间不读盘、不取帧。
     if (row.videoUrl.length > 0 && this.view.session.isChatCurrent()) {
       this.restoreVideoCover(row);
@@ -3141,13 +3165,14 @@ export class ChatMedia {
   handleAvatarError(msg: ImMsgRow, source: string): void {
     if (source.length == 0 || !this.chatMediaRowIsCurrent(msg) || this.avatarSrcOf(msg) != source) return;
     this.avatarPaintedSources.delete(source);
-    // #ifdef APP-ANDROID
+    // #ifdef APP-ANDROID || APP-IOS
     // 同步命中的文件可能已被回收。只作废仍指向这份文件的索引，按原队列重试一次。
     const raw = this.avatarRawOfRow(msg);
     if (this.avatars.displayCache.get(raw) == source && !this.avatars.remounts.has(raw)) {
       const request = imageWidthVariant(raw, IMAGE_AVATAR_WIDTH);
       const conversation = this.view.session.convId.value;
       if (peekLocalChatAvatar(request, conversation) == source) {
+        // #ifdef APP-ANDROID
         const original = peekLocalChatAvatar(request, conversation, true);
         if (original != source) {
           invalidateLocalMediaFile(request, CHAT_AVATAR_VARIANT);
@@ -3156,7 +3181,13 @@ export class ChatMedia {
             this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
             return;
           }
-        } else invalidateLocalMediaFile(request);
+        } else {
+          invalidateLocalMediaFile(request);
+        }
+        // #endif
+        // #ifdef APP-IOS
+        invalidateLocalMediaFile(request);
+        // #endif
       }
       this.avatars.remounts.set(raw, 1);
       this.avatars.displayCache.delete(raw);

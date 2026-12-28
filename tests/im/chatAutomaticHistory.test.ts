@@ -38,6 +38,30 @@ function fixture(platform: string, reply: unknown = { code: 503 }, contentId = "
   return { timeline, apiImMessages, preserve, session, setDeleteVersion: (version: number) => { deleteVersion = version; } };
 }
 
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 退出后触顶不翻页，重新进场的滚底让位给用户手势和新定位", async platform => {
+  const { timeline: t, session, apiImMessages } = fixture(platform);
+  t.listSettled.value = true;
+  t.shouldPullHistoryFromTop();
+  session.pageVisible = false;
+  await t.handleLoadOlder(true);
+  expect(apiImMessages).not.toHaveBeenCalled();
+  session.pageVisible = true;
+  Object.assign(session, { scheduleChatUiTimeout: setTimeout });
+  t.view.gestures = { pullEntryDialog: true, resetStageSwipe: vi.fn(), pageTouchResetTimer: 0 };
+  const bottom = vi.spyOn(t, "scrollToBottom").mockImplementation(() => {});
+  t.preparePullEntryCommit();
+  vi.advanceTimersByTime(32);
+  expect(bottom).toHaveBeenCalledTimes(2);
+  t.preparePullEntryCommit();
+  t.shouldPullHistoryFromTop();
+  vi.advanceTimersByTime(32);
+  expect(bottom).toHaveBeenCalledTimes(3);
+  t.preparePullEntryCommit();
+  t.pendingJumpId = "history";
+  vi.advanceTimersByTime(32);
+  expect(bottom).toHaveBeenCalledTimes(4);
+});
+
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 无手势的触顶和零位移不翻页，手动上翻一次只加载一页", async platform => {
   const { timeline: t, apiImMessages } = fixture(platform);
   const scroll = (scrollTop: number, deltaY: number) => t.handleChatScroll({ detail: { scrollTop, deltaY } });

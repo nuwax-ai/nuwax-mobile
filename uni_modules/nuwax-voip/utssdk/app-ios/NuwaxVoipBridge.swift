@@ -673,7 +673,11 @@ import LiveKitClient
             project("connecting", media: call["mediaType"] as? String == "video" ? media : "audio"); return true
         case "ready": if connected && peerReady { project("active") }; return true
         case "end", "cancel", "reject", "busy":
-            finish(action == "busy" ? "busy" : NuwaxVoipCallPolicy.endReason(action: action, state: wireString(call["state"]), callee: call["calleeId"] as? String == configuration["userId"] as? String)); return true
+            let state = wireString(call["state"])
+            let reason = action == "busy" ? "busy" : NuwaxVoipCallPolicy.endReason(action: action, state: state,
+                callee: call["calleeId"] as? String == configuration["userId"] as? String)
+            finish(reason, hangup: NuwaxVoipCallPolicy.hangupData(action: action, state: state, callID: wireString(call["callId"])))
+            return true
         default: return false
         }
     }
@@ -1042,7 +1046,7 @@ import LiveKitClient
         videoPictureInPicture.update(source: source, track: remoteTrack)
     }
 
-    fileprivate func finish(_ reason: String = "", notifyRemote: Bool = true) {
+    fileprivate func finish(_ reason: String = "", notifyRemote: Bool = true, hangup: Data? = nil) {
         trace("call ending reason=\(reason.isEmpty ? "remoteState" : reason)")
         if notifyRemote && !reason.isEmpty && reason != "answeredElsewhere" && reason != "sessionChanged" { closeServerCall(reason) }
         if let id = snapshot?["callId"] as? String {
@@ -1063,6 +1067,15 @@ import LiveKitClient
         if hadCallAudio { try? AudioManager.shared.setEngineAvailability(.none) }
         let run = generation
         Task {
+            if let old, let hangup {
+                // 只保留旧房间的发送窗口，不能让网络阻塞本地结束或无限推迟离房。
+                let send = Task {
+                    try await old.localParticipant.publish(data: hangup,
+                        options: DataPublishOptions(topic: NuwaxVoipCallPolicy.hangupTopic, reliable: true))
+                }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                send.cancel()
+            }
             await old?.disconnect()
             guard hadCallAudio, !self.ownsCallAudio else { return }
             if run == self.generation, self.snapshot == nil, self.room == nil {
@@ -1301,9 +1314,13 @@ extension NuwaxVoipBridge: RoomDelegate {
     public nonisolated func room(_ room: Room, participant: RemoteParticipant?, didReceiveData data: Data, forTopic topic: String, encryptionType: EncryptionType) {
         guard let participant else { return }
         DispatchQueue.main.async {
-            guard self.room === room, let id = self.snapshot?["callId"] as? String,
-                  !self.business || self.isCallPeer(participant.identity?.stringValue),
-                  NuwaxVoipCallPolicy.isPeerReady(data, topic: topic, callID: id) else { return }
+            guard self.room === room, let id = self.snapshot?["callId"] as? String else { return }
+            let fromPeer = self.isCallPeer(participant.identity?.stringValue)
+            if self.business && NuwaxVoipCallPolicy.isPeerHangup(data, topic: topic, callID: id, fromPeer: fromPeer) {
+                self.finish("remoteEnded", notifyRemote: false)
+                return
+            }
+            guard !self.business || fromPeer, NuwaxVoipCallPolicy.isPeerReady(data, topic: topic, callID: id) else { return }
             if let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
                 self.setMediaIssue("peerMicIssue", payload["micIssue"] as? String ?? "")
                 self.setMediaIssue("peerCameraIssue", payload["cameraIssue"] as? String ?? "")

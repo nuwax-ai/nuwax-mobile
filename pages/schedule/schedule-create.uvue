@@ -15,19 +15,70 @@
           v-if="canEdit"
           class="create__theme-input"
           v-model="title"
+          :focus="titleFocused"
           :maxlength="200"
           :placeholder="t('Mobile.Discover.scheduleThemePlaceholder')"
           placeholder-style="color: #c8cad0; font-size: 22px;"
+          @focus="titleFocused = true"
+          @blur="titleFocused = false"
         />
         <text v-else class="create__theme-text">{{ title }}</text>
       </view>
       <view class="create__line"></view>
 
-      <view class="create__row" @click="onParticipants">
+      <!-- 参与者芯片样式/交互对齐新建待办责任人：单人显示头像+昵称+箭头，多人收成一枚摘要芯片，明确可点击 -->
+      <view class="create__row create__row--people" @click="onParticipants">
         <view class="create__icon">
           <svg-icon name="icon-User" size="20" unit="px" color="#c9cdd4" />
         </view>
-        <text :class="peopleText.length > 0 ? 'create__label' : 'create__placeholder'">{{ peopleText.length > 0 ? peopleText : t("Mobile.Discover.scheduleAddParticipants") }}</text>
+        <view v-if="pickedCount > 0" class="create__people">
+          <view v-if="pickedCount > 1" class="create__person create__person--group">
+            <view class="create__faces">
+              <view
+                v-for="(person, personIndex) in peoplePreview"
+                :key="'pf-' + personIndex"
+                class="create__face"
+                :class="personIndex > 0 ? 'create__face--overlap' : ''"
+              >
+                <image
+                  v-if="selfAvatarImgOn && person.avatar.length > 0 && person.avatarFailed != true"
+                  :key="person.key + '|' + person.avatar"
+                  class="create__face-img"
+                  :src="person.avatar"
+                  mode="aspectFill"
+                  :fade-show="false"
+                  @error="onPickedAvatarError(person.key)"
+                />
+                <view v-else class="create__face-img create__face-img--fallback" :style="person.avatarStyle">
+                  <text class="create__face-text">{{ person.badge }}</text>
+                </view>
+              </view>
+            </view>
+            <text class="create__person-count text-ellipsis" :lines="1">{{ peopleText }}</text>
+            <view v-if="canEdit" class="create__person-arrow">
+              <svg-icon name="icon-a-Chevronright" size="12" unit="px" color="#8f959e" />
+            </view>
+          </view>
+          <view v-for="(person, personIndex) in peopleChips" :key="'ps-' + personIndex" class="create__person create__person--single">
+            <image
+              v-if="selfAvatarImgOn && person.avatar.length > 0 && person.avatarFailed != true"
+              :key="person.key + '|' + person.avatar"
+              class="create__person-avatar"
+              :src="person.avatar"
+              mode="aspectFill"
+              :fade-show="false"
+              @error="onPickedAvatarError(person.key)"
+            />
+            <view v-else class="create__person-avatar" :style="person.avatarStyle">
+              <text class="create__person-avatar-text">{{ person.badge }}</text>
+            </view>
+            <text class="create__person-name text-ellipsis" :lines="1">{{ person.name }}</text>
+            <view v-if="canEdit" class="create__person-arrow">
+              <svg-icon name="icon-a-Chevronright" size="12" unit="px" color="#8f959e" />
+            </view>
+          </view>
+        </view>
+        <text v-else class="create__placeholder">{{ t("Mobile.Discover.scheduleAddParticipants") }}</text>
       </view>
       <view class="create__line"></view>
 
@@ -521,12 +572,17 @@
 
 <script setup lang="uts">
   import { computed, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
-  import { onBackPress, onLoad } from "@dcloudio/uni-app";
+  import { onBackPress, onLoad, onReady } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { shiftDate } from "@/utils/scheduleBoard";
   import { ScheduleEvent, appendScheduleEvent, removeScheduleEvent, saveScheduleEvent } from "@/utils/scheduleStore";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+  import { isBundledStaticPath, resolveBundledStaticUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import { IMAGE_AVATAR_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
+  import { isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+  import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+  import { getApiBaseUrl } from "@/constants/config";
   import { apiImContacts, apiImConvDetail, apiImConvMembersAll } from "@/servers/im";
   import { apiUserInfo } from "@/servers/account";
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
@@ -553,6 +609,24 @@
 
   /** 选人列表头像展示尺寸（rpx 提示）：列表 40px，取 80 供 SVG 按尺寸出图。 */
   const PEOPLE_AVATAR_SIZE = 80;
+  /** 已选参与者芯片头像尺寸（rpx）：单人 28px，与新建待办责任人一致。 */
+  const PICKED_AVATAR_SIZE = 56;
+  /** 头像换链失败重试上限与退避基数（同新建待办责任人）。 */
+  const PICKED_AVATAR_RETRY_MAX = 3;
+
+  /**
+   * 鸿蒙：<image> 节点在首帧/隐藏态创建时不会补绘（UniImageElement 建出来即 Hidden）。
+   * 参考新建待办责任人/待办选人页：等页面 onReady 后再放行真图；其余平台恒 true。
+   * ★selfAvatarImgInitiallyOn 须定义在 selfAvatarImgOn 之前：UTS 前向引用报 error18。
+   */
+  function selfAvatarImgInitiallyOn(): boolean {
+    // #ifdef APP-HARMONY
+    return false;
+    // #endif
+    // #ifndef APP-HARMONY
+    return true;
+    // #endif
+  }
 
   const weekdayKeys: string[] = [
     "Mobile.Discover.weekdaySun",
@@ -595,6 +669,8 @@
     group: boolean = false;
     /** 已有参与人的角色（OWNER/EDITOR/VIEWER）；空串表示新选中，提交时按 VIEWER。 */
     role: string = "";
+    /** 当前登录用户：仅新建日程默认种子行使用，接口返回后只刷新这一行。 */
+    self: boolean = false;
   }
 
   class RemindRow {
@@ -638,6 +714,8 @@
    */
   let detailRepeating = false;
   const title = ref<string>("");
+  /** 新建日程进入后自动聚焦主题输入框；查询详情/编辑不主动拉起键盘。 */
+  const titleFocused = ref<boolean>(false);
   /** 已选参与者数量（pickedPeople 是普通数组，用 ref 驱动保存按钮状态）。 */
   const pickedCount = ref<number>(0);
   /** 保存按钮可用条件：主题非空且至少一位参与者。 */
@@ -728,6 +806,14 @@
   let peopleCatalog: PersonRow[] = [];
   let pickedPeople: PersonRow[] = [];
   let draftPeople: PersonRow[] = [];
+  /** 参与者芯片头像/资料回填后递增，驱动计算属性重建行数据。 */
+  const peopleRenderTick = ref<number>(0);
+  const selfAvatarImgOn = ref<boolean>(selfAvatarImgInitiallyOn());
+  /** 已选参与者头像展示缓存与在途/重试登记（同新建待办责任人换链管线）。 */
+  const pickedAvatarDisplays = new Map<string, string>();
+  const pickedAvatarPending = new Set<string>();
+  const pickedAvatarRetryTimers = new Map<string, number>();
+  let selfSeedToken = 0;
   let peopleLoadToken = 0;
   /** 鸿蒙重开选人弹层：打开前置空头像、可见后回填，保证图片节点在可见态创建。 */
   let peopleAvatarRebindTimer = 0;
@@ -1841,6 +1927,7 @@
     row.picked = source.picked;
     row.group = source.group;
     row.role = source.role;
+    row.self = source.self;
     return row;
   }
 
@@ -1882,6 +1969,33 @@
     return cleaned.charAt(0);
   }
 
+  /**
+   * 首绑地址：与新建待办责任人同口径。
+   * 鸿蒙/H5 受保护地址先空着，等换链后再绑真图；相对路径补全为绝对地址，避免 App <image> 按本地文件处理。
+   */
+  function personAvatarInitialDisplay(raw: string, sizeRpx: number = PEOPLE_AVATAR_SIZE): string {
+    if (raw.length == 0) {
+      return "";
+    }
+    let display = imAvatarDisplayUrl(raw, sizeRpx);
+    let directBind = raw.length > 0;
+    // #ifdef APP-HARMONY
+    if (isAuthProtectedFileUrl(raw)) {
+      directBind = false;
+    }
+    // #endif
+    // #ifdef H5 || WEB
+    if (isAuthProtectedFileUrl(raw)) {
+      directBind = false;
+    }
+    // #endif
+    // 同步命中换链缓存时保留缓存展示地址；未命中（display == raw）才补全为绝对地址。
+    if (directBind && display == raw) {
+      display = isBundledStaticPath(raw) ? resolveBundledStaticUrl(raw) : resolveAuthProtectedFileFetchUrl(raw);
+    }
+    return display;
+  }
+
   function makePerson(id: string, name: string, avatar: string, group: boolean): PersonRow {
     const row = new PersonRow();
     row.id = id;
@@ -1890,7 +2004,7 @@
     row.badge = avatarLetters(row.name);
     row.avatarRaw = avatar;
     // 首帧先给可同步展示的地址（普通直链立即上屏；受保护地址鸿蒙/H5 先置空，等异步解析）
-    row.avatar = imAvatarDisplayUrl(avatar, PEOPLE_AVATAR_SIZE);
+    row.avatar = personAvatarInitialDisplay(avatar, PEOPLE_AVATAR_SIZE);
     row.avatarStyle = "background-image: " + avatarGradient(row.name) + ";";
     row.group = group;
     return row;
@@ -1945,6 +2059,8 @@
   function refreshPeopleText(): void {
     // 同步到响应式计数，驱动保存按钮置灰/可用。
     pickedCount.value = pickedPeople.length;
+    // 已选名单变化时递增，驱动参与者芯片计算属性重新取值。
+    peopleRenderTick.value = peopleRenderTick.value + 1;
     const names: string[] = [];
     for (let i = 0; i < pickedPeople.length; i++) {
       const name = pickedPeople[i].name;
@@ -1968,6 +2084,35 @@
     peopleText.value = translateFn("Mobile.Discover.schedulePeopleEtc", toI18nParams(params), "");
   }
 
+  /** 多人时收成一枚摘要芯片，只露前四张头像（同新建待办责任人）。 */
+  const peoplePreview = computed((): PersonRow[] => {
+    peopleRenderTick.value;
+    pickedCount.value;
+    const next: PersonRow[] = [];
+    if (pickedPeople.length <= 1) {
+      return next;
+    }
+    const limit = pickedPeople.length > 4 ? 4 : pickedPeople.length;
+    for (let i = 0; i < limit; i++) {
+      next.push(pickedPeople[i]);
+    }
+    return next;
+  });
+
+  /** 只有一人时展示单人芯片；多人时由摘要芯片承担展示。 */
+  const peopleChips = computed((): PersonRow[] => {
+    peopleRenderTick.value;
+    pickedCount.value;
+    const next: PersonRow[] = [];
+    if (pickedPeople.length > 1) {
+      return next;
+    }
+    for (let i = 0; i < pickedPeople.length; i++) {
+      next.push(pickedPeople[i]);
+    }
+    return next;
+  });
+
   function hydratePicked(): void {
     const next: PersonRow[] = [];
     for (let i = 0; i < pickedPeople.length; i++) {
@@ -1981,12 +2126,12 @@
       const hydrated = copyPerson(pickedPeople[i]);
       // 详情回显已带昵称/头像时保持不变，目录只补缺失项，避免名字二次跳变。
       if (match != null) {
-        if (hydrated.name.length == 0 || hydrated.name == hydrated.id) {
+        if (hydrated.name.length == 0 || hydrated.name == hydrated.id || hydrated.self == true) {
           hydrated.name = match.name;
           hydrated.badge = match.badge;
           hydrated.avatarStyle = match.avatarStyle;
         }
-        if (hydrated.avatar.length == 0 || hydrated.avatarFailed == true) {
+        if (hydrated.avatar.length == 0 || hydrated.avatarFailed == true || hydrated.self == true) {
           hydrated.avatar = match.avatar;
           hydrated.avatarRaw = match.avatarRaw;
           hydrated.avatarFailed = false;
@@ -1997,6 +2142,30 @@
       next.push(hydrated);
     }
     pickedPeople = next;
+    // 选人弹层打开期间目录回包：同步草稿里本人行的资料，避免点「完成」把旧占位名写回。
+    for (let i = 0; i < draftPeople.length; i++) {
+      for (let j = 0; j < pickedPeople.length; j++) {
+        if (!samePerson(draftPeople[i], pickedPeople[j])) {
+          continue;
+        }
+        if (draftPeople[i].self != true) {
+          break;
+        }
+        draftPeople[i].id = pickedPeople[j].id;
+        draftPeople[i].key = pickedPeople[j].key;
+        if (pickedPeople[j].name.length > 0) {
+          draftPeople[i].name = pickedPeople[j].name;
+          draftPeople[i].badge = pickedPeople[j].badge;
+          draftPeople[i].avatarStyle = pickedPeople[j].avatarStyle;
+        }
+        if (pickedPeople[j].avatarRaw.length > 0) {
+          draftPeople[i].avatarRaw = pickedPeople[j].avatarRaw;
+          draftPeople[i].avatar = pickedPeople[j].avatar;
+          draftPeople[i].avatarFailed = pickedPeople[j].avatarFailed;
+        }
+        break;
+      }
+    }
     refreshPeopleText();
   }
 
@@ -2103,8 +2272,227 @@
     if (userId.length == 0) {
       return null;
     }
-    const name = displayName.length > 0 ? displayName : t("Mobile.Message.selfChatTitle");
-    return makePerson(userId, name, avatar, false);
+    const name = displayName.length > 0 ? displayName : t("Mobile.Discover.scheduleMine");
+    const row = makePerson(userId, name, avatar, false);
+    row.self = true;
+    return row;
+  }
+
+  /** 换链结果写回 pickedPeople 展示地址并递增 tick 触发芯片重渲。 */
+  function writePickedAvatarDisplay(raw: string, display: string): void {
+    if (raw.length == 0 || display.length == 0) {
+      return;
+    }
+    pickedAvatarDisplays.set(raw, display);
+    let changed = false;
+    for (let i = 0; i < pickedPeople.length; i++) {
+      const row = pickedPeople[i];
+      if (row.avatarRaw != raw) {
+        continue;
+      }
+      if (row.avatar != display || row.avatarFailed == true) {
+        row.avatar = display;
+        row.avatarFailed = false;
+        changed = true;
+      }
+    }
+    if (changed) {
+      peopleRenderTick.value = peopleRenderTick.value + 1;
+    }
+  }
+
+  /** 哪些头像原始地址必须换链：App/鸿蒙含 /api/f/ 与 /api/user/avatar，H5 仅受保护 /api/f/。 */
+  function pickedAvatarNeedsResolve(raw: string): boolean {
+    // #ifdef APP
+    if (isAuthProtectedFileUrl(raw) || localMediaResourceKey(raw, getApiBaseUrl()).length > 0) {
+      return true;
+    }
+    // #endif
+    // #ifdef H5 || WEB
+    if (isAuthProtectedFileUrl(raw)) {
+      return true;
+    }
+    // #endif
+    return false;
+  }
+
+  /**
+   * 已选参与者头像换链：与新建待办责任人同管线。
+   * 先查本地持久媒体缓存，再走 resolveDisplayImageUrl 带 Bearer 换展示地址；
+   * 必须换链却没换出来时按 800ms 退避重试，避免冷启动首败后头像钉死在字母兜底。
+   */
+  function resolvePickedAvatar(raw: string, attempt: number = 0): void {
+    if (raw.length == 0 || pickedAvatarPending.has(raw)) {
+      return;
+    }
+    pickedAvatarPending.add(raw);
+    const requestUrl = imageWidthVariant(raw, IMAGE_AVATAR_WIDTH);
+    resolveCachedDisplayImageUrl(requestUrl, PICKED_AVATAR_SIZE, PICKED_AVATAR_SIZE, "avatar")
+      .then((cached: string): Promise<string> => {
+        if (cached.length > 0) {
+          return Promise.resolve(cached);
+        }
+        return resolveDisplayImageUrl(requestUrl, PICKED_AVATAR_SIZE, PICKED_AVATAR_SIZE, "avatar");
+      })
+      .then((resolved: string): void => {
+        if (resolved.length > 0 && resolved != requestUrl && resolved != raw) {
+          pickedAvatarPending.delete(raw);
+          writePickedAvatarDisplay(raw, resolved);
+          return;
+        }
+        if (!pickedAvatarNeedsResolve(raw) || attempt >= PICKED_AVATAR_RETRY_MAX) {
+          pickedAvatarPending.delete(raw);
+          return;
+        }
+        const oldTimer = pickedAvatarRetryTimers.get(raw);
+        if (oldTimer != null && oldTimer != 0) {
+          clearTimeout(oldTimer);
+        }
+        const timer: number = setTimeout((): void => {
+          pickedAvatarRetryTimers.delete(raw);
+          pickedAvatarPending.delete(raw);
+          resolvePickedAvatar(raw, attempt + 1);
+        }, 800 * (attempt + 1));
+        pickedAvatarRetryTimers.set(raw, timer);
+      })
+      .catch((_e: any | null): void => {
+        pickedAvatarPending.delete(raw);
+      });
+  }
+
+  /** 已选参与者头像批量解析：缓存命中直接回填，其余走换链管线。 */
+  function resolvePickedAvatars(): void {
+    for (let i = 0; i < pickedPeople.length; i++) {
+      const row = pickedPeople[i];
+      const raw = row.avatarRaw;
+      if (raw.length == 0) {
+        continue;
+      }
+      const hit = pickedAvatarDisplays.get(raw);
+      if (hit != null && hit.length > 0) {
+        writePickedAvatarDisplay(raw, hit);
+        continue;
+      }
+      resolvePickedAvatar(raw);
+    }
+  }
+
+  /** 把当前用户资料同步到默认种子行（用户未手动移除时才更新）。 */
+  function applyResolvedSelf(selfRow: PersonRow): void {
+    let changed = false;
+    for (let i = 0; i < pickedPeople.length; i++) {
+      const row = pickedPeople[i];
+      if (row.self != true) {
+        continue;
+      }
+      if (selfRow.id.length > 0 && row.id != selfRow.id) {
+        row.id = selfRow.id;
+        row.key = personKey(selfRow.id, false);
+      }
+      if (selfRow.name.length > 0 && row.name != selfRow.name) {
+        row.name = selfRow.name;
+        row.badge = selfRow.badge;
+        row.avatarStyle = selfRow.avatarStyle;
+      }
+      if (selfRow.avatarRaw.length > 0 && row.avatarRaw != selfRow.avatarRaw) {
+        row.avatarRaw = selfRow.avatarRaw;
+        row.avatar = selfRow.avatar;
+        row.avatarFailed = false;
+      } else if (selfRow.avatar.length > 0 && row.avatar.length == 0) {
+        row.avatar = selfRow.avatar;
+      }
+      changed = true;
+    }
+    for (let i = 0; i < draftPeople.length; i++) {
+      const row = draftPeople[i];
+      if (row.self != true) {
+        continue;
+      }
+      if (selfRow.id.length > 0 && row.id != selfRow.id) {
+        row.id = selfRow.id;
+        row.key = personKey(selfRow.id, false);
+      }
+      if (selfRow.name.length > 0 && row.name != selfRow.name) {
+        row.name = selfRow.name;
+        row.badge = selfRow.badge;
+        row.avatarStyle = selfRow.avatarStyle;
+      }
+      if (selfRow.avatarRaw.length > 0 && row.avatarRaw != selfRow.avatarRaw) {
+        row.avatarRaw = selfRow.avatarRaw;
+        row.avatar = selfRow.avatar;
+        row.avatarFailed = false;
+      } else if (selfRow.avatar.length > 0 && row.avatar.length == 0) {
+        row.avatar = selfRow.avatar;
+      }
+      changed = true;
+    }
+    for (let i = 0; i < peopleCatalog.length; i++) {
+      const row = peopleCatalog[i];
+      if (row.self != true) {
+        continue;
+      }
+      if (selfRow.id.length > 0 && row.id != selfRow.id) {
+        row.id = selfRow.id;
+        row.key = personKey(selfRow.id, false);
+      }
+      if (selfRow.name.length > 0 && row.name != selfRow.name) {
+        row.name = selfRow.name;
+        row.badge = selfRow.badge;
+        row.avatarStyle = selfRow.avatarStyle;
+      }
+      if (selfRow.avatarRaw.length > 0 && row.avatarRaw != selfRow.avatarRaw) {
+        row.avatarRaw = selfRow.avatarRaw;
+        row.avatar = selfRow.avatar;
+        row.avatarFailed = false;
+      } else if (selfRow.avatar.length > 0 && row.avatar.length == 0) {
+        row.avatar = selfRow.avatar;
+      }
+      changed = true;
+    }
+    if (changed) {
+      refreshPeopleText();
+      peopleRenderTick.value = peopleRenderTick.value + 1;
+      resolvePickedAvatars();
+      if (peopleCatalog.length > 0) {
+        rebuildPeopleRows();
+        resolvePeopleAvatars();
+      }
+    }
+  }
+
+  async function refreshSeededSelf(): Promise<void> {
+    const token = selfSeedToken;
+    const selfRow = await resolveSelfPerson();
+    if (selfRow == null || token != selfSeedToken) {
+      return;
+    }
+    applyResolvedSelf(selfRow);
+  }
+
+  /** 新建日程默认把当前用户加入参与者（与新建待办默认责任人一致）。 */
+  function seedSelfParticipant(): void {
+    if (editingId.length > 0 || pickedPeople.length > 0) {
+      return;
+    }
+    selfSeedToken = selfSeedToken + 1;
+    const cached = getCachedMyInfo();
+    let userId = cached != null ? cached.userId : "";
+    if (userId.length == 0) {
+      userId = getMyUserIdSync();
+    }
+    let displayName = cached != null ? cached.displayName : "";
+    if (displayName.length == 0) {
+      displayName = t("Mobile.Discover.scheduleMine");
+    }
+    const avatar = cached != null ? cached.avatar : "";
+    const selfRow = makePerson(userId, displayName, avatar, false);
+    selfRow.self = true;
+    const list: PersonRow[] = [];
+    list.push(selfRow);
+    pickedPeople = list;
+    refreshPeopleText();
+    resolvePickedAvatars();
+    void refreshSeededSelf();
   }
 
   /** 群成员行里 agentMode 非空的是智能体；参与人只选真人（同新建待办选负责人）。 */
@@ -2211,6 +2599,7 @@
           return;
         }
         if (selfRow != null) {
+          applyResolvedSelf(selfRow);
           next.push(selfRow);
         }
         if (apiResCode(contactRes) == SUCCESS_CODE) {
@@ -2257,9 +2646,18 @@
           }
         }
       }
+      const myIdForSelf = getMyUserIdSync();
+      if (myIdForSelf.length > 0) {
+        for (let i = 0; i < next.length; i++) {
+          if (!next[i].group && next[i].id == myIdForSelf) {
+            next[i].self = true;
+          }
+        }
+      }
       peopleCatalog = next;
       peopleFailed.value = !loaded;
       hydratePicked();
+      resolvePickedAvatars();
       refreshPeopleRows();
     } catch (_error) {
       if (token == peopleLoadToken) {
@@ -2309,7 +2707,7 @@
     }
     for (let i = 0; i < peopleCatalog.length; i++) {
       const row = peopleCatalog[i];
-      row.avatar = imAvatarDisplayUrl(row.avatarRaw, PEOPLE_AVATAR_SIZE);
+      row.avatar = personAvatarInitialDisplay(row.avatarRaw, PEOPLE_AVATAR_SIZE);
       row.avatarFailed = false;
     }
     rebuildPeopleRows();
@@ -2335,7 +2733,7 @@
       setTimeout((): void => {
         for (let i = 0; i < peopleCatalog.length; i++) {
           const row = peopleCatalog[i];
-          row.avatar = imAvatarDisplayUrl(row.avatarRaw, PEOPLE_AVATAR_SIZE);
+          row.avatar = personAvatarInitialDisplay(row.avatarRaw, PEOPLE_AVATAR_SIZE);
           row.avatarFailed = false;
         }
         rebuildPeopleRows();
@@ -2436,6 +2834,31 @@
     }, 50);
   }
 
+  /** 参与者芯片头像加载失败：保留渐变字母底，延时标记避免在原生回调里同步读响应式表。 */
+  function onPickedAvatarError(key: string): void {
+    if (key.length == 0) {
+      return;
+    }
+    setTimeout((): void => {
+      let changed = false;
+      for (let i = 0; i < pickedPeople.length; i++) {
+        if (pickedPeople[i].key == key && pickedPeople[i].avatarFailed != true) {
+          pickedPeople[i].avatarFailed = true;
+          changed = true;
+        }
+      }
+      for (let i = 0; i < peopleCatalog.length; i++) {
+        if (peopleCatalog[i].key == key && peopleCatalog[i].avatarFailed != true) {
+          peopleCatalog[i].avatarFailed = true;
+          changed = true;
+        }
+      }
+      if (changed) {
+        peopleRenderTick.value = peopleRenderTick.value + 1;
+      }
+    }, 0);
+  }
+
   function closePeople(): void {
     callPopup(peoplePopupRef.value, "close");
   }
@@ -2447,6 +2870,7 @@
     }
     pickedPeople = next;
     refreshPeopleText();
+    resolvePickedAvatars();
     closePeople();
   }
 
@@ -2977,6 +3401,7 @@
     refreshDateText();
     refreshChoiceText();
     refreshPeopleText();
+    resolvePickedAvatars();
   }
 
   function onDelete(): void {
@@ -3088,6 +3513,7 @@
     }
     pickedPeople = list;
     hydratePicked();
+    resolvePickedAvatars();
     // 昵称/头像直接来自详情；联系人目录等用户打开选人弹层时再加载。
   }
 
@@ -3233,8 +3659,20 @@
     const day = readQueryInt(options, "day", today.getDate());
     applyDefaultScheduleTime(year, month, day);
     applyPresetScheduleRange(options, year, month, day);
+    seedSelfParticipant();
     refreshDateText();
     refreshChoiceText();
+  });
+
+  /** 页面首帧完成后再放行头像真图（鸿蒙 image 闸门，见 selfAvatarImgInitiallyOn 注释）。 */
+  onReady(() => {
+    // #ifdef APP-HARMONY
+    selfAvatarImgOn.value = true;
+    // #endif
+    // 只有新建日程默认聚焦主题；查询详情/修改日程不主动拉起键盘
+    if (editingId.length == 0 && !editing.value && canEdit.value) {
+      titleFocused.value = true;
+    }
   });
 </script>
 
@@ -3364,6 +3802,154 @@
     flex-direction: row;
     align-items: center;
     overflow: hidden;
+  }
+
+  .create__row--people {
+    padding-top: 8px;
+    padding-bottom: 8px;
+    box-sizing: border-box;
+  }
+
+  /* 参与者芯片：尺寸、头像叠放、圆角与新建待办责任人芯片保持一致 */
+  .create__people {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .create__person {
+    height: 36px;
+    padding: 0 6px;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #e5e6eb;
+    border-radius: 18px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    box-sizing: border-box;
+  }
+
+  .create__person--single {
+    height: 40px;
+    border-radius: 20px;
+  }
+
+  .create__person--group {
+    /* 多人芯片占满行内剩余宽度，长昵称只在文本区省略，箭头始终可见 */
+    flex: 1;
+    padding: 0 6px 0 4px;
+    border-radius: 12px;
+    background-color: #f5f6f7;
+  }
+
+  .create__faces {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .create__face {
+    width: 24px;
+    height: 24px;
+    border-radius: 12px;
+    border-width: 2px;
+    border-style: solid;
+    border-color: #ffffff;
+    overflow: hidden;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .create__face--overlap {
+    margin-left: -4px;
+  }
+
+  .create__face-img {
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .create__face-img--fallback {
+    background-color: #6d5efc;
+  }
+
+  .create__face-text {
+    font-size: 8px;
+    color: #ffffff;
+  }
+
+  .create__person-count {
+    margin-left: 6px;
+    margin-right: 4px;
+    flex: 1;
+    flex-shrink: 1;
+    width: 0;
+    min-width: 0;
+    font-size: 14px;
+    color: #1f2329;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .create__person-avatar {
+    width: 28px;
+    height: 28px;
+    border-radius: 14px;
+    background-color: #6d5efc;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .create__person-avatar-text {
+    font-size: 10px;
+    color: #ffffff;
+  }
+
+  .create__person-name {
+    flex-grow: 0;
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 200px;
+    margin-left: 6px;
+    font-size: 14px;
+    color: #1f2329;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .create__person-arrow {
+    width: 16px;
+    height: 36px;
+    margin-left: 6px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
   }
 
   .create__icon {

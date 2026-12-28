@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { CHAT_TAB_SCHEDULE, CHAT_TAB_TASK, CHAT_TAB_VOTE, TAB_PREF_KEY, chatTabDefOf, defaultChatTabKeys, isChatTabAllowedIn, readChatTabPrefs, saveChatTabPrefs } from "@/utils/im/chatSubpageTabs.uts";
+import { CHAT_TAB_SCHEDULE, CHAT_TAB_TASK, CHAT_TAB_TODO, CHAT_TAB_VOTE, TAB_PREF_KEY, chatTabDefOf, defaultChatTabKeys, isChatTabAllowedIn, readChatTabPrefs, saveChatTabPrefs } from "@/utils/im/chatSubpageTabs.uts";
 import { canOpenChatTasks, taskCreationUrl } from "@/utils/taskCenterEntry.uts";
 
 describe("会话任务入口", () => {
@@ -41,6 +41,15 @@ describe("会话任务入口", () => {
     expect(isChatTabAllowedIn(schedule, false, true, false)).toBe(true);
     expect(isChatTabAllowedIn(schedule, true, false, false)).toBe(true);
     expect(isChatTabAllowedIn(schedule, false, false, true)).toBe(false);
+  });
+
+  it("ChatBot 单聊隐藏待办与日程，其余类型不受影响", () => {
+    const todo = chatTabDefOf(CHAT_TAB_TODO)!;
+    const schedule = chatTabDefOf(CHAT_TAB_SCHEDULE)!;
+    expect(isChatTabAllowedIn(todo, false, true, false, true)).toBe(false);
+    expect(isChatTabAllowedIn(schedule, false, true, false, true)).toBe(false);
+    expect(isChatTabAllowedIn(todo, false, true, false, false)).toBe(true);
+    expect(isChatTabAllowedIn(schedule, false, true, false, false)).toBe(true);
   });
 
   it("任务结果页进入新建页时保留提示词，且不触发发送", () => {

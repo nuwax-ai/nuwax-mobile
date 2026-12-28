@@ -30,13 +30,14 @@
       >
         <!-- 待办内容：右下角叠字数，口径同 textarea show-count -->
         <text class="todo-create__label">{{ t("Mobile.Discover.todoContent") }}</text>
-        <view class="todo-create__textarea-wrap">
+        <view class="todo-create__textarea-wrap" @touchmove.stop="onContentTouchMove">
           <textarea
             class="todo-create__textarea"
             v-model="content"
             :maxlength="CONTENT_MAX_LENGTH"
             :placeholder="t('Mobile.Discover.todoContentPlaceholder')"
             placeholder-style="color: #c9cdd4; font-size: 15px;"
+            :adjust-position="false"
           />
           <text class="todo-create__textarea-count">{{ content.length }}/{{ CONTENT_MAX_LENGTH }}</text>
         </view>
@@ -56,11 +57,13 @@
                 :class="personIndex > 0 ? 'todo-create__face--overlap' : ''"
               >
                 <image
-                  v-if="person.avatar.length > 0 && selfAvatarImgOn"
+                  v-if="assigneeAvatarSrc(person).length > 0 && selfAvatarImgOn && assigneeAvatarFailed(person) != true"
+                  :key="person.userId + '|' + assigneeAvatarSrc(person)"
                   class="todo-create__face-img"
-                  :src="person.avatar"
+                  :src="assigneeAvatarSrc(person)"
                   mode="aspectFill"
-                  @error="onAssigneeAvatarError(personIndex)"
+                  :fade-show="false"
+                  @error="onAssigneeAvatarError(person.userId)"
                 />
                 <view v-else class="todo-create__face-img" :style="assigneeAvatarStyle(person.name)">
                   <text class="todo-create__face-text">{{ assigneeLetters(person.name) }}</text>
@@ -74,11 +77,13 @@
           </view>
           <view v-for="(person, personIndex) in assigneeChips" :key="personIndex" class="todo-create__assignee todo-create__assignee--single" @click="openAssignees">
             <image
-              v-if="person.avatar.length > 0 && selfAvatarImgOn"
+              v-if="assigneeAvatarSrc(person).length > 0 && selfAvatarImgOn && assigneeAvatarFailed(person) != true"
+              :key="person.userId + '|' + assigneeAvatarSrc(person)"
               class="todo-create__avatar"
-              :src="person.avatar"
+              :src="assigneeAvatarSrc(person)"
               mode="aspectFill"
-              @error="onAssigneeAvatarError(personIndex)"
+              :fade-show="false"
+              @error="onAssigneeAvatarError(person.userId)"
             />
             <view v-else class="todo-create__avatar" :style="assigneeAvatarStyle(person.name)">
               <text class="todo-create__avatar-text">{{ assigneeLetters(person.name) }}</text>
@@ -180,7 +185,7 @@
               <text class="todo-create__switch-title">{{ t("Mobile.Discover.todoRequireSubmit") }}</text>
               <text class="todo-create__switch-desc">{{ t("Mobile.Discover.todoRequireSubmitHint") }}</text>
             </view>
-            <switch class="todo-create__switch" :checked="requireSubmit" color="#5147ff" @change="onRequireSubmitChange" />
+            <switch class="todo-create__switch" :checked="requireSubmit" :color="NUWAX_SELECTION_COLOR" @change="onRequireSubmitChange" />
           </view>
         </view>
 
@@ -247,7 +252,7 @@
         <view v-for="(row, rowIndex) in pickerRows" :key="rowIndex" class="todo-picker__row" @click="onPickPickerRow(row.key)">
           <text :class="row.picked ? 'todo-picker__label todo-picker__label--on' : 'todo-picker__label'">{{ row.label }}</text>
           <view v-if="row.picked" class="todo-picker__mark">
-            <svg-icon name="icon-Check" size="16" unit="px" color="#5b4dff" />
+            <svg-icon name="icon-Check" size="16" unit="px" color="#1457f0" />
           </view>
         </view>
       </view>
@@ -256,6 +261,7 @@
 </template>
 
 <script setup lang="uts">
+  import { NUWAX_SELECTION_COLOR } from "@/constants/ui-colors.uts";
   import { defaultAvatarInitial } from "@/utils/im/defaultAvatar.uts";
   import { computed, nextTick, ref, type ComponentPublicInstance } from "vue";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
@@ -269,9 +275,10 @@
   import { localDateTimeToEpochMsText } from "@/utils/calendarTime";
   import { getSafeAreaBottom } from "@/utils/system.uts";
   import { getCachedMyInfo } from "@/utils/im/myInfoCache";
-  import { resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import { isBundledStaticPath, resolveBundledStaticUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
   import { IMAGE_AVATAR_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
-  import { isAuthProtectedFileUrl } from "@/utils/authProtectedFileUrl";
+  import { isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+  import { imAvatarDisplayUrl } from "@/utils/imAvatarDisplay";
   import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
   import { getApiBaseUrl } from "@/constants/config";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
@@ -339,6 +346,10 @@
   }
 
   const selfAvatarImgOn = ref<boolean>(selfAvatarImgInitiallyOn());
+  /** 原始地址 → 可展示地址。草稿和跨页只存原始地址，与管理待办详情页同口径。 */
+  const assigneeAvatarDisplays = new Map<string, string>();
+  const assigneeAvatarTick = ref<number>(0);
+  const assigneeAvatarFailedIds = new Set<string>();
   let seedToken = 0;
   const submitting = ref<boolean>(false);
   /** 按窗口高度写死，避免百分比在 page-container 里失效后把页面撑高。 */
@@ -347,6 +358,10 @@
   const fieldScrollTop = ref<number>(0);
   /** 待办内容最大字数（与 textarea maxlength、右下角计数一致）。 */
   const CONTENT_MAX_LENGTH = 1000;
+
+  /** 拦住待办内容上的滑动，避免外层表单把滚动抢走，长文本才能滚到最后一行。 */
+  function onContentTouchMove(_event: UniTouchEvent): void {
+  }
   const content = ref<string>("");
   const dueDate = ref<string>("");
   const dueTime = ref<string>("");
@@ -577,6 +592,9 @@
     pickerRows.value = [];
     seedToken++;
     assignees.value = [];
+    assigneeAvatarDisplays.clear();
+    assigneeAvatarFailedIds.clear();
+    assigneeAvatarTick.value = 0;
     setTodoAssignees([]);
     clearTodoGroupMemberPicks();
     setTodoCompleteMode("single");
@@ -641,6 +659,7 @@
 
   /** 多人时收成一枚摘要芯片，只露出前四张头像。 */
   const assigneePreview = computed((): TodoAssignee[] => {
+    assigneeAvatarTick.value;
     const current = assignees.value;
     const next: TodoAssignee[] = [];
     if (current.length <= 1) {
@@ -655,6 +674,7 @@
 
   /** 只有一人时仍用可删除的单人芯片。 */
   const assigneeChips = computed((): TodoAssignee[] => {
+    assigneeAvatarTick.value;
     if (assignees.value.length > 1) {
       const empty: TodoAssignee[] = [];
       return empty;
@@ -739,30 +759,23 @@
   const SELF_AVATAR_RETRY_MAX = 3;
   let selfAvatarRetryTimer = 0;
 
-  /** 把解析好的展示地址回写到 self 行（整表重建赋值，规避 Android 异步写回行不重渲）。 */
-  function writeSelfAvatar(resolved: string, token: number): void {
-    if (token != seedToken) {
+  function bumpAssigneeAvatarTick(): void {
+    assigneeAvatarTick.value = assigneeAvatarTick.value + 1;
+  }
+
+  /** 换链结果只进展示表，不改 assignees.avatar，避免把本地临时路径带进负责人页。 */
+  function writeAssigneeAvatarDisplay(raw: string, resolved: string, token: number): void {
+    if (token != seedToken || raw.length == 0 || resolved.length == 0) {
       return;
     }
+    assigneeAvatarDisplays.set(raw, resolved);
     const current = assignees.value;
     for (let i = 0; i < current.length; i++) {
-      if (!current[i].self || current[i].avatar == resolved) {
-        continue;
+      if (current[i].avatar == raw) {
+        assigneeAvatarFailedIds.delete(current[i].userId);
       }
-      const next: TodoAssignee[] = [];
-      for (let j = 0; j < current.length; j++) {
-        const row = new TodoAssignee();
-        row.userId = current[j].userId;
-        row.name = current[j].name;
-        row.avatar = j == i ? resolved : current[j].avatar;
-        row.self = current[j].self;
-        row.group = current[j].group;
-        next.push(row);
-      }
-      assignees.value = next;
-      setTodoAssignees(next);
-      return;
     }
+    bumpAssigneeAvatarTick();
   }
 
   /** 直链可绑定的地址才不需要换链：App/鸿蒙对 /api/user/avatar 与受保护 /api/f/ 必须换链
@@ -782,22 +795,45 @@
     return false;
   }
 
-  /** 头像首绑地址：与待办详情责任人芯片同口径，直连绑定原始地址（鸿蒙/原生加载器
-      均可直连，实测可渲染）；仅 H5 受保护地址先藏图（<image> 带不了 Bearer，ORB），
-      换链成功后由 resolveSelfAvatar 回填。 */
+  /** 首绑地址：与管理待办详情责任人芯片同口径。鸿蒙受保护地址先空着，等换链后再绑真图。 */
   function selfAvatarInitialDisplay(raw: string): string {
     if (raw.length == 0) {
       return "";
     }
+    let display = imAvatarDisplayUrl(raw, SELF_AVATAR_SIZE_RPX);
+    let directBind = raw.length > 0;
+    // #ifdef APP-HARMONY
+    if (isAuthProtectedFileUrl(raw)) {
+      directBind = false;
+    }
+    // #endif
     // #ifdef H5 || WEB
     if (isAuthProtectedFileUrl(raw)) {
+      directBind = false;
+    }
+    // #endif
+    if (directBind) {
+      display = isBundledStaticPath(raw) ? resolveBundledStaticUrl(raw) : resolveAuthProtectedFileFetchUrl(raw);
+    }
+    return display;
+  }
+
+  function assigneeAvatarSrc(person: TodoAssignee): string {
+    assigneeAvatarTick.value;
+    const raw = person.avatar;
+    if (raw.length == 0) {
       return "";
     }
-    return raw;
-    // #endif
-    // #ifndef H5 || WEB
-    return raw;
-    // #endif
+    const hit = assigneeAvatarDisplays.get(raw);
+    if (hit != null && hit.length > 0) {
+      return hit;
+    }
+    return selfAvatarInitialDisplay(raw);
+  }
+
+  function assigneeAvatarFailed(person: TodoAssignee): boolean {
+    assigneeAvatarTick.value;
+    return assigneeAvatarFailedIds.has(person.userId);
   }
 
   /**
@@ -827,7 +863,7 @@
           return;
         }
         if (resolved.length > 0 && resolved != requestUrl && resolved != raw) {
-          writeSelfAvatar(resolved, token);
+          writeAssigneeAvatarDisplay(raw, resolved, token);
           return;
         }
         // 透传原址：只有「必须换链却没换出来」才退避重试；直链本来就绑着原址，无需重试
@@ -861,8 +897,8 @@
       }
       item.name = cached.displayName.length > 0 ? cached.displayName : t("Mobile.Discover.todoAssigneeMe");
       cachedAvatarRaw = cached.avatar;
-      // 必须换链的地址先不绑图（首字母兜底），resolveSelfAvatar 成功后回填，杜绝直连失败闪错
-      item.avatar = selfAvatarInitialDisplay(cachedAvatarRaw);
+      // 草稿存接口原始地址；展示地址由 resolveSelfAvatar 写入换链表
+      item.avatar = cachedAvatarRaw;
     } else {
       item.name = t("Mobile.Discover.todoAssigneeMe");
     }
@@ -874,6 +910,7 @@
       selfAvatarRetryTimer = 0;
     }
     applyAssignees([item]);
+    bumpAssigneeAvatarTick();
     resolveSelfAvatar(cachedAvatarRaw, token);
     try {
       const res = await apiUserInfo();
@@ -914,7 +951,7 @@
             row.name = display;
           }
           if (avatar.length > 0) {
-            row.avatar = selfAvatarInitialDisplay(avatar);
+            row.avatar = avatar;
           }
         }
         next.push(row);
@@ -980,29 +1017,23 @@
     callPopupMethod("close");
   }
 
-  function clearAssigneeAvatar(index: number): void {
-    const next: TodoAssignee[] = [];
-    const current = assignees.value;
-    for (let i = 0; i < current.length; i++) {
-      const item = new TodoAssignee();
-      item.userId = current[i].userId;
-      item.name = current[i].name;
-      item.avatar = i == index ? "" : current[i].avatar;
-      item.self = current[i].self;
-      item.group = current[i].group;
-      next.push(item);
+  function markAssigneeAvatarFailed(userId: string): void {
+    if (userId.length == 0) {
+      return;
     }
-    applyAssignees(next);
+    assigneeAvatarFailedIds.add(userId);
+    bumpAssigneeAvatarTick();
   }
 
   /**
    * <image> @error 由原生加载栈直接回调，不能在回调栈里同步读响应式表
-   * （消息页 resetRowsForIconRetry 有 Kotlin activeEffect 判空竞态实锤），延迟清空。
-   * ★clearAssigneeAvatar 须定义在本函数之前：UTS 同级函数前向引用报 error18。
+   * （消息页 resetRowsForIconRetry 有 Kotlin activeEffect 判空竞态实锤），延迟标记失败。
+   * 只切展示兜底，不清 assignees.avatar，负责人页仍能拿到接口原始地址。
+   * ★markAssigneeAvatarFailed 须定义在本函数之前：UTS 同级函数前向引用报 error18。
    */
-  function onAssigneeAvatarError(index: number): void {
+  function onAssigneeAvatarError(userId: string): void {
     setTimeout((): void => {
-      clearAssigneeAvatar(index);
+      markAssigneeAvatarFailed(userId);
     }, 0);
   }
 
@@ -1023,6 +1054,11 @@
     }
     awaitingAssigneeReturn = false;
     assignees.value = getTodoAssignees();
+    assigneeAvatarFailedIds.clear();
+    const resumed = assignees.value;
+    for (let i = 0; i < resumed.length; i++) {
+      resolveSelfAvatar(resumed[i].avatar, seedToken);
+    }
     const nextMode = getTodoCompleteMode();
     if (nextMode == "single" || nextMode == "ratio" || nextMode == "all") {
       completeMode.value = nextMode;
@@ -1428,20 +1464,23 @@
     flex: 1;
   }
 
+  /* 灰底和内边距放在外层：Android 原生 textarea 经常吃不到自身 padding，最后一行会被裁掉 */
   .todo-create__textarea-wrap {
     position: relative;
-  }
-
-  /* 底 padding 留给右下角字数，避免正文盖住计数 */
-  .todo-create__textarea {
-    width: 100%;
-    height: 88px;
-    padding: 12px 14px 24px;
+    padding: 12px 14px 28px;
     background-color: #f5f6f8;
     border-radius: 12px;
-    font-size: 15px;
-    color: #1f2329;
     box-sizing: border-box;
+  }
+
+  .todo-create__textarea {
+    width: 100%;
+    height: 70px;
+    padding: 0;
+    background-color: transparent;
+    font-size: 15px;
+    line-height: 22px;
+    color: #1f2329;
   }
 
   .todo-create__textarea-count {
@@ -1837,7 +1876,7 @@
   .todo-create__add-field-text {
     font-size: 15px;
     font-weight: 600;
-    color: #5b4dff;
+    color: $nuwax-selection-color;
   }
 
   .todo-create__footer {
@@ -1854,7 +1893,7 @@
   .todo-create__submit {
     height: 48px;
     border-radius: 12px;
-    background-color: #1a1a1a;
+    background-color: #2a2a2e;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -1952,7 +1991,7 @@
   }
 
   .todo-picker__label--on {
-    color: #5b4dff;
+    color: $nuwax-selection-color;
     font-weight: 600;
   }
 

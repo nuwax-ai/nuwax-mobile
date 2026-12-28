@@ -81,20 +81,31 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | 日志事件 | 读取方式 |
 | --- | --- |
 | `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。按 `foreground` 区分回前台轮次，聊天首屏的 `stage` 表示提交前是可见、预热还是隐藏。 |
+| `custom.perf.chat_entry` | 每次进群一条，列表揭幕时写出；到页面卸载仍未揭幕的也在卸载时写出，`reason=none`。`list_instance` 对应 `chat_lifecycle` 和首屏记录。`trigger` 区分首次加载（`entry`）、手动重试（`manual`）和重连补拉（`reconnect`），`entry` 区分页面进入和预热（`pull`）。`source` 是首屏数据来源：内存 `memory`、磁盘快照 `disk`、网络 `network`。`target` 是进入目标：贴底 `bottom`、未读定位 `unread`、跳转定位 `jump`。`reveal_ms` 是页面显示到列表揭幕，`layout_ms` 是页面显示到列表首次量到尺寸，`indicator_ms` 是「加载中…」在页面显示之后的可见时长，三者都从页面 onShow 起算，`-1` 表示没有发生。可见空白是 `reveal_ms` 减去 `layout_ms`，不低于 0。`reason` 是揭幕路径：原生贴底 `native`、两次布局探测 `probe`、原生滚动通知 `scroll`、贴底确认 `confirm`、重设锚点 `anchor`、跟随补滚 `follow`、跳转兜底 `jump`、加载失败 `error`。`info_ms` 是等待用户资料的时间，`paint_ms` 是缓存落位或鸿蒙首帧放行的等待。不含会话 ID 和消息内容。 |
 | `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内连续两次独立的聊天 Vue 更新超过 500 ms 时记录一次，覆盖首屏与历史窗口更新。可见会话触发时进入聊天渲染和媒体资源保护。默认智能体会话继续预热。用 `list_instance` 和 `foreground` 关联聊天首屏和窗口日志。 |
 | `custom.perf.list_scroll` | 一次采样输出一条汇总。按 `list_instance` 对应到首屏，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
+| `custom.perf.ios_gesture_resume` | iOS 同一场景从后台返回时，`pan` 记录尝试复位的 uni 列表拖动识别器数，`touch` 记录仍带旧触点的 uni 点击和长按识别器复位数，`remaining` 记录操作后立即检查仍符合条件的数量。只处理已启用且处于失败或取消状态的识别器。次数不代表故障或修复成功，需对照首个纵拖的 `events` 和原生偏移。 |
+| `custom.perf.ios_scroll_gesture` | iOS 消息列表、聊天正文与智联录在纵拖或取消时记录。方向为手指移动方向，`locks` 为起止时页面是否禁止纵滚，`events` 是手势期间的滚动回调数。按下、约 120ms、结束时向主线程异步请求 `before`、`during`、`after`，各值按下划线分隔，依次为原生滚动开关、拖动识别器开关、识别器状态值、纵向偏移和最大纵向偏移（点）。短手势无中段为 `short`，非数字状态不可推断开关。每个列表记录后间隔 600ms，回前台重置。请在列表中间分别上下拖动，避免把边界、自动定位或取消当成滚动失效。无需记录触点坐标。 |
 | `custom.perf.pull_gesture` | 消息列表下拉智能体。用 `interaction` 串联 `start`（开始时是否已挂载、已初始化）、`wait` / `ready`（等待和就绪）、`commit`（开始展开）和 `entered`（展开结束且列表仍在前台）。`generation` 对应 `chat_lifecycle` 的预热组件代数。`rejected` / `aborted` 的 `reason` 说明入口拒绝或退出原因。`fallback` 记录回退原因，`fallback_opened` / `fallback_failed` 记录独立页面的跳转回调。`short`、`retreat`、`cancel` 分别表示距离不足、越线回拉和手势取消。`preview` 表示开始时使用轻量预览，`missing_shell` / `missing_chat` 表示移动期间曾取不到外层或已经请求挂载的背层节点。移动期间只在内存汇总，`moves` 和 `peak_px` 分别为移动事件数和最大位移。节点和动画状态不能证明设备实际绘制了消息内容。 |
+| `custom.perf.message_navigation` | 三端聊天返回、主页面加载、显示、隐藏和卸载。按 `owner` 识别同进程内的根页面，`depth` 是页面栈深度，`shells` 是栈中主页面数，`top` 只记页面类别。 |
+| `custom.perf.conversation_viewport` | 消息列表挂载、显隐、卸载、视口测量及 Android 下拉挂载结果。按 `owner`、`list_instance` 和 `foreground` 对照会话行数、渲染窗口、实测位置与裁剪情况。 |
 | `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
 | `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
+| `custom.perf.chat_memory` | 鸿蒙聊天活动触发的进程采样。首次触发时采一次，此后约每 5 秒采样，最后一次聊天生命周期、窗口或投票事件后继续约 60 秒。进入后台或关闭诊断即停止。`idle_ms` 表示距最近一次相关事件的时间。 |
+| `custom.perf.request_volume` | Android、iOS 和鸿蒙按固定接口类别汇总统一请求层 `useRequest` 已完成的请求。`completed`、`failed` 为完成数和网络失败或 HTTP 400 以上的数量，`slow` 为耗时至少 2 秒的数量，`max_ms` 为最长耗时。每个类别首个完成事件立即记录，后续最多每 10 秒随完成事件汇总，不启动计时器；低频请求的待汇总数据要等下次同类别完成。直接调用 `uni.request` 的其他路径不在统计中，也不记录 URL、请求参数或内容。 |
+| `custom.perf.chat_dom_release` | 鸿蒙聊天离屏节点释放队列的批次采样。`stage=queued` 的 `pending` 为排队节点数，`stage=flushed` 为本批处理前的节点数；`processed` 是释放回调正常返回的次数（包含重复节点的幂等跳过），`skipped` 是重新连接而跳过的节点数，`failed` 是释放回调抛异常数。`wait_ms` 是该批等待时长，`run_ms` 是本批处理时长。入队和成功处理各最多每 8 秒记录一次，失败批次立即记录；不新增定时器，不记录消息或节点内容。 |
+| `custom.perf.pull_chat_target` | 鸿蒙下拉聊天的预热决策。`generation` 对应聊天预热代数。`action=create` 表示首次加载或恢复（`initial`、`restore`），`replace` 区分会话、类型或对端身份变化（`conversation`、`type`、`peer`），`reuse` 表示仅更新名称或头像（`presentation`）。不记录目标 ID、地址、名称或头像。 |
+| `custom.perf.vote_chat_return` | 投票卡发送后回到群聊。`back` 和 `delta` 记录退栈层数，`blocked` 表示退栈失败，`open` 表示栈中未找到目标群。 |
 | `custom.perf.chat_lifecycle` | 按 `list_instance` 关联会话初始化、显示、隐藏、回前台和销毁。预热入口用 `generation` 对应 `pull_chat_prepare` 或 `pull_chat_reuse` 的 `items`。可对照 `rows` 和 `live` 观察单实例的数据量与当前已初始化的实例数。 |
 | `custom.perf.chat_window` | 按实例汇总消息行渲染窗口。记录当前行数和采样窗口峰值，以及行键新增、移除、复用换绑的次数。`retired_rows_total` 为实例累计释放的行绑定数，覆盖离窗和同一消息的数据对象替换。每 8 秒随列表更新汇总，隐藏或销毁时结算。 |
 | `custom.perf.chat_history_anchor` | 长历史滚动停稳后记录首条可见消息索引，以及常驻、恢复、淘汰行数与历史原始记录体积。按 `list_instance` 和 `foreground` 与窗口采样对齐。 |
 | `custom.perf.chat_history_page` | 历史翻页的请求等待 `source_ms`、本地插入与定位准备耗时 `apply_ms`，以及返回条数和结果。正常页每 8 秒抽样。失败或本地准备至少 500ms 时立即记录。 |
 | `custom.perf.im_add_buddy` | 添加伙伴页记录搜索与提交，包含用户或智能体页签、结果类型、结果条数、耗时和回前台轮次。 |
 | `app_memory_warning` | 系统交付的 App 内存告警。平台提供告警级别时用 `status` 记录。 |
+| `custom.perf.app_memory` | 三端前台页面显示、回前台，以及 Android 与 iOS 聊天窗口活动共用 15 秒节流，内存告警可立即采样。按路由、`trigger` 和时间关联已有事件。Android 记录 Java 堆用量和上限、原生堆分配量及可用时的 PSS，iOS 记录 footprint 和 RSS，鸿蒙复用上述 VM、原生堆和进程指标。单位为 KiB，不同口径不能相加。 |
 | `custom.perf.tab_response` | 记录已提交的底栏切换或双击定位未读。`from` 为来源路由，`queue_ms` 为合并密集点击时的等待，`handler_ms` 为切换处理时间，`ui_commit_ms` 为被采样输入到 Vue 更新提交的总时间，`coalesced` 为本次切换合并的其他待处理输入数。 |
 | `custom.perf.conversation_list_tap` | 消息会话行的按下、抬手、取消、后备点击、激活与拦截。抬手的 `pressed=1` 表示已触发行点击态，`reason` 说明手势判定或拦截原因。用本地 `interaction` 序号关联后续跳转。日志不包含会话 ID、触摸坐标或聊天内容。 |
-| `custom.perf.conversation_navigation` | `entry` 区分会话、联系人和团队。`stage` 区分发起跳转、拦截重复操作、重试、跳转成功、失败和取消。消息会话行通过 `interaction` 关联点击日志。`duration_ms` 从接收操作起算；日志不包含会话 ID 或目标 URL。 |
+| `custom.perf.conversation_navigation` | `entry` 区分会话、群组、联系人和团队。`stage` 区分发起跳转、拦截重复操作、重试、跳转成功、失败和取消。成功回调 `opened` 即释放请求锁，上屏另看聊天页显示记录。`chat_on_top` 表示聊天已在栈顶，拦截列表重复进页。`complete_without_result` 表示仅收到完成回调。活跃列表再次点按时，`stage=recovered` 记录被释放的超时操作，区分尚未发起跳转（`prepare_timeout`）与未收到任何回调（`route_timeout`）。旧版本还可能记录等待来源页隐藏超时（`hide_timeout`）。消息会话行通过 `interaction` 关联点击日志。`duration_ms` 从接收操作起算。日志不包含会话 ID 或目标 URL。 |
 | `custom.diagnostics.export.finished` | `status=1` 保存成功，`2` 用户取消，`3` 保存失败。`files` 为选中的原日志数量。 |
 
 头像汇总在显示或回前台时立即记录一次，约 750 ms 后再汇报首轮活动。后续头像活动按 4 秒合并，列表隐藏时结算，静置期间不持续写日志。`layers` 只统计已绑定头像地址的图片层，`load_max_ms` 从绑定图片到收到加载结果，包含网络、解码及派发等待。`image_max_px` 是期间加载事件上报的最大像素数，用于识别大图。进程 RSS/PSS 和 ArkTS 堆趋势需与同一时段的设备采样对齐。
@@ -112,6 +123,13 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `chat_prepend` / `chat_merge` | 本批输入消息条数 | 页面持有的 UI 定时器数 |
 | `chat_read_status` | 本批回执条数 | 合并前已读缓存行数 |
 | `chat_media_refresh` | 延后解析的媒体行数 | 页面持有的 UI 定时器数 |
+
+## 消息标题和底栏可见，列表空白
+
+1. 沿 `message_navigation` 查看返回动作和主页面交接。`close_back` 和 `close_to_tab` 是聊天组件请求关闭，`back_api` 和 `back_system` 区分返回回调来源，`back_handled` 表示本页消费返回。`relaunch` 是切换底栏时找不到主页面发起的重建请求。`load_tab` 表示根页带 tab 参数加载。无所属根页的事件用 `owner=0`，只根据实际的 load、show、hide、unload 和列表 mount、dispose 判断交叠。
+2. 按 `list_instance` 对齐 `list_initial_data`、`conversation_avatars` 和 `conversation_viewport`。可见约 350ms 后采样，异常时隔 250ms 复核。三端 `w/h/y/visible/body_h` 依次为视口宽、高、顶边、与窗口纵向相交的高度、整表内容高度，单位为逻辑像素。`tracked` 是业务层位置，`offset` 根据视口与内容顶边算出，`scroll` 读取元素 scrollTop，鸿蒙用 -1 表示不读取。
+3. `state=zero/offscreen/no_body` 指向布局。连续两次父区域可见高度 `parent_visible` 稳定、列表有数据且宽度正常但高度为零时，只切换一次 flex 布局，复核结果看 `after_fill`。`disagree` 表示两个实测位置不一致。`gap` 表示渲染范围 [start, end) 与视口完全错开，两次稳定确认后只更新窗口，再看 `after_restore` 是否回到 `ok`。隐藏、退后台、卸载会取消延时检查。即使关闭诊断，窗口纠正仍有效。
+4. Android 额外对照 `before_attach`、`attached/attached_retry/attach_failed` 和稳定后的测量。`lp_h` 是列表布局参数，负值可能为自动尺寸。`native_h/parent_w/parent_h/clip_w/clip_h/native_y` 以物理像素记录列表高度、直接父层尺寸、原生可见矩形和滚动位置。挂载瞬间尺寸可能为零，重点看稍后是否仍有 `native=parent_zero/zero/clipped/hidden/detached`。逻辑窗口 `state=ok` 仍可能被原生层裁剪，矩形正常也不能排除遮挡或绘制异常。
 
 ## 消息与全屏通话排查
 
@@ -150,6 +168,36 @@ Android 日志写入由后台队列按提交顺序处理，时间仍为事件发
 
 iOS 和鸿蒙共用异步文件队列。运行日志按约 4 KiB 或 750 ms 合批，跨日、退后台或收到 `app_error`、`page_error` 时也会提交当前批次。写入、轮转、读取、删除和导出前的文件检查按顺序执行，消息和通话无需等待文件操作。最多保留 32 个待处理的运行日志批次，队列满时丢弃新批次，单条超过 28 KiB 也会丢弃。后续写入的 `custom.diagnostics.queue_overflow` 用 `batches` 记录丢弃批次数，超长单条按一批计。关闭采集时跳过未开始的旧批次，正在写入的操作完成后再清目录。首次确认开关前只暂存应用就绪和前后台切换时间，早期业务日志可能缺失。系统立即挂起或终止进程时，已提交的日志也可能来不及写入。系统后续交付崩溃报告时先保存正文，再尝试追加已落盘的最近 40 条事件。缺少这些事件不代表没有发生崩溃。
 
+## 鸿蒙聊天内存对照
+
+开启诊断后先在消息页记录起点，固定一组会话反复进出，退出后停留在前台至少一分钟。再分开测试只改票和进群改票后返回。用同一进程的退出样本、静置样本与峰值比较，覆盖安装、重启和手动垃圾回收要分别标注。诊断关闭时不采集，不主动触发垃圾回收。
+
+`vm_used_kb` 和 `vm_total_kb` 是调用线程所在 Ark 虚拟机的已用和总堆大小，`vm_limit_kb` 是首次采样时查询到的该虚拟机堆上限，进程内缓存一次；`native_alloc_kb` 是分配器报告的进程原生已分配量。API 20 及以上异步读取 `rss_kb`、`pss_kb`，不支持或读取失败的字段省略。这些数值有重叠，不相加。对齐 `chat_lifecycle` 的初始化和销毁、`pull_chat_target` 的代数及原因、`request_volume` 与 `chat_dom_release` 批次和投票事件。组件卸载、RSS 升高或某一次回落均不足以独立判定是否泄漏。
+
+## 聊天投票卡片闪退排查
+
+复现前开启本地诊断，直接在群消息的同一张投票卡片上反复改选。记录操作时刻、单选或多选、是否从创建页自动进入群聊。闪退后重启，保持采集开启，导出对应时段的运行日志和崩溃日志。演示页只更新本地样例，不走下面的请求和事件。
+
+搜索 `custom.im.vote_card`，按进程内的 `instance` 和 `step` 串起同一投票的操作。`cards` 为当前共用状态的挂载数量，包含后台页面，`pending=1` 表示有待发送的最新选择。最后一张卡片卸载后释放状态，重新挂载会分配新序号。日志不记录投票 ID、会话 ID、标题、选项、选择内容或服务端错误原文。
+
+| stage | 观察点 |
+| --- | --- |
+| `mount`、`unmount` | 首张卡片开始订阅，后续卡片复用，最后一张卸载时取消订阅。 |
+| `tap` | `accepted` 开始改票，`queued` 替换待提交的选择，`unchanged` 不重复提交，也可能是多选试图取消最后一项。 |
+| `submit`、`detail` | `start` 发起请求，`ok` 成功，`rejected` 表示业务失败或详情无效，`error` 表示捕获异常，`stale` 表示响应已过期。完成时的 `duration_ms` 为本次调用耗时。请求失败可对照 `request_failed` 的 `group=im_vote_submit` 或 `group=im_vote_detail`。 |
+| `push`、`retry` | 观察变更推送触发刷新、合并或被抑制，以及用户重试。 |
+| `flush` | 详情写入后执行到 Vue 的下一次更新回调，耗时从回写开始计算。不能据此确认原生绘制完成。 |
+
+对照同一时刻的 `app_memory_warning`、`page_error`、`native_crash` 和系统退出原因。鸿蒙文件队列异步写入，闪退前最后几条可能尚未落盘。不能以缺少完成事件认定接口失败或定位崩溃行。
+
+## 聊天异常定位
+
+- 三端的 `request_failed` 在失败回调中记录发起时的页面、固定接口分类 `group`、错误类别 `kind`、平台错误码 `err_code` 和 `duration_ms`。无法归类时使用 `other`。该事件不含请求地址、错误原文或消息内容。错误码与 HTTP 响应码分开记录。
+- 用 `list_instance` 关联 `custom.perf.chat_entry` 和 `custom.perf.list_initial_data`。前者区分首次加载、手动重试和重连补拉，记录用户资料等待 `info_ms` 以及鸿蒙首帧放行等待 `paint_ms`；它在列表揭幕时写出，`source` 分内存、磁盘和网络，`reveal_ms`、`layout_ms`、`indicator_ms` 用来判定命中缓存的重进有没有露出加载过程，判定门槛见[响应性能验收标准](performance-acceptance.md)。后者的总耗时从本次页面初始化开始，可能包含此前失败的尝试。
+- `custom.perf.chat_video` 记录播放、暂停、结束、出错和释放视频服务。对照 `custom.perf.local_media_cache` 的媒体文件写入量、包含待保存视频块的索引提交次数 `video_commits`、最长耗时 `index_max_ms` 和主动保存失败次数 `index_failures`。缓存按时间窗口汇总，多种媒体共用，不能由此推算堆内存。新视频分块最多按 8 块或 8 秒合并保存索引，暂停或关闭时提前保存。进程异常退出可能需要重新拉取最后未提交的块。
+- 原生通话结束可区分正常结束、断开、媒体或系统错误等白名单原因。未知值仍归为 `other`。
+- 鸿蒙崩溃报告中的 `stack_files`、`stack_read`、`stack_failed` 分别是系统附带的文件数、成功读取数、读取失败数。仅检查允许目录内最多 4 个文件，每个读取前 128 KiB。对照 `stack_candidates` 和 `stack_frames` 查看候选和最终保留帧数，能识别时记录信号名。导出仍依赖系统提供有效内容。
+
 ## 自动记录的内容
 
 - 应用前后台、页面加载和显示、应用收到的运行时错误。需要注明业务步骤且已经在代码里捕获的异常，可主动调用 `trackDiagnostic`。
@@ -168,6 +216,8 @@ Android 本地崩溃采集针对已安装处理器后发生的 Java/Kotlin 未�
 4. 要验收崩溃，在验证包复现一次后重启 App，导出对应崩溃文件。采集和导出都在手机上完成。检查异常类型、可读堆栈、文件行号或待符号化帧，以及崩溃前的时间线。
 
 日志最长保留 7 天。列表可以手动删除所选文件。关闭本地诊断后会停止采集，并清除 App 内保存的诊断日志。已经导出到系统文件目录的副本由用户在该目录管理。
+
+切 tab、滚动和进群首屏的响应速度按 [响应性能验收标准](performance-acceptance.md) 判定：`pnpm perf:accept <导出的 zip 或 log>` 直接读日志并逐项给出通过与否，`--baseline` 指定上一个包的日志做同机型对比。
 
 ### IM 组合压测
 

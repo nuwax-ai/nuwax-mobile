@@ -3,6 +3,9 @@ import { ImMsgRow } from "../chat-view-model/message-types";
 import { markChatSwipeClickSwallowed, resetChatSwipeClickGuard } from "@/utils/chatSwipeClickGuard.uts";
 import { chatMoreDrawerShown } from "@/utils/chatMoreDrawerState.uts";
 import { exitChatVideoFullscreenOnBack, startChatVideoBackSwipe, finishChatVideoBackSwipe } from "@/utils/chatVideoControl.uts";
+// #ifdef APP-ANDROID
+import { AndroidChatBodyTouchLock } from "@/utils/androidChatBodyTouchLock.uts";
+// #endif
 import type { ChatViewRuntime } from "./chat-view-runtime";
 
 /** 触摸跟踪、Stage 手势和消息长按的实例状态。 */
@@ -84,6 +87,31 @@ export class ChatGestures {
   /** 本轮手势已由跟手通道收尾（touchend 可能因冒泡被派发两次：别再走 60px 兜底改判）。 */
   private moreDrawerDragHandled = false;
 
+  /** 本轮手势是否起于会话消息主体（消息列表）：只有主体左滑才允许拉出右侧抽屉，
+   *  顶栏/输入坞/加号面板/表情面板/展开输入面板等区域的左滑一律不触发。 */
+  private moreDrawerSwipeOriginBody = false;
+
+  /** 本轮手势是否锁住了消息列表的原生触摸拦截（Android 原生锁，见 lockBodyTouch）。 */
+  private bodyTouchLocked = false;
+
+  /** 锁住消息列表原生触摸拦截：防止原生 scroll-view 在横向左滑起手时按纵向分量截获并滚动。 */
+  private lockBodyTouch(): void {
+    // #ifdef APP-ANDROID
+    if (this.bodyTouchLocked) return;
+    this.bodyTouchLocked = true;
+    AndroidChatBodyTouchLock.setLocked(true);
+    // #endif
+  }
+
+  /** 放开消息列表原生触摸拦截（方向已确定为纵向滚动、手势结束或取消时）。 */
+  private unlockBodyTouch(): void {
+    // #ifdef APP-ANDROID
+    if (!this.bodyTouchLocked) return;
+    this.bodyTouchLocked = false;
+    AndroidChatBodyTouchLock.setLocked(false);
+    // #endif
+  }
+
   /**
    * 本轮手势出现过第二根手指（双指点击 / 交叉点）：整轮不再判抽屉左滑与 60px 兜底。
    * ★真机日志（2026-12-15）：Android 多指时每根手指的 touchstart/touchmove/touchend
@@ -141,11 +169,39 @@ export class ChatGestures {
     return value;
   }
 
+  // #ifdef APP-IOS
+  private composerSwipeBackPage: UniPage | null = null;
+  private previousDisableSwipeBack = false;
+  private readonly composerSwipeBackEdgePx = 40;
+
+  /** iOS 系统侧滑绕过 onBackPress，输入框展开或表情面板打开时由会话组件处理左缘返回。 */
+  syncComposerSwipeBack(blocked: boolean): void {
+    if (!blocked) {
+      const page = this.composerSwipeBackPage;
+      this.composerSwipeBackPage = null;
+      if (page != null) page.setPageStyle({ disableSwipeBack: this.previousDisableSwipeBack });
+      return;
+    }
+    if (this.composerSwipeBackPage != null) return;
+    const pages = getCurrentPages();
+    if (pages.length == 0) return;
+    const page = pages[pages.length - 1];
+    this.previousDisableSwipeBack = page.getPageStyle()["disableSwipeBack"] == true;
+    this.composerSwipeBackPage = page;
+    page.setPageStyle({ disableSwipeBack: true });
+  }
+  // #endif
+
   /** 会话详情抽屉左滑跟手：起手只判一次（横向左滑占优），之后整轮手势只喂位移。
    *  返回 true = 本轮手势已由抽屉接管（调用方跳过上滑/Stage 处理）。
    *  ★不要等到 touchend 才判定——那样只能播一段 240ms 滑入动画，看起来「松手后才出来」。 */
   private followMoreDrawerDrag(dx: number, dy: number): boolean {
     if (this.moreDrawerDragRejected) return false;
+    // 仅会话消息主体内的左滑才拉出抽屉（其余区域左滑不触发页面级跟手）
+    if (!this.moreDrawerSwipeOriginBody) {
+      this.moreDrawerDragRejected = true;
+      return false;
+    }
     if (!this.moreDrawerDragging) {
       // 纵向意图优先留给列表滚动（保留原有纵滚体验）
       if (Math.abs(dy) > 8 && Math.abs(dy) >= Math.abs(dx)) {
@@ -197,6 +253,9 @@ export class ChatGestures {
     this.pageMultiTouch = false;
     this.pageTouchCancelled = false;
     this.pageTouchId = touchId;
+    // 页面根节点收到的起手默认不在消息主体内（消息主体的起手由 handleBodyTouchStart 显式放行）
+    this.moreDrawerSwipeOriginBody = false;
+    this.view.timeline.entryUserTouched = true;
     this.view.timeline.entryFollowLatest = false;
     // 背层会话实例会跨多次下拉复用。每轮新触摸先清掉上一轮可能因原生
     // scroll-view cancel / 空 changedTouches 而未收尾的 Stage 状态。
@@ -206,6 +265,7 @@ export class ChatGestures {
     if (this.moreDrawerDragging) {
       this.callMoreDrawerWithFlag("endOpenDrag", true);
     }
+    this.unlockBodyTouch();
     this.moreDrawerDragging = false;
     this.moreDrawerDragRejected = false;
     this.moreDrawerDragHandled = false;
@@ -255,6 +315,21 @@ export class ChatGestures {
       e.preventDefault();
     }
     // #endif
+    // #ifdef APP-ANDROID
+    // Android 原生 scroll-view 横向拖动时仍会按纵向分量滚动消息列表，抽屉跟手拉出期间
+    // 列表跟着上下滚。抽屉一旦跟手就取消本轮 move 的默认行为，列表停在原地；未跟手
+    // （纵向滚动等）不拦，滚动行为不变。
+    if (drawerFollowing) {
+      e.preventDefault();
+    }
+    // 原生触摸锁：只有仍呈「明确横向左滑」意图时锁住列表拦截；纵向滚动 / 右滑 / 中立方向
+    // 立刻放开，让 native 本帧就能接管滚动，不影响日常纵向滚动与快速纵滑惯性。
+    if (drawerFollowing || (dx <= -4 && Math.abs(dx) > Math.abs(dy) * 1.2)) {
+      this.lockBodyTouch();
+    } else if (this.moreDrawerDragRejected || dx > 4 || Math.abs(dy) > Math.abs(dx)) {
+      this.unlockBodyTouch();
+    }
+    // #endif
     if (drawerFollowing) return;
     if (!this.stageSwipeCandidate) return;
     // 横向判据只用来在**起手前**筛掉误滑，且只 return 不 reset：
@@ -298,9 +373,23 @@ export class ChatGestures {
     this.view.emitSwipeMove(distance);
   }
 
+  private swallowPageSwipeTap(): void {
+    this.pageTouchSwallowed = true;
+    // 子组件也可能收到滑动派生的 click；模块级闸门由下一次 touchstart 复位。
+    markChatSwipeClickSwallowed();
+    if (this.pageTouchResetTimer != 0) clearTimeout(this.pageTouchResetTimer);
+    this.pageTouchResetTimer = setTimeout(() => {
+      this.pageTouchResetTimer = 0;
+      this.pageTouchSwallowed = false;
+    }, 50);
+  }
+
   handlePageTouchEnd(eventValue: Any): void {
     finishChatVideoBackSwipe(eventValue);
     const e = eventValue as UniTouchEvent;
+    // #ifdef APP-ANDROID
+    this.unlockBodyTouch();
+    // #endif
     let endedId = -1;
     if (e.changedTouches != null && e.changedTouches.length > 0) {
       endedId = e.changedTouches[0].identifier;
@@ -330,6 +419,9 @@ export class ChatGestures {
       return;
     }
     // 正常单指收尾：立即解除追踪，冒泡双派的重复 touchend 落入上面的忽略分支
+    // #ifdef APP-IOS
+    const cancelled = this.pageTouchCancelled;
+    // #endif
     this.pageTouchId = -1;
     this.pageTouchCancelled = false;
     if (e.changedTouches == null || e.changedTouches.length == 0) {
@@ -345,6 +437,18 @@ export class ChatGestures {
     const t = e.changedTouches[0];
     const dx = this.stagePointX(t.screenX, t.clientX) - this.pageTouchStartX;
     const dy = this.stagePointY(t.screenY, t.clientY) - this.pageTouchStartY;
+    // #ifdef APP-IOS
+    if (!cancelled && this.composerSwipeBackPage != null && this.pageTouchStartX <= this.composerSwipeBackEdgePx && dx >= 70 && Math.abs(dy) <= dx * 0.6) {
+      this.resetStageSwipe();
+      this.swallowPageSwipeTap();
+      if (this.view.composer.expanded.value) {
+        this.view.composer.closeExpandSheet();
+      } else {
+        this.view.composer.closeEmojiPanel();
+      }
+      return;
+    }
+    // #endif
     // 会话详情抽屉：跟手中松手 → 补最后一帧位移后按露出比例提交展开/回弹
     // （Android 原生列表吞 mid-move 时靠 end 的最终位移仍可判）。
     if (this.moreDrawerDragging) {
@@ -358,8 +462,10 @@ export class ChatGestures {
     } else if (!this.moreDrawerDragHandled && Math.abs(dx) >= 60 && Math.abs(dx) >= Math.abs(dy) * 1.2) {
       // 兜底（mid-move 全被原生吞掉的设备）：仍按最终位移直接开/合（幂等）
       if (dx < 0) {
-        uni.hideKeyboard({ complete: () => {} });
-        this.callMoreDrawer("open");
+        if (this.moreDrawerSwipeOriginBody) {
+          uni.hideKeyboard({ complete: () => {} });
+          this.callMoreDrawer("open");
+        }
       } else {
         this.callMoreDrawer("close");
       }
@@ -402,17 +508,7 @@ export class ChatGestures {
     if (Math.abs(dx) <= 10 && Math.abs(dy) <= 10) {
       return;
     }
-    this.pageTouchSwallowed = true;
-    // 子组件（会议邀请卡自绘的「会议详情」入口等）不查 pageTapSwallowed，走模块级闸门；
-    // 本通道复位靠下一次 touchstart，不受下面 50ms 定时器影响（click 可能晚到）。
-    markChatSwipeClickSwallowed();
-    if (this.pageTouchResetTimer != 0) {
-      clearTimeout(this.pageTouchResetTimer);
-    }
-    this.pageTouchResetTimer = setTimeout(() => {
-      this.pageTouchResetTimer = 0;
-      this.pageTouchSwallowed = false;
-    }, 50);
+    this.swallowPageSwipeTap();
   }
 
   /** touchcancel 统一入口（模板只允许一个符号：渲染 lambda 已顶 255 参数硬限）。
@@ -422,7 +518,14 @@ export class ChatGestures {
   handlePageTouchCancel(eventValue: Any, fromBody: boolean): void {
     if (fromBody) this.historyPullFromTop = false;
     finishChatVideoBackSwipe(eventValue);
+    // #ifdef APP-ANDROID
+    this.unlockBodyTouch();
+    // #endif
+    // iOS 列表接管滚动时，取消事件可能只到达列表。允许这里完成抽屉收尾，
+    // 后续冒泡到根节点时 moreDrawerDragging 已复位，不会重复提交。
+    // #ifndef APP-IOS
     if (fromBody) return;
+    // #endif
     const e = eventValue as UniTouchEvent;
     let endedId = -1;
     if (e.changedTouches != null && e.changedTouches.length > 0) {
@@ -809,10 +912,49 @@ export class ChatGestures {
    */
   private historyPullFromTop = false;
 
+  /** 旧页面的触点、吞击和长按不能跨显隐存活。保留历史锚点、输入草稿与录音。 */
+  resetPageGestures(): void {
+    this.historyPullFromTop = false;
+    this.pageTouchId = -1;
+    this.pageTouchCancelled = false;
+    this.pageMultiTouch = false;
+    this.moreDrawerDragging = false;
+    this.moreDrawerDragRejected = false;
+    this.moreDrawerDragHandled = false;
+    this.moreDrawerSwipeOriginBody = false;
+    this.unlockBodyTouch();
+    this.resetStageSwipe();
+    if (this.pageTouchResetTimer != 0) clearTimeout(this.pageTouchResetTimer);
+    this.pageTouchResetTimer = 0;
+    this.pageTouchSwallowed = false;
+    this.clearPressTouch();
+    this.handleMsgTouchEnd();
+    this.rowPressFired = false;
+    if (this.avatarPressTimer != 0) clearTimeout(this.avatarPressTimer);
+    this.avatarPressTimer = 0;
+    this.avatarPressTarget = null;
+    this.avatarPressMoved = false;
+    this.avatarPressStartMs = 0;
+  }
+
   handleBodyTouchStart(eventValue: Any): void {
     this.historyPullFromTop = this.view.timeline.shouldPullHistoryFromTop();
-    this.view.keyboard.dismissInputLift();
+    // 左缘起手保留表情面板，等返回手势完成再收起，避免中途恢复 iOS 原生侧滑。
+    let dismissInput = true;
+    // #ifdef APP-IOS
+    if (this.composerSwipeBackPage != null && this.view.composer.panelMode.value == "emoji") {
+      const event = eventValue as UniTouchEvent;
+      if (event.touches.length > 0 && event.touches[0].screenX <= this.composerSwipeBackEdgePx) dismissInput = false;
+    }
+    // #endif
+    if (dismissInput) this.view.keyboard.dismissInputLift();
     this.handlePageTouchStart(eventValue);
+    // handlePageTouchStart 默认置 false；消息主体起手显式放行抽屉跟手
+    this.moreDrawerSwipeOriginBody = true;
+    // #ifdef APP-ANDROID
+    AndroidChatBodyTouchLock.stopFling();
+    this.lockBodyTouch();
+    // #endif
   }
 
   handleBodyTouchEnd(eventValue: Any): void {
@@ -823,7 +965,7 @@ export class ChatGestures {
       const point = event.changedTouches[0];
       const dx = this.stagePointX(point.screenX, point.clientX) - this.pageTouchStartX;
       const dy = this.stagePointY(point.screenY, point.clientY) - this.pageTouchStartY;
-      if (dy >= 32 && dy > Math.abs(dx) * 1.2) this.view.timeline.handleLoadOlder();
+      if (dy >= 32 && dy > Math.abs(dx) * 1.2) this.view.timeline.handleLoadOlder(true);
     }
     this.handlePageTouchEnd(eventValue);
   }

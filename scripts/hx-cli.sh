@@ -111,6 +111,7 @@ if [[ -n "$cli_kind" && $cli_status -eq 0 ]]; then
     for d in "${verify_targets[@]}"; do
       echo "[offline-h5] 校验最终包: ${d#"$ROOT_DIR"/}"
       hx_run "$SCRIPT_DIR/verify-offline-h5-package.mjs" "$d" || cli_status=1
+      python3 "$SCRIPT_DIR/verify-im-location-resources.py" "$d/../../.." || cli_status=1
     done
   fi
 fi

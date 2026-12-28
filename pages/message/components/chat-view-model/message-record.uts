@@ -2,9 +2,13 @@ import { ImMergeItem, ImMergeMedia } from "@/types/interfaces/imMergeItem";
 import { ImAgentStatusItem, aggregateAgentStatus, mergeAgentStatusItems, parseAgentStatusDetail } from "@/utils/im/imAgentStatus";
 import { classifyKind, isValidKind } from "@/utils/imChatAttachments";
 import { formatMeetingId } from "@/utils/meeting/meetingLink";
+import { parseImMessageCard } from "@/utils/im/imMessageCard";
+import { parseImLocationCard } from "@/utils/im/imLocationCard";
+import { parseImDataCardRef } from "@/utils/im/imDataCardRef";
+import { t } from "../chat-view-runtime/chat-text";
 import { applyChatRichText } from "./message-rich-text";
 // #ifdef APP
-import { videoAspectRatio } from "./video-layout";
+import { videoAspectRatio, videoPreviewUrl } from "./video-layout";
 // #endif
 import { ImCardAction, ImCardField, ImMember, ImMergePreview, ImMsgAtt, ImMsgRow, ImReaction } from "./message-types";
 
@@ -128,6 +132,7 @@ export function decodeMessageRecord(
   row.senderName = readString(obj, "senderName");
   row.senderAvatar = readString(obj, "senderAvatar");
   row.msgType = readString(obj, "msgType");
+  row.bizType = readString(obj, "bizType");
   // body=null（撤回/审核拦截）不出气泡；text 读 body.text，image 读 body.url，
   // rich_text 读 body.text + body.attachments（图片附件与文件/链接附件分开存）
   const bodyRaw = obj["body"];
@@ -142,11 +147,16 @@ export function decodeMessageRecord(
   } else if (bodyRaw != null) {
     const body = bodyRaw as UTSJSONObject;
     row.bodyText = readString(body, "text");
+    row.hasOrderedSegments = row.msgType == "rich_text" && body["segments"] != null;
     if (row.msgType == "voip") {
       row.voipCallId = readString(body, "callId");
       row.voipMediaType = readString(body, "mediaType").toLowerCase();
     } else if (row.msgType == "image") {
       row.imageUrl = readString(body, "url");
+      // 图片宽高（发送端选图解码写入）：气泡按真实宽高比等比缩放；
+      // 存量消息无此字段回落方盒（不猜尺寸，picture-layout 头注释）
+      row.imageNaturalWidth = readNumber(body, "width", 0);
+      row.imageNaturalHeight = readNumber(body, "height", 0);
     } else if (row.msgType == "file") {
       // 文件消息按链接卡片渲染（与 rich_text 附件同款，可点击打开=下载+系统查看器；
       // 不再落 digest 系统行）。视频文件（mime video/* 或视频扩展名）例外：转入视频消息
@@ -194,53 +204,41 @@ export function decodeMessageRecord(
       row.videoUrl = readString(body, "url");
       row.videoFileName = readString(body, "fileName");
       row.videoSize = readNumber(body, "size", 0);
+    } else if (row.msgType == "vote" || row.msgType == "schedule" || row.msgType == "todo") {
+      row.dataCard = parseImDataCardRef(row.msgType, body);
+    } else if (row.msgType == "location") {
+      const location = parseImLocationCard(body);
+      if (location != null) {
+        row.location = location;
+        row.locationValid = true;
+      }
     } else if (row.msgType == "card") {
-      // 互动卡片：title 必填（服务端结构化校验），缺失即数据坏——回落 digest 系统行，
-      // 不渲染残卡（渲染一张没标题的卡比降级更糟）。actions 逐项过滤：缺 key 或缺
-      // label 的按钮丢弃（点了必然 IM_10404 / 空白按钮），不让一条坏动作打挂整张卡。
-      row.cardTitle = readString(body, "title");
-      const desc = readString(body, "desc");
-      row.cardDesc = desc.length > 0 ? desc : readString(body, "subtitle");
-      const fieldsRaw = body["fields"];
-      if (fieldsRaw != null) {
-        const fields = fieldsRaw as UTSJSONObject[];
-        for (let i = 0; i < fields.length; i++) {
-          const label = readString(fields[i], "label");
-          const value = readString(fields[i], "value");
-          if (label.length > 0 || value.length > 0) {
-            const f = new ImCardField();
-            f.label = label;
-            f.value = value;
-            row.cardFields.push(f);
-          }
+      const parsed = parseImMessageCard(body);
+      if (parsed != null) {
+        row.cardKind = parsed.kind;
+        row.cardTitle = parsed.title;
+        row.cardDesc = parsed.desc;
+        row.cardActionUrl = parsed.actionUrl;
+        row.cardImageUrl = parsed.imageUrl;
+        row.cardSourceName = parsed.sourceName;
+        row.cardSourceHost = parsed.sourceHost;
+        for (let i = 0; i < parsed.fields.length; i++) {
+          const field = new ImCardField();
+          field.label = parsed.fields[i].label;
+          field.value = parsed.fields[i].value;
+          row.cardFields.push(field);
+        }
+        for (let i = 0; i < parsed.actions.length; i++) {
+          const action = new ImCardAction();
+          action.key = parsed.actions[i].key;
+          action.label = parsed.actions[i].label;
+          action.style = parsed.actions[i].style;
+          action.state = parsed.actions[i].state;
+          action.stateText = parsed.actions[i].stateText;
+          row.cardActions.push(action);
         }
       }
-      const actionsRaw = body["actions"];
-      if (actionsRaw != null) {
-        const actions = actionsRaw as UTSJSONObject[];
-        for (let i = 0; i < actions.length; i++) {
-          const key = readString(actions[i], "key");
-          const label = readString(actions[i], "label");
-          if (key.length == 0 || label.length == 0) {
-            continue;
-          }
-          const a = new ImCardAction();
-          a.key = key;
-          a.label = label;
-          a.style = readString(actions[i], "style");
-          // state 整个对象可缺失（历史消息/纯展示卡服务端不回填）⇒ 按 pending（可点）
-          const stateRaw = actions[i]["state"];
-          if (stateRaw != null) {
-            const stateObj = stateRaw as UTSJSONObject;
-            a.state = readString(stateObj, "state");
-            a.stateText = readString(stateObj, "text");
-          }
-          row.cardActions.push(a);
-        }
-      }
-      // 跳转链接：展示卡（无 actions）靠它落「查看详情」；交互卡也可同时携带
-      row.cardActionUrl = readString(body, "actionUrl");
-      if (readString(body, "kind") == "todo") {
+      if (parsed != null && parsed.kind == "todo") {
         row.cardTodo = true;
         row.cardTodoStatus = readString(body, "status");
         row.cardTodoDue = readString(body, "due");
@@ -268,6 +266,7 @@ export function decodeMessageRecord(
         // 显示 [图片] 类占位文案；attachments 契约同发送侧快照 {kind,url,fileName}）
         for (let i = 0; i < items.length; i++) {
           const it = new ImMergeItem();
+          it.senderId = readString(items[i], "senderId");
           it.senderName = readString(items[i], "senderName");
           it.senderAvatar = readString(items[i], "senderAvatar");
           it.sendTime = readNumber(items[i], "sendTime", 0);
@@ -320,6 +319,7 @@ export function decodeMessageRecord(
     if (row.videoUrl.length > 0) {
       row.videoAspect = videoAspectRatio(readNumber(body, "width", 0), readNumber(body, "height", 0));
       row.videoDuration = readNumber(body, "duration", 0);
+      if (body["videoPreview"] != null) row.videoPreviewUrl = videoPreviewUrl(readString(body, "videoPreview"));
     }
     // #endif
     const attsRaw = body["attachments"];
@@ -331,6 +331,8 @@ export function decodeMessageRecord(
         att.fileName = readString(atts[i], "fileName");
         att.mime = readString(atts[i], "mime");
         att.size = readNumber(atts[i], "size", 0);
+        att.width = readNumber(atts[i], "width", 0);
+        att.height = readNumber(atts[i], "height", 0);
         if (att.url.length == 0) {
           continue;
         }
@@ -346,6 +348,7 @@ export function decodeMessageRecord(
           // #ifdef APP
           row.videoAspect = videoAspectRatio(readNumber(atts[i], "width", 0), readNumber(atts[i], "height", 0));
           row.videoDuration = readNumber(atts[i], "duration", 0);
+          if (atts[i]["videoPreview"] != null) row.videoPreviewUrl = videoPreviewUrl(readString(atts[i], "videoPreview"));
           // #endif
         } else {
           row.linkAtts.push(att);
@@ -375,6 +378,12 @@ export function decodeMessageRecord(
     }
   }
   row.digest = readString(obj, "digest");
+  if (row.digest.length == 0) {
+    if (row.msgType == "vote" && row.dataCard == null) row.digest = t("Mobile.ImVote.cardTitle");
+    else if (row.msgType == "schedule" && row.dataCard == null) row.digest = t("Mobile.Discover.calendar");
+    else if (row.msgType == "todo" && row.dataCard == null) row.digest = t("Mobile.Discover.todo");
+    else if (row.msgType == "location" && !row.locationValid) row.digest = t("Mobile.Message.locationCard");
+  }
   row.revoked = readNumber(obj, "msgStatus", 1) == 2;
   row.edited = readNumber(obj, "editTime", 0) > 0;
   row.revisionAt = Math.max(readNumber(obj, "editTime", 0), readNumber(obj, "revokeTime", 0));
@@ -404,6 +413,19 @@ export function decodeMessageRecord(
 }
 
 /** SendMessageResult → 确认行（保留占位行的文本与 clientMsgId）。 */
+// #ifdef APP
+/** 本机发送的视频在回执、实时回显和补拉之间沿用已展示的封面与比例。 */
+export function carrySentVideoPreview(from: ImMsgRow, to: ImMsgRow): void {
+  if (to.revoked || to.videoUrl.length == 0 || from.videoUrl.length == 0) return;
+  if (from.seq > 0 && from.videoUrl != to.videoUrl) return;
+  if (to.videoLocalSource.length == 0) to.videoLocalSource = from.videoLocalSource;
+  if (from.videoCoverUrl.length > 0) to.videoCoverUrl = from.videoCoverUrl;
+  if (from.videoDuration > 0) to.videoDuration = from.videoDuration;
+  if (from.videoAspect > 0) to.videoAspect = from.videoAspect;
+}
+
+// #endif
+
 export function buildConfirmedRow(dataObj: UTSJSONObject | null, placeholder: ImMsgRow): ImMsgRow {
   const row = new ImMsgRow();
   if (dataObj != null) {
@@ -415,7 +437,16 @@ export function buildConfirmedRow(dataObj: UTSJSONObject | null, placeholder: Im
     row.seq = placeholder.seq;
     row.sendTime = placeholder.sendTime;
   }
+  // 发送响应只有落库字段，不带 senderName/senderAvatar：沿用占位行带出的我方快照，
+  // 响应里若真有则以响应为准（防确认行缺发送者信息，转发/引用等下发快照丢名字头像）
   row.senderId = placeholder.senderId;
+  row.senderName = placeholder.senderName;
+  row.senderAvatar = placeholder.senderAvatar;
+  if (dataObj != null) {
+    if (row.senderId.length == 0) row.senderId = readString(dataObj, "senderId");
+    if (row.senderName.length == 0) row.senderName = readString(dataObj, "senderName");
+    if (row.senderAvatar.length == 0) row.senderAvatar = readString(dataObj, "senderAvatar");
+  }
   row.senderType = 1;
   row.bodyText = placeholder.bodyText;
   // 提及元数据与富文本渲染模型随占位行带过来（确认响应不含 body 明细）
@@ -427,6 +458,7 @@ export function buildConfirmedRow(dataObj: UTSJSONObject | null, placeholder: Im
   row.bodyPreviewDeferred = placeholder.bodyPreviewDeferred;
   // 媒体占位行的类型与内容带过来（文本消息这些字段本就是默认值）
   row.msgType = placeholder.msgType;
+  row.bizType = placeholder.bizType;
   row.imageUrl = placeholder.imageUrl;
   row.imageThumbnailUrl = placeholder.imageThumbnailUrl;
   row.imageAtts = placeholder.imageAtts;
@@ -444,8 +476,7 @@ export function buildConfirmedRow(dataObj: UTSJSONObject | null, placeholder: Im
   return row;
 }
 
-/** 本地未确认行（seq=0）在排序中的位置键哨兵：任何会话的 seq 都远到不了，
- *  发送中行/无锚行恒排末尾（保持既有「乐观行贴尾」观感）。 */
+/** 未确认行在历史缺口判断中仍在最新页，不用展示顺序推进协议水位。 */
 const LOCAL_ROW_TAIL_SEQ = 1000000000000000;
 
 /** 序号只用于协议边界和同一毫秒内的排序。失败行借用创建时的序号锚。 */
@@ -456,19 +487,51 @@ export function msgRowPosKey(r: ImMsgRow): number {
   return r.seq;
 }
 
-/** 与 PC 时间线一致，跨实例号段可能交错，后发消息的 seq 可能更小。
- *  移动端发送中和无锚占位仍贴尾，避免设备时钟偏差把占位插进历史。 */
+/** 有发送锚的占位按入队时间排，避免后到的回复和先确认的下一条越过它。
+ *  同毫秒借用入队时的最大 seq，旧发件箱缺少锚时仍贴尾。 */
+function chatSortSeq(row: ImMsgRow): number {
+  if (row.local && row.seq <= 0 && row.anchorSeq >= 0 && row.sendTime > 0) return Math.max(row.anchorSeq, row.sortSeqFloor);
+  return msgRowPosKey(row);
+}
+
+export function chatSortTime(row: ImMsgRow): number {
+  return Math.max(row.sendTime > 0 ? row.sendTime : 0, row.sortTimeFloor);
+}
+
+/** 与 PC 时间线一致，跨实例号段可能交错，后发消息的 seq 可能更小。 */
 export function compareChatRows(a: ImMsgRow, b: ImMsgRow): number {
-  const ka = msgRowPosKey(a);
-  const kb = msgRowPosKey(b);
+  const ka = chatSortSeq(a);
+  const kb = chatSortSeq(b);
   if (ka != kb && (ka == LOCAL_ROW_TAIL_SEQ || kb == LOCAL_ROW_TAIL_SEQ)) return ka - kb;
-  const ta = a.sendTime > 0 ? a.sendTime : 0;
-  const tb = b.sendTime > 0 ? b.sendTime : 0;
+  const ta = chatSortTime(a);
+  const tb = chatSortTime(b);
   if (ta != tb) return ta - tb;
   if (ka != kb) return ka - kb;
   if (a.local && a.seq <= 0 && b.seq > 0) return 1;
   if (b.local && b.seq <= 0 && a.seq > 0) return -1;
   return 0;
+}
+
+/** 连发 A、B 时，A 的服务端时间可能晚于 B 入队。只推进其后仍在发送的行。 */
+export function anchorLaterSends(rows: ImMsgRow[], index: number, confirmed: ImMsgRow): boolean {
+  const pending = rows[index];
+  if (pending.status != 0 || confirmed.seq <= 0) return false;
+  let changed = false;
+  for (let i = index + 1; i < rows.length; i++) {
+    const next = rows[i];
+    if (!next.local || next.seq > 0 || next.status != 0 || compareChatRows(next, confirmed) >= 0) continue;
+    next.sortTimeFloor = chatSortTime(confirmed);
+    next.sortSeqFloor = Math.max(next.sortSeqFloor, confirmed.seq);
+    changed = true;
+  }
+  return changed;
+}
+
+/** 单条确认先移除占位再恢复有序，批量同步则在整批合并结束后统一排序。 */
+export function removeConfirmedPlaceholder(rows: ImMsgRow[], index: number, confirmed: ImMsgRow): void {
+  const changed = anchorLaterSends(rows, index, confirmed);
+  rows.splice(index, 1);
+  if (changed) rows.sort((a: ImMsgRow, b: ImMsgRow): number => compareChatRows(a, b));
 }
 
 /** 新消息通常就在末尾，倒查也能保留同一时刻的发送顺序。 */

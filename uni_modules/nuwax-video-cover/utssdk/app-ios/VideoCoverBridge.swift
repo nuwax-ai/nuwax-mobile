@@ -2,6 +2,30 @@ import AVFoundation
 import UIKit
 
 public final class VideoCoverBridge: NSObject {
+  // Only watch the current layout pass of a list already resting at its end.
+  // A later JS scroll event is too late to prevent a clipped frame in UIKit.
+  public static func preserveBottom(_ view: UIView?) {
+    guard Thread.isMainThread, let view = view, view.window != nil,
+          let scroll = (view as? UIScrollView) ?? (view.subviews.first { $0 is UIScrollView } as? UIScrollView),
+          scroll.bounds.height > 0, !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating else { return }
+    let initial = scroll.contentOffset.y
+    let height = scroll.bounds.height
+    let inset = scroll.adjustedContentInset
+    let bottom = max(-inset.top, scroll.contentSize.height + inset.bottom - height)
+    guard abs(initial - bottom) <= 2 else { return }
+    let observation = scroll.observe(\.contentSize, options: [.old, .new]) { list, change in
+      guard Thread.isMainThread, list.window != nil, list.bounds.height == height,
+            !list.isTracking, !list.isDragging, !list.isDecelerating,
+            let old = change.oldValue, let new = change.newValue, new.height > old.height,
+            abs(list.contentOffset.y - max(-inset.top, old.height + inset.bottom - height)) <= 2 else { return }
+      let end = new.height + inset.bottom - height
+      if end > list.contentOffset.y + 1 {
+        list.setContentOffset(CGPoint(x: list.contentOffset.x, y: end), animated: false)
+      }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { observation.invalidate() }
+  }
+
   private static let queue = DispatchQueue(label: "com.nuwax.video-cover", qos: .utility)
   private static let queueLock = NSLock()
   private static var queued = 0
@@ -38,7 +62,7 @@ public final class VideoCoverBridge: NSObject {
         let asset = AVURLAsset(url: url)
         let ready = DispatchSemaphore(value: 0)
         asset.loadValuesAsynchronously(forKeys: ["duration"]) { ready.signal() }
-        let deadline = DispatchTime.now() + 20
+        let deadline = DispatchTime.now() + 10 // 给上层 12 秒超时留出回调时间
         if !metadataOnly {
           let generator = AVAssetImageGenerator(asset: asset)
           generator.appliesPreferredTrackTransform = true
@@ -47,13 +71,24 @@ public final class VideoCoverBridge: NSObject {
             let done = DispatchSemaphore(value: 0)
             let lock = NSLock()
             var frame: CGImage?
-            generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) { _, image, _, _, _ in
+            // 某些 HEVC 的编辑列表使零时刻不可取。共用截止时间，避免并行保留两张解码帧。
+            for time in [CMTime.zero, CMTime(value: 1, timescale: 4)] {
+              if time != .zero { generator.requestedTimeToleranceBefore = .zero }
+              generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, image, _, _, _ in
+                lock.lock()
+                frame = image
+                lock.unlock()
+                done.signal()
+              }
+              if done.wait(timeout: deadline) == .timedOut {
+                generator.cancelAllCGImageGeneration()
+                break
+              }
               lock.lock()
-              frame = image
+              let found = frame != nil
               lock.unlock()
-              done.signal()
+              if found { break }
             }
-            if done.wait(timeout: deadline) == .timedOut { generator.cancelAllCGImageGeneration() }
             lock.lock()
             let image = frame
             lock.unlock()

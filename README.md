@@ -2,7 +2,7 @@
 
 [中文文档](./README_CN.md)
 
-A cross-platform AI agent mobile application built with UniApp X, supporting H5 and WeChat Mini Program.
+A cross-platform AI agent mobile application built with UniApp X, supporting Android, iOS, HarmonyOS, H5 and WeChat Mini Program.
 
 ## Features
 
@@ -16,38 +16,17 @@ A cross-platform AI agent mobile application built with UniApp X, supporting H5 
 ## Tech Stack
 
 - **Framework**: [UniApp X](https://uniapp.dcloud.io/) (Vue 3)
-- **Build Tool**: Vite
+- **Build Tool**: HBuilderX
 - **Languages**: UTS (UniApp TypeScript), Vue
-- **Platforms**: H5, WeChat Mini Program
+- **Platforms**: Android, iOS, HarmonyOS, H5, WeChat Mini Program
 
-## Project Structure
-
-```
-├── pages/               # Main pages
-│   ├── index/           # Home page
-│   ├── agent-list/      # Agent list
-│   └── ...
-├── subpackages/         # Subpackages (lazy loading)
-│   └── pages/
-│       ├── chat-conversation-component/  # Chat interface
-│       ├── agent-detail/                 # Agent details
-│       ├── login/                        # Login pages
-│       └── ...
-├── components/          # Reusable components
-│   ├── markdown-renderer/
-│   ├── voice-recorder-button/
-│   └── ...
-├── utils/               # Utility functions
-├── types/               # TypeScript definitions
-├── static/              # Static assets
-└── docs/                # Documentation
-```
+Start with `main.uts`, `App.uvue` and `pages.json`. Find pages in `pages/` and `subpackages/`, shared components in `components/` and API requests in `servers/`.
 
 ## Getting Started
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) >= 16
+- [Node.js](https://nodejs.org/) 24 + pnpm 10 (as used in CI)
 - [HBuilderX](https://www.dcloud.io/hbuilderx.html) (recommended for UniApp X development)
 - [WeChat DevTools](https://developers.weixin.qq.com/miniprogram/dev/devtools/download.html) (for Mini Program)
 
@@ -58,12 +37,10 @@ A cross-platform AI agent mobile application built with UniApp X, supporting H5 
 git clone https://github.com/nuwax-ai/nuwax-mobile.git
 
 # Install dependencies
-pnpm install
-# or
-yarn install
+pnpm install --frozen-lockfile
 ```
 
-> **Git remotes**: internal developers use `origin` for the primary GitLab repo (`git.yichamao.com/agent-platform/agent-platform-front-weapp`) and `github` for the public mirror. See [docs/archive/switch-git-remote.md](docs/archive/switch-git-remote.md).
+Maintainers should identify both remotes by URL with `git remote -v`. See the [repository guidelines](AGENTS.md#分支与交付).
 
 ### Development
 

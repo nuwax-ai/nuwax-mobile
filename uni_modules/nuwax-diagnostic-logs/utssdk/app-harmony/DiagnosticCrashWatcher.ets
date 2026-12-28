@@ -16,20 +16,56 @@ interface CrashMemory {
 let watcher: hiAppEvent.Watcher | undefined;
 let receive: ((time: number, id: string, details: string) => void) | undefined;
 
-function stackFrames(text: string): string[] {
-  return text.split('\n')
-    .filter((line: string): boolean => {
-      return /^\s*(at\s+[A-Za-z0-9_.<>$/:|@#()\[\]+,&*~ -]{1,384}|#\d+\s+pc\s+[0-9A-Fa-f]+\s+[A-Za-z0-9_./<>$()+=:@,\[\]&*~ -]{1,384})\s*$/.test(line);
-    })
-    .slice(0, 80);
-}
+class CrashFrames {
+  frames: Set<string> = new Set<string>();
+  candidates: number = 0;
+  files: number = 0;
+  read: number = 0;
+  failed: number = 0;
+  signal: string = '';
 
-async function nativeStackFrames(paths: string[] | undefined): Promise<string[]> {
-  if (paths === undefined || paths.length === 0) return [];
-  const path = paths[0];
-  if (!/^\/data\/storage\/el[12]\/log\/hiappevent\/APP_CRASH_[A-Za-z0-9_.-]+$/.test(path)) return [];
-  const length = Math.min((await fileIo.stat(path)).size, 128 * 1024);
-  return stackFrames(await fileIo.readText(path, { length: length }));
+  add(text: string): void {
+    // 只保留信号名。Reason 中的地址、用户路径和异常消息不能进入导出文件。
+    if (!this.signal) {
+      const match = /(?:^|\n)\s*(?:Reason:\s*|Signal:\s*)?(SIG(?:ABRT|SEGV|BUS|ILL|FPE|TRAP|SYS|PIPE))\b/.exec(text);
+      if (match) this.signal = match[1];
+    }
+    for (const raw of text.split('\n')) {
+      if (this.frames.size >= 80) break;
+      const line = raw.trim();
+      if (!/^(?:at\s+|#\d+\s+pc\s+)/.test(line)) continue;
+      this.candidates++;
+      if (/^at\s+[A-Za-z0-9_.<>$/:|@#()\[\]+,&*~ -]{1,384}$/.test(line)) {
+        this.frames.add(line);
+        continue;
+      }
+      // 提取模块和偏移，忽略 BuildId、符号尾注等格式差异。
+      const native = /^(#\d{1,4}\s+pc\s+[0-9A-Fa-f]{1,16})\s+(?:[^\s()]*\/)?([A-Za-z0-9_.+-]{1,128}\.so(?:\.\d+)*)(?=[(\s]|$)/.exec(line);
+      if (native) this.frames.add(native[1] + ' ' + native[2]);
+      else if (/^#\d+\s+pc\s+[0-9A-Fa-f]+\s+[A-Za-z0-9_.+-]{1,128}$/.test(line)) this.frames.add(line);
+    }
+  }
+
+  async appendFiles(paths: string[]): Promise<void> {
+    this.files = paths.length;
+    let budget = 512 * 1024;
+    for (const path of paths) {
+      if (this.frames.size >= 80 || budget <= 0 || this.read + this.failed >= 4) break;
+      if (typeof path !== 'string' || !/^\/data\/storage\/el[12]\/log\/hiappevent\/APP_CRASH_[A-Za-z0-9_.-]+$/.test(path)) continue;
+      try {
+        const length = Math.min((await fileIo.stat(path)).size, 128 * 1024, budget);
+        if (length <= 0) { this.failed++; continue; }
+        budget -= length;
+        this.add(await fileIo.readText(path, { length: length }));
+        this.read++;
+      } catch (_) { this.failed++; }
+    }
+  }
+
+  summary(): string {
+    return `stack_files=${this.files} stack_read=${this.read} stack_failed=${this.failed} stack_candidates=${this.candidates} stack_frames=${this.frames.size}` +
+      (this.signal ? ` signal=${this.signal}` : '');
+  }
 }
 
 function numberField(name: string, value: number | undefined): string {
@@ -60,27 +96,28 @@ async function deliverCrashes(groups: hiAppEvent.AppEventGroup[], owner: hiAppEv
       const time = Number(event.params['time']);
       const pid = Number(event.params['pid']);
       if (!Number.isFinite(time)) continue;
-      const exception = event.params['exception'] as CrashException | undefined;
+      const rawException = event.params['exception'] as CrashException | string | undefined;
+      let exception: CrashException | undefined;
+      const frames = new CrashFrames();
+      if (typeof rawException === 'string') {
+        try { exception = JSON.parse(rawException) as CrashException; }
+        catch (_) { frames.add(rawException); }
+      } else if (rawException) exception = rawException;
       const rawType = String(event.params['crash_type']);
       const kind = /^[A-Za-z0-9_-]{1,40}$/.test(rawType) ? rawType : 'unknown';
       const rawVersion = String(event.params['bundle_version']);
       const version = /^[A-Za-z0-9_.+-]{1,64}$/.test(rawVersion) ? rawVersion : 'unknown';
       const errorName = exception?.name ?? '';
       const name = /^[A-Za-z0-9_.$-]{1,160}$/.test(errorName) ? errorName : 'unknown';
-      const frames = new Set<string>(stackFrames(exception?.stack ?? '').map((frame: string): string => frame.trim()));
-      // The event may only contain a short exception summary. Add distinct frames from the system file.
-      try {
-        const extra = await nativeStackFrames(event.params['external_log'] as string[] | undefined);
-        for (const frame of extra) {
-          if (frames.size >= 80) break;
-          frames.add(frame.trim());
-        }
-      } catch (_) {}
+      if (typeof exception?.stack === 'string') frames.add(exception.stack);
+      const external = event.params['external_log'] as string[] | string | undefined;
+      if (Array.isArray(external)) await frames.appendFiles(external);
+      else if (typeof external === 'string') await frames.appendFiles([external]);
       const context = crashContext(event.params as Record<string, hiAppEvent.ParamType>);
       if (watcher !== owner) return;
       receive?.(time, `harmony-${Number.isFinite(pid) ? pid : 0}`,
         `source=HiAppEvent crash_type=${kind} crash_app_version=${version}\n${context}` +
-        `exception=${name}\n${Array.from(frames).join('\n')}`);
+        `exception=${name}\n${frames.summary()}\n${Array.from(frames.frames).join('\n')}`);
     }
   }
 }

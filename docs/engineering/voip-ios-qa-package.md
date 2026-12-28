@@ -8,7 +8,7 @@
 
 开发描述文件须包含对应的 Apple Development 证书、目标手机的 UDID，并带 `aps-environment=development`。如果同一份 IPA 要安装到 iPhone 13 和 iPhone 16，描述文件需覆盖两台设备。
 
-`make ios-tester` 优先读取项目内的 `scripts/local-secrets.env`，不存在时回退到 `nuwax-signing/local-secrets.env`；也可以用 `NUWAX_SIGNING_ENV` 指定其他文件。同事按示例填写自己的描述文件、UniPush 基座及广播扩展路径。
+`make ios-tester` 读取项目内的 `scripts/local-secrets.env`；也可以用 `NUWAX_SIGNING_ENV` 指定其他文件。签名材料固定放在项目内 `local-signing/`。同事按示例填写自己的描述文件、UniPush 基座及广播扩展路径。
 
 ### 日常调试基座
 
@@ -33,7 +33,7 @@ make ios-tester
 
 HBuilderX 生成本地 iOS 发行资源，随后离线 SDK 构建 Debug 原生宿主、签名、验证 APNs 元数据并生成独立 IPA。SDK `ipatype=2`，不链接 HX DebugServe；调试基座仍沿用原流程及路径。资源、证书派生文件及产物都不进入版本库。
 
-独立测试包包含会议整屏共享扩展。默认从 `nuwax-signing/ios-app/MeetingBroadcast.appex` 读取已签名的开发版扩展，也可用 `NUWAX_IOS_BROADCAST_APPEX` 指定；主 App 开发描述文件和扩展描述文件须授权同一个 App Group、覆盖相同目标设备并使用匹配的开发证书。扩展版本必须与 App 版本一致。打包会校验扩展签名、设备范围、共享权限、依赖和最终 IPA；不满足时直接失败。配置检查不能代替真机广播验收。
+独立测试包包含会议整屏共享扩展。默认从 `local-signing/ios-app/MeetingBroadcast.appex` 读取已签名的开发版扩展，也可用 `NUWAX_IOS_BROADCAST_APPEX` 指定；主 App 开发描述文件和扩展描述文件须授权同一个 App Group、覆盖相同目标设备并使用匹配的开发证书。扩展版本必须与 App 版本一致。打包会校验扩展签名、设备范围、共享权限、依赖和最终 IPA；不满足时直接失败。配置检查不能代替真机广播验收。
 
 产物位置：
 

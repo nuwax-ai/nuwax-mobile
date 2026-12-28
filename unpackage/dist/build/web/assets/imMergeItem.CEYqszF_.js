@@ -1,0 +1,1 @@
+class s{constructor(){this.senderId="",this.senderName="",this.senderAvatar="",this.sendTime=0,this.preview="",this.text="",this.images=[],this.videos=[],this.audios=[],this.files=[]}}class i{constructor(){this.kind="",this.url="",this.fileName="",this.size=0,this.uid="",this.playUrl="",this.coverUrl="",this.duration=0}}export{s as I,i as a};

@@ -1,0 +1,222 @@
+<template>
+  <view :id="rootId" class="expandable-description" :class="toneClass">
+    <text :id="probeId" class="expandable-description__probe">{{ text }}</text>
+    <view class="expandable-description__row">
+      <text
+        class="expandable-description__text"
+        :class="expanded ? 'expandable-description__text--expanded' : 'expandable-description__text--collapsed'"
+      >{{ text }}</text>
+      <view
+        v-if="overflow && expanded != true"
+        class="expandable-description__toggle"
+        @click.stop="expand"
+      >
+        <text class="expandable-description__toggle-text">{{ t("Mobile.Common.expand") }}</text>
+      </view>
+    </view>
+    <view v-if="overflow && expanded" class="expandable-description__collapse">
+      <view
+        class="expandable-description__toggle expandable-description__toggle--collapse"
+        @click.stop="collapse"
+      >
+        <text class="expandable-description__toggle-text">{{ t("Mobile.Common.collapse") }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+  import { descriptionOverflows } from "@/utils/descriptionOverflow.uts";
+  import { nextExpandableDescriptionId } from "@/utils/expandableDescriptionId.uts";
+  import { t as translateFn, emptyI18nParams } from "@/utils/i18n";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  const props = withDefaults(defineProps<{
+    text: string;
+    /** skill / expert 对齐各自列表描述的间距、字号和行高。 */
+    tone?: string;
+  }>(), {
+    tone: "skill",
+  });
+
+  const componentInstance = getCurrentInstance();
+  const rootId = nextExpandableDescriptionId();
+  const probeId = `${rootId}-probe`;
+  const expanded = ref<boolean>(false);
+  const overflow = ref<boolean>(false);
+  const toneClass = computed((): string => props.tone == "expert" ? "expandable-description--expert" : "expandable-description--skill");
+  const fontSize = computed((): number => 12.5);
+  let measureTimer: number | null = null;
+  let measureAttempt: number = 0;
+  // UTS 不提升函数声明。定时器回调不能直接调用后文的 measureOverflow。
+  let runMeasureOverflow: (() => void) | null = null;
+
+  function fallbackAvailableWidth(): number {
+    try {
+      const info = uni.getSystemInfoSync();
+      const windowWidth = info.windowWidth != null ? info.windowWidth : 0;
+      if (windowWidth > 40) return windowWidth - 40;
+    } catch (_error) {
+      // 读不到窗口宽度时不做首屏估算，等实测。
+    }
+    return 0;
+  }
+
+  function applyEstimatedOverflow(): void {
+    overflow.value = descriptionOverflows(props.text, fallbackAvailableWidth(), fontSize.value);
+  }
+
+  function readRectWidth(raw: any | null): number {
+    if (raw == null) return 0;
+    const rect = raw as NodeInfo;
+    if (rect.width == null) return 0;
+    const width = parseFloat(`${rect.width}`);
+    return isNaN(width) ? 0 : width;
+  }
+
+  function clearMeasureTimer(): void {
+    if (measureTimer != null) {
+      clearTimeout(measureTimer!);
+      measureTimer = null;
+    }
+  }
+
+  function scheduleMeasure(delayMs: number): void {
+    clearMeasureTimer();
+    measureTimer = setTimeout((): void => {
+      measureTimer = null;
+      const run = runMeasureOverflow;
+      if (run != null) run();
+    }, delayMs);
+  }
+
+  /** 实测探针宽度和当前行宽。弹层未完成布局时宽度可能为 0，需要再测几次。 */
+  function onOverflowMeasured(results: Array<any>): void {
+    const probeWidth = results.length > 0 ? readRectWidth(results[0]) : 0;
+    const lineWidth = results.length > 1 ? readRectWidth(results[1]) : 0;
+    if (probeWidth > 0 && lineWidth > 0) {
+      overflow.value = probeWidth > lineWidth + 1;
+      if (overflow.value != true) expanded.value = false;
+      return;
+    }
+    applyEstimatedOverflow();
+    if (measureAttempt < 3) {
+      measureAttempt = measureAttempt + 1;
+      scheduleMeasure(80 * measureAttempt);
+    }
+  }
+
+  function retryMeasureIfNeeded(): void {
+    if (measureAttempt < 3) {
+      measureAttempt = measureAttempt + 1;
+      scheduleMeasure(80 * measureAttempt);
+    }
+  }
+
+  // #ifdef H5
+  /** H5 用完整文本宽度对比整行宽度。展开按钮出现后，省略文本自身会变窄，不能拿它判断。 */
+  function measureOverflowOnH5(): boolean {
+    if (expanded.value) return true;
+    const probe = document.getElementById(probeId);
+    const root = document.getElementById(rootId);
+    if (probe == null || root == null) return false;
+    const probeWidth = Math.max(probe.scrollWidth, probe.getBoundingClientRect().width);
+    const lineWidth = root.clientWidth;
+    if (probeWidth <= 0 || lineWidth <= 0) return false;
+    overflow.value = probeWidth > lineWidth + 1;
+    if (overflow.value != true) expanded.value = false;
+    return true;
+  }
+  // #endif
+
+  function measureOverflow(): void {
+    if (props.text.length == 0) {
+      overflow.value = false;
+      expanded.value = false;
+      return;
+    }
+    if (expanded.value) return;
+    // #ifdef H5
+    if (measureOverflowOnH5()) return;
+    retryMeasureIfNeeded();
+    return;
+    // #endif
+    const proxy = componentInstance != null ? componentInstance.proxy : null;
+    if (proxy == null) {
+      applyEstimatedOverflow();
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(proxy)
+      .select("#" + probeId)
+      .boundingClientRect()
+      .select("#" + rootId)
+      .boundingClientRect()
+      .exec(onOverflowMeasured);
+  }
+
+  runMeasureOverflow = measureOverflow;
+
+  function expand(): void {
+    expanded.value = true;
+  }
+
+  function collapse(): void {
+    expanded.value = false;
+    nextTick((): void => {
+      measureAttempt = 0;
+      measureOverflow();
+    });
+  }
+
+  watch(
+    (): string => props.text,
+    (): void => {
+      expanded.value = false;
+      measureAttempt = 0;
+      applyEstimatedOverflow();
+      nextTick((): void => { scheduleMeasure(16); });
+    },
+  );
+
+  onMounted(() => {
+    applyEstimatedOverflow();
+    nextTick((): void => { scheduleMeasure(16); });
+  });
+
+  onUnmounted((): void => {
+    clearMeasureTimer();
+  });
+</script>
+
+<style scoped lang="scss">
+  .expandable-description { position: relative; width: 100%; }
+  .expandable-description--skill { margin-top: 7px; }
+  .expandable-description--expert { margin-top: 6px; }
+  .expandable-description__probe {
+    position: absolute;
+    left: 0;
+    top: 0;
+    opacity: 0;
+    font-size: 12.5px;
+    line-height: 17.5px;
+    white-space: nowrap;
+    pointer-events: none;
+    /* #ifdef H5 */
+    width: max-content;
+    /* #endif */
+  }
+  .expandable-description__row { display: flex; flex-direction: row; align-items: center; width: 100%; }
+  .expandable-description__text { flex: 1; min-width: 0; color: #6f6f7b; font-size: 12.5px; }
+  .expandable-description--skill .expandable-description__text { line-height: 17.5px; }
+  .expandable-description--expert .expandable-description__text { line-height: 17px; }
+  .expandable-description__text--collapsed { lines: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .expandable-description__text--expanded { overflow: visible; white-space: normal; }
+  /* 按钮跟描述同一行。高度跟文字行高一致，避免把描述顶离下方横线；宽度加到 44px，方便点中。 */
+  .expandable-description__toggle { flex-shrink: 0; display: flex; flex-direction: row; align-items: center; justify-content: center; width: 44px; height: 18px; margin-left: 4px; background-color: transparent; }
+  .expandable-description__collapse { display: flex; flex-direction: row; justify-content: flex-end; width: 100%; height: 18px; margin-top: 4px; }
+  .expandable-description__toggle--collapse { margin-left: 0; }
+  .expandable-description__toggle-text { color: $nuwax-selection-color; font-size: 12.5px; line-height: 17.5px; opacity: 0.85; }
+</style>

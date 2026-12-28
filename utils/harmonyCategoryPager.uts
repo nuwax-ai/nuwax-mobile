@@ -1,0 +1,368 @@
+/**
+ * 鸿蒙分类分页轨道：用横向 translateX 模拟 swiper 跟手滑动。
+ * 鸿蒙 swiper 编程式切换 current 不生效，故记忆页/联系人记忆页在鸿蒙端自行绘制轨道。
+ * 位移直接写原生节点样式，避免拖动时触发整页重渲染。
+ */
+const SETTLE_DURATION_MS = 240;
+/** 鸿蒙没有 rAF，拖动帧挂短过渡让原生动画线程在两次 JS 更新之间插值。 */
+const DRAG_FRAME_DURATION_MS = 40;
+const DRAG_FRAME_INTERVAL_MS = 16;
+const DRAG_SLOP_PX = 10;
+const FLICK_VELOCITY_PX_PER_MS = 0.35;
+const EDGE_RESISTANCE = 0.28;
+
+export function harmonyPagerWindowWidth(): number {
+  try {
+    const info = uni.getWindowInfo();
+    if (info.windowWidth > 0) {
+      return info.windowWidth;
+    }
+  } catch (_e) {
+    // 取不到窗口宽度时回退到常见屏宽
+  }
+  return 375;
+}
+
+export class HarmonyCategoryPager {
+  private trackId: string;
+  private count: number;
+  private widthPx: number;
+  private currentIndex: number;
+  private onChange: (index: number) => void;
+
+  private track: UniElement | null = null;
+  private paintedOffset: number = -999999;
+  private paintedDuration: number = -1;
+
+  private frameTimer: number = 0;
+  private dragOffset: number = 0;
+  private lockOffset: number = 0;
+
+  private touchActive: boolean = false;
+  private dragging: boolean = false;
+  private startX: number = 0;
+  private startY: number = 0;
+  private lockX: number = 0;
+  private lastX: number = 0;
+  private lastY: number = 0;
+  private lastTime: number = 0;
+  private velocityX: number = 0;
+
+  private animationFrom: number = 0;
+  private animationTo: number = 0;
+  private animationStart: number = 0;
+  private animationDuration: number = 0;
+
+  constructor(trackId: string, count: number, widthPx: number, currentIndex: number, onChange: (index: number) => void) {
+    this.trackId = trackId;
+    this.count = count > 0 ? count : 1;
+    this.widthPx = widthPx > 0 ? widthPx : 375;
+    this.currentIndex = currentIndex >= 0 && currentIndex < this.count ? currentIndex : 0;
+    this.onChange = onChange;
+    this.animationFrom = -this.currentIndex * this.widthPx;
+    this.animationTo = this.animationFrom;
+  }
+
+  /** 页面显示/尺寸变化后对齐布局与当前页；无过渡落位，避免回到页面时突然滑一下。 */
+  syncLayout(count: number, widthPx: number, index: number, animate: boolean): void {
+    if (count > 0) {
+      this.count = count;
+    }
+    if (widthPx > 0) {
+      this.widthPx = widthPx;
+    }
+    if (index >= 0 && index < this.count) {
+      this.currentIndex = index;
+    } else if (this.currentIndex >= this.count) {
+      this.currentIndex = Math.max(0, this.count - 1);
+    }
+    this.clearFrameTimer();
+    this.touchActive = false;
+    this.dragging = false;
+    // 页面退栈/回页后原生节点可能重建，重新取节点并完整回写样式
+    this.track = null;
+    this.paintedOffset = -999999;
+    this.paintedDuration = -1;
+    const target = -this.currentIndex * this.widthPx;
+    if (animate) {
+      this.startAnimation(target, target, SETTLE_DURATION_MS);
+      return;
+    }
+    this.stopAnimation();
+    this.animationFrom = target;
+    this.animationTo = target;
+    this.paint(target, 0);
+  }
+
+  /** 点击 Tab 等外部切页：从当前视觉位置平滑滑到目标页。 */
+  select(index: number, animate: boolean): void {
+    if (index < 0 || index >= this.count) {
+      return;
+    }
+    const from = this.currentVisualOffset();
+    this.clearFrameTimer();
+    this.touchActive = false;
+    this.dragging = false;
+    this.currentIndex = index;
+    const target = -index * this.widthPx;
+    if (animate) {
+      this.startAnimation(from, target, SETTLE_DURATION_MS);
+      return;
+    }
+    this.stopAnimation();
+    this.animationFrom = target;
+    this.animationTo = target;
+    this.paint(target, 0);
+  }
+
+  begin(event: UniTouchEvent): void {
+    if (event == null || event.touches == null || event.touches.length == 0) {
+      this.touchActive = false;
+      this.dragging = false;
+      return;
+    }
+    if (event.touches.length > 1) {
+      if (this.dragging) {
+        this.settleCurrent();
+      }
+      this.touchActive = false;
+      return;
+    }
+    const touch = event.touches[0];
+    this.clearFrameTimer();
+    this.touchActive = true;
+    this.dragging = false;
+    this.startX = touch.screenX;
+    this.startY = touch.screenY;
+    this.lastX = this.startX;
+    this.lastY = this.startY;
+    this.lockX = this.startX;
+    this.lastTime = Date.now();
+    this.velocityX = 0;
+  }
+
+  /** 返回 true 表示已锁定横向拖动，调用方应阻止默认滚动。 */
+  move(event: UniTouchEvent): boolean {
+    if (!this.touchActive) {
+      return false;
+    }
+    if (event == null || event.touches == null || event.touches.length == 0) {
+      this.touchActive = false;
+      this.dragging = false;
+      return false;
+    }
+    const touch = event.touches[0];
+    const x = touch.screenX;
+    const y = touch.screenY;
+    if (x == this.lastX && y == this.lastY) {
+      return this.dragging;
+    }
+    const dx = x - this.startX;
+    const dy = y - this.startY;
+    if (!this.dragging) {
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+      if (absX < DRAG_SLOP_PX || absX <= absY * 1.2) {
+        // 明显纵向移动后放弃本轮横滑，避免滚动列表被顺手切页
+        if (absY >= DRAG_SLOP_PX && absY > absX * 1.2) {
+          this.touchActive = false;
+        }
+        return false;
+      }
+      if (this.count <= 1) {
+        this.touchActive = false;
+        return false;
+      }
+      this.dragging = true;
+      this.lockX = x;
+      this.lockOffset = this.currentVisualOffset();
+      this.stopAnimation();
+      this.dragOffset = this.lockOffset;
+      this.paint(this.dragOffset, 0);
+      this.lastX = x;
+      this.lastY = y;
+      this.lastTime = Date.now();
+      this.velocityX = 0;
+      return true;
+    }
+    const now = Date.now();
+    const elapsed = now - this.lastTime;
+    if (elapsed > 0 && elapsed <= 200) {
+      this.velocityX = (x - this.lastX) / elapsed;
+    } else if (elapsed > 200) {
+      this.velocityX = 0;
+    }
+    this.lastX = x;
+    this.lastY = y;
+    this.lastTime = now;
+    this.dragOffset = this.applyEdgeResistance(this.lockOffset + (x - this.lockX));
+    this.scheduleDragFrame();
+    return true;
+  }
+
+  release(event: UniTouchEvent, cancelled: boolean): void {
+    if (!this.touchActive) {
+      return;
+    }
+    this.touchActive = false;
+    let endX = this.lastX;
+    let endY = this.lastY;
+    if (event != null && event.changedTouches != null && event.changedTouches.length > 0) {
+      endX = event.changedTouches[0].screenX;
+      endY = event.changedTouches[0].screenY;
+    }
+    const totalDx = endX - this.startX;
+    const totalDy = endY - this.startY;
+    const wasDragging = this.dragging;
+    this.dragging = false;
+    this.clearFrameTimer();
+
+    let from = this.currentVisualOffset();
+    if (wasDragging) {
+      const now = Date.now();
+      const elapsed = now - this.lastTime;
+      if (endX != this.lastX && elapsed > 0 && elapsed <= 200) {
+        this.velocityX = (endX - this.lastX) / elapsed;
+      }
+      if (now - this.lastTime > 120) {
+        this.velocityX = 0;
+      }
+      this.dragOffset = this.applyEdgeResistance(this.lockOffset + (endX - this.lockX));
+      from = this.dragOffset;
+    }
+
+    let targetIndex = this.currentIndex;
+    if (!cancelled) {
+      const absDx = Math.abs(totalDx);
+      const absDy = Math.abs(totalDy);
+      const distanceThreshold = Math.min(96, Math.max(50, this.widthPx * 0.12));
+      const passedDistance = absDx >= distanceThreshold && absDx > absDy * 1.2;
+      const velocity = this.velocityX;
+      const sameDirection = (velocity < 0 && totalDx < 0) || (velocity > 0 && totalDx > 0);
+      const flicked = wasDragging && sameDirection && Math.abs(velocity) >= FLICK_VELOCITY_PX_PER_MS;
+      if (passedDistance || flicked) {
+        const step = totalDx < 0 ? 1 : -1;
+        const next = this.currentIndex + step;
+        if (next >= 0 && next < this.count) {
+          targetIndex = next;
+        }
+      }
+    }
+
+    if (!wasDragging && targetIndex == this.currentIndex) {
+      // 普通点击或纵向滚动，不动正在进行的过渡
+      return;
+    }
+
+    const changed = targetIndex != this.currentIndex;
+    this.currentIndex = targetIndex;
+    this.startAnimation(from, -targetIndex * this.widthPx, SETTLE_DURATION_MS);
+    if (changed) {
+      this.onChange(targetIndex);
+    }
+  }
+
+  dispose(): void {
+    this.clearFrameTimer();
+    this.touchActive = false;
+    this.dragging = false;
+    this.stopAnimation();
+    this.track = null;
+  }
+
+  private settleCurrent(): void {
+    const from = this.currentVisualOffset();
+    this.touchActive = false;
+    this.dragging = false;
+    this.clearFrameTimer();
+    this.startAnimation(from, -this.currentIndex * this.widthPx, SETTLE_DURATION_MS);
+  }
+
+  private applyEdgeResistance(offset: number): number {
+    const minOffset = -(this.count - 1) * this.widthPx;
+    if (offset > 0) {
+      return offset * EDGE_RESISTANCE;
+    }
+    if (offset < minOffset) {
+      return minOffset + (offset - minOffset) * EDGE_RESISTANCE;
+    }
+    return offset;
+  }
+
+  private currentVisualOffset(): number {
+    if (this.dragging) {
+      return this.dragOffset;
+    }
+    if (this.animationDuration > 0) {
+      const elapsed = Date.now() - this.animationStart;
+      if (elapsed >= this.animationDuration) {
+        return this.animationTo;
+      }
+      if (elapsed <= 0) {
+        return this.animationFrom;
+      }
+      const progress = elapsed / this.animationDuration;
+      const remaining = 1 - progress;
+      const eased = 1 - remaining * remaining;
+      return this.animationFrom + (this.animationTo - this.animationFrom) * eased;
+    }
+    return this.animationTo;
+  }
+
+  private startAnimation(from: number, to: number, duration: number): void {
+    this.animationFrom = from;
+    this.animationTo = to;
+    this.animationStart = Date.now();
+    this.animationDuration = duration > 0 ? duration : 0;
+    this.paint(to, this.animationDuration);
+  }
+
+  private stopAnimation(): void {
+    this.animationFrom = this.animationTo;
+    this.animationDuration = 0;
+  }
+
+  private scheduleDragFrame(): void {
+    if (this.frameTimer != 0) {
+      return;
+    }
+    this.frameTimer = setTimeout((): void => {
+      this.frameTimer = 0;
+      if (!this.dragging) {
+        return;
+      }
+      this.paint(this.dragOffset, DRAG_FRAME_DURATION_MS);
+    }, DRAG_FRAME_INTERVAL_MS) as number;
+  }
+
+  private clearFrameTimer(): void {
+    if (this.frameTimer != 0) {
+      clearTimeout(this.frameTimer);
+      this.frameTimer = 0;
+    }
+  }
+
+  private paint(offset: number, duration: number): void {
+    // 位移取整：鸿蒙没有 rAF，亚像素平移会让文字每步重新栅格化显得抖动
+    const px = Math.round(offset);
+    if (this.track == null) {
+      this.track = uni.getElementById(this.trackId) as UniElement | null;
+    }
+    const node = this.track;
+    if (node == null) {
+      return;
+    }
+    if (this.paintedDuration != duration) {
+      // 鸿蒙时长用 0s；先写时长与曲线，再写位移，避免同一拍里位移用旧时长落地
+      const durationText = duration <= 0 ? "0s" : `${duration}ms`;
+      node.style.setProperty("transition-property", "transform");
+      node.style.setProperty("transition-timing-function", "ease-out");
+      node.style.setProperty("transition-duration", durationText);
+      this.paintedDuration = duration;
+    }
+    if (px != this.paintedOffset) {
+      node.style.setProperty("transform", `translateX(${px}px)`);
+      this.paintedOffset = px;
+    }
+  }
+}

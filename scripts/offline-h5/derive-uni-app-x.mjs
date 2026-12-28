@@ -70,6 +70,9 @@ try {
     charset: 'utf8',
     legalComments: 'none',
     logLevel: 'warning',
+    // cmark/Emscripten 胶水的 import.meta.url 在 IIFE 下必然告警；下方第 3 步统一改写为
+    // document.baseURI，这里只屏蔽该告警，避免构建日志误报。
+    logOverride: { 'empty-import-meta': 'silent' },
     plugins: [{
       name: 'vite-browser-external-stub',
       setup(build) {

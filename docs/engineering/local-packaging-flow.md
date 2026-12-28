@@ -4,7 +4,7 @@
 >
 > **整条链路只有「生成本地打包 App 资源」这一步经过 HBuilderX CLI。** 其余环节都是仓库脚本做加工，再由 Gradle（Android）或 Xcode 工具链（iOS）出安装包。`make android-tester`、`make ios-tester`、`make android-release`、`make base-ship` 会自己调这一步；`make base-android`、`make base-ios-device`、`make base-ios-simulator` 不调，要先 `make app-resource`。
 >
-> 依据是 `Makefile` 和 `scripts/` 的现状，2026-12-09 按 HBuilderX 5.34 核对。各目标的操作步骤与前置条件见 [local-custom-base-maintenance.md](local-custom-base-maintenance.md)、[voip-android-qa-package.md](voip-android-qa-package.md)、[voip-ios-qa-package.md](voip-ios-qa-package.md)，本文不重复。
+> 依据是 `Makefile` 和 `scripts/` 的现状，当前分支使用 HBuilderX 5.34。各目标的操作步骤与前置条件见 [local-custom-base-maintenance.md](local-custom-base-maintenance.md)、[voip-android-qa-package.md](voip-android-qa-package.md)、[voip-ios-qa-package.md](voip-ios-qa-package.md)，本文不重复。
 
 ## 1. 一条命令里有三种角色
 
@@ -59,7 +59,7 @@ HBuilderX CLI 相当于 HBuilderX 主程序的遥控器：主程序要先启动�
 | `app-resource` | `scripts/hx-cli.sh` | 调，`publish app --type appResource`，iOS 和 Android 一起 | 不出包 | `unpackage/resources/app-android`、`app-ios` |
 | `android-tester` | `scripts/packaging/android/build_tester_release_apk.sh` | 调，`publish app-android --type appResource`，只有 Android | `package_custom_base.sh` → `./gradlew :app:assembleRelease` | `unpackage/debug/android_release.apk`、`nuwa-zhuoda-release-<时间>.apk` |
 | `android-release` | `scripts/packaging/android/build_store_release.sh` | 调，`publish app --platform APP --type appResource` | `./gradlew :app:assembleRelease`、`:app:bundleRelease` | `unpackage/release/nuwax-<版本>-<构建号>-release-<时间>.apk`、`.aab` |
-| `ios-tester` | `scripts/packaging/ios/package-ios-tester.sh` | 调，`publish app --type appResource`，iOS 和 Android 一起 | `package-ios.sh` → `xcodebuild` | `out/ios-packages/Nuwax-iOS-Test-<时间>.ipa` |
+| `ios-tester` | `scripts/packaging/ios/package-ios-tester.sh` | 调，`publish app-ios --type appResource`，只有 iOS | `package-ios.sh` → `xcodebuild` | `out/ios-packages/Nuwax-iOS-Test-<时间>.ipa` |
 | `base-android` | `scripts/packaging/android/package_custom_base.sh` | 不调，要求资源已导出 | `./gradlew :app:assembleDebug` | `unpackage/debug/android_debug.apk` |
 | `base-ios-device` | `scripts/packaging/ios/package-ios.sh` | 不调，要求资源已导出 | `xcodebuild` | `unpackage/debug/iOS_debug.ipa` |
 | `base-ios-simulator` | `scripts/ios-esp/package_simulator_base.sh` | 不调，要求资源已导出 | `xcodebuild`，Release，x86_64 模拟器 | `unpackage/debug/Pandora_simulator_debug.app` |
@@ -71,13 +71,13 @@ HBuilderX CLI 相当于 HBuilderX 主程序的遥控器：主程序要先启动�
 
 | CLI 子命令 | 谁在调 | 作用 |
 |---|---|---|
-| `publish app`、`publish app-android`，带 `--type appResource` | `app-resource`、`android-tester`、`android-release`、`ios-tester`、`base-ship` | 导出本地打包 App 资源 |
+| `publish app`、`publish app-android`、`publish app-ios`，带 `--type appResource` | `app-resource`、`android-tester`、`android-release`、`ios-tester`、`base-ship` | 导出本地打包 App 资源 |
 | `launch app-android`、`launch app-ios` | `pnpm hx:android`、`hx:android:custom`、`hx:ios:sim`、`hx:ios:device` 等 | 编译并运行到设备或模拟器，不产生安装包 |
 | `logcat app-*`、`devices list` | `pnpm hx:android:log`、`hx:ios:log`、`hx:devices`、`hx:ios:devices`、`hx:ios:simulators` | 看日志、列设备 |
 | `publish web` | `pnpm publish:h5` | H5 发行，产物在 `unpackage/dist/build/web/` |
 | `config get`、`config set` | 只有 `scripts/ios-tester/run-hx-local-build.py` | 直接调 CLI，不经过 `hx-cli.sh`：把 HBuilderX 编译器内存临时调到 8192，跑完还原。调用方只有 `scripts/ios-tester/build.sh`，本分支的 `make ios-tester` 不经过它 |
 
-`hx-cli.sh` 和直接敲 `cli` 的区别是它在前后各补了一步。执行前，只要子命令是 `launch app-*`、`publish app`、`publish app-android` 或 `pack app*`，就先用 HBuilderX 自带的 node 跑三个准备脚本：生成隐私协议、安装离线 H5 资源、生成音视频媒体页。执行成功后，再校验产物里的离线 H5 清单，缺文件按失败处理。
+`hx-cli.sh` 和直接敲 `cli` 的区别是它在前后各补了一步。执行前，只要子命令是 `launch app-*`、`publish app`、`publish app-android`、`publish app-ios` 或 `pack app*`，就先用 HBuilderX 自带的 node 跑三个准备脚本：生成隐私协议、安装离线 H5 资源、生成音视频媒体页。执行成功后，再校验产物里的离线 H5 清单，缺文件按失败处理。
 
 ## 3. make android-tester：发给测试的 Android 完整包
 
@@ -121,7 +121,7 @@ flowchart TD
 
     A["make ios-tester<br/>scripts/packaging/ios/<br/>package-ios-tester.sh"]:::sh
     A --> D["scripts/hx-cli.sh<br/>先用 HBuilderX 自带的 node<br/>跑三个准备脚本"]:::sh
-    D --> E["cli publish app<br/>--type appResource<br/>iOS 和 Android 资源<br/>一起导出"]:::hx
+    D --> E["cli publish app-ios<br/>--type appResource<br/>只导出 iOS 资源"]:::hx
     E --> F["校验离线 H5 清单，确认已生成<br/>unpackage/resources/app-ios/<br/>__UNI__8BF05E4/www/<br/>app-service.js"]:::sh
     F --> G["package-ios.sh<br/>NUWAX_IOS_STANDALONE=1<br/>读取签名配置<br/>Debug · Apple Development"]:::sh
     G --> H["首次运行先执行<br/>fetch-ios-sdk.sh<br/>从 DCloud 官方地址下载<br/>UniAppX-iOS@5.34 离线 SDK"]:::sh
@@ -222,13 +222,91 @@ pnpm hx:ios:device -- --playground custom --customType device --deviceId <序列
 
 所以无论哪一端，业务代码都打在安装包里面。改了业务代码，测试包要重新导出资源并重跑原生构建，不能靠替换包内文件更新。
 
-HBuilderX、导出资源、离线 SDK 三者的版本必须一致，脚本在三个地方把关：
+### 云包与本地包的 SDK 对齐
 
-- 导出资源的 `www/manifest.json` 记着 `uni-app-x.compilerVersion`。`package_custom_base.sh` 读出它作为 `NUWAX_HX_VERSION`，再按这个版本找 SDK 工作副本；与外部已设置的 `NUWAX_HX_VERSION` 不一致时直接退出。
-- `build_store_release.sh` 要求 appResource 的 `compilerVersion`、`NUWAX_HX_VERSION`、SDK 工作副本目录名三者一致。
-- iOS 的版本不查配置，直接写死 5.34：`fetch-ios-sdk.sh` 的下载地址带 `5.34`，`prepare-ios.py` 会断言 SDK 目录名是 `UniAppX-iOS@5.34`。
+`custom-base.lock.json` 的分支配置决定 `sdkVersion`，未列出的分支使用 `default`。升级时同步更新 HBuilderX、离线 SDK 和 `androidSdkBuilds` 中的 Android 构建号，重新导出。环境变量不能绕过版本检查。
 
-没有显式设置 `NUWAX_HX_VERSION` 时，`local-base-env.sh` 从 `custom-base.lock.json` 取当前分支的 `sdkVersion`，分支没有配置就用 `default` 的，当前都是 5.34。
+- HBuilderX 图形界面和原 CLI 入口沿用需求分支的运行、基座与云打包流程。独立 Runner 导出资源时校验编译器锁，云包下载后用 `pnpm package:sdk` 校验实际运行库。
+- 两端都核对资源的应用 ID 和 `uni-app-x.compilerVersion`。Android 还会读取离线 AAR 和成品中的 `assets/uni-app-x/version.json`，检查运行时版本、构建号及 `devVersion`。
+- iOS 根据锁定版本下载 SDK，读取 SDK Demo 和成品主应用的 `Info.plist` 检查 `uniRuntimeVersion`。云端实际版本以下载的成品为准。
+
+### 本地性能包
+
+Android 单端可直接在独立 worktree 执行，使用 HBuilderX 自带编译器，资源和 Gradle 工程写进当前目录的 `out/perf-packages/work/`。不导入项目，不停止其他编译进程。签名可通过 `NUWAX_SIGNING_ENV` 指向本机已有配置，`UNIAPPX_ANDROID_SDK_ROOT` 可指向同版本的官方 SDK 原件，勿指向正在调试的 Gradle 工程。
+
+iOS 和双端构建仍需在已导入 HBuilderX 的主工程执行，先准备签名、推送配置和分享扩展。它们会刷新 `unpackage/resources`，避开正在进行的调试和其他打包任务。临时 worktree 上这两种模式仅支持 `--plan`。
+
+```sh
+pnpm perf:package both --plan
+pnpm perf:package both                 # 只导出一次，随后并行构建。内存紧张时加 --serial
+pnpm perf:package android              # 可在独立 worktree 执行，无需打开 HBuilderX
+pnpm perf:package ios                  # 只导出和构建 iOS
+pnpm package:sdk --compare "$CLOUD_APK" "$LOCAL_APK"
+pnpm package:sdk --compare "$CLOUD_IPA" "$LOCAL_IPA"
+pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
+```
+
+- 每次独立输出到 `out/perf-packages/<本次目录>/`。`timings.json` 记录源码提交、SDK、导出和各端耗时、成功状态与总墙钟时间。比较冷、热构建时分开统计，双端并行耗时看 `totalSeconds`。
+- Android 走正式签名 Release APK，检查默认生产接口，复用独立 Gradle 工程。5.34 性能包排除示例自带的七牛直播组件、Compose UI 依赖、未使用的广告 SDK、人脸识别配套库和一键认证示例，保留 Canvas、Media3 与业务支付模块。导出的 Kotlin 如开始引用这些已裁剪模块，构建会中止，需先核对依赖。iOS 用独立 Release 宿主与 Apple Development 签名，设备须在开发描述文件内。两者都不会安装、上传或替换调试基座。先在目标系统验证冷启动，尤其注意 iOS 27 的 Release 启动风险。
+- 5.34 独立性能宿主按 1.5.0 (150) 云包设置 `targetSdk 32`、`largeHeap=true`、`extractNativeLibs=true`（原生库压缩后安装解压），保持 `compileSdk` 不变。仅此本地对照 APK 将 `ExpiredTargetSdkVersion` 降为警告，不能用于上架。普通发行包和基座保留原配置。更换云包后先用下方命令复核。
+- Android 5.34 性能包使用云包同版的 ML Kit 扫码 17.3.0 和卓信 ID 个推渠道 3.3.7.58976。`--compare` 从 `aapt2` 读取宿主配置，逐个比较同路径原生库的 SHA-256，输出一致数量、内容变化及双方独有的库。Android arm64 核心库或 iOS arm64 框架 UUID 不一致会失败，其他差异供排查。只检查版本时可用 `pnpm package:sdk <APK/AAB/IPA> ...`。
+- 三星对照要固定源码、手机、系统、账号、接口和会话，按[响应性能验收标准](performance-acceptance.md)采集切换、重进和滚动日志。逐项验证 targetSdk、largeHeap、原生依赖等差异。打包耗时和包体大小都不能证明运行流畅度。
+
+### Gitea 手动打包
+
+在私有仓库 `ci/nuwax-mobile` 打开「Actions → 移动端手动打包 → 运行工作流」，选择已同步、已审查的源码分支。工作流 `mobile.yml` 只接受手动触发。推送、创建 Tag 都不会触发构建。
+
+| 输入 | 用法 |
+|---|---|
+| 平台 | `android` 出 APK，`ios` 出真机 IPA，`harmony` 出指定设备 HAP |
+| 打包类型 | `release` 为独立运行的验包，`base` 为 HBuilderX 调试基座，`appstore` 仅用于 iOS 分发签名，`select` 仅指定已归档的鸿蒙版本 |
+| 证书 | `auto` 按平台和用途选择 `android-release`、`ios-development`、`ios-distribution` 或 `harmony-internaltesting`。仅 Android 基座可另选 `android-debug`，签名不同无法覆盖安装 |
+| 版本号与 Build 号 | 分别填 `1.5.0` 与 `150`，成功后登记 `v1.5.0+150`。Build 是正整数，同版本重打换新 Build |
+
+**等上一项完成再触发下一项。** 当前 Gitea 1.23.8 会取消同分支、同工作流中未完成的手动任务。即使平台、类型、Build 不同也要依次触发，已上传成功的文件不受影响。
+
+同一份 Gitea 提交可以共用一个 Tag，分别打各端支持的包。Tag 指向不同提交或同一产物已经归档时会中止。要补打同一批次的其他包，先确认选中分支仍指向该提交。工作流按指定版本临时生成应用资源，不回写源码。
+
+在「发行版 / Releases」打开对应 Tag，点击 **APK 直接下载** 或 **IPA 直接下载**。验包文件为 `APK.apk` 和 `IPA.ipa`，基座为 `Android-base.apk`、`Android-base-debug.apk` 或 `iOS-base.ipa`。iOS 验包和基座使用开发签名，限描述文件内的真机使用。同名附件不覆盖。
+
+**上架包**单独选择 `ios`、`appstore` 和 `auto`。按 [Apple 的 SDK 最低要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a)，Runner 会校验 Xcode 和 iOS SDK 均至少为 26。分发环境使用独立的 `ios/distribution/`，需准备私有钥匙串、`distribution.cer`、`local-secrets.env`、主应用和三个扩展的分发描述文件、匹配的广播扩展。校验主应用和各扩展的证书、App ID 与调试权限，要求主应用使用生产推送。输出 `AppStore.ipa`，不会调用 App Store Connect。
+
+Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对源码树、提交、分支、SDK、证书指纹和耗时。上传成功后，部署密钥登记 Tag，受限发布账号通过仓外 `keys/release-token` 向本仓库的 Release 添加包。若仅附件同步失败，在打包机加载对应平台的 `environment.sh`，在 `source/` 执行 `python3 scripts/packaging/release.py "$NUWAX_CI_HOME/artifacts/<Tag>/<产物目录>"`，从已核验归档补传。不会自动安装、上架或向其他仓库发布附件。
+
+专用 macOS Runner 使用标签 `nuwax-mobile-macos`，并发数为 1。`~/nuwax-mobile-ci/environment.sh` 按平台选择 `android/`、`ios/` 或 `harmony/`。各端都要准备分支锁定版本的 HX 编译器和离线 SDK。Android 需要 JDK 17 和 Android SDK，iOS 需要完整 Xcode、iOS 平台、XcodeGen、CocoaPods 和临时解锁专用开发钥匙串的 `with-identity.sh`。各平台的 `source/` 会被清理，勿在其中开发。签名仅放仓外 `signing/`，日志在 `logs/build-<run_id>.log`，归档在 `artifacts/<Tag>/`。有签名权限的宿主只接受可信代码。
+
+#### 鸿蒙指定设备发布和选版
+
+在「移动端手动打包」选 `harmony`，证书保持 `auto`。保持运行分支为最新的可信打包分支，版本号和 Build 分开填。两步分别运行。
+
+1. 选 `release`，例如填写 `1.5.0` 和 `153`。成功后在 `v1.5.0+153` 的 Release 下载 `Harmony.hap`，Actions 另存校验清单和构建记录。新包不会改变当前分发目标。
+2. 选 `select`，填要分发的已有版本号和 Build。允许选择较早提交打出的版本。任务校验 Tag、签名、有效期、当前指定设备 Profile、原生版本、资源版本及 Release 下载内容与归档的 SHA-256。通过后原子替换构建机 `~/nuwax-mobile-ci/harmony/distribution/current.json`，失败保留原选择。日志输出目标版本、来源提交和摘要。选版不构建、不创建 Tag、不改动 Release。
+
+**启用固定下载页**
+
+首次启用需准备可用的 HTTPS 入口。源站只监听构建机本机的 `127.0.0.1:18753`。例如给 `https://download.example.com/harmony/` 配置受信任证书和以下反向代理。代理在其他机器时，用内网隧道转发至构建机回环端口。请勿将 Gitea、构建机主目录或整个 `distribution/` 暴露出去。
+
+```nginx
+location /harmony/ {
+    proxy_pass http://127.0.0.1:18753/harmony/;
+    proxy_cache off;
+    proxy_set_header Range $http_range;
+    proxy_set_header If-Range $http_if_range;
+}
+```
+
+1. 在私有仓库的「设置 → Actions → 变量」新增 `HARMONY_DOWNLOAD_URL`，填完整基地址，如 `https://download.example.com/harmony/`。仅接受标准 HTTPS 域名，路径可选，支持字母、数字、下划线和连字符。自定义路径也要转到源站的 `/harmony/`。手机和构建机都要能访问该地址。保留 HEAD、Range 和 no-store 响应头，不加登录、重定向或改写响应内容。持链接者能下载 HAP，仅登记设备可安装。
+2. 在默认打包分支重新运行 `harmony / select / auto`，填写已有版本号及 Build。无需重打。流水线从已验签的 HAP 读取应用和 SDK 信息，用同一发布密钥生成并复验清单，生成和回读二维码，切换站点后从源站和 HTTPS 地址回读所有文件、完整 HAP 摘要和分片。探测失败会恢复原站和原选择。
+3. 从成功日志复制 `index.html` 的地址或 `qr.png`。只要基地址不变，后续选版继续使用这两个链接。用户用华为浏览器打开页面并确认安装。换域名后先更新变量、重新选版，再分发新二维码。
+
+没有配置变量时，首次选版仅在 `~/nuwax-mobile-ci/harmony/distribution/current.json` 保存目标。已有在线版本时缺失变量会中止选版，防止记录和网页不一致。公开的 `current.json` 只含版本、Build 和摘要。切换时正在下载旧包的设备可能需要刷新页面重试。覆盖更新需保持包名和签名一致、递增 Build，重新选择旧版本不会让手机降级。
+
+**构建机准备**
+
+- 在鸿蒙构建目录的 `manifest-tool/` 放置华为 `manifest-sign-tool-1.0.0.jar` 和配套 `lib/`。安装 macOS Command Line Tools，确保有 clang、系统 Apache 和 DevEco JBR。切换到 Runner 的登录用户，加载鸿蒙环境后，在可信的打包分支 checkout 运行一次 `bash scripts/packaging/harmony/install-origin.sh`。该命令安装用户级 LaunchAgent，需保持该用户会话在线。源站只读 `distribution/www/`，未发布时返回 404。错误日志在 `distribution/httpd-error.log`，停止命令为 `launchctl bootout "gui/$(id -u)/com.nuwax.harmony-download"`。
+- 在 `environment.sh` 添加 `harmony` 分支。独立目录 `NUWAX_CI_HOME=~/nuwax-mobile-ci/harmony`，设置 `HX_APP_ROOT`、`DEVECO_HOME`、`DEVECO_SDK_HOME`、`OHOS_SDK_HOME`、`JAVA_HOME`、`NUWAX_HARMONY_RTC_LIBRARY` 和小写无冒号的发布证书指纹 `CI_RELEASE_CERT_SHA256`。准备与锁文件一致的 RTC、HBuilderX 编译器及鸿蒙插件、DevEco 的 Hvigor、ohpm、JBR、SDK 和 pnpm。
+- 仅向仓外私有 `signing/` 配置 `local-signing/harmony-app/` 中的 `nuwax-signing-harmony.cer`、`nuwax-signing-harmony.p12`、`nuwax-signing-harmonyInternalTesting.p7b` 和 `material/`，不使用调试或商店 Profile。更新设备清单后需要重新打包，旧 Profile 的归档无法再次选中。
+- `host/` 取自同版本 HBuilderX 生成并完成 ohpm 安装的本项目鸿蒙原生工程。保留依赖相对链接，去掉构建缓存和应用 `www/`。根 `uni_modules/` 仅保留各插件的 `oh-package.json5`、`oh-package-lock.json5` 和 `oh_modules/` 相对依赖链接，根 `build-profile.json5` 转为 JSON 并清空 `app.signingConfigs`。核对原生配置、图标和插件后，在对应干净源码中执行 `PYTHONPATH=scripts/packaging python3 -c 'import harmony_ci as h; print(h.host_inputs())' > "$NUWAX_CI_HOME/host-inputs"`。变更原生输入、插件清单或升级 SDK 时重新生成宿主。任务每次重新导出应用资源和 UTS，临时工程签名，不向仓库写入凭据。
 
 ## 7. 容易混淆的地方
 

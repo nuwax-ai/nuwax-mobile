@@ -37,11 +37,17 @@ def normalize_broadcast_plist(info):
     return legacy_mode
 
 
-def copy_signed_extension(source, destination, identity=None):
+def copy_signed_extension(source, destination, identity=None, version=None):
     source = source.resolve()
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(source)], check=True)
     info = plistlib.loads((source / 'Info.plist').read_bytes())
     needs_repair = normalize_broadcast_plist(info)
+    if version is not None:
+        name, code = version
+        if (str(info.get('CFBundleShortVersionString')), str(info.get('CFBundleVersion'))) != (str(name), str(code)):
+            info['CFBundleShortVersionString'] = str(name)
+            info['CFBundleVersion'] = str(code)
+            needs_repair = True
     shutil.copytree(source, destination, symlinks=True)
     if not needs_repair:
         return
@@ -61,4 +67,4 @@ def copy_signed_extension(source, destination, identity=None):
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(destination)], check=True)
     if signed_entitlements(destination) != entitlements:
         raise ValueError('Broadcast extension entitlements changed during re-signing')
-    print('已修正打包副本中 RPBroadcastProcessMode 的位置，并用原身份重签广播扩展。')
+    print('已更新打包副本中的广播扩展配置，并用原身份重签。')

@@ -3,9 +3,9 @@ import { runInNewContext } from "node:vm";
 import { transformSync } from "esbuild";
 import { describe, expect, it, vi } from "vitest";
 
-function compile(path: string, exports: string[], ios = false) {
+function compile(input: string, exports: string[], ios = false) {
   // Windows 检出多为 CRLF：剥 import / 条件编译块的正则须容忍 \r，否则 import 残留进 runInNewContext 报 ESM 语法错
-  let source = readFileSync(path, "utf8").replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
+  let source = input.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
   if (ios) source = source.replace(/\s*\/\/ #ifndef APP-IOS\r?\n[\s\S]*?\/\/ #endif/g, "");
   return transformSync(`${source}\n({ ${exports.join(",")} });`, { loader: "ts" }).code;
 }
@@ -19,22 +19,31 @@ function navigation(custom = true, routes = ["pages/tab-shell/tab-shell"], ios =
     ref: <T>(value: T) => ({ value }),
     nextTick: (callback: () => void) => nextTicks.push(callback),
     closeAllPopups: vi.fn(),
-    activateAppEntryMain: vi.fn(),
+    activateAppEntryMain: vi.fn(), recordMessageNavigation: vi.fn(),
     isAppEntryLogin: () => false,
     getCurrentPages: () => routes.map(route => ({ route })),
     TENANT_CONFIG_INFO: "TENANT_CONFIG_INFO",
     uni: { switchTab: vi.fn(), navigateBack: vi.fn(success), reLaunch: vi.fn(success), getStorageSync: (name: string) => storage[name] },
   };
   // 底栏版本在模块加载时读租户配置缓存（applyCachedMainTabEdition），缓存读取用真实实现。
-  Object.assign(context, runInNewContext(compile("utils/workCommercial.uts", ["readCachedWorkCommercialEdition"]), context));
-  const api = runInNewContext(compile("utils/mainTabNavigation.uts", [
+  Object.assign(context, runInNewContext(compile(readFileSync("utils/workCommercial.uts", "utf8"), ["readCachedWorkCommercialEdition"]), context));
+  const api = runInNewContext(compile(readFileSync("utils/mainTabNavigation.uts", "utf8"), [
     "MAIN_TAB_PATHS", "PERSONAL_MAIN_TAB_PATHS", "mainTabEdition", "mainTabActivePath", "mainTabPageVisible",
+    "mainTabShellVisible", "recoverMainTabShellVisibility",
     "visibleMainTabPaths", "isMainTabPath", "switchMainTab", "resolveMainTabPagePath",
   ], ios), context);
   return { ...context, ...api, settle: () => nextTicks.splice(0).forEach(callback => callback()) };
 }
 
 describe("常驻主界面路由", () => {
+  it("主容器显隐卡在隐藏时可由真实触摸恢复", () => {
+    const page = navigation();
+    expect(page.mainTabShellVisible.value).toBe(false);
+    page.recoverMainTabShellVisibility();
+    expect(page.mainTabShellVisible.value).toBe(true);
+    expect(page.mainTabPageVisible.value).toBe(true);
+  });
+
   it("切 Tab 只修改内容，保留容器；成功回调在响应式更新后执行", () => {
     const page = navigation();
     const success = vi.fn(); const complete = vi.fn();
@@ -54,6 +63,7 @@ describe("常驻主界面路由", () => {
     const page = navigation(true, ["subpackages/pages/login/login"]);
     page.switchMainTab({ url: "/pages/mine/mine" });
     expect(page.uni.reLaunch).toHaveBeenCalledWith(expect.objectContaining({ url: "/pages/tab-shell/tab-shell?tab=/pages/mine/mine" }));
+    expect(page.recordMessageNavigation).toHaveBeenCalledWith("relaunch");
     expect(page.uni.switchTab).not.toHaveBeenCalled();
   });
 
@@ -107,7 +117,7 @@ function lifecycle() {
     watch: (getter: () => unknown, callback: (value: any, old: any) => void) => watches.push({ getter, callback, last: getter() }),
     onPageShow: fallbackShow, onPageHide: fallbackHide, onPageUnload: fallbackUnload,
   };
-  const api = runInNewContext(compile("hooks/useMainTabLifecycle.uts", [
+  const api = runInNewContext(compile(readFileSync("hooks/useMainTabLifecycle.uts", "utf8"), [
     "useMainTabLifecycle", "onTabPageShow", "onTabPageHide", "dispatchMainTabBack", "dispatchMainTabResize", "dispatchMainTabRetap",
   ]), context);
   return {

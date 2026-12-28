@@ -3,16 +3,23 @@
     :key="tenantConfigRevision"
     :title="tenantConfigSiteName"
     :logo="tenantConfigSiteLogo"
+    :input-active="loginInputFocused"
+    :compact-on-keyboard="currentFormType == 'login' && hasImageCaptcha"
   >
     <view v-if="currentFormType == 'domain'" class="domain-step">
       <text class="domain-title">{{ t("Mobile.Auth.enterpriseLogin") }}</text>
       <view class="domain-input-wrap" :class="{ 'domain-input-error': domainError.length > 0 }">
         <input
+          id="login-domain"
+          name="enterprise-domain"
           class="domain-input"
-          type="text"
+          :type="domainInputType"
           v-model="domainInput"
           :placeholder="t('Mobile.Auth.inputDomain')"
           :disabled="domainValidating"
+          :adjust-position="domainAutoAdjust"
+          @focus="handleDomainFocus"
+          @blur="handleLoginFocus(false)"
           cursor-color="#111111"
           @confirm="handleValidateDomain"
         />
@@ -30,29 +37,42 @@
         </view>
       </view>
       <text v-if="domainError.length > 0" class="domain-error">{{ domainError }}</text>
-      <button
-        class="domain-next"
-        :loading="domainValidating"
-        :disabled="domainValidating"
+      <view
+        class="nuwax-submit-btn domain-submit-spacing"
+        :class="domainReady ? 'nuwax-submit-btn--enabled' : ''"
+        :hover-class="domainReady ? 'nuwax-submit-btn--pressed' : 'none'"
         @click="handleValidateDomain"
-      >{{ t("Mobile.Auth.nextStep") }}</button>
-      <button class="domain-back" :disabled="domainValidating" @click="handleDomainBack">
-        {{ t("Mobile.Auth.back") }}
-      </button>
+      >
+        <text class="nuwax-submit-btn__text" :class="domainReady ? 'nuwax-submit-btn__text--enabled' : ''">{{ domainValidating ? t("Mobile.Common.loading") : t("Mobile.Auth.nextStep") }}</text>
+      </view>
+      <view v-if="domainValidating" class="domain-back" @tap="cancelDomainValidation">
+        <text class="domain-back-text">{{ t("Mobile.Common.cancel") }}</text>
+      </view>
+      <view v-else class="domain-back" @tap="handleDomainBack">
+        <text class="domain-back-text">{{ t("Mobile.Auth.back") }}</text>
+      </view>
     </view>
 
     <login-form
       v-else-if="currentFormType == 'login'"
+      :key="loginFormRevision"
       :tenantConfigInfo="tenantConfigInfo"
       :siteName="tenantConfigSiteName"
-      :siteLogo="tenantConfigSiteLogo"
       :redirectUrl="redirectUrl"
       :isEnterpriseDomain="isEnterpriseDomain"
       :submitting="inlineCodeLoginLoading"
+      :switchingEdition="domainValidating"
+      :loginPolicy="loginPolicy"
+      :configLoading="configLoading"
+      :configFailed="configFailed"
+      :configCheckedAt="configCheckedAt"
+      @input-focus="handleLoginFocus"
+      @retry-config="fetchTenantConfig"
       @show-verify="handleShowVerify"
       @code-login="handleInlineCodeLogin"
       @enterprise-login="handleEnterpriseLogin"
       @personal-login="handlePersonalLogin"
+      @cancel-switch="cancelDomainValidation"
     />
 
     <captcha-verify
@@ -68,8 +88,8 @@
 </template>
 
 <script setup lang="uts">
-import { ref, computed, onMounted, watch } from "vue";
-import { SUCCESS_CODE, AGENT_NOT_EXIST } from "@/constants/codes.constants";
+import { ref, computed, onMounted, onUnmounted, watch } from "vue";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { TENANT_CONFIG_INFO } from "@/constants/home.constants";
 import {
   getApiBaseUrl,
@@ -82,6 +102,7 @@ import {
 import { apiTenantConfig, apiTenantConfigWithUrl, apiLoginCode } from "@/servers/account";
 import { CodeLogin } from "@/types/interfaces/login";
 import type { RequestResponse } from "@/types/interfaces/request";
+import { useLoginAutofill } from "./login-autofill";
 import LoginLayout from "./components/login-layout/login-layout.uvue";
 import LoginForm from "./components/login-form/login-form.uvue";
 import CaptchaVerify from "./components/captcha-verify/captcha-verify.uvue";
@@ -91,6 +112,9 @@ import { useI18n, emptyI18nParams } from "@/utils/i18n";
 import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
 import { clearAccessToken, saveAccessToken } from "@/utils/authSession";
 import { AUTH_TRACE_SITE_SWITCHED, recordDiagnosticLoginShown, trackDiagnostic } from "@/utils/diagnostics/index";
+import { appLoginPolicy } from "@/utils/aliyunCaptcha";
+import { isImageCaptchaEnabled } from "@/utils/imageCaptcha";
+import { appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
 // #ifdef H5 || WEB
 import { finishBrowserLogin } from "@/utils/idpNavigation";
 // #endif
@@ -122,17 +146,96 @@ function readCachedTenantConfig(): any | null {
 
 const props = defineProps<{ initialRedirect: string }>();
 const currentFormType = ref<string>("login");
+const loginInputFocused = ref<boolean>(false);
+const handleLoginFocus = (value: any): void => { loginInputFocused.value = value == true; };
+const prepareDomainAutofill = useLoginAutofill(
+  (): string => currentFormType.value == "domain" ? "login-domain" : "",
+  (): number => 0,
+);
+function handleDomainFocus(): void {
+  prepareDomainAutofill();
+  handleLoginFocus(true);
+}
 const phoneOrEmail = ref<string>("");
 const redirectUrl = ref<string>(props.initialRedirect);
 watch((): string => props.initialRedirect, (target: string) => { redirectUrl.value = target; });
 const cachedTenantConfig = readCachedTenantConfig();
 const tenantConfigInfo = ref<any | null>(cachedTenantConfig);
+const hasImageCaptcha = computed((): boolean =>
+  isImageCaptchaEnabled(tenantConfigInfo.value != null ? tenantConfigInfo.value as UTSJSONObject : null)
+);
 const tenantConfigRevision = ref<number>(0);
+const loginFormRevision = ref<number>(0);
+// 缓存可用于首屏品牌展示，不能据此判断当前站点是否允许免滑块发码。
+const loginPolicy = ref<string>("");
+const configLoading = ref<boolean>(false);
+// 首次请求尚未完成时不展示失败提示。
+const configFailed = ref<boolean>(false);
+const configCheckedAt = ref<number>(0);
+let configGeneration = 0;
+let retryAfterRefresh = false;
+let loginDisposed = false;
+// #ifdef APP
+let networkListener: number | null = null;
+let wasOffline = false;
+let loginMounted = false;
+let configRetryTimer: number | null = null;
+let configRetryDelay = 2000;
+
+function cancelConfigRetry(): void {
+  const timer = configRetryTimer;
+  if (timer != null) clearTimeout(timer);
+  configRetryTimer = null;
+}
+
+// 断网冷启动可能漏掉联网事件，或者收到事件时网络仍不可用。
+// 只在登录页重试失败的配置请求，不重放用户的发码或登录动作。
+function scheduleConfigRetry(): void {
+  if (!loginMounted || currentFormType.value != "login" || isAppInBackground()) return;
+  const generation = configGeneration;
+  const origin = getApiBaseUrl();
+  configRetryTimer = setTimeout(() => {
+    configRetryTimer = null;
+    if (!loginMounted || currentFormType.value != "login" || isAppInBackground()) return;
+    if (generation != configGeneration || origin != getApiBaseUrl() || loginPolicy.value.length > 0) return;
+    fetchTenantConfig();
+  }, configRetryDelay);
+  configRetryDelay = Math.min(configRetryDelay * 2, 10000);
+}
+
+function onLoginNetworkChange(event: OnNetworkStatusChangeCallbackResult): void {
+  if (!loginMounted) return;
+  const reconnected = wasOffline && event.isConnected;
+  wasOffline = !event.isConnected;
+  if (wasOffline || currentFormType.value != "login" || loginPolicy.value.length > 0) return;
+  // 离线时发出的首个请求可能仍在等超时。恢复联网后以新请求为准。
+  if (reconnected && configLoading.value) {
+    configGeneration += 1;
+    configLoading.value = false;
+  }
+  if (configLoading.value) {
+    // 首次授权联网时可能只收到 connected，对在途请求仅在失败后补一次。
+    retryAfterRefresh = true;
+    return;
+  }
+  fetchTenantConfig();
+}
+// #endif
 // 已渲染配置的内容签名，用于判定接口返回的配置与当前渲染是否真的不同
+// #ifndef APP
 let tenantConfigSignature = tenantConfigSignatureOf(cachedTenantConfig);
+// #endif
 const domainInput = ref<string>("");
 const domainError = ref<string>("");
 const domainValidating = ref<boolean>(false);
+let domainValidationId = 0;
+const domainReady = computed((): boolean => domainInput.value.trim().length > 0 && !domainValidating.value);
+let domainInputType = "text";
+let domainAutoAdjust = true;
+// #ifdef APP
+domainInputType = "url";
+domainAutoAdjust = false;
+// #endif
 const domainConfigured = ref<boolean>(hasConfiguredApiBaseUrl());
 const inlineCodeLoginLoading = ref<boolean>(false);
 
@@ -153,7 +256,23 @@ const tenantConfigSiteLogo = computed((): string => {
   return raw != null ? `${raw}` : "";
 });
 
-function applyTenantConfig(data: any | null): void {
+function applyTenantConfig(data: any | null, siteChanged: boolean = false): void {
+  if (siteChanged) {
+    configGeneration += 1;
+    configLoading.value = false;
+  }
+  // #ifdef APP
+  cancelConfigRetry();
+  loginPolicy.value = appLoginPolicy(data != null ? data as UTSJSONObject : null);
+  configCheckedAt.value = loginPolicy.value.length > 0 ? Date.now() : 0;
+  configFailed.value = loginPolicy.value.length == 0;
+  if (loginPolicy.value.length > 0) configRetryDelay = 2000;
+  // 切站仅重建表单以隔离账号、验证码和倒计时，保留背景及键盘监听。
+  if (siteChanged) {
+    loginInputFocused.value = false;
+    loginFormRevision.value += 1;
+  }
+  // #endif
   const nextSignature = tenantConfigSignatureOf(data);
   tenantConfigInfo.value = data;
   if (data != null) {
@@ -167,41 +286,80 @@ function applyTenantConfig(data: any | null): void {
     uni.removeStorageSync(TENANT_CONFIG_INFO);
     uni.setNavigationBarTitle({ title: t("Mobile.Auth.appTitle") });
   }
-  // Android 下子组件对 UTSJSONObject prop 的深层更新可能不会立即重绘，
-  // 通过版本键重建登录布局，确保 Logo、站点名和登录配置整体更新。
-  // 但重建即整页重排+重渲染：冷启动「缓存配置首帧 → 接口返回同一份配置」若无差别重建，
-  // 会白闪一次，故仅在配置内容真正变化时才升版本号。
+  // #ifndef APP
+  // H5 和小程序仍按配置变化重建验证码组件。
   if (nextSignature != tenantConfigSignature) {
     tenantConfigSignature = nextSignature;
     tenantConfigRevision.value = tenantConfigRevision.value + 1;
   }
+  // #endif
 }
 
-async function fetchTenantConfig(baseUrl: string | null = null): Promise<boolean> {
+async function fetchTenantConfig(): Promise<void> {
+  if (configLoading.value) return;
+  // #ifdef APP
+  cancelConfigRetry();
+  let requestFailed = false;
+  // #endif
+  retryAfterRefresh = false;
+  configLoading.value = true;
+  const origin = getApiBaseUrl();
+  const generation = configGeneration;
   try {
-    const res = baseUrl != null
-      ? await apiTenantConfigWithUrl(baseUrl)
-      : await apiTenantConfig();
+    const res = await apiTenantConfig();
+    if (generation != configGeneration) return;
     const data = apiResData<any>(res);
-    if (apiResCode(res) == SUCCESS_CODE && data != null) {
+    if (origin == getApiBaseUrl() && apiResCode(res) == SUCCESS_CODE && data != null) {
       applyTenantConfig(data);
-      return true;
+      // #ifdef APP
+      requestFailed = loginPolicy.value.length == 0;
+      // #endif
+    } else {
+      loginPolicy.value = "";
+      // #ifdef APP
+      requestFailed = true;
+      // #endif
     }
-  } catch (error) {
-    console.error("获取租户配置失败", error);
+  } catch (_error) {
+    // 切站或卸载后，旧请求失败不能清除新站点的登录策略。
+    // #ifdef APP
+    requestFailed = true;
+    // #endif
+    if (generation == configGeneration) loginPolicy.value = "";
+  } finally {
+    if (generation == configGeneration) {
+      configLoading.value = false;
+      // #ifdef APP
+      if (requestFailed) {
+        configCheckedAt.value = 0;
+        configFailed.value = true;
+      }
+      if (retryAfterRefresh && !wasOffline && loginPolicy.value.length == 0 && currentFormType.value == "login") {
+        fetchTenantConfig();
+      } else if (requestFailed && origin == getApiBaseUrl()) {
+        scheduleConfigRetry();
+      }
+      // #endif
+    }
   }
-  return false;
 }
 
 const handleEnterpriseLogin = () => {
+  if (domainValidating.value) return;
+  loginInputFocused.value = false;
   domainInput.value = "";
   domainError.value = "";
   currentFormType.value = "domain";
 };
 
 const handleDomainBack = () => {
+  if (domainValidating.value) return;
   domainError.value = "";
+  loginInputFocused.value = false;
   currentFormType.value = "login";
+  // #ifdef APP
+  if (loginPolicy.value.length == 0) fetchTenantConfig();
+  // #endif
 };
 
 const handleClearDomain = () => {
@@ -209,34 +367,67 @@ const handleClearDomain = () => {
   domainError.value = "";
 };
 
-const handlePersonalLogin = async () => {
-  if (!isEnterpriseDomain.value || domainValidating.value) return;
-  const defaultBaseUrl = getDefaultApiBaseUrl();
-  if (defaultBaseUrl.length == 0) return;
+// 验证是只读请求。取消后即可重新操作，迟到的响应和 finally 都不得影响新一轮。
+const cancelDomainValidation = (): void => {
+  if (!domainValidating.value) return;
+  domainValidationId += 1;
+  domainValidating.value = false;
+};
+
+async function validateLoginSite(target: string, personal: boolean): Promise<void> {
+  if (domainValidating.value || loginDisposed || target.length == 0) return;
+  domainValidationId += 1;
+  const id = domainValidationId;
   domainValidating.value = true;
+  domainError.value = "";
   try {
-    const response = await apiTenantConfigWithUrl(defaultBaseUrl);
-    const config = apiResData<any>(response);
-    if (apiResCode(response) != SUCCESS_CODE || config == null) {
-      uni.showToast({ title: t("Mobile.Auth.domainValidateFailed"), icon: "none" });
+    // 目标域名校验不携带原站 Token，成功前不修改当前站点和认证状态。
+    const res = await apiTenantConfigWithUrl(target);
+    if (loginDisposed || id != domainValidationId) return;
+    const config = apiResData<any>(res);
+    if (apiResCode(res) != SUCCESS_CODE || config == null) {
+      if (personal) {
+        uni.showToast({ title: t("Mobile.Auth.domainValidateFailed"), icon: "none" });
+      } else {
+        const message = apiResMessage(res);
+        domainError.value = message.length > 0 ? message : t("Mobile.Auth.domainValidateFailed");
+      }
       return;
     }
-    trackDiagnostic("auth.site.switched_to_default");
-    clearAccessToken(AUTH_TRACE_SITE_SWITCHED);
-    resetApiBaseUrl();
-    domainConfigured.value = false;
-    domainInput.value = defaultBaseUrl;
-    applyTenantConfig(config);
-    await ensureLangList();
-    uni.showToast({
-      title: t("Mobile.Auth.personalLoginSwitched"),
-      icon: "none",
-    });
+    if (personal || target != getApiBaseUrl()) {
+      trackDiagnostic(personal ? "auth.site.switched_to_default" : "auth.site.switched_to_enterprise");
+      clearAccessToken(AUTH_TRACE_SITE_SWITCHED);
+    }
+    if (personal) {
+      resetApiBaseUrl();
+    } else if (!setApiBaseUrl(target)) {
+      domainError.value = t("Mobile.Auth.invalidDomain");
+      return;
+    }
+    domainConfigured.value = !personal;
+    domainInput.value = target;
+    applyTenantConfig(config, true);
+    currentFormType.value = "login";
+    // #ifdef APP
+    if (loginPolicy.value.length == 0) scheduleConfigRetry();
+    // #endif
+    // 登录策略已就绪，语言列表在后台刷新，不占用切站按钮。
+    ensureLangList();
+    const title = personal ? t("Mobile.Auth.personalLoginSwitched") : t("Mobile.Auth.domainValidateSuccess");
+    uni.showToast({ title, icon: "none" });
   } catch (_error) {
-    uni.showToast({ title: t("Mobile.Auth.domainValidateFailed"), icon: "none" });
+    if (loginDisposed || id != domainValidationId) return;
+    const message = t("Mobile.Auth.domainValidateFailed");
+    if (personal) uni.showToast({ title: message, icon: "none" });
+    else domainError.value = message;
   } finally {
-    domainValidating.value = false;
+    if (id == domainValidationId) domainValidating.value = false;
   }
+}
+
+const handlePersonalLogin = async () => {
+  if (!isEnterpriseDomain.value) return;
+  await validateLoginSite(getDefaultApiBaseUrl(), true);
 };
 
 const handleValidateDomain = async () => {
@@ -246,66 +437,10 @@ const handleValidateDomain = async () => {
     domainError.value = t("Mobile.Auth.invalidDomain");
     return;
   }
-  domainError.value = "";
-  domainValidating.value = true;
-  try {
-    // 验证请求不携带旧域名 Token，验证成功前也不会修改全局服务地址。
-    const res = await apiTenantConfigWithUrl(normalized);
-    if (apiResCode(res) != SUCCESS_CODE || apiResData<any>(res) == null) {
-      const message = apiResMessage(res);
-      domainError.value = message.length > 0 ? message : t("Mobile.Auth.domainValidateFailed");
-      return;
-    }
-    if (normalized != getApiBaseUrl()) {
-      trackDiagnostic("auth.site.switched_to_enterprise");
-      clearAccessToken(AUTH_TRACE_SITE_SWITCHED);
-    }
-    if (!setApiBaseUrl(normalized)) {
-      domainError.value = t("Mobile.Auth.invalidDomain");
-      return;
-    }
-    const configData = apiResData<any>(res);
-    domainConfigured.value = true;
-    domainInput.value = normalized;
-    // 使用本次目标域名 /api/tenant/config 返回的完整配置刷新登录页。
-    applyTenantConfig(configData);
-    await ensureLangList();
-    currentFormType.value = "login";
-    uni.showToast({ title: t("Mobile.Auth.domainValidateSuccess"), icon: "none" });
-  } catch (error) {
-    console.error("企业域名验证失败", error);
-    domainError.value = t("Mobile.Auth.domainValidateFailed");
-  } finally {
-    domainValidating.value = false;
-  }
+  await validateLoginSite(normalized, false);
 };
 
-const handleLoginSuccess = (result: RequestResponse<any> | null) => {
-  const code = apiResCode(result);
-  const message = apiResMessage(result);
-  const dataRaw = apiResData<any>(result);
-  if (code == AGENT_NOT_EXIST) {
-    uni.showToast({ title: message, icon: "none" });
-    return;
-  }
-  if (code == SUCCESS_CODE && dataRaw != null) {
-    const data = dataRaw as UTSJSONObject;
-    const tokenRaw = data["token"];
-    saveAccessToken(tokenRaw != null ? `${tokenRaw}` : "", `${data["expireDate"] ?? ""}`);
-    const resetPassRaw = data["resetPass"];
-    if ((resetPassRaw != null ? parseFloat(`${resetPassRaw}`) : 1) == 0) {
-      currentFormType.value = "reset";
-      return;
-    }
-    uni.showToast({ title: t("Mobile.Auth.loginSuccess"), icon: "success" });
-    setTimeout(() => {
-      // #ifdef H5 || WEB
-      if (finishBrowserLogin(redirectUrl.value)) return;
-      // #endif
-      redirectTo(redirectUrl.value);
-    }, 1000);
-  }
-};
+let codeRedirectTimer: number | null = null;
 
 const handleShowVerify = (value: string, _captcha: string) => {
   currentFormType.value = "verify";
@@ -314,40 +449,90 @@ const handleShowVerify = (value: string, _captcha: string) => {
 const handleBack = () => {
   currentFormType.value = "login";
 };
-const handleLoginByCode = async (verifyCode: string) => {
-  const params = new CodeLogin();
-  params.phoneOrEmail = phoneOrEmail.value;
-  params.code = verifyCode;
-  handleLoginSuccess(await apiLoginCode(params));
-};
-
-// 验证码登录
-const handleInlineCodeLogin = async (
-  target: string,
-  verifyCode: string,
-) => {
-  if (inlineCodeLoginLoading.value) return;
+// 短信码已发出，直接校验，不再重跑发码前的人机验证。
+const handleInlineCodeLogin = async (target: string, verifyCode: string) => {
+  if (inlineCodeLoginLoading.value || loginDisposed) return;
   const params = new CodeLogin();
   params.phoneOrEmail = target;
   params.code = verifyCode;
+  const origin = getApiBaseUrl();
   inlineCodeLoginLoading.value = true;
   try {
     const result = await apiLoginCode(params);
-    const loginAccepted = apiResCode(result) == SUCCESS_CODE;
-    handleLoginSuccess(result);
-    if (!loginAccepted) inlineCodeLoginLoading.value = false;
+    if (loginDisposed || origin != getApiBaseUrl()) return;
+    const data = apiResData<any>(result) as UTSJSONObject | null;
+    const tokenRaw = data != null ? data["token"] : null;
+    const token = tokenRaw != null ? `${tokenRaw}` : "";
+    let accepted = apiResCode(result) == SUCCESS_CODE && data != null;
+    // #ifdef APP
+    accepted = accepted && token.trim().length > 0;
+    // #endif
+    if (!accepted || data == null) {
+      const message = apiResMessage(result);
+      uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+      return;
+    }
+    saveAccessToken(token, `${data["expireDate"] ?? ""}`);
+    const resetPassRaw = data["resetPass"];
+    if (resetPassRaw != null && parseFloat(`${resetPassRaw}`) == 0) {
+      currentFormType.value = "reset";
+      return;
+    }
+    uni.showToast({ title: t("Mobile.Auth.loginSuccess"), icon: "success" });
+    codeRedirectTimer = setTimeout(() => {
+      codeRedirectTimer = null;
+      if (loginDisposed || origin != getApiBaseUrl()) return;
+      // #ifdef H5 || WEB
+      if (finishBrowserLogin(redirectUrl.value)) return;
+      // #endif
+      redirectTo(redirectUrl.value);
+    }, 1000);
   } catch (error) {
-    inlineCodeLoginLoading.value = false;
-    uni.showToast({ title: t("Mobile.Common.networkRetry"), icon: "none" });
+    if (!loginDisposed && origin == getApiBaseUrl()) {
+      uni.showToast({ title: t("Mobile.Common.networkRetry"), icon: "none" });
+    }
+  } finally {
+    if (!loginDisposed && codeRedirectTimer == null) inlineCodeLoginLoading.value = false;
   }
 };
 
+const handleLoginByCode = (verifyCode: string) => {
+  handleInlineCodeLogin(phoneOrEmail.value, verifyCode);
+};
+
 onMounted(() => {
+  loginDisposed = false;
   recordDiagnosticLoginShown();
+  // #ifdef APP
+  loginMounted = true;
+  networkListener = uni.onNetworkStatusChange(onLoginNetworkChange);
+  // #endif
   // 首屏仅依赖本地配置；租户配置和语言请求不阻塞原生启动屏退出。
   fetchTenantConfig();
   // 登录页需主动加载语言列表；Android 无缓存时否则不会渲染语言入口。
   ensureLangList();
+});
+
+onUnmounted(() => {
+  loginDisposed = true;
+  domainValidationId += 1;
+  const timer = codeRedirectTimer;
+  if (timer != null) clearTimeout(timer);
+  codeRedirectTimer = null;
+  configGeneration += 1;
+  // #ifdef APP
+  loginMounted = false;
+  cancelConfigRetry();
+  const listener = networkListener;
+  if (listener != null) uni.offNetworkStatusChange(listener);
+  networkListener = null;
+  // #endif
+});
+
+// App 从后台回到前台时重新拉取租户配置，及时更新站点名、Logo 与登录策略等。
+watch((): number => appForegroundRevision.value, (): void => {
+  if (configLoading.value && loginPolicy.value.length == 0) retryAfterRefresh = true;
+  fetchTenantConfig();
 });
 
 </script>
@@ -365,15 +550,15 @@ onMounted(() => {
   font-size: 18px;
   line-height: 26px;
   font-weight: 600;
-  text-align: center;
-  margin-bottom: 20px;
+  text-align: left;
+  margin-bottom: 18px;
 }
 
 .domain-input-wrap {
-  height: 44px;
+  height: 52px;
   padding: 0 14px;
-  border: 1px solid #111111;
-  border-radius: 7px;
+  border: 1px solid #ffffff;
+  border-radius: 14px;
   background-color: #ffffff;
   display: flex;
   flex-direction: row;
@@ -386,7 +571,7 @@ onMounted(() => {
 
 .domain-input {
   flex: 1;
-  height: 42px;
+  height: 50px;
   font-size: 15px;
   color: #111111;
   background-color: #ffffff;
@@ -413,30 +598,18 @@ onMounted(() => {
   margin-top: 6px;
 }
 
-.domain-next {
-  height: 44px;
-  line-height: 44px;
-  border-radius: 7px;
-  border-width: 0;
-  background-color: #111111;
-  color: #ffffff;
-  font-size: 16px;
-  font-weight: 600;
-  margin-top: 14px;
-}
-
-.domain-next::after,
-.domain-back::after {
-  border-width: 0;
-}
+.domain-submit-spacing { margin-top: 18px; }
 
 .domain-back {
-  height: 40px;
-  line-height: 40px;
-  border-width: 0;
-  background-color: transparent;
-  color: #777777;
+  min-height: 36px;
+  margin-top: 14px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.domain-back-text {
+  color: #1457F0;
   font-size: 14px;
-  margin-top: 9px;
 }
 </style>

@@ -42,7 +42,7 @@ object DiagnosticLogs {
     private const val MAX_PENDING_EVENTS = 512
     private const val DRAIN_TIMEOUT_MS = 2000L
     private val events = setOf(
-        "collection_enabled", "app_ready", "app_foreground", "app_background",
+        "collection_enabled", "app_ready", "app_foreground", "app_background", "app_memory_warning",
         "page_load", "page_show", "page_error", "app_error", "http_error", "request_failed",
         "auth_request_4010", "auth_request_4011", "auth_request_im_10401", "auth_request_im_10402",
     )
@@ -113,6 +113,17 @@ object DiagnosticLogs {
             runtimeDay = ""
             directory.deleteRecursively()
         }
+    }
+
+    // Called on the diagnostic IO dispatcher. Debug.getPss() must stay off the UI thread.
+    @JvmStatic
+    fun memorySnapshot(): String {
+        val runtime = Runtime.getRuntime()
+        val used = (runtime.totalMemory() - runtime.freeMemory()) / 1024
+        val native = android.os.Debug.getNativeHeapAllocatedSize() / 1024
+        val pss = runCatching { android.os.Debug.getPss() }.getOrDefault(0L)
+        return "java_used_kb=$used java_limit_kb=${runtime.maxMemory() / 1024} native_alloc_kb=$native" +
+            if (pss > 0) " pss_kb=$pss" else ""
     }
 
     @JvmStatic

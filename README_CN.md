@@ -2,7 +2,7 @@
 
 [English](./README.md)
 
-基于 UniApp X 构建的跨平台 AI 智能体移动应用，支持 H5 和微信小程序。
+基于 UniApp X 构建的跨平台 AI 智能体移动应用，支持 Android、iOS、鸿蒙、H5 和微信小程序。
 
 ## 功能特性
 
@@ -16,38 +16,17 @@
 ## 技术栈
 
 - **框架**：[UniApp X](https://uniapp.dcloud.io/)（Vue 3）
-- **构建工具**：Vite
+- **构建工具**：HBuilderX
 - **开发语言**：UTS（UniApp TypeScript）、Vue
-- **支持平台**：H5、微信小程序
+- **支持平台**：Android、iOS、鸿蒙、H5、微信小程序
 
-## 项目结构
-
-```
-├── pages/               # 主包页面
-│   ├── index/           # 首页
-│   ├── agent-list/      # 智能体列表
-│   └── ...
-├── subpackages/         # 分包（懒加载）
-│   └── pages/
-│       ├── chat-conversation-component/  # 聊天界面
-│       ├── agent-detail/                 # 智能体详情
-│       ├── login/                        # 登录页面
-│       └── ...
-├── components/          # 可复用组件
-│   ├── markdown-renderer/
-│   ├── voice-recorder-button/
-│   └── ...
-├── utils/               # 工具函数
-├── types/               # TypeScript 类型定义
-├── static/              # 静态资源
-└── docs/                # 文档
-```
+入口为 `main.uts`、`App.uvue` 和 `pages.json`。主包页面放在 `pages/`，分包页面放在 `subpackages/`，共享组件放在 `components/`，API 请求放在 `servers/`。
 
 ## 快速开始
 
 ### 环境要求
 
-- [Node.js](https://nodejs.org/) >= 16
+- [Node.js](https://nodejs.org/) 24 + pnpm 10（与 CI 一致）
 - [HBuilderX](https://www.dcloud.io/hbuilderx.html)（推荐用于 UniApp X 开发）
 - [微信开发者工具](https://developers.weixin.qq.com/miniprogram/dev/devtools/download.html)（用于小程序开发）
 
@@ -58,12 +37,10 @@
 git clone https://github.com/nuwax-ai/nuwax-mobile.git
 
 # 安装依赖
-pnpm install
-# 或
-yarn install
+pnpm install --frozen-lockfile
 ```
 
-> **Git 远程约定**：内部开发者 `origin` 指内网主仓（`git.yichamao.com/agent-platform/agent-platform-front-weapp`），`github` 指公开镜像仓，详见 [docs/archive/switch-git-remote.md](docs/archive/switch-git-remote.md)。
+维护者请按 `git remote -v` 的 URL 区分两个托管端，详见[分支与交付](AGENTS.md#分支与交付)。
 
 ### 开发
 

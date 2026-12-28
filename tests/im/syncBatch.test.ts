@@ -1,8 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { ImMsgRow, ImReaction } from "@/pages/message/components/chat-view-model/message-types.uts";
-import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
+import { failedPayloadToRow, failedRowToPayload } from "@/pages/message/components/chat-view-model/outbox.uts";
+import { loadUtsClass } from "./runtimeHarness";
+import { chatTimelineImports } from "./chatTimelineHarness";
 
-function fixture() {
+vi.mock("@/utils/i18n", () => ({ t: (key: string) => key, emptyI18nParams: () => ({}) }));
+
+function fixture(platform = "APP-ANDROID") {
   const initial = Object.assign(new ImMsgRow(), { msgId: "old", convId: "a", seq: 1 });
   const reportReadIfNeeded = vi.fn();
   const scheduleChatMediaRefresh = vi.fn();
@@ -14,16 +18,16 @@ function fixture() {
     ...chatTimelineImports, ...record, IM_AGENT_STATUS_PROCESSING,
     createListDiagnosticPerformance: () => ({}),
     parseAgentStatusDetail: () => [], mergeAgentStatusItems: () => null,
-    ChatReadReporter: class {},
+    ChatReadReporter: class {}, removeFailedSend: vi.fn(),
   };
-  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", imports, "APP-ANDROID");
-  const Realtime = loadUtsClass("pages/message/components/chat-view-runtime/chat-realtime.uts", "ChatRealtime", imports, "APP-ANDROID");
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", imports, platform);
+  const Realtime = loadUtsClass("pages/message/components/chat-view-runtime/chat-realtime.uts", "ChatRealtime", imports, platform);
   const view = {
     timeline: null as any, realtime: null as any, gestures: { pullEntryDialog: false },
-    session: { convId: { value: "a" }, isChatActive: () => true, isChatCurrent: () => true, isAgentP2p: { value: false }, chatUiTimerCount: () => 0 },
-    media: { scheduleChatMediaRefresh },
+    session: { convId: { value: "a" }, myUserId: { value: "me" }, myDisplayName: { value: "Me" }, myAvatar: { value: "" }, isChatActive: () => true, isChatCurrent: () => true, isAgentP2p: { value: false }, chatUiTimerCount: () => 0 },
+    media: { scheduleChatMediaRefresh, queueIncomingVideo: vi.fn() },
     presentation: {
-      isMine: () => false,
+      isMine: (row: ImMsgRow) => row.local || row.senderId === "me",
       readMsgRow: (obj: any) => Object.assign(new ImMsgRow(), { senderId: "peer", revisionAt: Math.max(obj.editTime ?? 0, obj.revokeTime ?? 0), revoked: obj.msgStatus === 2, ...obj }),
     },
   };
@@ -43,6 +47,81 @@ function fixture() {
   };
 }
 const record = (seq: number, convId = "a") => ({ msgId: `m${seq}`, convId, seq });
+
+it.each(["http", "echo", "sync"])("keeps the second send below a late first confirmation via %s", source => {
+  const f = fixture("APP-HARMONY");
+  const time = Date.now() + 60_000;
+  f.messages.value[0].sendTime = time;
+  for (const id of ["a", "b"]) {
+    f.timeline.appendOutgoingMessage(Object.assign(new ImMsgRow(), {
+      msgId: "local-" + id, clientMsgId: id, local: true,
+    }));
+  }
+  const first = { ...record(2), senderId: "me", clientMsgId: "a", sendTime: time + 100 };
+  const ids = () => f.messages.value.map((row: ImMsgRow) => row.msgId);
+  expect(ids()).toEqual(["old", "local-a", "local-b"]);
+  if (source === "http") {
+    const Outbox = loadUtsClass("pages/message/components/chat-view-model/outbox.uts", "ChatOutbox", {
+      ...chatTimelineImports, UTSJSONObject: class {}, EVENT_TYPE: {}, eventBus: { emit: vi.fn() },
+      removeFailedSend: vi.fn(),
+    }, "APP-HARMONY");
+    new Outbox({ value: "a" }, f.messages).replaceByClientMsgId(Object.assign(new ImMsgRow(), first, { local: true }));
+  } else if (source === "echo") {
+    f.handleImMessageReceived({ convId: "a", raw: first });
+  } else {
+    f.timeline.mergeSyncedMessages([first]);
+  }
+  expect(ids()).toEqual(["old", "m2", "local-b"]);
+  f.timeline.mergeSyncedMessages([{ ...record(4), sendTime: time + 300 }]);
+  expect(ids()).toEqual(["old", "m2", "local-b", "m4"]);
+  f.timeline.mergeSyncedMessages([{ ...record(3), senderId: "me", clientMsgId: "b", sendTime: time + 200 }]);
+  expect(ids()).toEqual(["old", "m2", "m3", "m4"]);
+});
+
+it("preserves the third bubble after a same-millisecond batch and failure recovery", () => {
+  const f = fixture("APP-HARMONY");
+  const time = Date.now() + 60_000;
+  f.messages.value[0].sendTime = time;
+  for (const id of ["a", "b", "c"]) {
+    f.timeline.appendOutgoingMessage(Object.assign(new ImMsgRow(), {
+      msgId: "local-" + id, clientMsgId: id, local: true,
+    }));
+  }
+  f.timeline.mergeSyncedMessages([
+    { ...record(3), senderId: "me", clientMsgId: "b", sendTime: time },
+    { ...record(2), senderId: "me", clientMsgId: "a", sendTime: time },
+  ]);
+  const ids = () => f.messages.value.map((row: ImMsgRow) => row.msgId);
+  expect(ids()).toEqual(["old", "m2", "m3", "local-c"]);
+  const restored = failedPayloadToRow(failedRowToPayload(f.messages.value.pop()), []);
+  f.messages.value.unshift(restored);
+  f.timeline.mergeSyncedMessages([{ ...record(4), sendTime: time + 1 }]);
+  expect(ids()).toEqual(["old", "m2", "m3", "local-c", "m4"]);
+});
+
+it("keeps a live message without a timestamp visible until sync supplies its position", () => {
+  const f = fixture("APP-HARMONY");
+  f.messages.value[0].sendTime = 100;
+  f.handleImMessageReceived({ convId: "a", raw: record(2) });
+  expect(f.messages.value.map((r: ImMsgRow) => r.msgId)).toEqual(["old", "m2"]);
+  f.timeline.mergeSyncedMessages([{ ...record(2), sendTime: 80 }]);
+  expect(f.messages.value.map((r: ImMsgRow) => r.sendTime)).toEqual([80, 100]);
+});
+
+it("keeps a new send below the visible exchange on a slow clock, including during a sync", () => {
+  const f = fixture();
+  const serverTime = Date.now() + 60_000;
+  f.timeline.mergeSyncedMessages([
+    { ...record(3701), sendTime: serverTime - 1 },
+    { ...record(3619), sendTime: serverTime },
+  ]);
+  const draft = Object.assign(new ImMsgRow(), { msgId: "local", clientMsgId: "mine", local: true });
+  f.timeline.appendOutgoingMessage(draft);
+  f.timeline.mergeSyncedMessages([{ ...record(3620), sendTime: serverTime + 10 }]);
+  expect(f.messages.value.map((row: ImMsgRow) => row.msgId)).toEqual(["old", "m3701", "m3619", "local", "m3620"]);
+  expect(draft.status).toBe(0);
+  expect(f.timeline.maxSeq()).toBe(3701);
+});
 
 it("prepends one sorted history page without shifting existing row references", () => {
   const f = fixture();
@@ -120,10 +199,57 @@ describe("IM snapshot revisions", () => {
   });
   it("reconciles confirmed messages with a local clientMsgId and preserves other drafts at the end", () => {
     const f = fixture();
-    f.messages.value.push({ msgId: "temp", convId: "a", seq: 0, clientMsgId: "client", local: true, revisionAt: 0, revoked: false });
-    f.messages.value.push({ msgId: "pending", convId: "a", seq: 0, clientMsgId: "pending", local: true, revisionAt: 0, revoked: false });
-    f.handleImMessagesSynced({ records: [{ ...record(2), clientMsgId: "client" }] });
-    expect(f.messages.value.map((m: any) => m.msgId)).toEqual(["old", "m2", "pending"]);
+    f.messages.value.push(Object.assign(new ImMsgRow(), { msgId: "temp", clientMsgId: "client", local: true, status: 0 }));
+    f.messages.value.push(Object.assign(new ImMsgRow(), { msgId: "pending", clientMsgId: "pending", local: true, status: 0 }));
+    f.handleImMessagesSynced({ records: [
+      { ...record(2), senderId: "peer", clientMsgId: "client" },
+      { ...record(3), senderId: "me", clientMsgId: "client" },
+    ] });
+    expect(f.messages.value.map((m: any) => m.msgId)).toEqual(["old", "m2", "m3", "pending"]);
+  });
+
+  it("coalesces a live echo, a reply and late HTTP confirmation without reviving the sending bubble", () => {
+    const f = fixture();
+    const pending = Object.assign(new ImMsgRow(), {
+      msgId: "local-a", local: true, status: 0, clientMsgId: "a", anchorSeq: 1, sendTime: 10,
+    });
+    f.messages.value.push(pending);
+    const accepted = { ...record(2), clientMsgId: "a", senderId: "me", sendTime: 11 };
+    f.handleImMessageReceived({ convId: "a", raw: { ...accepted, bodyText: "edited", editTime: 15 } });
+    f.handleImMessageReceived({ convId: "a", raw: { ...record(3), clientMsgId: "a", senderId: "peer", sendTime: 12 } });
+    const ids = () => f.messages.value.map((row: ImMsgRow) => row.msgId);
+    expect(ids()).toEqual(["old", "m2", "m3"]);
+    const Outbox = loadUtsClass("pages/message/components/chat-view-model/outbox.uts", "ChatOutbox", {
+      ...chatTimelineImports, UTSJSONObject: class {}, EVENT_TYPE: {}, eventBus: { emit: vi.fn() },
+      removeFailedSend: vi.fn(),
+    });
+    const outbox = new Outbox({ value: "a" }, f.messages);
+    outbox.markRowFailed("a");
+    expect(f.messages.value[1].status).toBe(1);
+    outbox.replaceByClientMsgId(Object.assign(new ImMsgRow(), accepted, { local: true }));
+    expect(ids()).toEqual(["old", "m2", "m3"]);
+    expect(f.messages.value[1]).toMatchObject({ status: 1, bodyText: "edited" });
+  });
+});
+
+it.each(["echo", "sync"])("keeps the outgoing video preview when %s arrives before the HTTP response", source => {
+  const f = fixture("APP-ANDROID");
+  const draft = Object.assign(new ImMsgRow(), {
+    msgId: "local-video", clientMsgId: "video", senderId: "me", local: true, status: 0,
+    videoUrl: "/tmp/video.mp4", videoLocalSource: "/tmp/video.mp4",
+    videoCoverUrl: "/tmp/poster.jpg", videoAspect: 9 / 16,
+  });
+  f.messages.value = [draft];
+  const confirmed = {
+    ...record(2), senderId: "me", clientMsgId: "video", msgType: "video", videoUrl: "/remote/video.mp4",
+    videoLocalSource: "", videoCoverUrl: "", videoAspect: 0, videoDuration: 0,
+  };
+  if (source === "echo") f.timeline.insertTimelineMessage(Object.assign(new ImMsgRow(), confirmed), false);
+  else f.timeline.mergeSyncedMessages([confirmed]);
+  expect(f.messages.value).toHaveLength(1);
+  expect(f.messages.value[0]).toMatchObject({
+    msgId: confirmed.msgId, videoUrl: confirmed.videoUrl,
+    videoCoverUrl: draft.videoCoverUrl, videoLocalSource: draft.videoLocalSource, videoAspect: draft.videoAspect,
   });
 });
 

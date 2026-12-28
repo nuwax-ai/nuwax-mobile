@@ -6,7 +6,7 @@
       <template #right>
         <view class="todo__add" @click="onAdd">
           <!-- 与消息 / 智联录页头加号保持一致 -->
-          <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#8a8a93" />
+          <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#111111" />
         </view>
       </template>
     </custom-nav-bar>
@@ -268,38 +268,13 @@
         </scroll-view>
       </swiper-item>
     </swiper>
-    <!-- 加号：快速创建进女娲会话，自定义创建打开新建弹窗 -->
-    <uni-modal-popup
+    <im-create-choice-sheet
       ref="addMenuRef"
-      position="bottom"
-      height="auto"
-      :show-header="false"
-      :body-scroll="false"
-      :mask-click="true"
-      :round="true"
-      :close-on-slide-down="false"
-      :z-index="1700"
-    >
-      <view class="add-menu">
-        <view class="add-menu__group">
-          <view class="add-menu__item" hover-class="add-menu__item--hover" @click="quickCreate">
-            <text class="add-menu__title">{{ t("Mobile.Discover.todoQuickCreate") }}</text>
-            <text class="add-menu__hint">{{ quickCreateHint }}</text>
-          </view>
-          <view class="add-menu__line"></view>
-          <view class="add-menu__item" hover-class="add-menu__item--hover" @click="customCreate">
-            <text class="add-menu__title">{{ t("Mobile.Discover.todoCustomCreate") }}</text>
-            <text class="add-menu__hint">{{ customCreateHint }}</text>
-          </view>
-        </view>
-        <view class="add-menu__group add-menu__group--gap">
-          <view class="add-menu__cancel" hover-class="add-menu__item--hover" @click="closeAddMenu">
-            <text class="add-menu__cancel-text">{{ t("Mobile.Common.cancel") }}</text>
-          </view>
-        </view>
-        <safety-zone />
-      </view>
-    </uni-modal-popup>
+      :quick-hint="quickCreateHint"
+      :custom-hint="customCreateHint"
+      :show-quick="showQuickCreate"
+      @select="selectCreateMode"
+    />
     <!-- 新建待办 -->
     <todo-create-sheet ref="createSheetRef" @submit="onCreateSubmit" @open-due="onOpenDue" />
     <!-- 截止日期选择 -->
@@ -310,21 +285,23 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, getCurrentInstance, onMounted, ref, watch, type ComponentPublicInstance } from "vue";
+  import { computed, getCurrentInstance, nextTick, onMounted, ref, watch, type ComponentPublicInstance } from "vue";
   import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
+  import { objectI18nParams } from "@/utils/i18nParams";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiErrorMessage, apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { apiCalendarListByGroup, apiCalendarListMyCreated, apiCalendarListMyParticipated, apiCalendarParticipantSubmit, apiCalendarSubmit } from "@/servers/calendar/calendar.uts";
   import { apiImCreateAgentConversation } from "@/servers/im.uts";
-  import { resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
-  import { armGroupTodoCompose } from "@/utils/chatTodoCompose";
+  import { ensureCloudAssistantCache, readCloudAssistantInfo } from "@/utils/im/cloudAssistant";
+  import { setChatDraft } from "@/utils/im/chatDrafts";
+  import { ChatStagedMedia as StagedImage } from "@/utils/im/chatStagedMedia";
   import { CalendarEventPageQueryReq, CalendarEventQueryReq, CalendarSubmitReq } from "@/types/interfaces/calendar";
   import { CalendarCategoryEnum, CalendarEventStatusEnum } from "@/types/enums/calendar";
   import { calendarTimeToLocalHm, calendarTimeToLocalYmd } from "@/utils/calendarTime";
   import { ensureMyUserIdReady, resolveMyUserId } from "@/utils/im/currentUserId";
   import TodoCreateSheet from "./components/todo-create-sheet/todo-create-sheet.uvue";
-  import TodoDuePicker from "./components/todo-due-picker/todo-due-picker.uvue";
+  import TodoDuePicker from "@/components/todo-due-picker/todo-due-picker.uvue";
   import TodoCompleteSheet from "./components/todo-complete-sheet/todo-complete-sheet.uvue";
   import { readTodoCompleteHint } from "./components/todo-complete-scope.uts";
   import { clearTodoAssigneePickPending } from "./components/todo-assignee-draft.uts";
@@ -381,12 +358,26 @@
   const createdRefreshing = ref<boolean>(false);
   const openRefreshing = ref<boolean>(false);
   const doneRefreshing = ref<boolean>(false);
+  const showQuickCreate = ref<boolean>(readCloudAssistantInfo() != null);
+  const cloudAssistantName = ref<string>("");
   const quickCreateHint = computed((): string => {
-    if (groupMode.value) {
-      return t("Mobile.Discover.todoQuickCreateGroupHint");
-    }
-    return t("Mobile.Discover.todoQuickCreateHint");
+    const name = cloudAssistantName.value.trim();
+    const assistant = name.length > 0 ? name : t("Mobile.Message.tagCloudAssistant");
+    return translateFn("Mobile.ImCreate.todoQuickHintGroup", objectI18nParams({ assistant: assistant }), "");
   });
+
+  function refreshCloudAssistantState(): void {
+    const assistant = readCloudAssistantInfo();
+    showQuickCreate.value = assistant != null;
+    cloudAssistantName.value = assistant != null ? assistant.name : "";
+  }
+
+  async function syncCloudAssistantQuickCreate(): Promise<void> {
+    refreshCloudAssistantState();
+    await ensureCloudAssistantCache();
+    refreshCloudAssistantState();
+  }
+
   const customCreateHint = computed((): string => {
     if (groupMode.value) {
       return t("Mobile.Discover.todoCustomCreateGroupHint");
@@ -478,6 +469,7 @@
 
   const createSheetRef = ref<any | null>(null);
   const addMenuRef = ref<any | null>(null);
+  let launchCustomCreate = false;
   let quickCreating = false;
   const duePickerRef = ref<any | null>(null);
   const completeSheetRef = ref<any | null>(null);
@@ -1478,6 +1470,11 @@
 
   onLoad((options: any) => {
     setCurrentPageNavigationBarTitle();
+    if (options != null) {
+      const query = options as UTSJSONObject;
+      const create = query["create"];
+      launchCustomCreate = create != null && `${create}` == "1";
+    }
     let incoming = groupConvIdFromLocation();
     if (incoming.length == 0 && options != null) {
       const query = options as UTSJSONObject;
@@ -1491,6 +1488,7 @@
     }
     groupConvId = incoming;
     groupMode.value = groupConvId.length > 0;
+    void syncCloudAssistantQuickCreate();
   });
 
   onMounted((): void => {
@@ -1519,7 +1517,14 @@
     scheduleMeasureTabRow();
   });
 
+  function openCreateSheet(): void {
+    const proxy = createSheetRef.value as ComponentPublicInstance | null;
+    if (proxy == null) return;
+    proxy.$callMethod("open", resolveGroupConvId());
+  }
+
   onShow(() => {
+    refreshCloudAssistantState();
     const proxy = createSheetRef.value as ComponentPublicInstance | null;
     if (proxy != null) {
       proxy.$callMethod("resumeAfterAssignees");
@@ -1527,6 +1532,10 @@
     // 每次回到前台都刷新：负责人页返回、详情即时同步后的返回、App 切回前台都拿最新数据，
     // 不再用全局标记跳过（标记泄漏会吞掉首次加载，表现为进页面空白）
     reloadLists();
+    if (launchCustomCreate) {
+      launchCustomCreate = false;
+      nextTick((): void => { openCreateSheet(); });
+    }
   });
 
   /**
@@ -1649,35 +1658,10 @@
     reloadLists();
   }
 
-  function callAddMenu(method: string): void {
-    const proxy = addMenuRef.value as ComponentPublicInstance | null;
-    if (proxy == null) {
-      return;
-    }
-    proxy.$callMethod(method);
-  }
-
-  function closeAddMenu(): void {
-    callAddMenu("close");
-  }
-
-  function openCreateSheet(): void {
-    const proxy = createSheetRef.value as ComponentPublicInstance | null;
-    if (proxy == null) {
-      return;
-    }
-    proxy.$callMethod("open", resolveGroupConvId());
-  }
-
   function onAdd(): void {
-    openCreateSheet();
-  }
-
-  function customCreate(): void {
-    closeAddMenu();
-    setTimeout(() => {
-      openCreateSheet();
-    }, 180);
+    refreshCloudAssistantState();
+    const popup = addMenuRef.value as ComponentPublicInstance | null;
+    if (popup != null) popup.$callMethod("open");
   }
 
   function fieldText(obj: UTSJSONObject, key: string): string {
@@ -1692,87 +1676,57 @@
     return text;
   }
 
-  function groupChatUrl(convId: string): string {
-    return "/pages/message/chat?convId=" + convId + "&convType=2";
-  }
-
-  /**
-   * 群待办的快速创建回到当前群输入框。
-   * 加号弹层用 page-container，没关完时 navigateBack 会被它的 onBackPress 吃掉。
-   * 先等弹层关掉再返回；返回仍失败就重新打开这个群的聊天页。
-   */
-  function openGroupComposer(convId: string): void {
-    armGroupTodoCompose(convId);
-    const pages = getCurrentPages();
-    let fromChat = false;
-    if (pages.length > 1) {
-      const prev = pages[pages.length - 2];
-      const route = prev.route != null ? `${prev.route}` : "";
-      fromChat = route == "pages/message/chat";
-    }
-    if (!fromChat) {
-      uni.navigateTo({ url: groupChatUrl(convId) });
-      return;
-    }
-    setTimeout(() => {
-      uni.navigateBack({
-        delta: 1,
-        success: () => {},
-        fail: () => {
-          uni.navigateTo({ url: groupChatUrl(convId) });
-        },
-      });
-    }, 320);
-  }
-
-  /** 快速创建：个人待办打开女娲会话；群待办留在当前群里 @女娲。 */
+  /** 快速创建：打开云助理单聊页并预填待办指令草稿（与 IM 消息页加号入口一致）。 */
   async function quickCreate(): Promise<void> {
     if (quickCreating) {
       return;
     }
     quickCreating = true;
-    closeAddMenu();
-    if (groupMode.value) {
-      const convId = resolveGroupConvId();
-      if (convId.length == 0) {
-        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
-        quickCreating = false;
-        return;
-      }
-      openGroupComposer(convId);
-      quickCreating = false;
-      return;
-    }
     try {
-      const agentId = await resolveDefaultIMAgentId();
-      if (agentId <= 0) {
-        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
-        quickCreating = false;
+      const assistant = readCloudAssistantInfo();
+      if (assistant == null || assistant.id <= 0) {
         return;
       }
-      const res = await apiImCreateAgentConversation(`${agentId}`, "", true);
+      const res = await apiImCreateAgentConversation(`${assistant.id}`, "", true);
       const dataRaw = apiResCode(res) == SUCCESS_CODE ? apiResData<any>(res) : null;
       const data = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
       const convId = data != null ? fieldText(data, "convId") : "";
       if (data == null || convId.length == 0) {
         uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
-        quickCreating = false;
         return;
       }
-      let name = fieldText(data, "peerName");
-      if (name.length == 0) {
-        name = await resolveDefaultIMAgentName(agentId);
+      const responseName = fieldText(data, "peerName");
+      const displayName = responseName.length > 0
+        ? responseName
+        : (assistant.name.length > 0 ? assistant.name : t("Mobile.Message.tagCloudAssistant"));
+      const peerId = fieldText(data, "peerUserId");
+      const draftText = t("Mobile.Discover.todoQuickComposeLead");
+      try {
+        setChatDraft(convId, draftText, [], [] as StagedImage[], "todo");
+      } catch (_draftError) {
+        // 草稿写入失败不阻断进入云助理会话。
       }
-      if (name.length == 0) {
-        name = t("Mobile.Share.appName");
-      }
-      const convType = fieldText(data, "convType");
-      const url = "/pages/message/chat?convId=" + encodeURIComponent(convId) + "&convType=" + (convType.length > 0 ? convType : "1") + "&name=" + encodeURIComponent(name);
-      uni.navigateTo({ url: url });
+      const url = "/pages/message/chat?convId=" + encodeURIComponent(convId)
+        + "&convType=1&name=" + encodeURIComponent(displayName)
+        + "&peerSubject=2&peerTag=CloudAssistant"
+        + "&agentId=" + assistant.id
+        + (peerId.length > 0 ? "&peerId=" + encodeURIComponent(peerId) : "");
+      uni.navigateTo({
+        url: url,
+        fail: (): void => {
+          uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        },
+      });
     } catch (_error) {
       uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+    } finally {
+      quickCreating = false;
     }
-    quickCreating = false;
+  }
+
+  function selectCreateMode(mode: string): void {
+    if (mode == "quick") quickCreate();
+    if (mode == "custom") openCreateSheet();
   }
 
   function onOpenDue(payload: string): void {
@@ -1812,64 +1766,6 @@
     display: flex;
     align-items: center;
     justify-content: center;
-  }
-
-  .add-menu {
-    padding: 8px 12px 8px;
-    background-color: #f2f3f5;
-  }
-
-  .add-menu__group {
-    border-radius: 12px;
-    background-color: #ffffff;
-    overflow: hidden;
-  }
-
-  .add-menu__group--gap {
-    margin-top: 8px;
-  }
-
-  .add-menu__item {
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .add-menu__item--hover {
-    background-color: #f7f8fa;
-  }
-
-  .add-menu__title {
-    font-size: 16px;
-    line-height: 22px;
-    font-weight: 600;
-    color: #1f2329;
-  }
-
-  .add-menu__hint {
-    margin-top: 4px;
-    font-size: 13px;
-    line-height: 18px;
-    color: #86909c;
-  }
-
-  .add-menu__line {
-    height: 1px;
-    margin: 0 16px;
-    background-color: #f2f3f5;
-  }
-
-  .add-menu__cancel {
-    height: 52px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .add-menu__cancel-text {
-    font-size: 16px;
-    line-height: 22px;
-    color: #1f2329;
   }
 
   .todo__tabs-wrap {
@@ -1982,7 +1878,7 @@
 
   .todo__tab-bar {
     width: 100%;
-    height: 3px;
+    height: 2px;
     margin-top: 8px;
     border-radius: 2px;
     background-color: transparent;
@@ -1994,7 +1890,7 @@
     position: absolute;
     bottom: 0;
     left: 0;
-    height: 3px;
+    height: 2px;
     border-radius: 2px;
     background-color: #1f2329;
     transition-property: transform, width;
@@ -2143,8 +2039,8 @@
   }
 
   .todo__check--on {
-    background-color: #5b4dff;
-    border-color: #5b4dff;
+    background-color: $nuwax-selection-color;
+    border-color: $nuwax-selection-color;
   }
 
   .todo__check--locked {

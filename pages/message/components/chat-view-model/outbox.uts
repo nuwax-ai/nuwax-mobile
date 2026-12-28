@@ -3,7 +3,10 @@ import { EVENT_TYPE } from "@/constants/event.constants";
 import eventBus from "@/utils/eventBus";
 import { getFailedSends, removeFailedSend, upsertFailedSend } from "@/utils/im/chatFailedSends";
 import { readStagedMedia, serializeStagedMedia } from "@/utils/im/chatStagedMedia";
-import { chatInsertIndex, compareChatRows, readBool, readNumber, readString } from "./message-record";
+// #ifdef APP
+import { carrySentVideoPreview } from "./message-record";
+// #endif
+import { removeConfirmedPlaceholder, chatInsertIndex, compareChatRows, readBool, readNumber, readString } from "./message-record";
 import { applyChatRichText } from "./message-rich-text";
 import { ImMember, ImMsgAtt, ImMsgRow } from "./message-types";
 
@@ -17,6 +20,8 @@ export function failedRowToPayload(row: ImMsgRow): UTSJSONObject {
   p["sendTime"] = row.sendTime;
   // 位置锚随包持久化：重进会话恢复失败行时回到发送时刻的位置（缺失=旧包，按末尾）
   p["anchorSeq"] = row.anchorSeq;
+  p["sortTimeFloor"] = row.sortTimeFloor;
+  p["sortSeqFloor"] = row.sortSeqFloor;
   p["msgType"] = row.msgType;
   p["bodyText"] = row.bodyText;
   p["mentionAll"] = row.mentionAll;
@@ -25,6 +30,7 @@ export function failedRowToPayload(row: ImMsgRow): UTSJSONObject {
     mentionIds.push(row.mentionIds[i]);
   }
   p["mentionIds"] = mentionIds;
+  p["bizType"] = row.bizType;
   p["replyId"] = row.replyId;
   p["replySenderName"] = row.replySenderName;
   p["replyRevoked"] = row.replyRevoked;
@@ -74,9 +80,12 @@ export function failedPayloadToRow(p: UTSJSONObject, members: ImMember[]): ImMsg
   row.clientMsgId = clientMsgId;
   row.sendTime = readNumber(p, "sendTime", 0);
   row.anchorSeq = readNumber(p, "anchorSeq", -1);
+  row.sortTimeFloor = readNumber(p, "sortTimeFloor", 0);
+  row.sortSeqFloor = readNumber(p, "sortSeqFloor", 0);
   row.msgType = readString(p, "msgType");
   row.bodyText = readString(p, "bodyText");
   row.mentionAll = readBool(p, "mentionAll");
+  row.bizType = readString(p, "bizType");
   const idsRaw = p["mentionIds"];
   if (idsRaw != null && Array.isArray(idsRaw)) {
     const ids = idsRaw as any[];
@@ -156,14 +165,27 @@ export class ChatOutbox {
     sent["sendTime"] = confirmed.sendTime;
     if (publishMessageSent) eventBus.emit(`${EVENT_TYPE.ImMessageSent}`, sent);
     const rows = this.messages.value.slice();
-    for (let i = 0; i < rows.length; i++) {
-      if (rows[i].clientMsgId.length > 0 && rows[i].clientMsgId == confirmed.clientMsgId) {
-        rows.splice(i, 1);
-        break;
+    // 同步或实时消息可能早于发送响应。保留已收到的正文、编辑与智能体状态，只清理本地占位。
+    let received = false;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (row.local && row.seq <= 0 && row.clientMsgId.length > 0 && row.clientMsgId == confirmed.clientMsgId) {
+        // #ifdef APP
+        carrySentVideoPreview(row, confirmed);
+        // #endif
+        removeConfirmedPlaceholder(rows, i, confirmed);
+      } else if (confirmed.msgId.length > 0 && row.msgId == confirmed.msgId) {
+        // #ifdef APP
+        if (!row.revoked && row.videoUrl.length > 0 && row.videoUrl == confirmed.videoUrl && confirmed.videoLocalSource.length > 0) {
+          if (row.videoLocalSource.length == 0) carrySentVideoPreview(confirmed, row);
+          row.videoLocalSource = confirmed.videoLocalSource;
+        }
+        // #endif
+        received = true;
       }
     }
-    rows.splice(chatInsertIndex(rows, confirmed), 0, confirmed);
-    this.messages.value = rows;
+    if (!received) rows.splice(chatInsertIndex(rows, confirmed), 0, confirmed);
+    if (!received || rows.length != this.messages.value.length) this.messages.value = rows;
     removeFailedSend(this.convId.value, confirmed.clientMsgId);
     const wasPending = pendingMediaSendIds.delete(confirmed.clientMsgId);
     if (publishMediaSettlement && wasPending) {
@@ -200,7 +222,7 @@ export class ChatOutbox {
       this.replaceByClientMsgId(confirmed, false, false);
       return;
     }
-    if (existing == null) return;
+    if (existing == null || existing.status == 1) return;
     if (readBool(payload, "discarded")) {
       const rows = this.messages.value.slice();
       for (let i = 0; i < rows.length; i++) {
@@ -230,7 +252,7 @@ export class ChatOutbox {
     const wasPending = pendingMediaSendIds.delete(clientMsgId);
     const rows = this.messages.value;
     for (let i = 0; i < rows.length; i++) {
-      if (rows[i].clientMsgId == clientMsgId) {
+      if (rows[i].local && rows[i].seq <= 0 && rows[i].clientMsgId == clientMsgId) {
         rows[i].status = 2;
         // 失败行入发件箱跨重启保留（页面所有失败路径唯一收口；convId 空不落）
         if (this.convId.value.length > 0) {

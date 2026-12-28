@@ -16,7 +16,60 @@
     <!-- 转发上下文条：逐条/合并 + 已选消息数（进入页即固定，发送前可核对自己在转什么） -->
     <view v-if="contextModeText.length > 0" class="fw-context">
       <text class="fw-context__mode">{{ contextModeText }}</text>
-      <text class="fw-context__count">{{ contextCountText }}</text>
+      <view class="fw-context__count-wrap">
+        <text class="fw-context__count text-ellipsis">{{ contextCountText }}</text>
+      </view>
+    </view>
+
+    <!-- 第三方 App 分享进来的附件预览 -->
+    <view v-if="incomingAttachments.length > 0" class="fw-attachments">
+      <scroll-view class="fw-attach-scroll" :scroll-x="true" direction="horizontal" :show-scrollbar="false">
+        <view class="fw-attach-row">
+          <view v-for="(att, idx) in incomingAttachments" :key="idx" class="fw-attach-card">
+            <image
+              v-if="att.kind == 'image'"
+              class="fw-attach-img"
+              :src="att.localPath"
+              mode="aspectFill"
+            />
+            <view v-else class="fw-attach-file">
+              <text class="fw-attach-kind">{{ attachmentKindLabel(att.kind) }}</text>
+              <text class="fw-attach-name text-ellipsis">{{ att.fileName }}</text>
+              <text v-if="att.size > 0" class="fw-attach-size">{{ attachmentSizeText(att.size) }}</text>
+            </view>
+          </view>
+        </view>
+      </scroll-view>
+    </view>
+
+    <!-- 外部分享的网页链接预览卡片 -->
+    <view v-if="linkCardUrl.length > 0 && incomingAttachments.length == 0" class="fw-link-card">
+      <view class="fw-link-card__top">
+        <view class="fw-link-card__left">
+          <text class="fw-link-card__title" :lines="2">{{ linkCardTitle }}</text>
+          <text v-if="linkCardDesc.length > 0" class="fw-link-card__desc" :lines="3">{{ linkCardDesc }}</text>
+        </view>
+        <image
+          v-if="linkCardImage.length > 0 && linkCardCoverFailed != true"
+          class="fw-link-card__cover"
+          :src="linkCardImage"
+          mode="aspectFill"
+          @error="handleLinkCoverError"
+        />
+      </view>
+      <view v-if="linkCardSourceName.length > 0" class="fw-link-card__source">
+        <image
+          v-if="linkCardIconUrl.length > 0 && linkCardIconFailed != true"
+          class="fw-link-card__icon"
+          :src="linkCardIconUrl"
+          mode="aspectFill"
+          @error="handleLinkIconError"
+        />
+        <view v-else class="fw-link-card__badge">
+          <text class="fw-link-card__badge-text">{{ linkSourceInitial }}</text>
+        </view>
+        <text class="fw-link-card__source-name">{{ linkCardSourceName }}</text>
+      </view>
     </view>
 
     <!-- 转发留言（可选）：提交时先于转发内容发到每个目标（微信同款「留言在上」） -->
@@ -34,7 +87,7 @@
     </view>
 
     <!-- 搜索框：300ms 去抖，同时搜联系人（人）与会话（群/单聊） -->
-    <view class="fw-search">
+    <view v-if="!lockedTarget" class="fw-search">
       <view class="fw-search__box">
         <svg-icon name="icon-Search" size="16" unit="px" color="#9a98a5" />
         <input
@@ -58,7 +111,7 @@
         </view>
         <template v-else>
           <view v-if="keyword.length == 0" class="fw-section">
-            <text class="fw-section__text">{{ t("Mobile.Message.forwardRecent") }}</text>
+            <text class="fw-section__text">{{ lockedTarget ? t("Mobile.Message.forwardCurrentOnly") : t("Mobile.Message.forwardRecent") }}</text>
           </view>
           <view
             v-for="row in rows"
@@ -110,15 +163,44 @@
         }}</text>
       </view>
     </view>
+
+    <!-- 外部分享发送成功弹窗（微信/飞书同款） -->
+    <view v-if="sentDialogVisible" class="fw-sent-mask">
+      <view class="fw-sent-dialog">
+        <view class="fw-sent-dialog__body">
+          <text class="fw-sent-dialog__title">{{ t("Mobile.Share.sent") }}</text>
+          <view class="fw-sent-dialog__check">
+            <svg-icon name="icon-Check" size="48" unit="px" color="#07c160" customClass="fw-sent-dialog__check-icon" />
+          </view>
+        </view>
+        <view class="fw-sent-dialog__actions">
+          <view
+            class="fw-sent-dialog__action"
+            hover-class="fw-sent-dialog__action--active"
+            @click="handleReturnToSource"
+          >
+            <text class="fw-sent-dialog__action-text">{{ returnSourceLabel }}</text>
+          </view>
+          <view
+            class="fw-sent-dialog__action fw-sent-dialog__action--divider"
+            hover-class="fw-sent-dialog__action--active"
+            @click="handleStayInNuwax"
+          >
+            <text class="fw-sent-dialog__action-text">{{ t("Mobile.Share.stayInNuwax") }}</text>
+          </view>
+        </view>
+      </view>
+    </view>
   </view>
 </template>
 
 <script setup lang="uts">
+  import { sendImPlace } from "@/servers/imLocation";
   import ImDefaultAvatar from "@/components/im-default-avatar/im-default-avatar.uvue";
   import { switchMainTab } from "@/utils/mainTabNavigation";
 
   import { computed, ref, watch } from "vue";
-  import { onLoad } from "@dcloudio/uni-app";
+  import { onBackPress, onLoad, onUnload } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import {
@@ -128,6 +210,8 @@
     apiImForwardMsg,
     apiImSearchContacts,
     apiImSearchConversations,
+    apiImSendCardMsg,
+    apiImSendMediaMsg,
     apiImSendMergeForwardMsg,
     apiImSendTextMsg,
   } from "@/servers/im";
@@ -136,16 +220,27 @@
   import { generateUUID } from "@/utils/common";
   import eventBus from "@/utils/eventBus";
   import { EVENT_TYPE } from "@/constants/event.constants";
-  import { ImForwardItem, ImForwardSession, takeImForwardSession } from "@/utils/im/imForwardSession";
+  import { ImForwardAttachment, ImForwardItem, ImForwardSession, isValidImForwardTargets, takeImForwardSession } from "@/utils/im/imForwardSession";
+  import { ImForwardFavoriteItem } from "@/types/interfaces/favoriteForward.uts";
+  import { finishIncomingShare, returnToIncomingSourceApp } from "@/utils/share/incomingShare";
+  import { loadSharedLinkPreview, SharedLinkPreview, siteNameOfUrl } from "@/utils/share/linkPreview";
+  import { generateFileUid, uploadSingleFile } from "@/utils/fileUploader";
   import { getSafeAreaBottom } from "@/utils/system";
   // 单聊会话行展示名覆写（备注 > 昵称 > 账号）：与消息列表 displayConvName 同一索引
   import { getCachedContactNames } from "@/utils/im/contactNameCache";
+  import { grantRepoDocAccessAfterSend } from "@/utils/repoDocGrant";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
   const tCount = (key: string, count: number): string => {
     const m = new Map<string, string | number>();
     m.set("count", count);
+    return translateFn(key, toI18nParams(m), "");
+  };
+
+  const tParam = (key: string, name: string): string => {
+    const m = new Map<string, string | number>();
+    m.set("app", name);
     return translateFn(key, toI18nParams(m), "");
   };
   /**
@@ -159,6 +254,10 @@
     key: string = "";
     convId: string = "";
     userId: string = "";
+    peerUserId: string = "";
+    convType: number = 1;
+    /** 会话资料库空间 id（会话列表有则带上；搜索命中行可能为空，授权模块会再兜底）。 */
+    spaceId: string = "";
     name: string = "";
     sub: string = "";
     avatarRaw: string = "";
@@ -168,8 +267,19 @@
     isGroup: boolean = false;
   }
 
-  // ===== 转发载荷（chat.uvue 经 imForwardSession 暂存带入；空=异常进入，只读不可发） =====
+  /** 已上传成功的分享附件，供多目标复用。 */
+  class UploadedAttachment {
+    kind: string = "file";
+    url: string = "";
+    fileName: string = "";
+    mime: string = "application/octet-stream";
+    size: number = 0;
+  }
+
+  // ===== 转发载荷（chat.uvue / 系统分享经 imForwardSession 暂存带入；空=异常进入，只读不可发） =====
   const session = ref<ImForwardSession | null>(null);
+  const incomingShareFinished = ref<boolean>(false);
+  const lockedTarget = computed((): boolean => session.value != null && (session.value as ImForwardSession).lockedConvId.length > 0);
 
   /** 上下文条文案（computed：模板里 v-if 判空后直接取 session 字段在 Android 不保窄化）。 */
   const contextModeText = computed((): string => {
@@ -177,7 +287,7 @@
     if (s == null) {
       return "";
     }
-    if (s.mode == "share") {
+    if (s.mode == "share" || s.mode == "incoming_share") {
       return t("Mobile.Share.toNuwax");
     }
     return s.mode == "merge" ? t("Mobile.Message.multiMergeForward") : t("Mobile.Message.multiOneByOneForward");
@@ -188,11 +298,151 @@
     if (s == null) {
       return "";
     }
-    if (s.mode == "share") {
-      return s.shareTitle.length > 0 ? s.shareTitle : s.shareBody;
+    if (s.mode == "share" || s.mode == "incoming_share") {
+      if (s.shareTitle.length > 0) {
+        return s.shareTitle;
+      }
+      if (s.mode == "incoming_share" && s.attachments.length > 0) {
+        return tCount("Mobile.Share.attachmentCount", s.attachments.length);
+      }
+      return s.shareBody;
+    }
+    if (s.mode == "favorite") {
+      return tCount("Mobile.Message.multiSelectedCount", s.favoriteCount > 0 ? s.favoriteCount : s.favorites.length);
     }
     return tCount("Mobile.Message.multiSelectedCount", s.items.length);
   });
+
+  const incomingAttachments = computed((): ImForwardAttachment[] => {
+    const s = session.value;
+    return s != null && s.mode == "incoming_share" ? s.attachments : [];
+  });
+
+  const linkCardUrl = ref<string>("");
+  const linkCardTitle = ref<string>("");
+  const linkCardDesc = ref<string>("");
+  const linkCardSite = ref<string>("");
+  const linkCardSourceName = ref<string>("");
+  const linkCardImage = ref<string>("");
+  const linkCardIconFailed = ref<boolean>(false);
+  const linkCardCoverFailed = ref<boolean>(false);
+  let linkPreviewSeq = 0;
+
+  const linkCardIconUrl = computed((): string => {
+    const host = linkCardSite.value.trim();
+    return host.length > 0 ? `https://${host}/favicon.ico` : "";
+  });
+
+  const linkSourceInitial = computed((): string => {
+    const source = linkCardSourceName.value.trim().length > 0
+      ? linkCardSourceName.value.trim()
+      : linkCardSite.value.trim();
+    return source.length > 0 ? source.substring(0, 1).toUpperCase() : "·";
+  });
+
+  function handleLinkIconError(): void {
+    linkCardIconFailed.value = true;
+  }
+
+  function handleLinkCoverError(): void {
+    linkCardCoverFailed.value = true;
+  }
+
+  function prepareLinkCard(s: ImForwardSession): void {
+    if (s.mode != "incoming_share" || s.linkUrl.length == 0) {
+      return;
+    }
+    linkCardUrl.value = s.linkUrl;
+    linkCardSite.value = siteNameOfUrl(s.linkUrl);
+    linkCardSourceName.value = linkCardSite.value;
+    linkCardTitle.value = s.linkTitle.length > 0
+      ? s.linkTitle
+      : (linkCardSite.value.length > 0 ? linkCardSite.value : s.linkUrl);
+    linkCardDesc.value = "";
+    linkCardImage.value = "";
+    linkCardIconFailed.value = false;
+    linkCardCoverFailed.value = false;
+    const seq = ++linkPreviewSeq;
+    loadSharedLinkPreview(s.linkUrl).then((preview: SharedLinkPreview | null): void => {
+      if (seq != linkPreviewSeq || preview == null) {
+        return;
+      }
+      if (preview.title.length > 0) {
+        linkCardTitle.value = preview.title;
+      }
+      if (preview.desc.length > 0) {
+        linkCardDesc.value = preview.desc;
+      }
+      if (preview.siteName.length > 0) {
+        linkCardSourceName.value = preview.siteName;
+      }
+      if (preview.imageUrl.length > 0) {
+        linkCardImage.value = preview.imageUrl;
+        linkCardCoverFailed.value = false;
+      }
+    }).catch((_e: any | null): void => {});
+  }
+
+  function isLinkCardMode(s: ImForwardSession): boolean {
+    return s.mode == "incoming_share" && linkCardUrl.value.length > 0 && s.attachments.length == 0;
+  }
+
+  /** 收藏链接卡片 body（与系统分享进来链卡片同字段口径，标题/描述/站点取自收藏本身）。 */
+  function buildFavoriteCardBody(item: ImForwardFavoriteItem): string {
+    const title = item.title.trim().length > 0 ? item.title.trim() : item.url;
+    let body = `{"kind":"link","title":${JSON.stringify(title)},"desc":${JSON.stringify(item.text.trim())},"actionUrl":${JSON.stringify(item.url)}`;
+    const host = siteNameOfUrl(item.url);
+    if (host.length > 0) {
+      body += `,"sourceName":${JSON.stringify(host)},"sourceHost":${JSON.stringify(host)},"fields":[{"label":"","value":${JSON.stringify(host)}}]`;
+    }
+    body += "}";
+    return body;
+  }
+
+  function buildLinkCardBody(): string {
+    let title = linkCardTitle.value.trim();
+    if (title.length == 0) {
+      title = linkCardUrl.value;
+    }
+    let body = `{"kind":"link","title":${JSON.stringify(title)},"desc":${JSON.stringify(linkCardDesc.value.trim())},"actionUrl":${JSON.stringify(linkCardUrl.value)}`;
+    const image = linkCardImage.value.trim();
+    if (image.length > 0) {
+      body += `,"imageUrl":${JSON.stringify(image)}`;
+    }
+    const sourceName = linkCardSourceName.value.trim();
+    if (sourceName.length > 0) {
+      body += `,"sourceName":${JSON.stringify(sourceName)}`;
+    }
+    const host = linkCardSite.value.trim();
+    if (host.length > 0) {
+      body += `,"sourceHost":${JSON.stringify(host)},"fields":[{"label":"","value":${JSON.stringify(host)}}]`;
+    }
+    body += "}";
+    return body;
+  }
+
+  function attachmentSizeText(size: number): string {
+    if (size <= 0) {
+      return "";
+    }
+    if (size < 1024) {
+      return `${size} B`;
+    }
+    if (size < 1024 * 1024) {
+      return `${(size / 1024).toFixed(1)} KB`;
+    }
+    return `${(size / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  function attachmentKindLabel(kind: string): string {
+    if (kind == "video") {
+      return t("Mobile.Share.attachmentVideo");
+    }
+    if (kind == "audio") {
+      return t("Mobile.Share.attachmentAudio");
+    }
+    return t("Mobile.Share.attachmentFile");
+  }
 
   // ===== 转发留言（可选附言） =====
   /** 留言文本（trim 后空串 = 不发留言，行为与现状一致；maxlength=500 限 UTF-16 长）。 */
@@ -205,6 +455,16 @@
   const loadFailed = ref<boolean>(false);
   const selectedKeys = ref<string[]>([]);
   const sending = ref<boolean>(false);
+  const sentDialogVisible = ref<boolean>(false);
+  const sentSingleChatUrl = ref<string>("");
+  const sentSourceAppId = ref<string>("");
+  const sentSourceAppName = ref<string>("");
+  const returnSourceLabel = computed((): string => {
+    const sourceName = sentSourceAppName.value.trim();
+    return sourceName.length > 0
+      ? tParam("Mobile.Share.returnToSourceApp", sourceName)
+      : "";
+  });
   /** 搜索去抖定时器（0=无待执行）。 */
   let searchTimer = 0;
   /** 搜索序号（每次发起自增）：迟到的旧结果按序号作废，防串写新搜索状态（im-search 同款）。 */
@@ -231,15 +491,53 @@
     return isNaN(parsed) ? fallback : parsed;
   }
 
+  function copyTarget(row: FwTarget): FwTarget {
+    const out = new FwTarget();
+    out.kind = row.kind;
+    out.key = row.key;
+    out.convId = row.convId;
+    out.userId = row.userId;
+    out.peerUserId = row.peerUserId;
+    out.convType = row.convType;
+    out.name = row.name;
+    out.sub = row.sub;
+    out.avatarRaw = row.avatarRaw;
+    out.avatar = row.avatar;
+    out.avatarFailed = row.avatarFailed;
+    out.isGroup = row.isGroup;
+    return out;
+  }
+
+  /** 换行身份写回头像展示态：Android 上类实例字段原地改不触发渲染刷新（my-bots 同款），
+   *  失败回退默认头像、异步解析救回都必须整表换新数组才会上屏。 */
+  function applyRowAvatarState(key: string, avatar: string, failed: boolean): void {
+    const live = rows.value;
+    const next: FwTarget[] = [];
+    for (let i = 0; i < live.length; i++) {
+      const current = live[i];
+      if (current.key != key) {
+        next.push(current);
+        continue;
+      }
+      if (current.avatar == avatar && current.avatarFailed == failed) {
+        next.push(current);
+        continue;
+      }
+      const updated = copyTarget(current);
+      updated.avatar = avatar;
+      updated.avatarFailed = failed;
+      next.push(updated);
+    }
+    rows.value = next;
+  }
+
   function handleAvatarError(row: FwTarget): void {
-    row.avatarFailed = true;
+    applyRowAvatarState(row.key, row.avatar, true);
   }
 
   // ===== 目标行构建 =====
 
-  /** 批量解析头像展示地址（/api/f/ 受保护与远程 SVG；H5 裸连 <img> 会被 ORB 拦）。
-   * ★须在 rows.value 赋值后调、行取自 ref 数组（响应式代理实例），异步写回才会触发
-   * 渲染刷新——建行期 new 出的裸实例上写回不刷新（message.uvue resolveConvRowsIcons 同款）。 */
+  /** 批量解析头像展示地址（/api/f/ 受保护与远程 SVG；H5 裸连 <img> 会被 ORB 拦）。 */
   function resolveRowAvatars(): void {
     const live = rows.value;
     for (let i = 0; i < live.length; i++) {
@@ -248,10 +546,10 @@
       if (raw.length == 0 || row.avatar.length > 0) {
         continue;
       }
+      const key = row.key;
       resolveImAvatarDisplay(raw, 72).then((resolved: string) => {
-        if (resolved != raw && resolved != row.avatar) {
-          row.avatar = resolved;
-          row.avatarFailed = false; // 首帧失败可能已标死字母兜底，解析成功救回
+        if (resolved != raw) {
+          applyRowAvatarState(key, resolved, false); // 首帧失败可能已标死字母兜底，解析成功救回
         }
       });
     }
@@ -278,7 +576,11 @@
     row.convId = convId;
     const convType = readNumber(obj, "convType", 1);
     row.isGroup = convType != 1;
+    row.convType = convType;
     const peerUserId = readString(obj, "peerUserId");
+    row.peerUserId = peerUserId;
+    const spaceId = readString(obj, "spaceId");
+    row.spaceId = spaceId == "0" ? "" : spaceId;
     let name = "";
     if (convType == 1 && peerUserId.length > 0) {
       // 单聊：备注优先，其次模块索引，最后会话自带名（接口 name 对单聊恒为 null，
@@ -327,6 +629,8 @@
       row.kind = "user";
       row.key = `u:${userId}`;
       row.userId = userId;
+      row.peerUserId = userId;
+      row.convType = 1;
     }
     return row;
   }
@@ -586,6 +890,19 @@
     return out + "…";
   }
 
+  function isDecimalDigits(value: string): boolean {
+    if (value.length == 0) {
+      return false;
+    }
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      if (code == null || code < 48 || code > 57) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /** merge 快照 items → JSON 数组字符串（契约见 servers/im.uts apiImSendMergeForwardMsg：
    *  senderName/sendTime/msgType 必填，text ≤500 码点已截好，attachments 已滤空 url）。 */
   function buildItemsJson(items: ImForwardItem[]): string {
@@ -596,6 +913,13 @@
       }
       const it = items[i];
       json += `{"senderName":${JSON.stringify(it.senderName)},"sendTime":${it.sendTime},"msgType":"${it.msgType}"`;
+      if (isDecimalDigits(it.senderId)) {
+        // 雪花号原样拼数字字面量：服务端要求正整数，经 number/JSON.stringify 会丢精度
+        json += `,"senderId":${it.senderId}`;
+      }
+      if (it.senderType > 0) {
+        json += `,"senderType":${it.senderType}`;
+      }
       if (it.senderAvatar.length > 0) {
         json += `,"senderAvatar":${JSON.stringify(it.senderAvatar)}`;
       }
@@ -622,13 +946,177 @@
     return null;
   }
 
-  function handleBack(): void {
+  function findRowByConvId(convId: string): FwTarget | null {
+    const all = rows.value;
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].convId == convId) {
+        return all[i];
+      }
+    }
+    return null;
+  }
+
+  /** 转发/分享发出资料库文档链接时静默补授权，与发送并行。不 await、不提示。 */
+  function grantForwardRepoDocs(targetConvId: string, text: string): void {
+    if (targetConvId.length == 0 || text.length == 0) {
+      return;
+    }
+    const row = findRowByConvId(targetConvId);
+    const convType = row != null && row.convType > 0 ? row.convType : 0;
+    const spaceId = row != null ? row.spaceId : "";
+    const peerUserId = row != null ? row.peerUserId : "";
+    grantRepoDocAccessAfterSend(
+      text,
+      targetConvId,
+      convType,
+      spaceId,
+      peerUserId,
+      false,
+      convType == 3,
+    );
+  }
+
+  function grantForwardRepoDocsForItems(targetConvId: string, items: ImForwardItem[]): void {
+    for (let i = 0; i < items.length; i++) {
+      grantForwardRepoDocs(targetConvId, items[i].text);
+    }
+  }
+
+  function activeIncomingShareId(): string {
+    const s = session.value;
+    return s != null && s.mode == "incoming_share" ? s.shareId : "";
+  }
+
+  function finishActiveIncomingShare(deleteFiles: boolean): void {
+    const id = activeIncomingShareId();
+    if (id.length == 0) {
+      return;
+    }
+    finishIncomingShare(id, deleteFiles);
+    incomingShareFinished.value = true;
+  }
+
+  function leavePage(): void {
     const pages = getCurrentPages();
     if (pages.length <= 1) {
       switchMainTab({ url: "/pages/message/message" });
       return;
     }
     uni.navigateBack({ delta: 1 });
+  }
+
+  /** 回到消息 Tab；after 在页面切换完成后再执行（用于返回来源 App 前先离开转发页）。 */
+  function leaveToMessagePage(after: (() => void) | null = null): void {
+    let finished = false;
+    const run = (): void => {
+      if (finished) return;
+      finished = true;
+      if (after != null) after();
+    };
+    switchMainTab({
+      url: "/pages/message/message",
+      success: (_res: any | null): void => { run(); },
+      fail: (_error: any | null): void => { run(); },
+    });
+  }
+
+  function buildSingleTargetChatUrl(row: FwTarget | null, convId: string): string {
+    if (convId.length == 0) return "";
+    const convType = row != null && row.convType > 0
+      ? row.convType
+      : (row != null && row.isGroup ? 2 : 1);
+    let url = `/pages/message/chat?convId=${encodeURIComponent(convId)}&convType=${convType}`;
+    if (row != null) {
+      if (row.name.length > 0) {
+        url += `&name=${encodeURIComponent(row.name)}`;
+      }
+      const avatar = row.avatarRaw.length > 0 ? row.avatarRaw : row.avatar;
+      if (avatar.length > 0) {
+        url += `&avatar=${encodeURIComponent(avatar)}`;
+      }
+      if (convType == 1 && row.peerUserId.length > 0) {
+        url += `&peerId=${encodeURIComponent(row.peerUserId)}`;
+      }
+    }
+    return url;
+  }
+
+  function showSentDialog(s: ImForwardSession, targetConvIds: string[], keys: string[]): void {
+    sentSourceAppId.value = s.sourceAppId;
+    sentSourceAppName.value = s.sourceAppName;
+    sentSingleChatUrl.value = "";
+    if (targetConvIds.length == 1 && keys.length == 1) {
+      const row = findRowByKey(keys[0]);
+      sentSingleChatUrl.value = buildSingleTargetChatUrl(row, targetConvIds[0]);
+    }
+    sentDialogVisible.value = true;
+  }
+
+  /** 留在女娲伙伴或未识别来源时：单目标直接进聊天页，多目标回消息页。 */
+  function leaveToChatOrMessage(chatUrl: string): void {
+    if (chatUrl.length > 0) {
+      uni.redirectTo({
+        url: chatUrl,
+        fail: (_error: any | null): void => {
+          leaveToMessagePage();
+        },
+      });
+      return;
+    }
+    leaveToMessagePage();
+  }
+
+  function handleStayInNuwax(): void {
+    sentDialogVisible.value = false;
+    leaveToChatOrMessage(sentSingleChatUrl.value);
+  }
+
+  function handleReturnToSource(): void {
+    sentDialogVisible.value = false;
+    const sourceAppId = sentSourceAppId.value;
+    leaveToMessagePage((): void => {
+      const ok = returnToIncomingSourceApp(sourceAppId);
+      if (!ok) {
+        uni.showToast({ title: t("Mobile.Share.returnSourceFailed"), icon: "none" });
+      }
+    });
+  }
+
+  function handleBack(): void {
+    const s = session.value;
+    // 外部来源分享页直接返回时静默放弃并清理收件箱，不再弹窗阻断返回手势 / 返回图标。
+    if (s != null && s.mode == "incoming_share" && incomingShareFinished.value != true) {
+      finishActiveIncomingShare(true);
+    }
+    leavePage();
+  }
+
+  async function uploadIncomingAttachments(s: ImForwardSession): Promise<UploadedAttachment[] | null> {
+    const uploaded: UploadedAttachment[] = [];
+    for (let i = 0; i < s.attachments.length; i++) {
+      const att = s.attachments[i];
+      if (att.localPath.length == 0) {
+        continue;
+      }
+      const result = await uploadSingleFile(att.localPath, generateFileUid(), null, att.fileName);
+      if (result.success != true || result.file == null) {
+        const reason = result.error != null ? `${result.error}` : "";
+        uni.showToast({
+          title: reason.length > 0 ? reason : t("Mobile.Share.shareFailed"),
+          icon: "none",
+        });
+        return null;
+      }
+      const file = result.file;
+      const up = new UploadedAttachment();
+      up.kind = att.kind;
+      up.url = file.url;
+      up.fileName = att.fileName.length > 0 ? att.fileName : file.name;
+      up.mime = file.type.length > 0 ? file.type : att.mime;
+      up.size = file.size > 0 ? file.size : att.size;
+      uploaded.push(up);
+    }
+    return uploaded;
   }
 
   /**
@@ -672,6 +1160,9 @@
       }
       return;
     }
+    if (s.lockedConvId.length > 0 && (s.mode != "single" || s.sourceConvId != s.lockedConvId ||
+        s.items.length != 1 || selectedKeys.value.length != 1 || selectedKeys.value[0] != "c:" + s.lockedConvId)) return;
+    if (!isValidImForwardTargets(s, s.lockedConvId.length > 0 ? [s.lockedConvId] : [])) return;
     sending.value = true;
     notifiedConvIds = [];
     // 1) 目标解析：user 形态 lazy createP2p
@@ -694,6 +1185,8 @@
           const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
           const convId = dataObj == null ? "" : readString(dataObj, "convId");
           if (convId.length > 0) {
+            row.convId = convId;
+            row.convType = 1;
             targetConvIds.push(convId);
             continue;
           }
@@ -708,6 +1201,19 @@
       uni.showToast({ title: t("Mobile.Message.forwardPartialFail"), icon: "none" });
       return;
     }
+    if (!isValidImForwardTargets(s, targetConvIds)) {
+      sending.value = false;
+      return;
+    }
+    // 1.5) 外部分享附件先全部上传：上传失败直接中止，不发送留言 / 文本，避免只发出半截内容
+    let incomingUploaded: UploadedAttachment[] | null = null;
+    if (s.mode == "incoming_share") {
+      incomingUploaded = await uploadIncomingAttachments(s);
+      if (incomingUploaded == null) {
+        sending.value = false;
+        return;
+      }
+    }
     // 2) 派发
     let anyFail = resolveFailed;
     // 2.5) 留言先行：每目标一条普通 text 消息（串行防 IM_20005），失败目标跳过转发内容
@@ -720,6 +1226,7 @@
     if (remark.length > 0) {
       for (let i = 0; i < targetConvIds.length; i++) {
         try {
+          grantForwardRepoDocs(targetConvIds[i], remark);
           const res = await apiImSendTextMsg(targetConvIds[i], remark, generateUUID());
           if (apiResCode(res) != SUCCESS_CODE) {
             anyFail = true;
@@ -733,26 +1240,166 @@
         }
       }
     }
-    if (s.mode == "share") {
-      const content = s.shareBody.length > 0 ? s.shareBody : s.shareTitle;
-      if (content.length == 0) {
+    if (s.mode == "share" || s.mode == "incoming_share") {
+      const content = s.mode == "incoming_share"
+        ? s.shareBody
+        : (s.shareBody.length > 0 ? s.shareBody : s.shareTitle);
+      if (s.mode == "share" && content.length == 0) {
         sending.value = false;
         uni.showToast({ title: t("Mobile.Share.shareFailed"), icon: "none" });
         return;
       }
+      const sendLinkCard = isLinkCardMode(s);
+      for (let i = 0; i < targetConvIds.length; i++) {
+        const targetConvId = targetConvIds[i];
+        if (deadTargets.indexOf(targetConvId) >= 0) {
+          continue;
+        }
+        let targetOk = true;
+        let sentAny = false;
+        if (sendLinkCard) {
+          try {
+            grantForwardRepoDocs(targetConvId, linkCardUrl.value);
+            grantForwardRepoDocs(targetConvId, content);
+            grantForwardRepoDocs(targetConvId, s.grantHint);
+            const res = await apiImSendCardMsg(targetConvId, generateUUID(), buildLinkCardBody());
+            if (apiResCode(res) != SUCCESS_CODE) {
+              targetOk = false;
+            } else {
+              sentAny = true;
+            }
+          } catch (_error) {
+            targetOk = false;
+          }
+        } else {
+          if (content.length > 0) {
+            try {
+              grantForwardRepoDocs(targetConvId, content);
+              grantForwardRepoDocs(targetConvId, s.grantHint);
+              const res = await apiImSendTextMsg(targetConvId, content, generateUUID());
+              if (apiResCode(res) != SUCCESS_CODE) {
+                targetOk = false;
+              } else {
+                sentAny = true;
+              }
+            } catch (_error) {
+              targetOk = false;
+            }
+          }
+          if (targetOk && s.mode == "incoming_share" && incomingUploaded != null) {
+            for (let a = 0; a < incomingUploaded.length; a++) {
+              const up = incomingUploaded[a];
+              const msgType = up.kind == "image" || up.kind == "video" || up.kind == "audio" ? up.kind : "file";
+              try {
+                const res = await apiImSendMediaMsg(
+                  targetConvId,
+                  msgType,
+                  up.url,
+                  up.fileName,
+                  up.size,
+                  up.mime,
+                  generateUUID(),
+                );
+                if (apiResCode(res) != SUCCESS_CODE) {
+                  targetOk = false;
+                  break;
+                }
+                sentAny = true;
+              } catch (_error) {
+                targetOk = false;
+                break;
+              }
+            }
+          }
+        }
+        if (!targetOk) {
+          anyFail = true;
+        }
+        if (sentAny) {
+          notifyConversationListRefresh(targetConvId);
+        }
+      }
+    } else if (s.mode == "favorite") {
+      // 收藏逐条转发：每条收藏独立发一条普通消息（文本 / 链接卡片 / 媒体 / 合并记录），
+      // 串行发送避免并发触发 IM_20005 限流。
       for (let i = 0; i < targetConvIds.length; i++) {
         if (deadTargets.indexOf(targetConvIds[i]) >= 0) {
           continue;
         }
-        try {
-          const res = await apiImSendTextMsg(targetConvIds[i], content, generateUUID());
-          if (apiResCode(res) != SUCCESS_CODE) {
-            anyFail = true;
+        const targetConvId = targetConvIds[i];
+        let targetOk = true;
+        let sentAny = false;
+        for (let m = 0; m < s.favorites.length; m++) {
+          const fav = s.favorites[m];
+          let ok = true;
+          if (fav.kind == "location") {
+            const point = fav.location;
+            if (point == null) {
+              ok = false;
+            } else {
+              try {
+                const res = await sendImPlace(targetConvId, generateUUID(), point);
+                ok = apiResCode(res) == SUCCESS_CODE;
+              } catch (_error) {
+                ok = false;
+              }
+            }
+          } else if (fav.kind == "card") {
+            try {
+              grantForwardRepoDocs(targetConvId, fav.url);
+              grantForwardRepoDocs(targetConvId, fav.text);
+              const res = await apiImSendCardMsg(targetConvId, generateUUID(), buildFavoriteCardBody(fav));
+              ok = apiResCode(res) == SUCCESS_CODE;
+            } catch (_error) {
+              ok = false;
+            }
+          } else if (fav.kind == "image" || fav.kind == "video" || fav.kind == "audio" || fav.kind == "file") {
+            try {
+              const res = await apiImSendMediaMsg(
+                targetConvId,
+                fav.kind,
+                fav.url,
+                fav.fileName,
+                fav.fileSize,
+                fav.mime,
+                generateUUID(),
+              );
+              ok = apiResCode(res) == SUCCESS_CODE;
+            } catch (_error2) {
+              ok = false;
+            }
+          } else if (fav.kind == "merge_forward" && fav.mergeItemsJson.length > 2) {
+            try {
+              grantForwardRepoDocs(targetConvId, fav.mergeItemsJson);
+              const res = await apiImSendMergeForwardMsg(targetConvId, fav.mergeTitle, fav.mergeItemsJson, generateUUID());
+              ok = apiResCode(res) == SUCCESS_CODE;
+            } catch (_error3) {
+              ok = false;
+            }
           } else {
-            notifyConversationListRefresh(targetConvIds[i]);
+            const text = fav.text.trim();
+            if (text.length == 0) {
+              continue;
+            }
+            try {
+              grantForwardRepoDocs(targetConvId, text);
+              const res = await apiImSendTextMsg(targetConvId, text, generateUUID());
+              ok = apiResCode(res) == SUCCESS_CODE;
+            } catch (_error4) {
+              ok = false;
+            }
           }
-        } catch (_error) {
+          if (!ok) {
+            targetOk = false;
+            break;
+          }
+          sentAny = true;
+        }
+        if (!targetOk) {
           anyFail = true;
+        }
+        if (sentAny) {
+          notifyConversationListRefresh(targetConvId);
         }
       }
     } else if (s.mode == "merge") {
@@ -762,6 +1409,7 @@
           continue;
         }
         try {
+          grantForwardRepoDocsForItems(targetConvIds[i], s.items);
           const res = await apiImSendMergeForwardMsg(targetConvIds[i], "", itemsJson, generateUUID());
           if (apiResCode(res) != SUCCESS_CODE) {
             anyFail = true;
@@ -780,6 +1428,7 @@
             continue;
           }
           try {
+            grantForwardRepoDocs(targetConvIds[i], s.items[m].text);
             const res = await apiImForwardMsg(s.sourceConvId, msgId, [targetConvIds[i]]);
             if (apiResCode(res) != SUCCESS_CODE) {
               anyFail = true;
@@ -801,6 +1450,21 @@
       }
     }
     sending.value = false;
+    if (s.mode == "incoming_share" && !anyFail) {
+      finishActiveIncomingShare(true);
+      // 只有识别出来源 App 时才展示“返回来源 App / 留在女娲伙伴”弹窗；
+      // 未识别来源则直接按单目标进聊天、多目标回消息页处理。
+      if (s.sourceAppName.trim().length > 0) {
+        showSentDialog(s, targetConvIds, keys);
+      } else {
+        let chatUrl = "";
+        if (targetConvIds.length == 1 && keys.length == 1) {
+          chatUrl = buildSingleTargetChatUrl(findRowByKey(keys[0]), targetConvIds[0]);
+        }
+        leaveToChatOrMessage(chatUrl);
+      }
+      return;
+    }
     uni.showToast({ title: anyFail ? t("Mobile.Message.forwardPartialFail") : t("Mobile.Message.forwardDone"), icon: "none" });
     setTimeout(() => {
       handleBack();
@@ -809,8 +1473,47 @@
 
   onLoad((_options: any) => {
     // 转发载荷一次性取走（取出即清：返回重进不会拿到上一次的旧载荷）
-    session.value = takeImForwardSession();
+    const loaded = takeImForwardSession();
+    session.value = loaded;
+    incomingShareFinished.value = false;
+    if (loaded != null) {
+      prepareLinkCard(loaded);
+      if (loaded.lockedConvId.length > 0) {
+        const row = new FwTarget();
+        row.kind = "conv";
+        row.convId = loaded.lockedConvId;
+        row.key = "c:" + loaded.lockedConvId;
+        row.convType = 0;
+        row.peerUserId = "";
+        row.spaceId = "";
+        row.name = loaded.lockedName.length > 0 ? loaded.lockedName : t("Mobile.Message.forwardCurrentOnly");
+        rows.value = [row];
+        selectedKeys.value = [row.key];
+        return;
+      }
+    }
     loadRecent();
+  });
+
+  onBackPress((_options: OnBackPressOptions): boolean => {
+    if (sentDialogVisible.value) {
+      return true;
+    }
+    const s = session.value;
+    if (s != null && s.mode == "incoming_share" && incomingShareFinished.value != true) {
+      handleBack();
+      return true;
+    }
+    return false;
+  });
+
+  onUnload(() => {
+    linkPreviewSeq++;
+    const s = session.value;
+    // 页面被系统手势 / 返回栈销毁时兜底清理，避免下次启动重复打开旧分享
+    if (s != null && s.mode == "incoming_share" && incomingShareFinished.value != true) {
+      finishActiveIncomingShare(true);
+    }
   });
 </script>
 
@@ -888,11 +1591,197 @@
   .fw-context__mode {
     font-size: 13px;
     line-height: 18px;
-    color: #5147ff;
+    color: $nuwax-selection-color;
     font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .fw-context__count-wrap {
+    flex: 1;
+    min-width: 0;
+    margin-left: 12px;
   }
 
   .fw-context__count {
+    width: 100%;
+    text-align: right;
+    font-size: 12px;
+    line-height: 17px;
+    color: #9a98a5;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* 外部分享附件预览 */
+  .fw-attachments {
+    flex-shrink: 0;
+    padding: 0 16px 8px;
+  }
+
+  .fw-attach-scroll {
+    width: 100%;
+  }
+
+  .fw-attach-row {
+    display: flex;
+    flex-direction: row;
+  }
+
+  .fw-attach-card {
+    width: 68px;
+    height: 68px;
+    border-radius: 10px;
+    margin-right: 8px;
+    background-color: #ffffff;
+    overflow: hidden;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .fw-attach-img {
+    width: 68px;
+    height: 68px;
+  }
+
+  .fw-attach-file {
+    width: 68px;
+    height: 68px;
+    padding: 7px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .fw-attach-kind {
+    font-size: 10px;
+    line-height: 13px;
+    color: $nuwax-selection-color;
+    font-weight: 600;
+  }
+
+  .fw-attach-name {
+    margin-top: 2px;
+    font-size: 10px;
+    line-height: 13px;
+    color: #22212a;
+  }
+
+  .fw-attach-size {
+    margin-top: 1px;
+    font-size: 9px;
+    line-height: 12px;
+    color: #9a98a5;
+  }
+
+  .fw-link-card {
+    flex-shrink: 0;
+    margin: 0 16px 10px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background-color: #ffffff;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #e5e4ec;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .fw-link-card__top {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .fw-link-card__left {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .fw-link-card__title {
+    font-size: 15px;
+    line-height: 21px;
+    font-weight: 600;
+    color: #1c1b20;
+    lines: 2;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .fw-link-card__desc {
+    margin-top: 4px;
+    font-size: 13px;
+    line-height: 18px;
+    color: #8a8794;
+    lines: 3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* #ifdef H5 */
+  .fw-link-card__title {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+
+  .fw-link-card__desc {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+  }
+  /* #endif */
+
+  .fw-link-card__cover {
+    width: 52px;
+    height: 52px;
+    border-radius: 4px;
+    margin-left: 10px;
+    flex-shrink: 0;
+    background-color: #f2f1f7;
+  }
+
+  .fw-link-card__source {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .fw-link-card__icon {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    flex-shrink: 0;
+  }
+
+  .fw-link-card__badge {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    background-color: #ff2442;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .fw-link-card__badge-text {
+    font-size: 10px;
+    line-height: 12px;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .fw-link-card__source-name {
+    margin-left: 5px;
     font-size: 12px;
     line-height: 17px;
     color: #9a98a5;
@@ -1078,8 +1967,8 @@
   }
 
   .fw-check--on {
-    border-color: #5147ff;
-    background-color: #5147ff;
+    border-color: $nuwax-selection-color;
+    background-color: $nuwax-selection-color;
   }
 
   .fw-state {
@@ -1130,6 +2019,89 @@
     font-weight: 600;
     color: #ffffff;
   }
+  /* ===== 外部分享发送成功弹窗 ===== */
+  .fw-sent-mask {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 24px;
+    background-color: rgba(0, 0, 0, 0.5);
+  }
+
+  .fw-sent-dialog {
+    width: 320px;
+    max-width: 100%;
+    overflow: hidden;
+    border-radius: 16px;
+    background-color: #ffffff;
+  }
+
+  .fw-sent-dialog__body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 28px 20px 24px;
+  }
+
+  .fw-sent-dialog__title {
+    font-size: 18px;
+    line-height: 26px;
+    font-weight: 600;
+    color: #1c1b20;
+    text-align: center;
+  }
+
+  .fw-sent-dialog__check {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 64px;
+    height: 64px;
+    margin-top: 18px;
+  }
+
+  /* icon-Check 字形在字框内偏左：字形 bbox 中心 439/1024 em，字框中心 512/1024 em，
+     48px 字号下左偏 (512 - 439) / 1024 * 48 ≈ 3.4px，右移补偿后视觉居中 */
+  .fw-sent-dialog__check-icon {
+    transform: translateX(3.4px);
+  }
+
+  .fw-sent-dialog__actions {
+    display: flex;
+    flex-direction: row;
+    height: 54px;
+    border-top: 1px solid #ececf0;
+  }
+
+  .fw-sent-dialog__action {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .fw-sent-dialog__action--divider {
+    border-left: 1px solid #ececf0;
+  }
+
+  .fw-sent-dialog__action--active {
+    background-color: #f5f5f8;
+  }
+
+  .fw-sent-dialog__action-text {
+    font-size: 16px;
+    line-height: 22px;
+    font-weight: 600;
+    color: #576B95;
+    text-align: center;
+  }
+
 </style>
 
 <!-- uvue (uni-app x Android/iOS) 不支持 page 选择器，仅 H5 / 小程序需要 -->
@@ -1146,4 +2118,5 @@
     background-color: #f6f5fb;
   }
   /* #endif */
+
 </style>

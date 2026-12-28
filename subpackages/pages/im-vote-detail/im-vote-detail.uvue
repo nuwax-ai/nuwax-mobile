@@ -1,0 +1,1108 @@
+<template>
+  <view class="vd-page">
+    <!-- 顶部：统一导航栏（返回 + 投票详情 + 更多操作） -->
+    <custom-nav-bar
+      :title="t('Mobile.ImVote.detailTitle')"
+      class-name="border-b"
+      background-color="#ffffff"
+      has-safety-zone
+      :show-back="true"
+      intercept-back
+      @back="handleBack"
+    >
+      <template #right>
+        <view v-if="isCreator" class="vd-nav-action" hover-class="vd-nav-action--active" @click="openMenu">
+          <svg-icon name="icon-More" size="20" unit="px" color="#17171a" />
+        </view>
+      </template>
+    </custom-nav-bar>
+
+    <scroll-view class="vd-body" direction="vertical" :show-scrollbar="false">
+      <view v-if="loaded" class="vd-content">
+        <!-- 投票结果卡 -->
+        <view class="vd-card">
+          <text class="vd-title">{{ titleText }}</text>
+          <text v-if="subtitleText.length > 0" class="vd-subtitle">{{ subtitleText }}</text>
+          <text v-if="descriptionText.length > 0" class="vd-desc">{{ descriptionText }}</text>
+
+          <view class="vd-options">
+            <view v-for="opt in options" :key="opt.no" class="vd-option" hover-class="vd-option--active" @click="toggleOption(opt.no)">
+              <view class="vd-option__row">
+                <view :class="opt.selected ? 'vd-radio vd-radio--on' : 'vd-radio'">
+                  <svg-icon v-if="opt.selected" name="icon-Check" size="12" unit="px" color="#ffffff" />
+                </view>
+                <text class="vd-option__content">{{ opt.content }}</text>
+                <text v-if="!resultsHidden" class="vd-option__count">{{ opt.countText }}</text>
+                <text v-if="!resultsHidden" :class="opt.selected ? 'vd-option__percent vd-option__percent--on' : 'vd-option__percent'">{{ opt.percentText }}</text>
+              </view>
+              <view v-if="!resultsHidden" class="vd-bar">
+                <view :class="opt.selected ? 'vd-bar__fill vd-bar__fill--on' : 'vd-bar__fill'" :style="{ width: opt.barWidth }" />
+              </view>
+              <view v-if="!resultsHidden && opt.voters.length > 0" class="vd-voters">
+                <view v-for="voter in opt.voters" :key="voter.userId" class="vd-voter">
+                  <view class="vd-voter__avatar">
+                    <image
+                      v-if="voter.avatarUrl.length > 0 && voter.avatarFailed != true"
+                      class="vd-voter__img"
+                      :src="voter.avatarUrl"
+                      mode="aspectFill"
+                      @error="markVoterAvatarFailed(opt.no, voter.userId)"
+                    />
+                    <im-default-avatar v-else :name="voter.displayName" :size="20" />
+                  </view>
+                </view>
+              </view>
+            </view>
+          </view>
+          <text v-if="resultsHidden" class="vd-subtitle">{{ t("Mobile.ImVote.resultsHidden") }}</text>
+
+          <view class="vd-divider" />
+          <text class="vd-footnote">{{ footnoteText }}</text>
+        </view>
+
+        <!-- 发起人 / 发送到聊天 -->
+        <view class="vd-card vd-card--rows">
+          <view class="vd-row">
+            <text class="vd-row__label">{{ t("Mobile.ImVote.creatorLabel") }}</text>
+            <view class="vd-creator">
+              <view class="vd-creator__avatar">
+                <image
+                  v-if="creatorAvatarUrl.length > 0 && creatorAvatarFailed != true"
+                  class="vd-creator__img"
+                  :src="creatorAvatarUrl"
+                  mode="aspectFill"
+                  @error="handleCreatorAvatarError"
+                />
+                <im-default-avatar v-else :name="creatorName" :size="24" />
+              </view>
+              <text class="vd-row__value vd-creator__name text-ellipsis" :lines="1">{{ creatorName }}</text>
+            </view>
+          </view>
+          <view class="vd-divider vd-divider--inset" />
+          <view class="vd-row" hover-class="vd-row--active" @click="sendToChat">
+            <text class="vd-row__label">{{ t("Mobile.ImVote.sendToChat") }}</text>
+            <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c9cdd4" />
+          </view>
+        </view>
+      </view>
+    </scroll-view>
+
+    <!-- 发起人且投票进行中：底部手动结束投票 -->
+    <view v-if="canEndVote" class="vd-footer" :style="{ paddingBottom: footerBottomPadPx + 'px' }">
+      <view
+        class="vd-end"
+        :class="closing ? 'vd-end--busy' : ''"
+        :hover-class="closing ? '' : 'vd-end--hover'"
+        :hover-stay-time="80"
+        @click="confirmEndVote"
+      >
+        <view v-if="closing" class="vd-end__loading">
+          <spin-loading size="16px" color="#ffffff" />
+        </view>
+        <text class="vd-end__text">{{ t("Mobile.ImVote.endVote") }}</text>
+      </view>
+    </view>
+
+    <!-- 编辑投票：复用群投票表单（openVoteUpdate），更新成功回来刷新详情 -->
+    <im-create-draft-sheet ref="draftRef" @vote-changed="loadDetail" />
+
+    <!-- 右上角「…」操作面板：修改投票 / 删除投票 / 取消 -->
+    <uni-modal-popup
+      ref="sheetRef"
+      position="bottom"
+      height="auto"
+      :duration="180"
+      :show-header="false"
+      :body-scroll="false"
+      :close-on-slide-down="false"
+      :z-index="1700"
+    >
+      <view class="vd-sheet">
+        <view v-if="statusActive" class="vd-sheet__row" hover-class="vd-sheet__row--active" @click="chooseSheetAction('edit')">
+          <text class="vd-sheet__text">{{ t("Mobile.ImVote.menuEdit") }}</text>
+        </view>
+        <view class="vd-sheet__row" hover-class="vd-sheet__row--active" @click="chooseSheetAction('delete')">
+          <text class="vd-sheet__text vd-sheet__text--danger">{{ t("Mobile.ImVote.menuDelete") }}</text>
+        </view>
+        <view class="vd-sheet__cancel" hover-class="vd-sheet__row--active" @click="closeMenu">
+          <text class="vd-sheet__text">{{ t("Mobile.Common.cancel") }}</text>
+        </view>
+        <view :style="sheetSafeStyle" />
+      </view>
+    </uni-modal-popup>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, onUnmounted, ref, type ComponentPublicInstance } from "vue";
+  import { onLoad } from "@dcloudio/uni-app";
+  import {
+    apiImVoteClose, apiImVoteDelete, apiImVoteDetail, apiImVoteSubmit,
+    buildImVoteIdBody, buildImVoteSubmitBody, validateImVoteId,
+  } from "@/servers/imVote/imVote";
+  import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
+  import CustomNavBar from "@/components/custom-nav-bar/custom-nav-bar.uvue";
+  import ImDefaultAvatar from "@/components/im-default-avatar/im-default-avatar.uvue";
+  import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { imFormatId } from "@/utils/im/imProtocol";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+  import { ensureMyUserIdReady, resolveMyUserId } from "@/utils/im/currentUserId";
+  import {
+    imVoteAnonymityLabel, imVoteCreatorName, imVoteFormatPercent, imVoteJoin, imVoteModeLabel,
+    imVoteNumber, imVoteNumberArray, imVoteObjectArray, imVoteParseTime,
+    imVoteRelativeTime, imVoteText, imVoteUserViews, ImVoteUserView,
+  } from "@/utils/im/imVoteDisplay";
+  import { imVoteApplyPendingVote } from "@/utils/im/imVoteTally";
+  import { imVoteResultsHidden } from "@/utils/im/imVoteCard";
+  import { openSentGroupChat } from "@/utils/im/imVoteChatStack";
+  import { sendImVoteReference } from "@/utils/im/imVoteRefSend";
+  import { getImSessionStamp } from "@/utils/im/imSessionScope";
+  import { getSafeAreaBottom } from "@/utils/system.uts";
+  import { switchMainTab } from "@/utils/mainTabNavigation";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { objectI18nParams } from "@/utils/i18nParams";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  /** 选项展示行。 */
+  class VoteOptionView {
+    no: number = 0;
+    content: string = "";
+    /** 服务端返回的已提交票数，切换选择时以此为基数实时重算。 */
+    baseCount: number = 0;
+    count: number = 0;
+    countText: string = "";
+    percent: number = 0;
+    percentText: string = "";
+    barWidth: string = "0%";
+    selected: boolean = false;
+    /** 实名投票该选项的投票人明细（匿名/隐藏结果为 null，保持空数组）。 */
+    voters: ImVoteUserView[] = [];
+  }
+
+  // ===== 页面入参 =====
+  const voteId = ref<string>("");
+  const convId = ref<string>("");
+  const pageSessionStamp = getImSessionStamp();
+
+  // ===== 状态 =====
+  const draftRef = ref<ComponentPublicInstance | null>(null);
+  const sheetRef = ref<ComponentPublicInstance | null>(null);
+  const safeBottomPx = getSafeAreaBottom();
+  const sheetSafeStyle = computed((): string => `height:${safeBottomPx}px;`);
+  const footerBottomPadPx = Math.max(safeBottomPx, 16);
+  const loaded = ref(false);
+  const rawVote = ref<UTSJSONObject | null>(null);
+  const titleText = ref("");
+  const subtitleText = ref("");
+  const descriptionText = ref("");
+  const footnoteText = ref("");
+  const creatorName = ref("");
+  const creatorId = ref("");
+  const creatorAvatarRaw = ref("");
+  const creatorAvatarUrl = ref("");
+  const creatorAvatarFailed = ref(false);
+  const closing = ref(false);
+  const myUserId = ref("");
+  const hasVoted = ref(false);
+  const statusActive = ref(true);
+  const resultsHidden = ref(false);
+  const multiSelect = ref(false);
+  const deadlineMs = ref(0);
+  const options = ref<VoteOptionView[]>([]);
+  const myVoteNos = ref<number[]>([]);
+  const selectedNos = ref<number[]>([]);
+  /** 最近一次服务端确认的投票选择，接口失败时回滚到这里。 */
+  const confirmedNos = ref<number[]>([]);
+  /** 当前投票总票数（各选项票数之和），切换选择时实时更新。 */
+  const totalVotes = ref<number>(0);
+  /** 服务端返回的已参与人数，用于底部「N 人已参与」实时预览。 */
+  const baseVotedCount = ref<number>(0);
+  let actionBusy = false;
+  let sheetActionTimer = 0;
+  /** 投票提交串行队列：请求进行中再次切换时只保留最新的目标选择。 */
+  let voteSyncing = false;
+  let hasPendingVote = false;
+  let pendingNos: number[] = [];
+  /** 连续切换选项时的提交防抖计时器。 */
+  let submitDebounceTimer = 0;
+  const VOTE_SUBMIT_DEBOUNCE_MS = 400;
+  /** 改票成功后的详情刷新防抖计时器。 */
+  let detailRefreshTimer = 0;
+  /** 连续切换选项时，以最后一次切换时间起算，停手 1 秒后才拉详情。 */
+  const DETAIL_REFRESH_DEBOUNCE_MS = 1000;
+  let lastVoteChangeAt = 0;
+  /** 详情请求序号：选择变化时递增，丢弃过期的详情响应。 */
+  let detailRequestSeq = 0;
+  let pageAlive = true;
+
+  function sameNos(a: number[], b: number[]): boolean {
+    if (a.length != b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (b.indexOf(a[i]) < 0) return false;
+    }
+    return true;
+  }
+
+  const canVote = computed((): boolean => statusActive.value && (deadlineMs.value <= 0 || deadlineMs.value > Date.now()));
+  /** 右上角「…」及修改/删除入口仅发起人可用；当前账号 ID 未就绪时不展示。 */
+  const isCreator = computed((): boolean => {
+    const mine = myUserId.value;
+    const creator = creatorId.value;
+    return mine.length > 0 && creator.length > 0 && mine == creator;
+  });
+  /** 仅在发起人且投票进行中时展示底部「结束投票」按钮。 */
+  const canEndVote = computed((): boolean => isCreator.value && statusActive.value);
+
+  function handleCreatorAvatarError(): void {
+    creatorAvatarFailed.value = true;
+  }
+
+  /** 解析发起人头像展示地址（H5/鸿蒙受保护地址需异步换链）；失败时保留字母兜底。 */
+  async function resolveCreatorAvatar(raw: string): Promise<void> {
+    creatorAvatarRaw.value = raw;
+    creatorAvatarUrl.value = imAvatarDisplayUrl(raw, 48);
+    creatorAvatarFailed.value = false;
+    if (raw.length == 0 || creatorAvatarUrl.value.length > 0) return;
+    try {
+      const resolved = await resolveImAvatarDisplay(raw, 48);
+      if (!pageAlive || creatorAvatarRaw.value != raw) return;
+      if (resolved != raw) {
+        creatorAvatarUrl.value = resolved;
+        creatorAvatarFailed.value = false;
+      }
+    } catch (_error) {
+      // 头像解析失败不阻断详情展示
+    }
+  }
+
+  function markVoterAvatarFailed(no: number, userId: string): void {
+    const list = options.value;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].no != no) continue;
+      const voters = list[i].voters;
+      for (let j = 0; j < voters.length; j++) {
+        if (voters[j].userId == userId) {
+          voters[j].avatarFailed = true;
+          options.value = list.slice();
+          return;
+        }
+      }
+    }
+  }
+
+  /** 匿名投票、结果隐藏时不解析/展示投票人明细；实名可见时异步解析投票人头像。 */
+  function resolveVoterAvatars(): void {
+    const list = options.value;
+    for (let i = 0; i < list.length; i++) {
+      list[i].voters = list[i].voters.slice();
+    }
+    options.value = list.slice();
+    for (let i = 0; i < list.length; i++) {
+      const voters = list[i].voters;
+      for (let j = 0; j < voters.length; j++) {
+        const voter = voters[j];
+        const raw = voter.avatarRaw;
+        if (raw.length == 0 || voter.avatarUrl.length > 0) continue;
+        resolveImAvatarDisplay(raw, 40).then((resolved: string) => {
+          if (!pageAlive || resolved == raw) return;
+          const live = options.value;
+          for (let x = 0; x < live.length; x++) {
+            const rowVoters = live[x].voters;
+            for (let y = 0; y < rowVoters.length; y++) {
+              if (rowVoters[y].userId == voter.userId && rowVoters[y].avatarRaw == raw) {
+                rowVoters[y].avatarUrl = resolved;
+                rowVoters[y].avatarFailed = false;
+              }
+            }
+          }
+          options.value = live.slice();
+        }).catch((_error: any | null): void => {
+          // 头像解析失败保留字母兜底
+        });
+      }
+    }
+  }
+
+  /** 底部参与人数：未投过票的用户选择选项后实时 +1，切换已投选项人数不变。 */
+  function previewVotedCount(): number {
+    const added = !hasVoted.value && myVoteNos.value.length == 0 && selectedNos.value.length > 0 ? 1 : 0;
+    return baseVotedCount.value + added;
+  }
+
+  /** 按当前选择重算底部说明（参与人数 + 已提交的「我投的是」）。 */
+  function updateFootnote(): void {
+    const list = options.value;
+    const footParts: string[] = [];
+    footParts.push(translateFn("Mobile.ImVote.metaParticipated", objectI18nParams({ count: previewVotedCount() }), ""));
+    // 用当前勾选即时展示「我投的是」，不等待防抖提交与详情返回。
+    const chosen = selectedNos.value;
+    if (chosen.length > 0) {
+      const joiner = t("Mobile.ImVote.choiceJoiner");
+      let choice = "";
+      for (let i = 0; i < list.length; i++) {
+        const opt = list[i];
+        if (chosen.indexOf(opt.no) < 0) continue;
+        if (choice.length > 0) choice += joiner;
+        choice += opt.content;
+      }
+      if (choice.length > 0) {
+        footParts.push(translateFn("Mobile.ImVote.detailMyVote", objectI18nParams({ choice: choice }), ""));
+      }
+    }
+    footnoteText.value = imVoteJoin(footParts);
+  }
+
+  /** 用户切换选项时实时重算每一项的票数、占比、进度条与总票数。 */
+  function refreshVotePreview(): void {
+    const list = options.value;
+    const chosen = selectedNos.value;
+    const nos: number[] = [];
+    const baseCounts: number[] = [];
+    for (let i = 0; i < list.length; i++) {
+      nos.push(list[i].no);
+      baseCounts.push(list[i].baseCount);
+    }
+    const tally = imVoteApplyPendingVote(nos, baseCounts, myVoteNos.value, chosen);
+    totalVotes.value = tally.total;
+    for (let i = 0; i < list.length; i++) {
+      const opt = list[i];
+      if (i < tally.options.length) {
+        const row = tally.options[i];
+        opt.count = row.count;
+        opt.percent = row.percent;
+      }
+      opt.selected = chosen.indexOf(opt.no) >= 0;
+      opt.countText = translateFn("Mobile.ImVote.voteCount", objectI18nParams({ count: opt.count }), "");
+      opt.percentText = imVoteFormatPercent(opt.percent);
+      const clamped = Math.min(100, Math.max(0, opt.percent));
+      opt.barWidth = `${clamped}%`;
+    }
+    options.value = list.slice();
+    updateFootnote();
+  }
+
+  function applyDetail(data: UTSJSONObject): void {
+    rawVote.value = data;
+    titleText.value = imVoteText(data, "title");
+    descriptionText.value = imVoteText(data, "description");
+    statusActive.value = imVoteText(data, "status") != "ENDED";
+    multiSelect.value = data["multiSelect"] == true;
+    const anonymous = data["anonymous"] == true;
+    deadlineMs.value = imVoteParseTime(data["deadline"]);
+    resultsHidden.value = imVoteResultsHidden(imVoteText(data, "status"), deadlineMs.value, data["resultsVisibleBeforeEnd"], Date.now());
+    const endTimeMs = imVoteParseTime(data["endTime"]);
+    hasVoted.value = data["hasVoted"] == true;
+    myVoteNos.value = imVoteNumberArray(data, "myVote");
+    selectedNos.value = myVoteNos.value.slice();
+    confirmedNos.value = myVoteNos.value.slice();
+    baseVotedCount.value = imVoteNumber(data, "votedCount");
+
+    const group = convId.value.length > 0 ? convId.value : imFormatId(data["groupConvId"]);
+    if (convId.value.length == 0) convId.value = group;
+    const uid = imFormatId(data["creatorId"]);
+    creatorId.value = uid;
+    const dtoCreatorName = imVoteCreatorName(data);
+    if (dtoCreatorName.length > 0) {
+      creatorName.value = dtoCreatorName;
+    } else if (uid.length > 0) {
+      creatorName.value = translateFn("Mobile.ImVote.userFallback", objectI18nParams({ id: uid }), "");
+    } else {
+      creatorName.value = "";
+    }
+    resolveCreatorAvatar(imVoteText(data, "creatorAvatar"));
+
+    // 副标题：单选/多选 · 实名/匿名 · 截止时间
+    const subParts: string[] = [];
+    subParts.push(imVoteModeLabel(multiSelect.value));
+    subParts.push(imVoteAnonymityLabel(anonymous));
+    if (statusActive.value) {
+      if (deadlineMs.value > 0) {
+        subParts.push(translateFn("Mobile.ImVote.metaDeadline", objectI18nParams({ time: imVoteRelativeTime(deadlineMs.value, Date.now()) }), ""));
+      } else {
+        subParts.push(t("Mobile.ImVote.noDeadline"));
+      }
+    } else if (endTimeMs > 0) {
+      subParts.push(translateFn("Mobile.ImVote.metaEnded", objectI18nParams({ time: imVoteRelativeTime(endTimeMs, Date.now()) }), ""));
+    } else {
+      subParts.push(t("Mobile.ImVote.statusEnded"));
+    }
+    subtitleText.value = imVoteJoin(subParts);
+
+    // 选项统计：百分比缺失时按票数推算
+    const rows = imVoteObjectArray(data, "options");
+    const list: VoteOptionView[] = [];
+    let totalCount = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const opt = new VoteOptionView();
+      opt.no = imVoteNumber(row, "no");
+      opt.content = imVoteText(row, "content");
+      opt.baseCount = imVoteNumber(row, "count");
+      opt.count = opt.baseCount;
+      opt.percent = imVoteNumber(row, "percent");
+      opt.selected = selectedNos.value.indexOf(opt.no) >= 0;
+      opt.countText = translateFn("Mobile.ImVote.voteCount", objectI18nParams({ count: opt.count }), "");
+      if (!resultsHidden.value && !anonymous) {
+        const voters = imVoteUserViews(row, "voters");
+        for (let j = 0; j < voters.length; j++) {
+          voters[j].avatarUrl = imAvatarDisplayUrl(voters[j].avatarRaw, 40);
+        }
+        opt.voters = voters;
+      }
+      totalCount += opt.count;
+      list.push(opt);
+    }
+    for (let i = 0; i < list.length; i++) {
+      const opt = list[i];
+      if (opt.percent <= 0 && opt.count > 0 && totalCount > 0) {
+        opt.percent = opt.count * 100 / totalCount;
+      }
+      opt.percentText = imVoteFormatPercent(opt.percent);
+      const clamped = Math.min(100, Math.max(0, opt.percent));
+      opt.barWidth = `${clamped}%`;
+    }
+    options.value = list;
+    totalVotes.value = totalCount;
+    resolveVoterAvatars();
+
+    // 底部说明：参与人数 + 我投的是「…」
+    updateFootnote();
+  }
+
+  function clearDetailRefreshTimer(): void {
+    if (detailRefreshTimer != 0) {
+      clearTimeout(detailRefreshTimer);
+      detailRefreshTimer = 0;
+    }
+  }
+
+  async function loadDetail(): Promise<void> {
+    clearDetailRefreshTimer();
+    if (voteId.value.length == 0 || !validateImVoteId(voteId.value)) return;
+    // 先确保当前账号身份就绪，否则 H5 冷启动时 isCreator 误判为非发起人，右上角菜单不展示
+    await ensureMyUserIdReady();
+    myUserId.value = resolveMyUserId();
+    const seq = detailRequestSeq + 1;
+    detailRequestSeq = seq;
+    try {
+      const res = await apiImVoteDetail(buildImVoteIdBody(voteId.value));
+      if (seq != detailRequestSeq) return;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        const message = apiResMessage(res);
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+        loaded.value = true;
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      if (dataRaw == null || typeof dataRaw != "object" || Array.isArray(dataRaw)) {
+        uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+        loaded.value = true;
+        return;
+      }
+      applyDetail(dataRaw as UTSJSONObject);
+    } catch (_error) {
+      if (seq != detailRequestSeq) return;
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    } finally {
+      if (seq == detailRequestSeq) loaded.value = true;
+    }
+  }
+
+  function clearSubmitDebounceTimer(): void {
+    if (submitDebounceTimer != 0) {
+      clearTimeout(submitDebounceTimer);
+      submitDebounceTimer = 0;
+    }
+  }
+
+  /** 改票成功后防抖拉取最新详情：连续切换只在最后一次切换停手后才请求一次。 */
+  function scheduleDetailRefresh(): void {
+    if (!pageAlive) return;
+    clearDetailRefreshTimer();
+    const elapsed = Date.now() - lastVoteChangeAt;
+    const delay = elapsed >= DETAIL_REFRESH_DEBOUNCE_MS ? 0 : DETAIL_REFRESH_DEBOUNCE_MS - elapsed;
+    detailRefreshTimer = setTimeout((): void => {
+      detailRefreshTimer = 0;
+      if (pageAlive && !voteSyncing) loadDetail();
+    }, delay) as number;
+  }
+
+  /** 接口失败：取消待提交目标，恢复到最近一次成功的选项与投票状态。 */
+  function rollbackVoteSelection(): void {
+    selectedNos.value = confirmedNos.value.slice();
+    refreshVotePreview();
+  }
+
+  function handleVoteSubmitFailure(message: string): void {
+    clearSubmitDebounceTimer();
+    voteSyncing = false;
+    hasPendingVote = false;
+    pendingNos = [];
+    rollbackVoteSelection();
+    uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+  }
+
+  /** 串行提交投票：请求进行中再次切换时只保留最新选择，完成后自动续发。 */
+  async function sendVoteRequest(targetNos: number[]): Promise<void> {
+    let current = targetNos.slice();
+    let finished = false;
+    while (!finished) {
+      try {
+        const res = await apiImVoteSubmit(buildImVoteSubmitBody(voteId.value, current));
+        if (!pageAlive) return;
+        if (apiResCode(res) != SUCCESS_CODE) {
+          handleVoteSubmitFailure(apiResMessage(res));
+          return;
+        }
+        confirmedNos.value = current.slice();
+        if (hasPendingVote) {
+          const next = pendingNos.slice();
+          hasPendingVote = false;
+          pendingNos = [];
+          if (!sameNos(next, confirmedNos.value)) {
+            current = next;
+            continue;
+          }
+        }
+        finished = true;
+      } catch (_error) {
+        if (!pageAlive) return;
+        handleVoteSubmitFailure("");
+        return;
+      }
+    }
+    voteSyncing = false;
+    scheduleDetailRefresh();
+  }
+
+  function submitSelection(targetNos: number[]): void {
+    if (voteSyncing) {
+      hasPendingVote = true;
+      pendingNos = targetNos.slice();
+      return;
+    }
+    voteSyncing = true;
+    sendVoteRequest(targetNos);
+  }
+
+  /** 提交防抖：连续切换只在停手 400ms 后提交最终选择，避免每次切换都请求 submit。 */
+  function scheduleVoteSubmit(): void {
+    clearSubmitDebounceTimer();
+    submitDebounceTimer = setTimeout((): void => {
+      submitDebounceTimer = 0;
+      if (!pageAlive || !canVote.value) return;
+      submitSelection(selectedNos.value.slice());
+    }, VOTE_SUBMIT_DEBOUNCE_MS) as number;
+  }
+
+  function toggleOption(no: number): void {
+    if (!canVote.value) return;
+    let next: number[] = [];
+    if (!multiSelect.value) {
+      // 单选：点已选项不重复提交，点其他项即互相切换
+      if (selectedNos.value.length == 1 && selectedNos.value[0] == no) return;
+      next = [no];
+    } else {
+      const arr = selectedNos.value.slice();
+      const idx = arr.indexOf(no);
+      if (idx >= 0) {
+        arr.splice(idx, 1);
+      } else {
+        arr.push(no);
+      }
+      // 多选至少保留一项，取消最后一项不提交
+      if (arr.length == 0) {
+        return;
+      }
+      next = arr;
+    }
+    // 先本地乐观计算票数/比例，同时使进行中的旧详情响应失效
+    clearDetailRefreshTimer();
+    lastVoteChangeAt = Date.now();
+    detailRequestSeq++;
+    selectedNos.value = next;
+    refreshVotePreview();
+    scheduleVoteSubmit();
+  }
+
+  async function sendToChat(): Promise<void> {
+    const raw = rawVote.value;
+    if (actionBusy || pageSessionStamp != getImSessionStamp() || raw == null || !validateImVoteId(voteId.value) || !validateImVoteId(convId.value)) return;
+    const group = imFormatId(raw["groupConvId"]);
+    if (group.length == 0 || group != convId.value) {
+      uni.showToast({ title: t("Mobile.ImVote.sendWrongGroup"), icon: "none" });
+      return;
+    }
+    actionBusy = true;
+    try {
+      const res = await sendImVoteReference(convId.value, voteId.value);
+      if (pageSessionStamp != getImSessionStamp()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        uni.showToast({ title: t("Mobile.ImVote.sentToChat"), icon: "none" });
+        openSentGroupChat(convId.value);
+      } else {
+        const message = apiResMessage(res);
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.ImVote.sendFailed"), icon: "none" });
+      }
+    } catch (_error) {
+      if (pageSessionStamp == getImSessionStamp()) uni.showToast({ title: t("Mobile.ImVote.sendFailed"), icon: "none" });
+    } finally { actionBusy = false; }
+  }
+
+  function openEdit(): void {
+    const raw = rawVote.value;
+    const proxy = draftRef.value;
+    if (raw == null || proxy == null || convId.value.length == 0 || actionBusy || !statusActive.value || !isCreator.value) return;
+    proxy.$callMethod("openVoteUpdate", raw, convId.value);
+  }
+
+  async function doDelete(): Promise<void> {
+    if (actionBusy) return;
+    clearSubmitDebounceTimer();
+    actionBusy = true;
+    try {
+      const res = await apiImVoteDelete(buildImVoteIdBody(voteId.value));
+      if (apiResCode(res) != SUCCESS_CODE) {
+        const message = apiResMessage(res);
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+        actionBusy = false;
+        return;
+      }
+      actionBusy = false;
+      uni.showToast({ title: t("Mobile.ImVote.voteDeleted"), icon: "none" });
+      setTimeout(() => {
+        uni.navigateBack({ delta: 1 });
+      }, 400) as number;
+      return;
+    } catch (_error) {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    }
+    actionBusy = false;
+  }
+
+  /** 调用 /api/vote/close 结束投票，成功后刷新详情（状态变为已结束，底部按钮自动隐藏）。 */
+  async function doEndVote(): Promise<void> {
+    if (closing.value) return;
+    clearSubmitDebounceTimer();
+    closing.value = true;
+    try {
+      const res = await apiImVoteClose(buildImVoteIdBody(voteId.value));
+      if (apiResCode(res) != SUCCESS_CODE) {
+        const message = apiResMessage(res);
+        closing.value = false;
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+        return;
+      }
+      closing.value = false;
+      uni.showToast({ title: t("Mobile.ImVote.voteEnded"), icon: "none" });
+      loadDetail();
+    } catch (_error) {
+      closing.value = false;
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    }
+  }
+
+  /** 底部「结束投票」：二次确认后调用 doEndVote。 */
+  function confirmEndVote(): void {
+    if (closing.value || actionBusy || !canEndVote.value) return;
+    uni.showModal({
+      title: t("Mobile.ImVote.endConfirmTitle"),
+      content: t("Mobile.ImVote.endConfirmContent"),
+      confirmText: t("Mobile.Common.confirm"),
+      cancelText: t("Mobile.Common.cancel"),
+      success: (modalRes) => {
+        if (modalRes.confirm) doEndVote();
+      },
+    });
+  }
+
+  function confirmDelete(): void {
+    uni.showModal({
+      title: t("Mobile.ImVote.deleteConfirmTitle"),
+      content: t("Mobile.ImVote.deleteConfirmContent"),
+      confirmText: t("Mobile.Common.confirm"),
+      cancelText: t("Mobile.Common.cancel"),
+      success: (modalRes) => {
+        if (modalRes.confirm) doDelete();
+      },
+    });
+  }
+
+  /** 右上角「…」打开底部操作面板（修改投票 / 删除投票 / 取消）。 */
+  function openMenu(): void {
+    if (voteId.value.length == 0 || actionBusy || !isCreator.value) return;
+    const proxy = sheetRef.value;
+    if (proxy != null) proxy.$callMethod("open");
+  }
+
+  function closeMenu(): void {
+    if (sheetActionTimer != 0) {
+      clearTimeout(sheetActionTimer);
+      sheetActionTimer = 0;
+    }
+    const proxy = sheetRef.value;
+    if (proxy != null) proxy.$callMethod("close");
+  }
+
+  /** 面板选项：等弹层退场后再打开表单/确认弹窗，避免两个弹层动画叠加。 */
+  function chooseSheetAction(action: string): void {
+    closeMenu();
+    if (action.length == 0) return;
+    sheetActionTimer = setTimeout(() => {
+      sheetActionTimer = 0;
+      if (action == "edit") {
+        openEdit();
+      } else if (action == "delete") {
+        confirmDelete();
+      }
+    }, 220) as number;
+  }
+
+  function handleBack(): void {
+    const pages = getCurrentPages();
+    if (pages.length <= 1) {
+      switchMainTab({ url: "/pages/message/message" });
+      return;
+    }
+    uni.navigateBack({ delta: 1 });
+  }
+
+  onLoad((options: any) => {
+    const query = options != null ? (options as UTSJSONObject) : null;
+    const rawVoteId = query != null && query["voteId"] != null ? `${query["voteId"]}` : "";
+    const rawConvId = query != null && query["convId"] != null ? `${query["convId"]}` : "";
+    if (!validateImVoteId(rawVoteId)) {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+      setTimeout(() => {
+        uni.navigateBack({ delta: 1 });
+      }, 600) as number;
+      return;
+    }
+    voteId.value = rawVoteId;
+    if (rawConvId.length > 0 && validateImVoteId(rawConvId)) convId.value = rawConvId;
+    loadDetail();
+  });
+
+  onUnmounted(() => {
+    pageAlive = false;
+    if (sheetActionTimer != 0) clearTimeout(sheetActionTimer);
+    sheetActionTimer = 0;
+    clearDetailRefreshTimer();
+    clearSubmitDebounceTimer();
+    detailRequestSeq++;
+  });
+</script>
+
+<style scoped lang="scss">
+  .vd-page {
+    flex: 1;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background-color: #f5f5f7;
+  }
+
+  .vd-nav-action {
+    width: 44px;
+    height: 44px;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .vd-nav-action--active { opacity: 0.7; }
+
+  .vd-body {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .vd-content {
+    padding: 14px 16px 24px;
+  }
+
+  .vd-card {
+    padding: 20px 18px;
+    border-radius: 16px;
+    background-color: #ffffff;
+    margin-bottom: 12px;
+  }
+
+  .vd-card--rows {
+    padding: 0 18px;
+  }
+
+  .vd-title {
+    font-size: 17px;
+    line-height: 28px;
+    font-weight: 600;
+    color: #141416;
+    word-break: break-word;
+  }
+
+  .vd-subtitle {
+    margin-top: 8px;
+    font-size: 13px;
+    line-height: 18px;
+    color: #9a99a3;
+  }
+
+  .vd-desc {
+    margin-top: 8px;
+    font-size: 14px;
+    line-height: 20px;
+    color: #55535f;
+  }
+
+  .vd-options {
+    margin-top: 16px;
+  }
+
+  .vd-option {
+    padding: 12px 0;
+  }
+
+  .vd-option--active {
+    opacity: 0.72;
+  }
+
+  .vd-option__row {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .vd-radio {
+    width: 22px;
+    height: 22px;
+    border-radius: 11px;
+    border: 2px solid #c9cdd4;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .vd-radio--on {
+    background-color: $nuwax-selection-color;
+    border-color: $nuwax-selection-color;
+  }
+
+  .vd-option__content {
+    flex: 1;
+    min-width: 0;
+    margin-left: 10px;
+    font-size: 15px;
+    line-height: 20px;
+    font-weight: 600;
+    color: #141416;
+    word-break: break-word;
+  }
+
+  .vd-option__count {
+    margin-left: 8px;
+    font-size: 13px;
+    line-height: 20px;
+    color: #8f8e99;
+  }
+
+  .vd-option__percent {
+    width: 52px;
+    text-align: right;
+    font-size: 13px;
+    line-height: 20px;
+    color: #8f8e99;
+  }
+
+  .vd-option__percent--on {
+    color: $nuwax-selection-color;
+    font-weight: 500;
+  }
+
+  .vd-bar {
+    margin-top: 10px;
+    margin-left: 32px;
+    height: 6px;
+    border-radius: 3px;
+    background-color: #f0edfd;
+    overflow: hidden;
+  }
+
+  .vd-bar__fill {
+    height: 6px;
+    border-radius: 3px;
+    background-color: #c7bdf7;
+  }
+
+  .vd-bar__fill--on {
+    background-color: $nuwax-selection-color;
+  }
+
+  .vd-voters {
+    margin-top: 8px;
+    margin-left: 32px;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .vd-voter {
+    flex-direction: row;
+    align-items: center;
+    margin-right: 6px;
+    margin-bottom: 4px;
+  }
+
+  .vd-voter__avatar {
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .vd-voter__img {
+    width: 20px;
+    height: 20px;
+  }
+
+  .vd-creator {
+    flex: 1;
+    min-width: 0;
+    margin-left: 12px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+  }
+
+  .vd-creator__name {
+    flex: 1;
+    min-width: 0;
+    text-align: right;
+  }
+
+  .vd-creator__avatar {
+    width: 24px;
+    height: 24px;
+    border-radius: 12px;
+    overflow: hidden;
+    margin-right: 6px;
+    flex-shrink: 0;
+  }
+
+  .vd-creator__img {
+    width: 24px;
+    height: 24px;
+  }
+
+  .vd-divider {
+    margin-top: 6px;
+    height: 1px;
+    background-color: #f0f0f2;
+  }
+
+  .vd-divider--inset {
+    margin-top: 0;
+  }
+
+  .vd-footnote {
+    margin-top: 14px;
+    font-size: 13px;
+    line-height: 18px;
+    color: #8a8794;
+  }
+
+  .vd-row {
+    min-height: 56px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .vd-row--active {
+    opacity: 0.72;
+  }
+
+  .vd-row__label {
+    flex-shrink: 0;
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 500;
+    color: #141416;
+  }
+
+  .vd-row__value {
+    font-size: 13px;
+    line-height: 20px;
+    color: #8f8f94;
+  }
+
+  /* 与新建待办底部提交按钮同款 */
+  .vd-footer {
+    flex-shrink: 0;
+    padding: 8px 16px 0;
+    background-color: #ffffff;
+  }
+
+  .vd-end {
+    height: 48px;
+    border-radius: 12px;
+    background-color: #2a2a2e;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .vd-end--hover {
+    background-color: #3a3a3a;
+  }
+
+  .vd-end--busy {
+    opacity: 0.72;
+  }
+
+  .vd-end__loading {
+    width: 16px;
+    height: 16px;
+    margin-right: 8px;
+    flex-shrink: 0;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .vd-end__text {
+    color: #ffffff;
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  .vd-sheet {
+    background-color: #ffffff;
+  }
+
+  .vd-sheet__row {
+    padding: 16px 20px;
+    align-items: center;
+    border-bottom: 1px solid #f0f0f2;
+  }
+
+  .vd-sheet__row--active {
+    background-color: #f7f7fa;
+  }
+
+  .vd-sheet__cancel {
+    padding: 16px 20px;
+    align-items: center;
+    border-top: 6px solid #f5f4f7;
+  }
+
+  .vd-sheet__text {
+    font-size: 16px;
+    line-height: 22px;
+    color: #1a1a1a;
+  }
+
+  .vd-sheet__text--danger {
+    color: #e5322e;
+  }
+</style>

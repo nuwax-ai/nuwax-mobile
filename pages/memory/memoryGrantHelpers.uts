@@ -1,0 +1,184 @@
+/**
+ * 记忆授权页面模型与响应解析。
+ * 按接口文档读取：授权接口返回 MemoryGrantDto / MemoryGrantDto[]，个人智能体接口返回 PersonalAgentDto[]。
+ */
+import { MEMORY_CATEGORY_VALUES } from "./memoryHelpers.uts";
+
+/** 授权保存 / 撤销成功后通知授权列表刷新。 */
+export const MEMORY_GRANT_LIST_CHANGED = "nuwax:memory-grant-list-changed";
+
+/** 授权 / 候选智能体模型。 */
+export class MemoryGrantAgent {
+  agentId: string = "";
+  name: string = "";
+  icon: string = "";
+  description: string = "";
+  /** assistant / bot 等 */
+  agentType: string = "";
+  /** 可查看云助理的记忆（对应 MemoryGrantDto.canView） */
+  canView: boolean = false;
+  categories: string[] = [];
+  allowOthers: boolean = false;
+  allowSensitive: boolean = false;
+  /** 是否已有授权记录（用于从添加列表剔除） */
+  hasGrant: boolean = false;
+}
+
+function readText(obj: UTSJSONObject, key: string): string {
+  const raw = obj[key];
+  if (raw == null) {
+    return "";
+  }
+  const text = `${raw}`.trim();
+  if (text == "null" || text == "undefined") {
+    return "";
+  }
+  return text;
+}
+
+function readBool(obj: UTSJSONObject, key: string): boolean {
+  const raw = obj[key];
+  if (raw == null) {
+    return false;
+  }
+  if (typeof raw == "boolean") {
+    return raw as boolean;
+  }
+  const text = `${raw}`.trim().toLowerCase();
+  return text == "true" || text == "1";
+}
+
+function readObject(raw: any | null): UTSJSONObject | null {
+  if (raw == null || typeof raw != "object" || Array.isArray(raw)) {
+    return null;
+  }
+  return raw as UTSJSONObject;
+}
+
+function parseCategoryList(raw: any | null): string[] {
+  const values: string[] = [];
+  if (raw == null || !Array.isArray(raw)) {
+    return values;
+  }
+  const list = raw as any[];
+  for (let i = 0; i < list.length; i++) {
+    const value = list[i] != null ? `${list[i]}`.trim() : "";
+    if (value.length > 0 && MEMORY_CATEGORY_VALUES.indexOf(value) >= 0 && values.indexOf(value) < 0) {
+      values.push(value);
+    }
+  }
+  return values;
+}
+
+/** 是否云助理类型（paType=assistant）：列表上展示「云助理」标签。 */
+export function isCloudAssistantType(agentType: string): boolean {
+  return agentType == "assistant";
+}
+
+/** 解析单个授权项（MemoryGrantDto）。 */
+export function parseGrantItem(raw: UTSJSONObject): MemoryGrantAgent {
+  const agent = new MemoryGrantAgent();
+  agent.agentId = readText(raw, "agentId");
+  agent.name = readText(raw, "agentName");
+  agent.icon = readText(raw, "agentIcon");
+  agent.description = readText(raw, "agentDescription");
+  agent.canView = readBool(raw, "canView");
+  agent.categories = parseCategoryList(raw["categories"]);
+  agent.allowOthers = readBool(raw, "allowOthers");
+  agent.allowSensitive = readBool(raw, "allowSensitive");
+  agent.hasGrant = true;
+  return agent;
+}
+
+/** 解析个人智能体列表（PersonalAgentDto[]）为候选智能体。 */
+export function parsePersonalAgents(raw: any | null): MemoryGrantAgent[] {
+  const result: MemoryGrantAgent[] = [];
+  if (raw == null || !Array.isArray(raw)) {
+    return result;
+  }
+  const list = raw as any[];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    const obj = readObject(item);
+    if (obj == null) {
+      continue;
+    }
+    const agent = new MemoryGrantAgent();
+    agent.agentId = readText(obj, "id");
+    if (agent.agentId.length == 0) {
+      continue;
+    }
+    agent.name = readText(obj, "name");
+    agent.icon = readText(obj, "icon");
+    agent.description = readText(obj, "description");
+    agent.agentType = readText(obj, "paType");
+    result.push(agent);
+  }
+  return result;
+}
+
+/** 解析授权列表（MemoryGrantDto[]）。 */
+export function parseGrantList(raw: any | null): MemoryGrantAgent[] {
+  const result: MemoryGrantAgent[] = [];
+  if (raw == null || !Array.isArray(raw)) {
+    return result;
+  }
+  const list = raw as any[];
+  for (let i = 0; i < list.length; i++) {
+    const obj = readObject(list[i]);
+    if (obj == null) {
+      continue;
+    }
+    const item = parseGrantItem(obj);
+    if (item.agentId.length > 0) {
+      result.push(item);
+    }
+  }
+  return result;
+}
+
+/**
+ * 把授权项与个人智能体信息合并：授权项缺名称 / 头像 / 类型 / 描述时从个人智能体补齐。
+ * 展示列表只保留有授权记录的项，顺序以授权接口返回为准。
+ */
+export function mergeGrantAgents(grants: MemoryGrantAgent[], personal: MemoryGrantAgent[]): MemoryGrantAgent[] {
+  const result: MemoryGrantAgent[] = [];
+  for (let i = 0; i < grants.length; i++) {
+    const grant = grants[i];
+    for (let j = 0; j < personal.length; j++) {
+      const agent = personal[j];
+      if (agent.agentId != grant.agentId) {
+        continue;
+      }
+      if (grant.name.length == 0) grant.name = agent.name;
+      if (grant.icon.length == 0) grant.icon = agent.icon;
+      if (grant.description.length == 0) grant.description = agent.description;
+      if (grant.agentType.length == 0) grant.agentType = agent.agentType;
+      break;
+    }
+    result.push(grant);
+  }
+  return result;
+}
+
+/** 可添加的智能体：个人智能体列表中尚未有授权记录的项；云助理自己不需要授权，不进入候选。 */
+export function availableGrantAgents(grants: MemoryGrantAgent[], personal: MemoryGrantAgent[]): MemoryGrantAgent[] {
+  const result: MemoryGrantAgent[] = [];
+  for (let i = 0; i < personal.length; i++) {
+    const agent = personal[i];
+    if (isCloudAssistantType(agent.agentType)) {
+      continue;
+    }
+    let existed = false;
+    for (let j = 0; j < grants.length; j++) {
+      if (grants[j].agentId == agent.agentId) {
+        existed = true;
+        break;
+      }
+    }
+    if (!existed) {
+      result.push(agent);
+    }
+  }
+  return result;
+}

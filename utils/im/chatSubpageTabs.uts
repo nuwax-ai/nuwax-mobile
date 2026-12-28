@@ -1,3 +1,5 @@
+import { canOpenChatTasks } from "@/utils/taskCenterEntry";
+
 /**
  * 聊天页顶部「子页签」的注册表、可见性投影与显隐偏好。
  *
@@ -25,12 +27,17 @@
 export const CHAT_TAB_MESSAGES = "messages";
 export const CHAT_TAB_PIN = "pin";
 export const CHAT_TAB_LIBRARY = "library";
+export const CHAT_TAB_TASK = "task";
 export const CHAT_TAB_FILES = "files";
+export const CHAT_TAB_VOTE = "vote";
 export const CHAT_TAB_TODO = "todo";
 export const CHAT_TAB_SCHEDULE = "schedule";
 
 /** 显隐偏好的本地存储键。 */
 export const TAB_PREF_KEY = "nuwax-chat-subpage-tabs";
+const TASK_TAB_MIGRATION_KEY = "nuwax-chat-subpage-tabs-task-v1";
+/** 投票页签的升级迁移键：首次升级时补入既有用户的偏好，之后尊重主动隐藏。 */
+const VOTE_TAB_MIGRATION_KEY = "nuwax-chat-subpage-tabs-vote-v1";
 
 /** 一个内置页签的定义。 */
 export class ChatSubpageTabDef {
@@ -44,10 +51,14 @@ export class ChatSubpageTabDef {
   removable: boolean = true;
   /** 只在群式会话里有意义。 */
   groupOnly: boolean = false;
+  /** 群式会话里隐藏。 */
+  hiddenInGroup: boolean = false;
   /** 与智能体的单聊里隐藏（点进去没有内容）。 */
   hiddenInAgentP2p: boolean = false;
   /** 系统通知会话里隐藏。 */
   hiddenInSystemConv: boolean = false;
+  /** 对端身份标签为 ChatBot 的单聊里隐藏。 */
+  hiddenInChatBot: boolean = false;
 }
 
 function makeTabDef(
@@ -58,6 +69,8 @@ function makeTabDef(
   groupOnly: boolean,
   hiddenInAgentP2p: boolean,
   hiddenInSystemConv: boolean,
+  hiddenInGroup: boolean = false,
+  hiddenInChatBot: boolean = false,
 ): ChatSubpageTabDef {
   const def = new ChatSubpageTabDef();
   def.key = key;
@@ -65,8 +78,10 @@ function makeTabDef(
   def.icon = icon;
   def.removable = removable;
   def.groupOnly = groupOnly;
+  def.hiddenInGroup = hiddenInGroup;
   def.hiddenInAgentP2p = hiddenInAgentP2p;
   def.hiddenInSystemConv = hiddenInSystemConv;
+  def.hiddenInChatBot = hiddenInChatBot;
   return def;
 }
 
@@ -79,11 +94,12 @@ function makeTabDef(
 export const CHAT_SUBPAGE_TAB_DEFS: ChatSubpageTabDef[] = [
   makeTabDef(CHAT_TAB_MESSAGES, "Mobile.Message.chatTabMessages", "/static/images/icon-tab-messages.png", false, false, false, false),
   makeTabDef(CHAT_TAB_PIN, "Mobile.Message.chatTabPin", "/static/images/icon-tab-pin.png", true, false, false, false),
-  // 待办 / 日程入口暂时下线（保留 key、路由与词条，恢复时直接取消下面两行注释）
-  // makeTabDef(CHAT_TAB_TODO, "Mobile.Message.chatTabTodo", "/static/images/icon-task.png", true, false, false, true),
-  // makeTabDef(CHAT_TAB_SCHEDULE, "Mobile.Message.chatTabSchedule", "/static/images/icon-Calendar.png", true, false, false, true),
-  makeTabDef(CHAT_TAB_LIBRARY, "Mobile.Message.chatTabLibrary", "/static/images/icon-tab-library.png", true, false, true, true),
   makeTabDef(CHAT_TAB_FILES, "Mobile.Message.chatTabFiles", "/static/images/icon-tab-files.png", true, false, false, false),
+  makeTabDef(CHAT_TAB_LIBRARY, "Mobile.Message.chatTabLibrary", "/static/images/icon-tab-library.png", true, false, true, true),
+  makeTabDef(CHAT_TAB_TASK, "Mobile.Common.tasks", "/static/images/icon-task.png", true, false, false, true),
+  makeTabDef(CHAT_TAB_VOTE, "Mobile.Message.chatTabVote", "/static/images/icon-tab-vote.png", true, true, false, true),
+  makeTabDef(CHAT_TAB_TODO, "Mobile.Message.chatTabTodo", "/static/images/icon-tab-todo.png", true, false, false, true, false, true),
+  makeTabDef(CHAT_TAB_SCHEDULE, "Mobile.Message.chatTabSchedule", "/static/images/icon-Calendar.png", true, false, false, true, false, true),
 ];
 
 /** 默认偏好：全量显示（与 2026-11-06 之前的写死行为逐字一致）。 */
@@ -175,6 +191,25 @@ export function readChatTabPrefs(): string[] {
     if (keys.length == 0) {
       return defaultChatTabKeys();
     }
+    // 旧版本已经保存过偏好：首次升级时补入新入口，之后尊重用户主动隐藏。
+    let migrated = "";
+    try { const rawMigration = uni.getStorageSync(TASK_TAB_MIGRATION_KEY); migrated = rawMigration != null ? `${rawMigration}` : ""; } catch (_error) {}
+    let voteMigrated = "";
+    try { const rawVote = uni.getStorageSync(VOTE_TAB_MIGRATION_KEY); voteMigrated = rawVote != null ? `${rawVote}` : ""; } catch (_error) {}
+    let changed = false;
+    if (migrated != "1") {
+      keys.push(CHAT_TAB_TASK);
+      changed = true;
+    }
+    if (voteMigrated != "1") {
+      keys.push(CHAT_TAB_VOTE);
+      changed = true;
+    }
+    if (changed) {
+      const next = normalizeChatTabKeys(keys);
+      try { uni.setStorageSync(TAB_PREF_KEY, JSON.stringify(next)); uni.setStorageSync(TASK_TAB_MIGRATION_KEY, "1"); uni.setStorageSync(VOTE_TAB_MIGRATION_KEY, "1"); } catch (_error) {}
+      return next;
+    }
     return normalizeChatTabKeys(keys);
   } catch (_error) {
     return defaultChatTabKeys();
@@ -186,6 +221,7 @@ export function saveChatTabPrefs(keys: string[]): string[] {
   const normalized = normalizeChatTabKeys(keys);
   try {
     uni.setStorageSync(TAB_PREF_KEY, JSON.stringify(normalized));
+    uni.setStorageSync(TASK_TAB_MIGRATION_KEY, "1");
   } catch (_error) {
     // 存储写满/无权限：不阻断用户当前操作，下次进页回落默认值
   }
@@ -195,7 +231,7 @@ export function saveChatTabPrefs(keys: string[]): string[] {
 /**
  * 可见性投影（对齐 PC {@code isTabAllowedIn} 的四条判据，逐条分开、各自 return）。
  *
- * ★三个参数都由调用方按会话算好传进来：本文件不认识会话对象，也不按 id 段位猜。
+ * ★四个参数都由调用方按会话算好传进来：本文件不认识会话对象，也不按 id 段位猜。
  * ★判据方向统一是「少显示」：算不出来时传 false（fail-open），宁可短暂多显示，
  *   也不要把普通会话的页签误藏（藏错的代价更大，且刷新即自愈）。
  */
@@ -204,14 +240,24 @@ export function isChatTabAllowedIn(
   isGroup: boolean,
   isAgentP2p: boolean,
   isSystemConv: boolean,
+  isChatBot: boolean = false,
 ): boolean {
+  if (def.key == CHAT_TAB_TASK && !canOpenChatTasks(isGroup, isSystemConv)) {
+    return false;
+  }
   if (def.groupOnly && !isGroup) {
+    return false;
+  }
+  if (def.hiddenInGroup && isGroup) {
     return false;
   }
   if (def.hiddenInAgentP2p && isAgentP2p) {
     return false;
   }
   if (def.hiddenInSystemConv && isSystemConv) {
+    return false;
+  }
+  if (def.hiddenInChatBot && isChatBot) {
     return false;
   }
   return true;

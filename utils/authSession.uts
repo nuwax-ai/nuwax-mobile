@@ -1,7 +1,7 @@
 import { invalidateImSession, notifyImSessionReady } from "@/utils/im/imSessionScope";
-import { markLoginCheckPending } from "@/utils/profileSetupGate";
+import { clearLoginCheckPending, markLoginCheckPending } from "@/utils/profileSetupGate";
 import { ACCESS_TOKEN, ACCESS_TOKEN_ORIGIN, EXPIRE_DATE } from "@/constants/home.constants";
-import { clearAuthSessionIdentity, prepareAuthSessionIdentity } from "@/utils/authSessionIdentity";
+import { clearAuthSessionIdentity, prepareAuthSessionIdentity, prepareCookieSessionIdentity } from "@/utils/authSessionIdentity";
 import { readStorageString } from "@/utils/readStorageString";
 import { getApiBaseUrl } from "@/constants/config";
 import { readCookie } from "@/utils/webCookie";
@@ -76,10 +76,41 @@ export function hasLoginSession(): boolean {
     // iOS getStorageSync 键不存在时可能抛「返回值为 undefined」（同 speechToken 处理）
   }
   // #ifdef H5 || WEB
-  return readCookie("ticket").length > 0;
+  // 生产浏览器 ticket 为 HttpOnly，document.cookie 读不到；登录成功时落的本地会话标记兜底。
+  return readCookie("ticket").length > 0 || hasH5CookieLoginSession();
   // #endif
   // #ifndef H5 || WEB
   return false;
+  // #endif
+}
+
+/** H5 生产浏览器 Cookie 会话本地标记（ticket 为 HttpOnly，JS 读不到）。 */
+export const H5_COOKIE_SESSION_KEY = "nuwax_h5_cookie_session";
+
+/** 是否存在 H5 生产浏览器 Cookie 会话标记（仅 H5 生效）。 */
+export function hasH5CookieLoginSession(): boolean {
+  // #ifdef H5 || WEB
+  return readStorageString(H5_COOKIE_SESSION_KEY) == "1";
+  // #endif
+  // #ifndef H5 || WEB
+  return false;
+  // #endif
+}
+
+/**
+ * H5 生产浏览器登录成功（Cookie ticket 会话）后建立本地会话标记并置引导待判标记。
+ *
+ * 生产浏览器不保存 token，但引导判定、未读徽标等依赖 hasLoginSession()；
+ * ticket 是 HttpOnly 读不到，不记录标记会把已登录用户整体判成未登录。
+ * 与 saveAccessToken 对齐：新会话号 + 清引导续接 + 置待判标记。
+ */
+export function markH5CookieLoginSession(): void {
+  // #ifdef H5 || WEB
+  invalidateImSession();
+  clearAuthSessionIdentity();
+  prepareCookieSessionIdentity();
+  uni.setStorageSync(H5_COOKIE_SESSION_KEY, "1");
+  markLoginCheckPending();
   // #endif
 }
 
@@ -96,8 +127,9 @@ export function saveAccessToken(token: string, expireDate: string = ""): void {
     invalidateImSession();
     clearAuthSessionIdentity();
     uni.removeStorageSync(EXPIRE_DATE);
-    // 新登录会话建立：置「待做新用户引导判定」标记（冷启动由 App onLaunch 清除，
-    // 见 utils/profileSetupGate.uts——只有登录页真实调了登录接口才会走到这）
+    // 换用 Bearer token 会话后旧的 Cookie 会话标记不再代表当前登录态。
+    uni.removeStorageSync(H5_COOKIE_SESSION_KEY);
+    // 新登录会话建立：置待检查引导标记；App 启动时还会为已有登录态补查助理。
     markLoginCheckPending();
   }
   uni.setStorageSync(ACCESS_TOKEN, token);
@@ -127,6 +159,8 @@ export function clearAccessToken(traceEvent: string = ""): void {
   // #endif
   uni.removeStorageSync(ACCESS_TOKEN_ORIGIN);
   uni.removeStorageSync(EXPIRE_DATE);
+  uni.removeStorageSync(H5_COOKIE_SESSION_KEY);
+  clearLoginCheckPending();
   clearAuthSessionIdentity();
 }
 

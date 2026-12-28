@@ -9,7 +9,7 @@ const scripts = resolve(root, 'scripts/packaging/android');
 // configure_app.py 在导入时读取 manifest.json 并要求 DCLOUD_APPKEY；这里只调用被测函数，不碰真实宿主。
 // 被测函数会像其它配置步骤一样往 stdout 打「✓ …」，所以只取最后一行的 JSON。
 function runPython(source: string, ...args: string[]): Record<string, any> {
-  const output = execFileSync('python3', ['-c', source, ...args], {
+  const output = execFileSync(/* @test-inputs scripts/packaging/android scripts/local_base_paths.py manifest.json nativeResources/android/res/xml/network_security_config.xml */ 'python3', ['-c', source, ...args], {
     cwd: root,
     encoding: 'utf8',
     env: { ...process.env, DCLOUD_APPKEY: 'fixture-app-key' },
@@ -171,8 +171,7 @@ print(json.dumps({
   });
 
   it('keeps the store build strict and the tester build capturable', () => {
-    const source = readFileSync(
-      resolve(root, 'nativeResources/android/res/xml/network_security_config.xml'), 'utf8');
+    const source = readFileSync('nativeResources/android/res/xml/network_security_config.xml', 'utf8');
     const baseConfig = source.match(/<base-config[^>]*>([\s\S]*?)<\/base-config>/)?.[0] ?? '';
     // 一旦声明了本配置，明文开关以 cleartextTrafficPermitted 为准；必须与基座的 usesCleartextTraffic="true" 一致。
     expect(baseConfig).toContain('cleartextTrafficPermitted="true"');
@@ -181,17 +180,17 @@ print(json.dumps({
     expect(source).toMatch(/<debug-overrides>[\s\S]*<certificates src="user" \/>/);
 
     // 云打包：根清单引用 nativeResources/android/res 下的同一份配置。
-    expect(readFileSync(resolve(root, 'AndroidManifest.xml'), 'utf8'))
+    expect(readFileSync('AndroidManifest.xml', 'utf8'))
       .toContain('<application android:networkSecurityConfig="@xml/network_security_config" />');
 
-    const configureApp = readFileSync(resolve(scripts, 'configure_app.py'), 'utf8');
+    const configureApp = readFileSync('scripts/packaging/android/configure_app.py', 'utf8');
     expect(configureApp).toContain('configure_network_security_config(PROJ)');
 
-    const tester = readFileSync(resolve(scripts, 'build_tester_release_apk.sh'), 'utf8');
+    const tester = readFileSync('scripts/packaging/android/build_tester_release_apk.sh', 'utf8');
     expect(tester).toContain('NUWAX_ANDROID_TRUST_USER_CA="${NUWAX_ANDROID_TRUST_USER_CA:-1}"');
     expect(tester).toContain('--expect-user-ca');
 
-    const store = readFileSync(resolve(scripts, 'build_store_release.sh'), 'utf8');
+    const store = readFileSync('scripts/packaging/android/build_store_release.sh', 'utf8');
     expect(store).toContain('export NUWAX_ANDROID_TRUST_USER_CA=0');
     expect(store).toContain('check_apk_network_security.py" "$APK_DEST" --forbid-user-ca');
     expect(store).toContain('check_apk_network_security.py" "$AAB_DEST" --forbid-user-ca');

@@ -16,9 +16,7 @@ function platformSource(source: string, platforms = ['APP', 'APP-ANDROID']) {
     return active[active.length - 1];
   }).join('\n');
 }
-function evaluate(file: string, names: string[], context: object, platforms?: string[]) {
-  let source = readFileSync(file, 'utf8');
-  if (file.endsWith('.uvue')) source = source.split('<script setup lang="uts">')[1].split('</script>')[0];
+function evaluate(source: string, names: string[], context: object, platforms?: string[]) {
   source = platformSource(source, platforms)
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '')
     .replace(/^export /gm, '');
@@ -31,23 +29,46 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
   const storage: Record<string, unknown> = { token: initialToken };
   const context: any = {
     ref: (value: unknown) => ({ value }),
+    provide: vi.fn(), MESSAGE_SHELL_OWNER: 'nuwaxMessageShellOwner', recordMessageNavigation: vi.fn(),
     ACCESS_TOKEN: 'token', hasAppPrivacyConsent: () => accepted,
     nextTick: (callback: () => void) => ticks.push(callback),
+    watch: (source: () => any, callback: (value: any) => void, options?: { immediate?: boolean }) => {
+      if (options != null && options.immediate == true) callback(source());
+    },
     CUSTOM_TAB_BAR_ENABLED: true, closeAllPopups: vi.fn(), trackDiagnostic: vi.fn(),
     TENANT_CONFIG_INFO: 'TENANT_CONFIG_INFO',
     getCurrentPages: () => routes.map(route => ({ route })),
+    eventBus: { on: vi.fn(), off: vi.fn() },
+    IM_SESSION_READY: 'im_session_ready',
+    prefetchLoginGuideStep: vi.fn(),
+    consumePendingIncomingShare: vi.fn(async () => false),
+    hasPendingIncomingShare: vi.fn(() => false),
+    isIncomingShareOpening: vi.fn(() => false),
     uni: {
       getStorageSync: (name: string) => storage[name], reLaunch: vi.fn(), navigateBack: vi.fn(), switchTab: vi.fn(),
+      navigateTo: vi.fn(),
+      setStorageSync: (name: string, value: unknown) => { storage[name] = value; },
+      removeStorageSync: (name: string) => { delete storage[name]; },
     },
   };
-  Object.assign(context, evaluate('utils/appEntryState.uts', [
+  Object.assign(context, evaluate(readFileSync('utils/profileSetupGate.uts', 'utf8'), [
+    'markLoginCheckPending', 'peekLoginCheckPending', 'clearLoginCheckPending',
+    'saveLoginGuideResumeUrl', 'peekLoginGuideResumeUrl',
+  ], context, platforms));
+  context.isAppInBackground = () => false;
+  context.LOGIN_GUIDE_FAILED = -1;
+  context.LOGIN_GUIDE_NONE = 0;
+  context.resolveLoginGuideStep = vi.fn(() => Promise.resolve(0));
+  context.loginGuideUrlForStep = (step: number) =>
+    step == 1 ? '/pages/login-guide/login-guide?step=1&assistant=0' : '';
+  Object.assign(context, evaluate(readFileSync('utils/appEntryState.uts', 'utf8'), [
     'appEntryStage', 'appEntryLoginReturn', 'attachAppEntry', 'detachAppEntry',
     'resolveAppEntryStage', 'activateAppEntryMain', 'hasAppEntryToken',
-    'isAppEntryLogin', 'showAppEntryLogin', 'takeAppEntryColdStart',
+    'isAppEntryLogin', 'showAppEntryLogin', 'takeAppEntryColdStart', 'markAppEntryReady', 'isAppEntryMainReady',
   ], context, platforms));
   // 底栏版本在模块加载时读租户配置缓存（applyCachedMainTabEdition），缓存读取用真实实现。
-  Object.assign(context, evaluate('utils/workCommercial.uts', ['readCachedWorkCommercialEdition'], context, platforms));
-  Object.assign(context, evaluate('utils/mainTabNavigation.uts', [
+  Object.assign(context, evaluate(readFileSync('utils/workCommercial.uts', 'utf8'), ['readCachedWorkCommercialEdition'], context, platforms));
+  Object.assign(context, evaluate(readFileSync('utils/mainTabNavigation.uts', 'utf8'), [
     'MAIN_TAB_PATHS', 'isMainTabPath', 'mainTabPathOnly', 'selectMainTab', 'selectMainTabPath',
     'switchMainTab', 'resolveMainTabPagePath', 'mainTabActivePath',
   ], context, platforms));
@@ -55,10 +76,10 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
   context.mobileLoginDestination = (url: string, back: string) => url.includes('?redirect=')
     ? url : `${url}?redirect=${encodeURIComponent(back || '/pages/message/message')}`;
   // 登录链路诊断的事件名与记录函数用真实实现，最底层的 trackDiagnostic 是上面的桩。
-  Object.assign(context, evaluate('utils/diagnostics/authTrace.uts', [
+  Object.assign(context, evaluate(readFileSync('utils/diagnostics/authTrace.uts', 'utf8'), [
     'AUTH_TRACE_LOGIN_REDIRECT', 'AUTH_TRACE_LOGIN_REDIRECT_SKIPPED', 'trackAuthLifecycle',
   ], context, platforms));
-  Object.assign(context, evaluate('utils/authNavigation.uts', [
+  Object.assign(context, evaluate(readFileSync('utils/authNavigation.uts', 'utf8'), [
     'redirectToLoginOnce', 'isOnLoginPage',
   ], context, platforms));
   return {
@@ -113,9 +134,30 @@ describe('根页面冷启动生命周期', () => {
     api.routeIncomingQrLogin = vi.fn(() => false);
     api.scheduleImPushAfterLogin = vi.fn();
     api.schedulePushBackgroundGuideAfterLogin = vi.fn();
-    const page = evaluate('pages/tab-shell/tab-shell.uvue', ['acceptPrivacy', 'pageVisible'], api);
+    const shell = readFileSync('pages/tab-shell/tab-shell.uvue', 'utf8').split('<script setup lang="uts">')[1].split('</script>')[0];
+    const page = evaluate(shell, ['acceptPrivacy', 'pageVisible'], api);
     return { ...f, hooks, callbacks, page };
   }
+  it('推送只在当前根页实际就绪且已经进入主界面时放行', () => {
+    const f = root(true, 'token');
+    f.hooks.onLoad({}); f.hooks.onShow();
+    expect(f.api.isAppEntryMainReady()).toBe(false);
+    f.hooks.onReady();
+    expect(f.api.isAppEntryMainReady()).toBe(true);
+    f.api.showAppEntryLogin('');
+    expect(f.api.isAppEntryMainReady()).toBe(false);
+    const next = f.api.attachAppEntry();
+    f.hooks.onReady();
+    expect(f.api.isAppEntryMainReady()).toBe(false);
+    f.api.markAppEntryReady(next);
+    f.hooks.onUnload();
+    const owner = f.api.provide.mock.calls[0][1];
+    expect(owner).not.toBe(next);
+    expect(f.api.recordMessageNavigation.mock.calls).toEqual([['load', owner], ['show', owner], ['unload', owner]]);
+    expect(f.api.isAppEntryMainReady()).toBe(true);
+    f.api.detachAppEntry(next);
+    expect(f.api.isAppEntryMainReady()).toBe(false);
+  });
   it.each(['', 'saved-token'])('普通冷启动 Token=%s 不进行跨页面跳转，首屏不等接口', token => {
     const f = root(true, token);
     f.hooks.onLoad({}); f.hooks.onShow(); f.hooks.onReady(); f.settle();
@@ -144,5 +186,14 @@ describe('根页面冷启动生命周期', () => {
     f.hooks.onUnload(); f.consent(); f.callbacks[0](true); f.settle();
     expect(f.api.appEntryStage.value).toBe('privacy');
     expect(f.api.scheduleImPushAfterLogin).not.toHaveBeenCalled();
+  });
+  it('登录成功广播会话就绪时预取引导判定，不遮挡首页', () => {
+    const f = root(true, '');
+    f.hooks.onLoad({}); f.hooks.onShow(); f.hooks.onReady(); f.settle();
+    const onReady = f.api.eventBus.on.mock.calls.find((call: any[]) => call[0] == 'im_session_ready');
+    expect(onReady).toBeTruthy();
+    expect(f.page.pageVisible.value).toBe(true);
+    onReady![1]({});
+    expect(f.api.prefetchLoginGuideStep).toHaveBeenCalledOnce();
   });
 });

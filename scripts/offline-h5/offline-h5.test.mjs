@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
-import { digest, RESOURCE_LIST_FILE, verifyResourcePackage } from './package-files.mjs';
+import { assertSourceUnchanged, digest, RESOURCE_LIST_FILE, sourceFingerprint, sourceSnapshot, verifyResourcePackage } from './package-files.mjs';
+import { nestedCompilerEnv, sanitizeCompileOutput } from './compile-output.mjs';
 const require = createRequire(import.meta.url);
 const hx = process.env.HX_APP_ROOT || '/Applications/HBuilderX.app/Contents/HBuilderX';
 const { transformSync } = require(path.join(hx, 'plugins/uniapp-cli-vite/node_modules/esbuild'));
@@ -441,4 +442,76 @@ test('native resource errors preserve local ready; entry errors still fall back'
   vm.runInNewContext(handlerJs, sandbox);
   sandbox.handleDocumentError({ detail: { fullUrl: 'file:///app/static/app/offline-h5/index.html?a=1#/chat', errCode: 100002 } });
   assert.equal(session.phase, 'loading-remote');
+});
+
+test('nested H5 compile output cannot be mistaken for the outer App compile result', () => {
+  // HBuilderX 按子进程 stdout 行判断外层 App 编译状态（Build complete / Build failed …）。
+  const outerMarkers = [
+    'Build complete.', 'DONE  Build complete.', 'hot updated', 'DONE  Restart required.',
+    'Build failed with errors.', 'Build optimizing', '正在编译中...', 'Compiling...',
+    '%HXRunUniAPPPluginName%', '%AndroidClassStart%', '%AndroidClassEnd%',
+    '本次代码变更，编译结果未发生变化，跳过同步手机端程序文件。',
+    'The compilation outcome remains unchanged; there is no need to synchronize.',
+  ];
+  for (const marker of outerMarkers) {
+    const sanitized = sanitizeCompileOutput(marker + ' tail');
+    assert.ok(sanitized.startsWith('[offline-h5] '));
+    for (const candidate of outerMarkers) assert.equal(sanitized.includes(candidate), false, `${marker} -> ${candidate}`);
+    assert.equal(sanitized.trim().startsWith('- '), false);
+  }
+  assert.equal(sanitizeCompileOutput('- Local: http://localhost:5173/').trim().startsWith('- Local:'), false);
+  assert.equal(sanitizeCompileOutput('- Network: http://192.168.1.2:5173/').trim().startsWith('- Network:'), false);
+});
+
+test('nested H5 compile env drops outer App session variables but keeps explicit overrides', () => {
+  const env = nestedCompilerEnv({
+    PATH: '/bin', HX_APP_ROOT: '/hx', UNI_APP_PLATFORM: 'android', UNI_APP_PACK_TYPE: 'release',
+    UNI_SOCKET_PORT: '1234', HX_RUN_DEVICE_TYPE: 'android', HX_DEPENDENCIES_DIR: '/cache/app',
+    UNI_PLATFORM: 'app', UNI_OUTPUT_DIR: '/app/out', UNI_APPID: '__UNI__8BF05E4',
+  }, { UNI_PLATFORM: 'h5', UNI_OUTPUT_DIR: '/web/out' });
+  assert.equal(env.PATH, '/bin');
+  assert.equal(env.HX_APP_ROOT, '/hx');
+  assert.equal(env.UNI_PLATFORM, 'h5');
+  assert.equal(env.UNI_OUTPUT_DIR, '/web/out');
+  for (const key of ['UNI_APP_PLATFORM', 'UNI_APP_PACK_TYPE', 'UNI_SOCKET_PORT', 'HX_RUN_DEVICE_TYPE', 'HX_DEPENDENCIES_DIR', 'UNI_APPID']) {
+    assert.equal(key in env, false, key);
+  }
+});
+
+test('其他工作区和 Vite 临时配置不会触发离线包重建', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'offline-h5-source-'));
+  try {
+    fs.writeFileSync(path.join(root, 'app.uts'), 'source');
+    const before = sourceSnapshot(root);
+    fs.mkdirSync(path.join(root, '.claude/worktrees/other/pages'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.claude/worktrees/other/pages/page.uts'), 'unrelated');
+    const temporary = path.join(root, 'vite.config.mjs.timestamp-1798091097931-53b165d246f55.mjs');
+    fs.writeFileSync(temporary, 'temporary');
+    assert.equal(sourceFingerprint(root), before.fingerprint);
+    assert.doesNotThrow(() => assertSourceUnchanged(before, sourceSnapshot(root)));
+    fs.rmSync(temporary);
+    assert.equal(sourceFingerprint(root), before.fingerprint);
+    // 不能把普通项目配置文件也当作临时文件排除。
+    fs.writeFileSync(path.join(root, 'vite.config.mjs'), 'config');
+    assert.notEqual(sourceFingerprint(root), before.fingerprint);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('真实源码增删改会中止并在错误中列出变化文件', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'offline-h5-source-'));
+  try {
+    fs.writeFileSync(path.join(root, 'changed.uts'), 'before');
+    fs.writeFileSync(path.join(root, 'deleted.uvue'), 'before');
+    const before = sourceSnapshot(root);
+    fs.writeFileSync(path.join(root, 'changed.uts'), 'after');
+    fs.rmSync(path.join(root, 'deleted.uvue'));
+    fs.writeFileSync(path.join(root, 'added.js'), 'new');
+    assert.throws(() => assertSourceUnchanged(before, sourceSnapshot(root)), error => {
+      assert.match(error.message, /源码在编译期间发生变化/);
+      assert.match(error.message, /修改: changed\.uts/);
+      assert.match(error.message, /删除: deleted\.uvue/);
+      assert.match(error.message, /新增: added\.js/);
+      return true;
+    });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

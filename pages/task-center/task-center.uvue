@@ -1,0 +1,1602 @@
+<template>
+  <view class="tasks-page">
+    <custom-nav-bar :title="t('Mobile.TaskCenter.taskAi')" hasSafetyZone :show-back="true" />
+    <view class="tasks-tabs">
+      <view class="tasks-tab" @click="selectTab(0)">
+        <text class="tasks-tab-label" :class="tab == 0 ? 'tasks-tab-label--on' : ''">
+          {{ t("Mobile.TaskCenter.executions") }}
+        </text>
+        <view v-if="tab == 0" class="tasks-tab-line" />
+      </view>
+      <view class="tasks-tab" @click="selectTab(1)">
+        <text class="tasks-tab-label" :class="tab == 1 ? 'tasks-tab-label--on' : ''">
+          {{ t("Mobile.TaskCenter.automation") }}
+        </text>
+        <view v-if="tab == 1" class="tasks-tab-line" />
+      </view>
+      <view v-if="tab == 1 && sourceConvId.length == 0" class="tasks-add" @click="openCreate">
+        <svg-icon name="icon-Plus" size="20" unit="px" color="#141416" />
+      </view>
+    </view>
+    <!-- 原生分页识别横滑，两个列表独立保留纵向滚动位置。 -->
+    <swiper class="tasks-pager" :current="tab" :circular="false" :duration="220" @change="onTaskSwiperChange">
+      <swiper-item v-for="paneIndex in taskPaneIndexes" :key="paneIndex" class="tasks-pager-item">
+        <scroll-view
+          :key="paneIndex + '-' + pullVersion"
+          class="tasks-scroll"
+          direction="vertical"
+          :show-scrollbar="false"
+          :lower-threshold="240"
+          :refresher-enabled="loaded"
+          :refresher-triggered="paneIndex == 1 && refreshing"
+          @refresherrefresh="onTaskRefresh(paneIndex)"
+          @scrolltolower="onTaskScrollLower(paneIndex)"
+          @click="menuRuleId = ''"
+        >
+          <view v-if="loading && !loaded" class="tasks-empty">
+            <text class="tasks-empty-text">{{ t("Mobile.Common.loading") }}</text>
+          </view>
+          <view v-else-if="paneIndex == 0 ? runsFailed : rulesFailed" class="tasks-empty" @click="reload">
+            <text class="tasks-empty-text">{{ t("Mobile.TaskCenter.loadFailed") }}</text>
+          </view>
+          <view v-else-if="paneIndex == 0">
+            <view v-if="runs.length == 0" class="tasks-empty">
+              <text class="tasks-empty-text">{{ t("Mobile.Common.noData") }}</text>
+            </view>
+            <view v-for="(row, index) in runs" :key="row.key">
+              <text v-if="row.section.length > 0" class="tasks-section">{{ row.section }}</text>
+              <view class="tasks-run" hover-class="tasks-row--pressed" @click="onRunClick(row)"
+                @touchstart="rememberRunTouch($event)" @longpress="openRunMenu(row)">
+                <view class="tasks-run-inner">
+                  <view v-if="index > 0 && row.section.length == 0" class="tasks-divider" />
+                  <view class="tasks-run-main">
+                    <view v-if="row.running || row.status == 'FAILED' || row.pinned || row.collected" class="tasks-mark">
+                      <svg-icon v-if="row.running" name="icon-Loader" size="12" unit="px" color="#8b8e96" />
+                      <svg-icon v-else-if="row.status == 'FAILED'" name="icon-waring" size="12" unit="px" color="#e54d4d" />
+                      <image v-else-if="row.pinned" :src="pinIcon" class="tasks-pin" mode="aspectFit" />
+                      <svg-icon v-else name="icon-Star-fill" size="11" unit="px" color="#faad14" />
+                    </view>
+                    <text class="tasks-run-title" :lines="1">{{ row.title.length > 0 ? row.title : t("Mobile.Conversation.unnamed") }}</text>
+                    <text v-if="row.running" class="tasks-running">{{ t("Mobile.TaskCenter.running") }}</text>
+                  </view>
+                  <text class="tasks-time">{{ row.time }}</text>
+                </view>
+              </view>
+            </view>
+            <!-- 末页保留相同高度，避免滚到底时因内容缩短而回弹。 -->
+            <view v-if="runs.length > 0 || hasMoreRuns" class="tasks-more tasks-footer" @click="loadMore">
+              <text v-if="hasMoreRuns" class="tasks-more-text">{{ appending ? t("Mobile.Common.loading") : t("Mobile.TaskCenter.loadMore") }}</text>
+            </view>
+          </view>
+          <view v-else>
+            <view v-if="rules.length == 0" class="tasks-empty">
+              <text class="tasks-empty-text">{{ t("Mobile.TaskCenter.noAutomation") }}</text>
+              <view class="tasks-empty-create" @click="onEmptyCreate">
+                <text class="tasks-empty-create-text">{{ t("Mobile.TaskCenter.newAutomation") }}</text>
+              </view>
+            </view>
+            <view
+              v-for="(row, index) in rules"
+              :key="row.id"
+              class="tasks-rule"
+              hover-class="tasks-row--pressed"
+              @click="onRuleClick(row)"
+            >
+              <view class="tasks-rule-main">
+                <view v-if="index > 0" class="tasks-divider" />
+                <text class="tasks-rule-title" :class="row.paused ? 'tasks-rule-title--paused' : ''" :lines="1">
+                  {{ row.title }}
+                </text>
+                <text v-if="row.running" class="tasks-running">{{ t("Mobile.TaskCenter.running") }}</text>
+                <text v-else-if="row.status == 'FAIL' || row.status == 'OVERFLOW_MAX_EXEC_TIMES'" class="tasks-rule-error">{{ t("Mobile.TaskCenter.failed") }}</text>
+                <text v-else-if="row.status == 'COMPLETE'" class="tasks-rule-frequency-text">{{ t("Mobile.ImVote.statusEnded") }}</text>
+                <text v-if="row.description.length > 0" class="tasks-rule-description" :lines="2">
+                  {{ row.description }}
+                </text>
+                <view class="tasks-rule-frequency">
+                  <svg-icon name="icon-Clock" size="14" unit="px" color="#9b9ba4" />
+                  <text class="tasks-rule-frequency-text">{{ row.frequency }}</text>
+                  <text v-if="!row.running && !row.paused && row.latest.length == 0" class="tasks-rule-frequency-text" :lines="1">
+                    · {{ t("Mobile.TaskCenter.noRuns") }}
+                  </text>
+                  <text v-if="row.paused" class="tasks-rule-frequency-text">
+                    · {{ t("Mobile.TaskCenter.paused") }}
+                  </text>
+                </view>
+              </view>
+              <view class="tasks-rule-menu" @click.stop="openRuleMenu(row, $event)">
+                <view class="tasks-dots"><view class="tasks-dot" /><view class="tasks-dot" /><view class="tasks-dot" /></view>
+              </view>
+            </view>
+          </view>
+        </scroll-view>
+      </swiper-item>
+    </swiper>
+
+    <view v-if="runMenuOpen" class="tasks-menu-layer" @click="runMenuOpen = false">
+      <view class="tasks-rule-pop" :style="{ top: menuTop + 'px' }" @click.stop>
+        <view v-for="(label, index) in runLabels" :key="index" class="tasks-action" @click.stop="chooseRunAction(index)">
+          <view v-if="index == 3" class="tasks-divider" />
+          <svg-icon :name="actionIcons[index]" size="17" unit="px" :color="index == 4 ? '#e54d4d' : '#202027'" />
+          <text class="tasks-rule-pop-text tasks-action-label" :class="index == 4 ? 'tasks-rule-pop-text--delete' : ''">{{ label }}</text>
+        </view>
+      </view>
+    </view>
+
+    <!-- 浮出列表，避免 Android scroll-view 裁掉跨行菜单。 -->
+    <view v-if="menuRuleId.length > 0" class="tasks-menu-layer" @click="menuRuleId = ''">
+      <view class="tasks-rule-pop" :style="{ top: menuTop + 'px' }" @click.stop>
+        <view class="tasks-rule-pop-item" @click="chooseRuleAction(menuRow, 0)">
+          <text class="tasks-rule-pop-text">{{ t("Mobile.TaskCenter.edit") }}</text>
+        </view>
+        <view class="tasks-rule-pop-item" @click="chooseRuleAction(menuRow, 1)">
+          <text class="tasks-rule-pop-text">{{ t("Mobile.TaskCenter.test") }}</text>
+        </view>
+        <view class="tasks-rule-pop-item" @click="chooseRuleAction(menuRow, 2)">
+          <text class="tasks-rule-pop-text">
+            {{ menuRow.stopped ? t("Mobile.TaskCenter.enable") : t("Mobile.TaskCenter.pause") }}
+          </text>
+        </view>
+        <view class="tasks-rule-pop-item" @click="chooseRuleAction(menuRow, 3)">
+          <text class="tasks-rule-pop-text tasks-rule-pop-text--delete">
+            {{ t("Mobile.Common.delete") }}
+          </text>
+        </view>
+      </view>
+    </view>
+
+    <uni-modal-popup
+      ref="editorPopup"
+      custom-style="border-top-left-radius: 28px; border-top-right-radius: 28px; overflow: hidden;"
+      overlay-style="background-color: rgba(20,20,29,0.32);"
+      position="bottom"
+      height="87%"
+      :show-header="false"
+      :body-scroll="false"
+      :mask-click="false"
+      :round="true"
+      :close-on-slide-down="false"
+      :z-index="1200"
+    >
+      <view class="tasks-editor">
+        <view class="tasks-editor-header">
+          <text class="tasks-editor-title">
+            {{
+              editing == null
+                ? t("Mobile.TaskCenter.createAutomation")
+                : t("Mobile.TaskCenter.editAutomation")
+            }}
+          </text>
+          <view class="tasks-editor-close" @click="closeEditor">
+            <svg-icon name="icon-X" size="18" unit="px" color="#9798a0" />
+          </view>
+        </view>
+        <scroll-view class="tasks-editor-scroll" direction="vertical" :show-scrollbar="false">
+          <text class="tasks-field-label">{{ t("Mobile.TaskCenter.name") }}</text>
+          <input
+            class="tasks-input"
+            v-model="draftName"
+            :placeholder="t('Mobile.TaskCenter.name')"
+            :maxlength="100"
+          />
+          <text class="tasks-field-label">{{ t("Mobile.TaskCenter.prompt") }}</text>
+          <view v-if="draftTargetType == 'Agent'" class="tasks-prompt-box">
+            <textarea
+              class="tasks-prompt"
+              v-model="draftPrompt"
+              :placeholder="t('Mobile.TaskCenter.newTaskHint')"
+              :maxlength="-1"
+            />
+            <view class="tasks-model">
+              <l-icon name="lighting-circle" size="14px" color="#53535d" />
+              <text class="tasks-model-label">{{ t("Mobile.TaskCenter.defaultModel") }}</text>
+            </view>
+          </view>
+          <view v-else class="tasks-prompt-box">
+            <text class="tasks-rule-description">{{ t("Mobile.TaskCenter.workflowPrompt") }}</text>
+          </view>
+          <text class="tasks-field-label">{{ t("Mobile.TaskCenter.frequency") }}</text>
+          <view class="tasks-segments">
+            <view
+              class="tasks-segment"
+              :class="draftMode == 'cycle' ? 'tasks-segment--on' : ''"
+              @click="draftMode = 'cycle'"
+            >
+              <text class="tasks-segment-text" :class="draftMode == 'cycle' ? 'tasks-segment-text--on' : ''">
+                {{ t("Mobile.TaskCenter.cycle") }}
+              </text>
+            </view>
+            <view
+              class="tasks-segment"
+              :class="draftMode == 'interval' ? 'tasks-segment--on' : ''"
+              @click="draftMode = 'interval'"
+            >
+              <text class="tasks-segment-text" :class="draftMode == 'interval' ? 'tasks-segment-text--on' : ''">
+                {{ t("Mobile.TaskCenter.interval") }}
+              </text>
+            </view>
+            <view
+              class="tasks-segment"
+              :class="draftMode == 'once' ? 'tasks-segment--on' : ''"
+              @click="draftMode = 'once'"
+            >
+              <text class="tasks-segment-text" :class="draftMode == 'once' ? 'tasks-segment-text--on' : ''">
+                {{ t("Mobile.TaskCenter.once") }}
+              </text>
+            </view>
+          </view>
+          <view class="tasks-picker-panel">
+            <view v-if="draftMode == 'custom'" class="tasks-picker-row">
+              <text class="tasks-picker-text">{{ t("Mobile.TaskCenter.unknownSchedule") }}</text>
+            </view>
+            <view v-if="draftMode == 'cycle'" class="tasks-pickers">
+              <picker :range="cycleLabels" :value="cycleIndex" @change="onCycleChange">
+                <view class="tasks-picker-row">
+                  <text class="tasks-picker-text">{{ cycleLabels[cycleIndex] }}</text>
+                  <svg-icon name="icon-a-Chevrondown" size="16" unit="px" color="#92929c" />
+                </view>
+              </picker>
+              <picker
+                v-if="cycleIndex == 1"
+                :range="weekdayLabels"
+                :value="draftWeekday"
+                @change="onWeekdayChange"
+              >
+                <view class="tasks-picker-row">
+                  <text class="tasks-picker-text">{{ weekdayLabels[draftWeekday] }}</text>
+                  <svg-icon name="icon-a-Chevrondown" size="16" unit="px" color="#92929c" />
+                </view>
+              </picker>
+              <picker
+                v-if="cycleIndex == 2"
+                :range="monthDayLabels"
+                :value="draftDay - 1"
+                @change="onMonthDayChange"
+              >
+                <view class="tasks-picker-row">
+                  <text class="tasks-picker-text">{{ t("Mobile.TaskCenter.dayOfMonth") }} {{ draftDay }}</text>
+                  <svg-icon name="icon-a-Chevrondown" size="16" unit="px" color="#92929c" />
+                </view>
+              </picker>
+            </view>
+            <picker
+              v-if="draftMode == 'interval'"
+              :range="intervalLabels"
+              :value="intervalIndex"
+              @change="onIntervalChange"
+            >
+              <view class="tasks-picker-row">
+                <text class="tasks-picker-text">{{ intervalLabels[intervalIndex] }}</text>
+                <svg-icon name="icon-a-Chevrondown" size="16" unit="px" color="#92929c" />
+              </view>
+            </picker>
+            <picker v-if="draftMode == 'once'" mode="date" :value="draftDate" @change="onDateChange">
+              <view class="tasks-picker-row">
+                <text class="tasks-picker-text">
+                  {{ draftDate.length > 0 ? draftDate : t("Mobile.TaskCenter.date") }}
+                </text>
+                <svg-icon name="icon-a-Chevrondown" size="16" unit="px" color="#92929c" />
+              </view>
+            </picker>
+            <picker
+              v-if="draftMode == 'cycle' || draftMode == 'once'"
+              :range="timeSlots"
+              :value="timeSlotIndex"
+              @change="onTimeChange"
+            >
+              <view class="tasks-picker-row">
+                <text class="tasks-picker-text">{{ draftTime }}</text>
+                <svg-icon name="icon-Clock" size="16" unit="px" color="#9b9ba4" />
+              </view>
+            </picker>
+          </view>
+        </scroll-view>
+        <view class="tasks-editor-actions">
+          <view class="tasks-button tasks-button--cancel" @click="closeEditor">
+            <text class="tasks-button-label">{{ t("Mobile.Common.cancel") }}</text>
+          </view>
+          <view
+            class="tasks-button tasks-button--primary"
+            :class="saving || draftName.trim().length == 0 ? 'tasks-button--disabled' : ''"
+            @click="saveRule"
+          >
+            <text class="tasks-button-label tasks-button-label--primary">
+              {{ editing == null ? t("Mobile.TaskCenter.create") : t("Mobile.Common.save") }}
+            </text>
+          </view>
+        </view>
+      </view>
+    </uni-modal-popup>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, onUnmounted, type ComponentPublicInstance } from "vue";
+import { onLoad, onShow, onHide } from "@dcloudio/uni-app";
+import { t as translateFn, emptyI18nParams, toI18nParams } from "@/utils/i18n";
+import { apiSpaceList } from "@/servers/space";
+import { apiTenantConfig } from "@/servers/account";
+import { apiImConvDetail } from "@/servers/im";
+import { chatTaskScope, readChatPeerAgentId } from "@/utils/taskCenterEntry";
+import { readCachedTenantConfig, readDefaultIMAgentId, readDefaultIMAgentUserId, resolveDefaultIMAgentId } from "@/utils/tenantAgentConfig";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { chooseTaskAction, taskActionLabels, TASK_CONVERSATION_CHANGED } from "@/utils/taskConversationActions";
+import eventBus from "@/utils/eventBus";
+import pinIcon from "@/static/icons/pin.svg";
+import { taskConversationPage, TaskRun } from "@/utils/taskConversation";
+import { taskDayOffset, latestBoundLogId, nextTaskSlot, taskClockText, taskDateText, taskField as read, taskTimestamp } from "@/utils/taskExecution";
+import {
+  apiTaskCenterAgentList,
+  apiTaskCenterCreate,
+  apiTaskCenterUpdate,
+  apiTaskCenterExecute,
+  apiTaskCenterEnable,
+  apiTaskCenterCancel,
+  apiTaskCenterDelete,
+  apiTaskCenterLogList,
+} from "@/servers/task-center";
+import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { jumpToAgentDetailPage } from "@/utils/commonBusiness";
+import { formatListTimeAgo } from "@/utils/common";
+import { TaskCenterSchedule, taskCenterCron, taskCenterScheduleForEdit } from "@/utils/taskCenterSchedule";
+import { cloneTaskCenterParams, copyTaskCenterParams } from "@/utils/taskCenterParams";
+
+const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+class TaskRule {
+  id: string = "";
+  title: string = "";
+  description: string = "";
+  frequency: string = "";
+  schedule: TaskCenterSchedule = new TaskCenterSchedule();
+  latest: string = "";
+  running: boolean = false;
+  status: string = "";
+  paused: boolean = false;
+  stopped: boolean = false;
+  raw: UTSJSONObject = new UTSJSONObject();
+}
+const tab = ref<number>(0);
+const taskPaneIndexes: number[] = [0, 1];
+let taskSwipeBlockUntil = 0;
+const loading = ref<boolean>(false);
+const appending = ref<boolean>(false);
+const loaded = ref<boolean>(false);
+const runsFailed = ref<boolean>(false);
+const rulesFailed = ref<boolean>(false);
+const refreshing = ref<boolean>(false);
+const pullVersion = ref<number>(0);
+const runs = ref<TaskRun[]>([] as TaskRun[]);
+const rules = ref<TaskRule[]>([] as TaskRule[]);
+const hasMoreRuns = ref<boolean>(false);
+let loadedChatCount = 0;
+const personalSpace = ref<any | null>(null);
+const defaultAgentId = ref<number>(0);
+const scopedAgentId = ref<number>(0);
+const executionAgentId = ref<number>(0);
+const sourceConvId = ref<string>("");
+let taskSession = "";
+const editorPopup = ref<ComponentPublicInstance | null>(null);
+const openingRule = ref<boolean>(false);
+const menuRuleId = ref<string>("");
+const menuRow = ref<TaskRule>(new TaskRule());
+const menuTop = ref<number>(0);
+const runMenuOpen = ref<boolean>(false);
+const runLabels = ref<string[]>([]);
+const actionIcons = ["icon-msg-pin", "icon-Folder", "icon-Star", "icon-Edit", "icon-a-trashcan"];
+let selectedRun = new TaskRun();
+const ruleActionBusy = ref<boolean>(false);
+const editing = ref<TaskRule | null>(null);
+const saving = ref<boolean>(false);
+const draftName = ref<string>("");
+const draftPrompt = ref<string>("");
+const draftTargetType = ref<string>("Agent");
+const draftMode = ref<string>("cycle");
+const draftCron = ref<string>("");
+const cycleIndex = ref<number>(0);
+const draftWeekday = ref<number>(0);
+const draftDay = ref<number>(1);
+const intervalIndex = ref<number>(1);
+const draftDate = ref<string>("");
+const draftTime = ref<string>("09:00");
+let originalOnceTimestamp = 0;
+let originalOnceDate = "";
+let originalOnceTime = "";
+let pageEpoch = 0;
+let testRefreshTimer = 0;
+let taskPollTimer = 0;
+const intervalValues: number[] = [30, 60, 120, 360, 720];
+const timeSlots: string[] = [] as string[];
+for (let i = 0; i < 48; i++)
+  timeSlots.push(`${Math.floor(i / 2)}`.padStart(2, "0") + ":" + (i % 2 == 0 ? "00" : "30"));
+const timeSlotIndex = computed((): number => {
+  const parts = draftTime.value.split(":");
+  const hour = parts.length > 0 ? parseInt(parts[0]) : 0;
+  const minute = parts.length > 1 ? parseInt(parts[1]) : 0;
+  return isNaN(hour) || isNaN(minute) ? 0 : Math.max(0, Math.min(47, hour * 2 + (minute >= 30 ? 1 : 0)));
+});
+const cycleLabels = computed((): string[] => [
+  t("Mobile.TaskCenter.daily"),
+  t("Mobile.TaskCenter.weekly"),
+  t("Mobile.TaskCenter.monthly"),
+]);
+const weekdayLabels = computed((): string[] => [
+  t("Mobile.TaskCenter.mon"),
+  t("Mobile.TaskCenter.tue"),
+  t("Mobile.TaskCenter.wed"),
+  t("Mobile.TaskCenter.thu"),
+  t("Mobile.TaskCenter.fri"),
+  t("Mobile.TaskCenter.sat"),
+  t("Mobile.TaskCenter.sun"),
+]);
+const intervalLabels = computed((): string[] => [
+  t("Mobile.TaskCenter.every30"),
+  t("Mobile.TaskCenter.every1h"),
+  t("Mobile.TaskCenter.every2h"),
+  t("Mobile.TaskCenter.every6h"),
+  t("Mobile.TaskCenter.every12h"),
+]);
+const monthDayLabels = computed((): string[] => {
+  const out: string[] = [];
+  for (let i = 1; i <= 31; i++) out.push(`${i}`);
+  return out;
+});
+function numberOf(value: any | null): number {
+  if (value == null) return 0;
+  const n = parseFloat(`${value}`);
+  return isNaN(n) ? 0 : n;
+}
+function objectRows(value: any | null): UTSJSONObject[] {
+  if (value == null) return [] as UTSJSONObject[];
+  try {
+    const text = typeof value == "string" ? `${value}` : JSON.stringify(value);
+    const parsed = JSON.parse<UTSJSONObject[]>(text);
+    return parsed != null && Array.isArray(parsed) ? parsed : ([] as UTSJSONObject[]);
+  } catch (_error) {
+    return [] as UTSJSONObject[];
+  }
+}
+function toast(message: string): void {
+  uni.showToast({ title: message, icon: "none" });
+}
+function popup(method: string): void {
+  const p = editorPopup.value;
+  if (p != null) p.$callMethod(method);
+}
+function fail(res: any | null, fallback: string): void {
+  // apiResMessage 形参是 UTSJSONObject?，来自 any 的响应要先强转。
+  const msg = apiResMessage(res as UTSJSONObject | null);
+  toast(msg.length > 0 ? msg : fallback);
+}
+function selectTab(value: number): void {
+  menuRuleId.value = "";
+  if (tab.value != value) refreshing.value = false;
+  tab.value = value;
+}
+function onTaskSwiperChange(event: UniSwiperChangeEvent): void {
+  const next = event.detail.current;
+  if (next < 0 || next >= taskPaneIndexes.length || next == tab.value) return;
+  // 横滑结束时屏蔽落点的行点击，避免刚切页就打开任务详情。
+  taskSwipeBlockUntil = Date.now() + 250;
+  selectTab(next);
+}
+function taskSwipeBlocksTap(): boolean {
+  return Date.now() < taskSwipeBlockUntil;
+}
+
+async function loadContext(epoch: number): Promise<boolean> {
+  defaultAgentId.value = 0;
+  const spaces = await apiSpaceList();
+  if (epoch != pageEpoch) return false;
+  if (apiResCode(spaces) != SUCCESS_CODE) return false;
+  const raw = apiResData<any>(spaces);
+  const rows = objectRows(raw);
+  personalSpace.value = null;
+  for (let i = 0; i < rows.length; i++) {
+    if (read(rows[i], "type") == "Personal") {
+      personalSpace.value = rows[i]["id"];
+      break;
+    }
+  }
+  try {
+    const config = await apiTenantConfig();
+    if (epoch != pageEpoch) return false;
+    if (apiResCode(config) == SUCCESS_CODE) {
+      const info = apiResData<any>(config);
+      if (info != null) defaultAgentId.value = numberOf((info as UTSJSONObject)["defaultAgentId"]);
+    }
+  } catch (_error) {}
+  return personalSpace.value != null;
+}
+function ruleFrom(raw: UTSJSONObject): TaskRule {
+  const row = new TaskRule();
+  row.raw = raw;
+  const latest = taskTimestamp(read(raw, "latestExecTime"));
+  if (latest > 0) row.latest = formatListTimeAgo(new Date(latest).toISOString());
+  row.id = read(raw, "id");
+  row.title = read(raw, "taskName");
+  const status = read(raw, "status");
+  row.status = status;
+  row.running = status == "EXECUTING";
+  row.paused = status == "CANCEL";
+  row.stopped = row.paused || status == "COMPLETE";
+  const params = cloneTaskCenterParams(raw["params"]);
+  row.description = read(params, "message");
+  if (row.description.length == 0) row.description = read(raw, "targetName");
+  const cron = read(raw, "cron");
+  const parsed = taskCenterScheduleForEdit(cron, numberOf(raw["maxExecTimes"]), read(raw, "lockTime"), status, latest);
+  row.schedule = parsed;
+  const labels = new Map<string, string | number>();
+  const time = `${parsed.hour}`.padStart(2, "0") + ":" + `${parsed.minute}`.padStart(2, "0");
+  if (parsed.period == "once") {
+    // 与编辑面板使用同一时区，避免将接口的 UTC 时间直接显示给用户。
+    row.frequency = t("Mobile.TaskCenter.once");
+    if (parsed.date.length > 0) row.frequency += " " + parsed.date + " " + time;
+  } else if (parsed.period == "daily") row.frequency = t("Mobile.TaskCenter.daily") + " " + time;
+  else if (parsed.period == "weekly") {
+    labels.set("weekday", weekdayLabels.value[parsed.weekday]);
+    row.frequency = translateFn("Mobile.TaskCenter.weeklyAt", toI18nParams(labels)) + " " + time;
+  } else if (parsed.period == "monthly") {
+    labels.set("day", parsed.day);
+    row.frequency = translateFn("Mobile.TaskCenter.monthlyAt", toI18nParams(labels)) + " " + time;
+  }
+  else if (parsed.period == "interval") {
+    const index = intervalValues.indexOf(parsed.intervalMinutes);
+    row.frequency = index >= 0 ? intervalLabels.value[index] : cron;
+  } else row.frequency = cron.length > 0 ? cron : t("Mobile.TaskCenter.noRuns");
+  return row;
+}
+async function loadRules(epoch: number = pageEpoch): Promise<boolean> {
+  if (!(executionAgentId.value > 0)) return false;
+  const res = await apiTaskCenterAgentList(executionAgentId.value);
+  if (epoch != pageEpoch || apiResCode(res) != SUCCESS_CODE) return false;
+  const items = objectRows(apiResData<any>(res));
+  const out: TaskRule[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const row = ruleFrom(items[i]);
+    if (row.id.length > 0) out.push(row);
+  }
+  out.sort((a: TaskRule, b: TaskRule): number => {
+    let at = taskTimestamp(read(a.raw, "modified"));
+    let bt = taskTimestamp(read(b.raw, "modified"));
+    if (at <= 0) at = taskTimestamp(read(a.raw, "created"));
+    if (bt <= 0) bt = taskTimestamp(read(b.raw, "created"));
+    return bt - at;
+  });
+  rules.value = out;
+  return true;
+}
+function updateRunSections(out: TaskRun[], prior: number, now: Date): void {
+  let previous = prior;
+  for (let i = 0; i < out.length; i++) {
+    const row = out[i];
+    const day = taskDayOffset(row.timestamp, now);
+    const section = day == 0 ? 0 : 1;
+    // 仅在“今天”切到历史任务时展示“更早”，纯历史列表不加标题。
+    row.section = "";
+    if (section == 0 && previous != 0) row.section = t("Mobile.Message.today");
+    if (section == 1 && previous == 0) row.section = t("Mobile.TaskCenter.earlier");
+    previous = section;
+    if (row.timestamp <= 0) continue;
+    const date = new Date(row.timestamp);
+    if (day < 2) {
+      row.time = (day == 0 ? t("Mobile.Message.today") : t("Mobile.Time.yesterday")) + " " + taskClockText(date);
+    } else {
+      const fields = new Map<string, string | number>();
+      fields.set("month", date.getMonth() + 1);
+      fields.set("day", date.getDate());
+      fields.set("year", date.getFullYear());
+      row.time = translateFn(date.getFullYear() == now.getFullYear() ? "Mobile.Time.monthDay" : "Mobile.Time.yearMonthDay", toI18nParams(fields));
+    }
+  }
+}
+function compareRuns(a: TaskRun, b: TaskRun, now: Date): number {
+  const todayA = taskDayOffset(a.timestamp, now) == 0;
+  const todayB = taskDayOffset(b.timestamp, now) == 0;
+  if (todayA != todayB) return todayA ? -1 : 1;
+  return b.timestamp - a.timestamp;
+}
+async function loadRuns(append: boolean, epoch: number = pageEpoch, refresh: boolean = false): Promise<boolean> {
+  const agentId = executionAgentId.value;
+  if (!(agentId > 0)) return false;
+  const seen = new Set<string>();
+  if (append) {
+    for (let i = 0; i < runs.value.length; i++) seen.add(runs.value[i].key);
+  }
+  const page = await taskConversationPage(agentId, append || refresh ? loadedChatCount : 0, seen, refresh);
+  if (epoch != pageEpoch || page == null) return false;
+  let out: TaskRun[] = [];
+  for (let i = 0; i < page.rows.length; i++) {
+    const row = page.rows[i];
+    if (!seen.has(row.key)) {
+      out.push(row);
+      seen.add(row.key);
+    }
+  }
+  const now = new Date();
+  out.sort((a: TaskRun, b: TaskRun): number => compareRuns(a, b, now));
+  if (refresh && !append && runs.value.length > 0) {
+    // 翻页时每批只追加在末尾；回页刷新不能按整个范围重新排序，否则视口会跳行。
+    const fresh = new Map<string, TaskRun>();
+    for (let i = 0; i < out.length; i++) fresh.set(out[i].key, out[i]);
+    const ordered: TaskRun[] = [];
+    for (let i = 0; i < runs.value.length; i++) {
+      const row = fresh.get(runs.value[i].key);
+      if (row != null) {
+        ordered.push(row);
+        fresh.delete(row.key);
+      }
+    }
+    for (let i = 0; i < out.length; i++) {
+      if (fresh.has(out[i].key)) ordered.push(out[i]);
+    }
+    out = ordered;
+  }
+  let previous = -1;
+  if (append && runs.value.length > 0) {
+    const last = runs.value[runs.value.length - 1];
+    previous = taskDayOffset(last.timestamp, now) == 0 ? 0 : 1;
+  }
+  updateRunSections(out, previous, now);
+  if (append) {
+    for (let i = 0; i < out.length; i++) runs.value.push(out[i]);
+  } else {
+    runs.value = out;
+  }
+  loadedChatCount = page.count;
+  hasMoreRuns.value = page.hasMore;
+  return true;
+}
+// 智能体会话的路由可能早于 IM 详情返回。未确定范围前不请求个人列表，也不开放新建。
+async function resolveTaskScope(epoch: number): Promise<boolean> {
+  const convId = sourceConvId.value;
+  if (!/^[0-9]+$/.test(convId)) return false;
+  try {
+    const res = await apiImConvDetail(convId, "", true);
+    if (epoch != pageEpoch || apiResCode(res) != SUCCESS_CODE) return false;
+    const data = apiResData<any>(res) as UTSJSONObject | null;
+    if (data == null || read(data, "convId") != convId || numberOf(data["convType"]) != 1) return false;
+    const config = readCachedTenantConfig();
+    const tag = read(data, "peerTag");
+    let agentId = readChatPeerAgentId(data);
+    const peer = read(data, "peerUserId");
+    if (agentId <= 0 && peer.length > 0 && peer == readDefaultIMAgentUserId(config)) {
+      agentId = readDefaultIMAgentId(config);
+    }
+    if (agentId <= 0) return false;
+    scopedAgentId.value = chatTaskScope(tag, agentId, readDefaultIMAgentId(config), numberOf(read(config, "defaultAgentId")));
+    executionAgentId.value = agentId;
+    sourceConvId.value = "";
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+async function reload(): Promise<void> {
+  if (loading.value) return;
+  loading.value = true;
+  const refreshRuns = loaded.value && !runsFailed.value;
+  const refreshRules = loaded.value && !rulesFailed.value;
+  const epoch = pageEpoch;
+  if (sourceConvId.value.length > 0) {
+    const resolved = await resolveTaskScope(epoch);
+    if (epoch != pageEpoch) return;
+    if (!resolved) {
+      runsFailed.value = true;
+      rulesFailed.value = true;
+      loading.value = false;
+      return;
+    }
+  } else if (executionAgentId.value <= 0) {
+    // 普通单聊的个人入口没有对端 Agent，使用租户默认 IM 助理。
+    const id = await resolveDefaultIMAgentId();
+    if (epoch != pageEpoch) return;
+    executionAgentId.value = id;
+  }
+  // 返回原页面复用上下文，刷新完成前保留列表、滚动容器和分页状态。
+  let rulesOK = false;
+  let runsOK = false;
+  try {
+    let context = loaded.value && personalSpace.value != null;
+    if (!context) context = await loadContext(epoch);
+    if (epoch != pageEpoch) return;
+  } catch (_error) {}
+  if (epoch != pageEpoch) return;
+  try {
+    rulesOK = await loadRules(epoch);
+  } catch (_error) {
+    rulesOK = false;
+  }
+  if (epoch != pageEpoch) return;
+  try {
+    runsOK = await loadRuns(false, epoch, refreshRuns);
+  } catch (_error) {
+    runsOK = false;
+  }
+  if (epoch != pageEpoch) return;
+  rulesFailed.value = !rulesOK && !refreshRules;
+  runsFailed.value = !runsOK && !refreshRuns;
+  if ((tab.value == 0 && refreshRuns && !runsOK) || (tab.value == 1 && refreshRules && !rulesOK)) {
+    toast(t("Mobile.TaskCenter.loadFailed"));
+  }
+  loaded.value = true;
+  loading.value = false;
+}
+async function loadMore(): Promise<void> {
+  if (tab.value != 0 || loading.value || !hasMoreRuns.value) return;
+  const epoch = pageEpoch;
+  loading.value = true;
+  appending.value = true;
+  try {
+    if (!(await loadRuns(true, epoch)) && epoch == pageEpoch) toast(t("Mobile.TaskCenter.loadFailed"));
+  } catch (_error) {
+    if (epoch == pageEpoch) toast(t("Mobile.TaskCenter.loadFailed"));
+  } finally {
+    if (epoch == pageEpoch) {
+      appending.value = false;
+      loading.value = false;
+    }
+  }
+}
+function openLog(id: string): void {
+  uni.navigateTo({ url: "/pages/task-center/result?id=" + encodeURIComponent(id) });
+}
+async function pullExample(): Promise<void> {
+  if (refreshing.value) return;
+  // 原生控件松手时已进入刷新态。跳转样例时页面会立即隐藏，
+  // 换掉本次下拉的控件，避免 true/false 同帧合并后返回仍停在刷新态。
+  if (tab.value == 0 || loading.value) {
+    pullVersion.value++;
+    if (!loading.value) uni.navigateTo({ url: "/pages/task-center/result?sample=1" });
+    return;
+  }
+  const epoch = pageEpoch;
+  refreshing.value = true;
+  try {
+    await reload();
+  } finally {
+    if (epoch == pageEpoch) refreshing.value = false;
+  }
+}
+
+function onTaskRefresh(paneIndex: number): void {
+  if (paneIndex == tab.value) pullExample();
+}
+function onTaskScrollLower(paneIndex: number): void {
+  if (paneIndex == 0 && paneIndex == tab.value) loadMore();
+}
+
+async function openLatest(row: TaskRule): Promise<void> {
+  if (menuRuleId.value.length > 0) {
+    menuRuleId.value = "";
+    return;
+  }
+  if (openingRule.value) return;
+  const params = cloneTaskCenterParams(row.raw["params"]);
+  const conversation = read(params, "conversationId");
+  const target = read(row.raw, "targetId");
+  if (row.latest.length == 0 && !row.running && numberOf(row.raw["execTimes"]) == 0) {
+    toast(t("Mobile.TaskCenter.noRuns"));
+    return;
+  }
+  if (read(row.raw, "targetType") != "Agent" || !(/^[1-9][0-9]*$/.test(conversation)) || !(/^[1-9][0-9]*$/.test(target))) {
+    toast(t("Mobile.TaskCenter.unbound"));
+    return;
+  }
+  // 日志按智能体所属空间存储，个人空间可能查不到。仅允许回到规则自己的会话。
+  const openConversation = (): void => {
+    jumpToAgentDetailPage(numberOf(target), numberOf(conversation));
+  };
+  if (row.running || personalSpace.value == null) {
+    openConversation();
+    return;
+  }
+  const epoch = pageEpoch;
+  openingRule.value = true;
+  const filter = new UTSJSONObject();
+  filter["spaceId"] = personalSpace.value;
+  filter["targetType"] = "Agent";
+  filter["targetId"] = target;
+  filter["from"] = "task_center";
+  filter["conversationId"] = conversation;
+  const body = new UTSJSONObject();
+  body["queryFilter"] = filter;
+  body["current"] = 1;
+  body["pageSize"] = 20;
+  try {
+    const res = await apiTaskCenterLogList(body);
+    if (epoch != pageEpoch) return;
+    if (apiResCode(res) != SUCCESS_CODE) {
+      openConversation();
+      return;
+    }
+    const data = apiResData<any>(res) as UTSJSONObject | null;
+    const logs = data == null ? ([] as UTSJSONObject[]) : objectRows(data["records"]);
+    const id = latestBoundLogId(logs, conversation, target);
+    if (id.length > 0) openLog(id);
+    else openConversation();
+  } catch (_error) {
+    if (epoch == pageEpoch) openConversation();
+  } finally {
+    if (epoch == pageEpoch) openingRule.value = false;
+  }
+}
+
+function openRun(row: TaskRun): void {
+  if (row.logId.length > 0) {
+    openLog(row.logId);
+    return;
+  }
+  if (row.conversationId > 0 && row.agentId > 0) {
+    jumpToAgentDetailPage(row.agentId, row.conversationId);
+    return;
+  }
+  for (let i = 0; i < rules.value.length; i++) {
+    if (rules.value[i].id == row.ruleId) {
+      openLatest(rules.value[i]);
+      return;
+    }
+  }
+  toast(t("Mobile.TaskCenter.recordsUnavailable"));
+}
+
+function resetDraft(): void {
+  draftName.value = "";
+  draftPrompt.value = "";
+  draftTargetType.value = "Agent";
+  draftMode.value = "cycle";
+  draftCron.value = "";
+  cycleIndex.value = 0;
+  draftWeekday.value = 0;
+  draftDay.value = 1;
+  intervalIndex.value = 1;
+  const slot = nextTaskSlot(new Date());
+  draftTime.value = taskClockText(slot);
+  draftDate.value = taskDateText(slot);
+  originalOnceTimestamp = 0;
+  originalOnceDate = "";
+  originalOnceTime = "";
+}
+function openCreate(): void {
+  editing.value = null;
+  resetDraft();
+  popup("open");
+}
+function onEmptyCreate(): void {
+  if (!taskSwipeBlocksTap()) openCreate();
+}
+function onRuleClick(row: TaskRule): void {
+  if (!taskSwipeBlocksTap()) openLatest(row);
+}
+function openEdit(row: TaskRule): void {
+  editing.value = row;
+  resetDraft();
+  draftName.value = row.title;
+  draftTargetType.value = read(row.raw, "targetType");
+  const params = cloneTaskCenterParams(row.raw["params"]);
+  draftPrompt.value = read(params, "message");
+  draftCron.value = read(row.raw, "cron");
+  const parsed = row.schedule;
+  draftWeekday.value = parsed.weekday;
+  draftDay.value = parsed.day;
+  draftTime.value = `${parsed.hour}`.padStart(2, "0") + ":" + `${parsed.minute}`.padStart(2, "0");
+  if (parsed.period == "once") {
+    draftMode.value = "once";
+    draftDate.value = parsed.date;
+    originalOnceTimestamp = parsed.timestamp;
+    originalOnceDate = draftDate.value;
+    originalOnceTime = draftTime.value;
+  } else if (parsed.period == "interval") {
+    draftMode.value = "interval";
+    const i = intervalValues.indexOf(parsed.intervalMinutes);
+    intervalIndex.value = i >= 0 ? i : 1;
+  } else if (parsed.period == "daily" || parsed.period == "weekly" || parsed.period == "monthly") {
+    draftMode.value = "cycle";
+    cycleIndex.value = parsed.period == "daily" ? 0 : parsed.period == "weekly" ? 1 : 2;
+  } else draftMode.value = "custom";
+  popup("open");
+}
+function scheduleTestRefresh(epoch: number, remaining: number): void {
+  if (testRefreshTimer != 0) clearTimeout(testRefreshTimer);
+  if (remaining <= 0 || epoch != pageEpoch) return;
+  const run = async (): Promise<void> => {
+    testRefreshTimer = 0;
+    if (epoch != pageEpoch) return;
+    if (!loading.value) {
+      loading.value = true;
+      try {
+        if ((await loadRules(epoch)) && epoch == pageEpoch) await loadRuns(false, epoch, true);
+      } catch (_error) {
+      } finally {
+        if (epoch == pageEpoch) loading.value = false;
+      }
+    }
+    if (epoch == pageEpoch) scheduleTestRefresh(epoch, remaining - 1);
+  };
+  testRefreshTimer = setTimeout((): void => {
+    run();
+  }, 2000) as number;
+}
+async function performRuleAction(row: TaskRule, action: number): Promise<void> {
+  if (ruleActionBusy.value) return;
+  ruleActionBusy.value = true;
+  const epoch = pageEpoch;
+  try {
+    let res: any | null = null;
+    if (action == 1) res = await apiTaskCenterExecute(row.id);
+    else if (action == 2)
+      res = row.stopped ? await apiTaskCenterEnable(row.id) : await apiTaskCenterCancel(row.id);
+    else if (action == 3) res = await apiTaskCenterDelete(row.id);
+    else return;
+    if (epoch != pageEpoch) return;
+    if (apiResCode(res) != SUCCESS_CODE) {
+      fail(res, t("Mobile.Common.operationFailed"));
+      return;
+    }
+    if (action == 1) toast(t("Mobile.TaskCenter.started"));
+    const refreshed = await loadRules(epoch);
+    if (epoch != pageEpoch) return;
+    if (!refreshed) rulesFailed.value = true;
+    if (action == 1) {
+      await loadRuns(false, epoch, true);
+      if (epoch == pageEpoch) scheduleTestRefresh(epoch, 5);
+    }
+  } catch (_error) {
+    if (epoch == pageEpoch) toast(t("Mobile.Common.operationFailed"));
+  } finally {
+    if (epoch == pageEpoch) ruleActionBusy.value = false;
+  }
+}
+function positionTaskMenu(y: number, menuHeight: number): void {
+  const height = uni.getWindowInfo().windowHeight;
+  menuTop.value = y + 16 + menuHeight <= height - 12 ? y + 16 : Math.max(12, y - 16 - menuHeight);
+}
+function onRunClick(row: TaskRun): void {
+  if (!runMenuOpen.value && !taskSwipeBlocksTap()) openRun(row);
+}
+let runTouchY = 0;
+function rememberRunTouch(event: any): void {
+  const touches = (event as UniTouchEvent).touches;
+  if (touches.length > 0) runTouchY = touches[0].clientY;
+}
+function openRunMenu(row: TaskRun): void {
+  if (taskSwipeBlocksTap() || !row.key.startsWith("conv:")) return;
+  positionTaskMenu(runTouchY, 5 * 44);
+  selectedRun = row;
+  runLabels.value = taskActionLabels(row.pinned, false, row.collected);
+  runMenuOpen.value = true;
+}
+function chooseRunAction(index: number): void {
+  const row = selectedRun;
+  runMenuOpen.value = false;
+  chooseTaskAction(row.conversationId, row.title, row.pinned, false, row.collected, index);
+}
+function openRuleMenu(row: TaskRule, event: any): void {
+  if (ruleActionBusy.value || taskSwipeBlocksTap()) return;
+  positionTaskMenu((event as UniPointerEvent).clientY, 4 * 44);
+  menuRow.value = row;
+  menuRuleId.value = row.id;
+}
+function chooseRuleAction(row: TaskRule, action: number): void {
+  menuRuleId.value = "";
+  if (action == 0) openEdit(row);
+  else performRuleAction(row, action);
+}
+
+function closeEditor(): void {
+  if (!saving.value) popup("close");
+}
+function onCycleChange(e: UniPickerChangeEvent): void {
+  cycleIndex.value = parseInt(`${e.detail.value}`);
+}
+function onWeekdayChange(e: UniPickerChangeEvent): void {
+  draftWeekday.value = parseInt(`${e.detail.value}`);
+}
+function onMonthDayChange(e: UniPickerChangeEvent): void {
+  draftDay.value = parseInt(`${e.detail.value}`) + 1;
+}
+function onIntervalChange(e: UniPickerChangeEvent): void {
+  intervalIndex.value = parseInt(`${e.detail.value}`);
+}
+function onDateChange(e: UniPickerChangeEvent): void {
+  draftDate.value = `${e.detail.value}`;
+}
+function onTimeChange(e: UniPickerChangeEvent): void {
+  const index = parseInt(`${e.detail.value}`);
+  if (!isNaN(index) && index >= 0 && index < timeSlots.length) draftTime.value = timeSlots[index];
+}
+async function saveRule(): Promise<void> {
+  if (saving.value || draftName.value.trim().length == 0) return;
+  if (personalSpace.value == null) {
+    toast(t("Mobile.TaskCenter.noSpace"));
+    return;
+  }
+  if (draftTargetType.value == "Agent" && draftPrompt.value.trim().length == 0) {
+    toast(t("Mobile.TaskCenter.missingPrompt"));
+    return;
+  }
+  const previous = editing.value;
+  const raw = previous != null ? previous.raw : null;
+  const targetId =
+    previous != null
+      ? read(raw, "targetId")
+      : `${executionAgentId.value}`;
+  if (targetId.length == 0 || targetId == "0") {
+    toast(t("Mobile.TaskCenter.noAgent"));
+    return;
+  }
+  const parts = draftTime.value.split(":");
+  const hour = parts.length > 0 ? parseInt(parts[0]) : 0;
+  const minute = parts.length > 1 ? parseInt(parts[1]) : 0;
+  let cron = draftCron.value;
+  let lockTime: number | null = null;
+  let maxExecTimes: number | null = null;
+  if (draftMode.value == "once") {
+    lockTime = originalOnceTimestamp > 0 && draftDate.value == originalOnceDate && draftTime.value == originalOnceTime
+      ? originalOnceTimestamp
+      : new Date(draftDate.value + "T" + draftTime.value + ":00").getTime();
+    if (isNaN(lockTime) || lockTime <= Date.now()) {
+      toast(t("Mobile.TaskCenter.futureRequired"));
+      return;
+    }
+    cron = "";
+    maxExecTimes = 1;
+  } else if (draftMode.value == "cycle") {
+    const kind = cycleIndex.value == 0 ? "daily" : cycleIndex.value == 1 ? "weekly" : "monthly";
+    cron = taskCenterCron(kind, hour, minute, draftWeekday.value, draftDay.value, 60);
+  } else if (draftMode.value == "interval")
+    cron = taskCenterCron("interval", 0, 0, 0, 1, intervalValues[intervalIndex.value]);
+  if (draftMode.value != "once" && cron.length == 0) {
+    toast(t("Mobile.TaskCenter.saveFailed"));
+    return;
+  }
+  const params = copyTaskCenterParams(
+    raw != null ? raw["params"] : null,
+    draftTargetType.value,
+    draftPrompt.value,
+  );
+  if (params == null) {
+    toast(t("Mobile.TaskCenter.saveFailed"));
+    return;
+  }
+  const body = new UTSJSONObject();
+  body["spaceId"] = personalSpace.value;
+  body["targetType"] = draftTargetType.value;
+  body["targetId"] = targetId;
+  body["taskName"] = draftName.value.trim();
+  body["cron"] = draftMode.value == "once" ? null : cron;
+  body["lockTime"] = lockTime;
+  body["maxExecTimes"] = maxExecTimes;
+  body["params"] = params;
+  // 新建时由服务端为每条规则单独分配会话。编辑保留原有上下文策略。
+  body["keepConversation"] = previous == null ? 1 : (params["keepConversation"] != null ? params["keepConversation"] : 0);
+  if (raw != null) body["id"] = raw["id"];
+  saving.value = true;
+  const epoch = pageEpoch;
+  try {
+    const res = previous == null ? await apiTaskCenterCreate(body) : await apiTaskCenterUpdate(body);
+    if (epoch != pageEpoch) return;
+    if (apiResCode(res) != SUCCESS_CODE) {
+      fail(res, t("Mobile.TaskCenter.saveFailed"));
+      return;
+    }
+    popup("close");
+    const refreshed = await loadRules(epoch);
+    if (epoch == pageEpoch && !refreshed) rulesFailed.value = true;
+  } catch (_error) {
+    if (epoch == pageEpoch) toast(t("Mobile.TaskCenter.saveFailed"));
+  } finally {
+    if (epoch == pageEpoch) saving.value = false;
+  }
+}
+function scheduleTaskPoll(epoch: number): void {
+  if (taskPollTimer != 0) clearTimeout(taskPollTimer);
+  if (epoch != pageEpoch) return;
+  taskPollTimer = setTimeout((): void => {
+    taskPollTimer = 0;
+    const refresh = async (): Promise<void> => {
+      if (epoch != pageEpoch) return;
+      if (!loading.value && !saving.value && !ruleActionBusy.value) {
+        const currentTab = tab.value;
+        let running = false;
+        if (currentTab == 0) {
+          for (let i = 0; i < runs.value.length; i++) if (runs.value[i].running) running = true;
+        } else {
+          for (let i = 0; i < rules.value.length; i++) if (rules.value[i].running) running = true;
+        }
+        if (running) {
+          loading.value = true;
+          try {
+            if (currentTab == 0) await loadRuns(false, epoch, true);
+            else await loadRules(epoch);
+          } catch (_error) {
+          } finally {
+            if (epoch == pageEpoch) loading.value = false;
+          }
+        }
+      }
+      if (epoch == pageEpoch) scheduleTaskPoll(epoch);
+    };
+    refresh();
+  }, 15000) as number;
+}
+const onTaskChanged = (data: any): void => {
+  if (data == null) return;
+  const change = data as UTSJSONObject;
+  const key = "conv:" + read(change, "id");
+  const list = runs.value.slice(0);
+  for (let i = 0; i < list.length; i++) {
+    const row = list[i];
+    if (row.key != key) continue;
+    if (change["deleted"] == true || change["archived"] == true) {
+      list.splice(i, 1);
+    } else {
+      if (change["topic"] != null) row.title = read(change, "topic");
+      if (change["collected"] != null) row.collected = change["collected"] == true;
+      if (change["pinned"] != null) {
+        row.pinned = change["pinned"] == true;
+        list.splice(i, 1);
+        let at = 0;
+        const now = new Date();
+        while (at < list.length && compareRuns(list[at], row, now) <= 0) at++;
+        list.splice(at, 0, row);
+      }
+    }
+    updateRunSections(list, -1, new Date());
+    runs.value = list;
+    return;
+  }
+};
+onUnmounted((): void => { eventBus.off(TASK_CONVERSATION_CHANGED, onTaskChanged); });
+onLoad((options: any): void => {
+  eventBus.on(TASK_CONVERSATION_CHANGED, onTaskChanged);
+  tab.value = 0;
+  if (options != null) {
+    const query = options as UTSJSONObject;
+    scopedAgentId.value = readChatPeerAgentId(query);
+    executionAgentId.value = scopedAgentId.value > 0 ? scopedAgentId.value : numberOf(query["executionAgentId"]);
+    sourceConvId.value = read(query, "sourceConvId");
+  }
+});
+onShow((): void => {
+  pageEpoch++;
+  const session = getImSessionStamp();
+  if (taskSession != session) {
+    taskSession = session;
+    loaded.value = false;
+    runs.value = [] as TaskRun[];
+    rules.value = [] as TaskRule[];
+    personalSpace.value = null;
+    defaultAgentId.value = 0;
+    hasMoreRuns.value = false;
+  }
+  reload();
+  scheduleTaskPoll(pageEpoch);
+});
+onHide((): void => {
+  pageEpoch++;
+  taskSwipeBlockUntil = 0;
+  if (taskPollTimer != 0) {
+    clearTimeout(taskPollTimer);
+    taskPollTimer = 0;
+  }
+  runMenuOpen.value = false;
+  if (testRefreshTimer != 0) {
+    clearTimeout(testRefreshTimer);
+    testRefreshTimer = 0;
+  }
+  loading.value = false;
+  appending.value = false;
+  if (refreshing.value) pullVersion.value++;
+  refreshing.value = false;
+  saving.value = false;
+  ruleActionBusy.value = false;
+  openingRule.value = false;
+  menuRuleId.value = "";
+});
+</script>
+
+<style lang="scss">
+.tasks-rule-error { color: #e54d4d; font-size: 12px; }
+.tasks-page {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  background-color: #fff;
+}
+.tasks-add {
+  position: absolute;
+  right: 10px;
+  top: 0;
+  width: 44px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.tasks-tabs {
+  position: relative;
+  height: 44px;
+  flex-direction: row;
+  padding-left: 16px;
+  border-top: 1px solid #ececf0;
+}
+.tasks-tab {
+  margin-right: 26px;
+  height: 43px;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+.tasks-tab-label {
+  font-size: 15px;
+  color: #9696a0;
+}
+.tasks-tab-label--on {
+  color: #141416;
+  font-weight: 700;
+}
+.tasks-tab-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background-color: #41414d;
+  border-radius: 1px;
+}
+.tasks-pager {
+  flex: 1;
+  height: 0;
+}
+.tasks-pager-item,
+.tasks-scroll {
+  height: 100%;
+}
+.tasks-empty {
+  padding: 55px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.tasks-empty-text,
+.tasks-more-text {
+  font-size: 14px;
+  color: #9999a4;
+}
+.tasks-empty-create {
+  margin-top: 18px;
+  padding: 10px 18px;
+  border-radius: 10px;
+  background-color: #2a2a2e;
+}
+.tasks-empty-create-text {
+  color: #fff;
+  font-size: 14px;
+}
+.tasks-section {
+  margin: 16px 16px 4px;
+  color: #9999a5;
+  font-size: 13px;
+  line-height: 18px;
+}
+.tasks-run {
+  padding: 0 16px;
+}
+.tasks-run-inner {
+  position: relative;
+  height: 51px;
+  flex-direction: row;
+  align-items: center;
+}
+.tasks-divider {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  /* #ifndef APP-IOS */
+  height: 0.5px;
+  background-color: #f0eff4;
+  /* #endif */
+  /* #ifdef APP-IOS */
+  height: 1px;
+  background-color: rgba(240, 239, 244, 0.6);
+  /* #endif */
+}
+.tasks-mark {
+  flex-shrink: 0;
+  width: 14px;
+  height: 16px;
+  margin-right: 5px;
+  align-items: center;
+  justify-content: center;
+}
+.tasks-pin {
+  width: 11px;
+  height: 11px;
+}
+.tasks-action {
+  position: relative;
+  height: 44px;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 16px;
+}
+.tasks-action-label {
+  margin-left: 12px;
+}
+.tasks-run-main {
+  flex: 1;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+.tasks-run-title {
+  font-size: 15px;
+  color: #141416;
+  font-weight: 700;
+  line-height: 21px;
+  flex-shrink: 1;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+.tasks-running {
+  flex-shrink: 0;
+  margin-left: 8px;
+  padding: 1px 5px;
+  background-color: #eeedff;
+  color: $nuwax-selection-color;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  border-radius: 5px;
+}
+.tasks-time {
+  margin-left: 8px;
+  flex-shrink: 0;
+  font-size: 13px;
+  color: #9999a5;
+}
+.tasks-rule {
+  position: relative;
+  padding: 0 16px;
+}
+.tasks-menu-layer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+}
+.tasks-rule-main {
+  position: relative;
+  padding: 14px 0;
+}
+.tasks-rule-title {
+  margin-right: 36px;
+  line-height: 21px;
+  color: #141416;
+  font-size: 15px;
+  font-weight: 600;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+.tasks-rule-title--paused {
+  color: #9b9ba4;
+}
+.tasks-rule-description {
+  margin-top: 6px;
+  color: #9999a5;
+  font-size: 12.5px;
+  lines: 2;
+  text-overflow: ellipsis;
+  line-height: 18px;
+}
+.tasks-rule-frequency {
+  margin-top: 9px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+.tasks-rule-frequency-text {
+  margin-left: 4px;
+  color: #9595a1;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+.tasks-rule-menu {
+  position: absolute;
+  right: 6px;
+  top: 4px;
+  width: 40px;
+  height: 40px;
+  align-items: center;
+  justify-content: center;
+}
+.tasks-dots {
+  flex-direction: row;
+  align-items: center;
+}
+.tasks-dot {
+  width: 3px;
+  height: 3px;
+  margin: 0 1.5px;
+  border-radius: 2px;
+  background-color: #41414d;
+}
+.tasks-rule-pop {
+  position: absolute;
+  z-index: 6;
+  right: 12px;
+  width: 176px;
+  border-radius: 10px;
+  background-color: #fff;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.13);
+}
+.tasks-rule-pop-item {
+  height: 44px;
+  padding-left: 16px;
+  justify-content: center;
+}
+.tasks-rule-pop-text {
+  color: #202027;
+  font-size: 14px;
+}
+.tasks-rule-pop-text--delete {
+  color: #e54d4d;
+}
+.tasks-row--pressed {
+  background-color: #f7f7f9;
+}
+.tasks-more {
+  padding: 16px;
+  align-items: center;
+}
+.tasks-footer {
+  height: 52px;
+  padding: 0;
+  justify-content: center;
+}
+.tasks-editor {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  background-color: #fff;
+  border-top-left-radius: 28px;
+  border-top-right-radius: 28px;
+  overflow: hidden;
+}
+.tasks-editor-header {
+  height: 56px;
+  border-bottom: 1px solid #f0f0f3;
+  justify-content: center;
+  align-items: center;
+}
+.tasks-editor-title {
+  font-size: 17px;
+  font-weight: 600;
+  color: #141416;
+}
+.tasks-editor-close {
+  position: absolute;
+  right: 16px;
+  top: 16px;
+  padding: 4px;
+}
+.tasks-editor-scroll {
+  flex: 1;
+  padding: 0 20px;
+}
+.tasks-field-label {
+  font-size: 14px;
+  line-height: 20px;
+  color: #303037;
+  margin-top: 16px;
+  margin-bottom: 8px;
+}
+.tasks-input {
+  height: 44px;
+  padding: 0 12px;
+  background-color: #f4f4f6;
+  border-radius: 14px;
+  font-size: 14px;
+}
+.tasks-prompt-box {
+  background-color: #f4f4f6;
+  border-radius: 14px;
+  padding: 12px;
+}
+.tasks-prompt {
+  width: 100%;
+  height: 88px;
+  font-size: 15px;
+  color: #202027;
+}
+.tasks-model {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  margin-top: 6px;
+}
+.tasks-model-label {
+  margin-left: 4px;
+  color: #53535d;
+  font-size: 12px;
+}
+.tasks-segments {
+  display: flex;
+  flex-direction: row;
+  background-color: #f0f0f3;
+  border-radius: 10px;
+  padding: 3px;
+}
+.tasks-segment {
+  flex: 1;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+}
+.tasks-segment--on {
+  background-color: #fff;
+}
+.tasks-segment-text {
+  color: #777782;
+  font-size: 13px;
+}
+.tasks-segment-text--on {
+  color: #141416;
+  font-weight: 600;
+}
+.tasks-picker-panel {
+  margin-top: 10px;
+  background-color: #f1f1f4;
+  border-radius: 14px;
+  padding: 0 8px 8px;
+}
+.tasks-picker-row {
+  margin-top: 8px;
+  min-height: 46px;
+  padding: 0 12px;
+  background-color: #fff;
+  border-radius: 9px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+.tasks-picker-text {
+  color: #25252b;
+  font-size: 14px;
+}
+.tasks-editor-actions {
+  display: flex;
+  flex-direction: row;
+  padding: 12px 20px 20px;
+}
+.tasks-button {
+  flex: 1;
+  height: 48px;
+  border-radius: 14px;
+  align-items: center;
+  justify-content: center;
+}
+.tasks-button--cancel {
+  border: 1px solid #e6e6ea;
+  margin-right: 10px;
+}
+.tasks-button--primary {
+  background-color: #2a2a2e;
+}
+.tasks-button--disabled {
+  opacity: 0.45;
+}
+.tasks-button-label {
+  color: #303037;
+  font-size: 14px;
+}
+.tasks-button-label--primary {
+  color: #fff;
+}
+</style>

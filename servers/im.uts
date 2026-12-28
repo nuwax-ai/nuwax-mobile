@@ -7,6 +7,7 @@ import { hasImPushPreferenceSession, hasImPushPreferenceUser, bindImPushPreferen
 import { generateUUID } from "@/utils/common";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { buildImTodoRefEnvelope, buildImVoteRefEnvelope } from "@/utils/im/imDataCardRef";
 import type { RequestResponse } from "@/types/interfaces/request";
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
 import { getStableDeviceBaseId } from "@/uni_modules/nuwax-device-identity";
@@ -15,6 +16,8 @@ import { getStableDeviceBaseId } from "@/uni_modules/nuwax-device-identity";
 // 稳定的内部错误标识用于会话隔离/客户端注入检查，不能随界面语言改变。
 const IM_DEVICE_SESSION_CHANGED = "IM device session changed";
 const IM_PUSH_IDENTITY_UNAVAILABLE = "IM push identity unavailable";
+const IM_INVALID_VOTE_REF = "IM invalid vote reference";
+const IM_INVALID_TODO_REF = "IM invalid todo reference";
 
 /**
  * 「定位到聊天位置」跳转事件（quote-detail 页 → 聊天页）：
@@ -369,6 +372,8 @@ export async function apiImUnreadTotal(): Promise<RequestResponse<any>> {
 export async function apiImConversations(
   cursor: string,
   limit: number,
+  suppressErrorToast: boolean = false,
+  suppressAuthRedirect: boolean = false,
 ): Promise<RequestResponse<any>> {
   return await request({
     url: "/api/instant-message/conversations",
@@ -377,6 +382,8 @@ export async function apiImConversations(
       cursor,
       limit,
     },
+    suppressErrorToast: suppressErrorToast,
+    suppressAuthRedirect: suppressAuthRedirect,
   });
 }
 
@@ -879,6 +886,7 @@ export async function apiImMessages(
   convId: string,
   beforeSeq: number,
   limit: number,
+  silent: boolean = false,
 ): Promise<RequestResponse<any>> {
   const data = new UTSJSONObject();
   data["limit"] = limit;
@@ -888,6 +896,7 @@ export async function apiImMessages(
   return await requestChatPage({
     url: `/api/instant-message/conversations/${convId}/messages`,
     method: "GET",
+    suppressErrorToast: silent,
     data,
   }, "records");
 }
@@ -900,6 +909,9 @@ export async function apiImMessages(
  * - ★顺序新→旧（服务端 seq DESC 原序；与 messages 接口「客户端再反转」刻意相反，
  *   拿到后不得再反转）
  * - beforeSeq 是翻页游标 = 上一页 nextCursor（本页最小 seq 的字符串形态），首页传空串
+ * - ★kind 可选分类过滤：image | file | video | audio，空串 = 不过滤（全部）。
+ *   服务端按类型收行（声明为该类型，或 kind=file/未知但后缀属该媒体类型），
+ *   各分类的分页游标互相独立；不传时行为与改造前一致
  * - ★空页 + hasMore=true 是合法形态（一整页原始消息全被撤回/清空被过滤掉），
  *   调用方须自动续拉（须有上限防请求泵），不能把空页当「翻完了」
  * - limit 服务端 clamp 到 [20,100]
@@ -911,6 +923,7 @@ export async function apiImConvFiles(
   convId: string,
   beforeSeq: string,
   limit: number,
+  kind: string,
 ): Promise<RequestResponse<any>> {
   const data = new UTSJSONObject();
   data["limit"] = limit;
@@ -918,6 +931,9 @@ export async function apiImConvFiles(
     // nextCursor 原样回传（字符串形态的 seq），不做 Number() 转换——
     // 转换在「游标是字符串」这件事上零收益、纯风险面（同 PC 端注释）
     data["beforeSeq"] = beforeSeq;
+  }
+  if (kind.length > 0) {
+    data["kind"] = kind;
   }
   return await request({
     url: `/api/instant-message/conversations/${convId}/files`,
@@ -935,6 +951,7 @@ export async function apiImConvFiles(
 export async function apiImMsgDetail(
   convId: string,
   msgId: string,
+  timeout: number | null = null,
 ): Promise<RequestResponse<any>> {
   const data = new UTSJSONObject();
   data["convId"] = convId;
@@ -942,6 +959,8 @@ export async function apiImMsgDetail(
     url: `/api/instant-message/messages/${msgId}`,
     method: "GET",
     data,
+    timeout,
+    suppressErrorToast: timeout != null,
   });
 }
 
@@ -964,6 +983,7 @@ export async function apiImSendTextMsg(
   mentionUserIds: string[] | null = null,
   mentionAll: boolean = false,
   replyToMsgId: string = "",
+  bizType: string = "",
 ): Promise<RequestResponse<any>> {
   // 文本经 JSON.stringify 转义；clientMsgId/deviceId 是自家生成的安全字符，无需转义
   // mentionUserIds/mentionAll（@提及元数据）与 PC 端 onSend 同契约（nuwax-im-web
@@ -971,6 +991,7 @@ export async function apiImSendTextMsg(
   // 随请求顶层字段一并上报；mentionUserIds 元素是 int64，join 后以原始数字直传
   // （同 apiImCreateGroup 的 memberUserIds 拼法）。
   // replyToMsgId 非空 = 引用回复（SendMessageRequest.replyToMsgId），int64 直传。
+  // bizType 非空 = 组件消息（Task / lightApp / Bot / Vote / Todo / Calendar），顶层字段直传。
   let payload =
     `{"convId":${convId},"msgType":"text","clientMsgId":"${clientMsgId}","deviceId":"${getImDeviceId()}"`;
   if (replyToMsgId.length > 0) {
@@ -981,6 +1002,9 @@ export async function apiImSendTextMsg(
   }
   if (mentionAll) {
     payload += `,"mentionAll":true`;
+  }
+  if (bizType.length > 0) {
+    payload += `,"bizType":${JSON.stringify(bizType)}`;
   }
   payload += `,"body":{"text":${JSON.stringify(text)}}}`;
   return await request({
@@ -1007,6 +1031,20 @@ export async function apiImSendCardMsg(
     method: "POST",
     data: payload,
   });
+}
+
+/** Send a live vote reference, retaining the client's idempotency key across retries. */
+export async function apiImSendVoteRef(convId: string, dataId: string, clientMsgId: string): Promise<RequestResponse<any>> {
+  const payload = buildImVoteRefEnvelope(convId, dataId, clientMsgId, getImDeviceId());
+  if (payload == null) throw new Error(IM_INVALID_VOTE_REF);
+  return await request({ url: "/api/instant-message/messages", method: "POST", data: payload, suppressErrorToast: true });
+}
+
+/** 发送待办数据引用卡：msgType=todo，body 为 { cardType, dataId }。 */
+export async function apiImSendTodoRef(convId: string, dataId: string, clientMsgId: string): Promise<RequestResponse<any>> {
+  const payload = buildImTodoRefEnvelope(convId, dataId, clientMsgId, getImDeviceId());
+  if (payload == null) throw new Error(IM_INVALID_TODO_REF);
+  return await request({ url: "/api/instant-message/messages", method: "POST", data: payload, suppressErrorToast: true });
 }
 
 /**
@@ -1134,6 +1172,10 @@ export async function apiImSendMediaMsg(
   clientMsgId: string,
   replyToMsgId: string = "",
   durationSec: number = -1,
+  bizType: string = "",
+  widthPx: number = -1,
+  heightPx: number = -1,
+  videoPreview: string = "",
 ): Promise<RequestResponse<any>> {
   // url/fileName/mime 可能含用户可控字符，一律 JSON.stringify 转义；replyToMsgId 同 apiImSendTextMsg
   let payload =
@@ -1141,10 +1183,21 @@ export async function apiImSendMediaMsg(
   if (replyToMsgId.length > 0) {
     payload += `,"replyToMsgId":${replyToMsgId}`;
   }
+  if (bizType.length > 0) {
+    payload += `,"bizType":${JSON.stringify(bizType)}`;
+  }
   // ★结尾 }：先闭 body 对象再闭根对象；duration 仅语音携带（手拼 JSON 花括号教训见 uts-handbuilt-json-braces）
   payload += `,"body":{"url":${JSON.stringify(url)},"fileName":${JSON.stringify(fileName)},"size":${size},"mime":${JSON.stringify(mime)}`;
   if (durationSec > 0) {
     payload += `,"duration":${Math.round(durationSec)}`;
+  }
+  // 图片或视频宽高（选择器解码所得）：接收端按真实宽高比等比缩放、超 3:1 截取；<0 不携带
+  // （存量口径一致，接收端回落方盒）。服务端 normalizeMediaBody 不剥离额外字段（已核实）。
+  if (widthPx > 0 && heightPx > 0) {
+    payload += `,"width":${Math.round(widthPx)},"height":${Math.round(heightPx)}`;
+  }
+  if (msgType == "video" && videoPreview.length > 0 && videoPreview.length <= 8192) {
+    payload += `,"videoPreview":${JSON.stringify(videoPreview)}`;
   }
   payload += `}}`;
   return await request({
@@ -1176,6 +1229,7 @@ export async function apiImSendRichTextMsg(
   mentionUserIds: string[] | null = null,
   mentionAll: boolean = false,
   replyToMsgId: string = "",
+  bizType: string = "",
 ): Promise<RequestResponse<any>> {
   // text 经 JSON.stringify 转义；attsJson 已由调用方转义；信封逐字段同 apiImSendTextMsg
   let payload =
@@ -1188,6 +1242,9 @@ export async function apiImSendRichTextMsg(
   }
   if (mentionAll) {
     payload += `,"mentionAll":true`;
+  }
+  if (bizType.length > 0) {
+    payload += `,"bizType":${JSON.stringify(bizType)}`;
   }
   // ★结尾三重 }:第一个闭合 ${} 插值、第二个闭合 body 对象、第三个闭合根对象
   // （少一个就是「请求体格式错误」——服务端 Jackson 直接解析失败）
@@ -1789,8 +1846,8 @@ export async function apiImReviewJoinRequest(
  *   请求体被"动作附言 remark"占住，服务端刻意不让客户端在体里传别的字段
  * - ★请求体不带 actionType / payload：动作语义由服务端拿 msgId 从库里读消息
  *   body 按 actionKey 分发，客户端只能选"点哪个按钮"（伪造请求改不了语义）
- * - 响应 data = CardActionState{ state, text, at }（执行后新状态）：客户端就地
- *   更新按钮，不必重拉整条消息；幂等（重复点返回既有状态仍 200）
+ * - data 的 state/text/at 是被点动作的判决，states 按动作键返回整卡快照（DEV-315）。
+ *   客户端就地更新对应动作；幂等（重复点返回既有状态仍 200）。
  * - ★失败语义两档：消息不存在/不是卡片/无此 actionKey 报 IM_10404；
  *   无权点/已失效【仍 200】但 data.state=forbidden/stale——那是状态不是错误，
  *   客户端就地置灰即可，不要弹错误提示
@@ -1801,7 +1858,7 @@ export async function apiImMsgRunAction(
   actionKey: string,
 ): Promise<RequestResponse<any>> {
   return await request({
-    url: `/api/instant-message/messages/${msgId}/actions/${actionKey}?convId=${convId}`,
+    url: `/api/instant-message/messages/${msgId}/actions/${encodeURIComponent(actionKey)}?convId=${convId}`,
     method: "POST",
     data: "{}",
   });
@@ -2074,7 +2131,9 @@ export async function apiImForwardMsg(
  *   msgType(六型白名单 text/rich_text/image/file/audio/video，小写), text?(≤500 码点，
  *   ★服务端拒绝不截断，构建侧必须自行截好), attachments?([{kind,url(必填非空),fileName,size}])}]}
  *   1 ≤ items ≤ 50；禁嵌套（merge_forward 不可作为 item）
- * - ★刻意不带 senderId：雪花 ID 超 2^53，JS number 丢精度、字符串又被拒 ⇒ 缺席
+ * - senderId（可选）：服务端要求为正整数 JSON；构建侧按雪花号字符串原样拼数字字面量
+ *   直传（避免 JS number 丢精度、字符串被拒），用于详情/收藏补发言人真实头像
+ * - senderType（可选）：发送人类型整数（1 真人 / 2 智能体 / 3 系统），随条目透传给详情/收藏
  * - itemsJson 由调用方（chat.uvue buildMergeItemsJson）按上述契约拼好传入；
  *   本函数只负责套信封（convId int64 原始数字直传 + clientMsgId 幂等键 + deviceId）
  * - digest 服务端给 [聊天记录] 占位符；本地乐观行同文案

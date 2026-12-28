@@ -173,6 +173,60 @@ def configure_remote_deps(gradle_path: Path) -> None:
         print(f"✓ 配置远程依赖: {gradle_path.relative_to(PROJ)}")
 
 
+def is_perf_host_534() -> bool:
+    """只对已核对过云包的独立 5.34 性能宿主应用差异配置。"""
+    if os.environ.get("NUWAX_ANDROID_PERF") != "1" or not PROJ.resolve().parent.name.endswith("-5.34"):
+        return False
+    if PROJ.resolve().parent.parent != (PROJECT_ROOT / "out/perf-packages/work/android").resolve():
+        die("性能包必须使用独立 Android 宿主")
+    return True
+
+
+def configure_perf_modules() -> None:
+    """清理独立性能宿主中与已排除的 AAR 配套的注册和依赖。"""
+    if not is_perf_host_534():
+        return
+    # 新代码依赖被裁掉的模块时，不能继续沿用缓存宿主。
+    usage = re.compile(
+        rb"live-?player|qplayer2|com\.qiniu\.player|com\.(?:meishu|czhj|dcloudym)\."
+        rb"|facialRecognitionVerify|DCloudUniFacialVerify|com\.alipay\.alipaysecuritysdk\."
+        rb"|uni-?verify|com\.g\.gysdk\.|DCloudUniAd\.|androidx\.(?:activity\.)?compose\.", re.I,
+    )
+    for source in APP_RESOURCES_DIR.rglob("*.kt"):
+        used = usage.search(source.read_bytes())
+        if used:
+            die(f"{source.name} 引用了 {used[0].decode()}，请重新核对性能包依赖")
+
+    gradle = PROJ / "app/build.gradle"
+    text = gradle.read_text()
+    if "'**/uni-live-player-release.aar'" not in text:
+        die("未找到 SDK 性能包排除清单")
+    # 1.5.0 (150) 云包的 libbarhopper_v3.so 来自 ML Kit 17.3.0。
+    barcode = 'implementation "com.google.mlkit:barcode-scanning:17.3.0"'
+    text = text.replace('implementation "com.google.mlkit:barcode-scanning:17.2.0"', barcode)
+    if text.count(barcode) != 1:
+        die("扫码依赖已变更，请重新核对云包版本")
+    # 个推间接引入的卓信 ID 需要与云包的 libzxprotect.so 同版。
+    zxid = 'implementation "com.zxid.sdk:sdk-prod-channel-getui:3.3.7.58976"'
+    if "com.zxid.sdk:sdk-prod-channel-getui:" not in text:
+        text = text.replace(barcode, f"{barcode}\n    {zxid}")
+    if text.count(zxid) != 1:
+        die("卓信 ID 依赖已变更，请重新核对云包版本")
+    # 组件注册、组件 AAR 和独立的七牛依赖必须同步移除。保留 video 所用的 Media3。
+    for registration in (
+        "DCloudUniLivePlayer.UniLivePlayerExtApiComponentsRegister",
+        "DCloudUniAd.AdComponent",
+        "DCloudUniVerify.UniVerifyExtApiPagesRegister",
+    ):
+        text = re.sub(rf"(?m)^[ \t]*'.*{re.escape(registration)}.*' *\+ *\n", "", text)
+        if registration in text:
+            die(f"SDK 注册格式变化，请核对 {registration}")
+    text = re.sub(r'(?m)^[ \t]*implementation "com\.qiniu:(?:qplayer2-core|happy-dns):[^"\n]+"[ \t]*\n', "", text)
+    if "DCloudUniLivePlayer" in text or "com.qiniu:qplayer2-core:" in text:
+        die("SDK 直播播放器依赖格式变化，请核对宿主清单")
+    gradle.write_text(text)
+
+
 def confine_leakcanary_to_debug(gradle_path: Path) -> None:
     """
     官方示例把 LeakCanary 写成 implementation，assembleRelease 会打进非 debuggable 包，
@@ -344,9 +398,37 @@ def configure_app_gradle() -> None:
     )
     # minSdk 至少 26（ESP 插件要求）
     text = re.sub(r"minSdk\s+\d+", "minSdk 26", text, count=1)
-    # compileSdk / targetSdk：对齐本机已安装 platform
+    # 1.5.0 云包的目标版本为 32，编译仍使用本机的 SDK。普通发行包和基座保持原设置。
+    perf = is_perf_host_534()
+    target_sdk = 32 if perf else TARGET_SDK
     text = re.sub(r"compileSdk\s+\d+", f"compileSdk {COMPILE_SDK}", text, count=1)
-    text = re.sub(r"targetSdk\s+\d+", f"targetSdk {TARGET_SDK}", text, count=1)
+    text, count = re.subn(r"targetSdk\s+\d+", f"targetSdk {target_sdk}", text, count=1)
+    if perf and not count:
+        die("app/build.gradle 缺少可识别的 targetSdk")
+    # 仅供同机对照的 APK 不上架。保留其它 lintVital 检查。
+    target_lint = "    lint { warning 'ExpiredTargetSdkVersion' }"
+    if perf and target_lint not in text:
+        text, count = re.subn(r"(?m)^android\s*\{", r"\g<0>" + "\n" + target_lint, text, count=1)
+        if not count:
+            die("app/build.gradle 缺少 android 配置块")
+    # 由 AGP 同时设置 ZIP 压缩和 Manifest 的 extractNativeLibs，避免仅改清单。
+    if perf and "useLegacyPackaging" not in text:
+        text, count = re.subn(
+            r"(?m)^[ \t]*packaging\s*\{",
+            r"\g<0>" + "\n        jniLibs { useLegacyPackaging = true }",
+            text, count=1,
+        )
+        if not count:
+            die("app/build.gradle 缺少 packaging 配置块")
+    if perf and not re.search(r"\buseLegacyPackaging\s*=\s*true\b", text):
+        die("请核对性能宿主的 jniLibs.useLegacyPackaging 配置")
+    if perf:
+        # 示例 Activity 已换成 AppCompat 跳板，删除示例的 Compose 依赖。保留普通 Material 和 activity-ktx。
+        text = re.sub(
+            r"(?m)^[ \t]*implementation[ \t]+(?:platform\(libs\.androidx\.compose\.bom\)|"
+            r"libs\.androidx\.(?:activity\.compose|material3|ui(?:\.graphics|\.tooling\.preview)?))[ \t]*\n",
+            "", text,
+        )
     # 仅打 arm64-v8a：真机唯一需要的目标 ABI；去掉 armeabi-v7a/x86/x86_64 等约 127MB 死重量原生库。
     if "abiFilters 'arm64-v8a'" not in text and 'abiFilters "arm64-v8a"' not in text:
         text = re.sub(
@@ -370,7 +452,7 @@ def configure_app_gradle() -> None:
     print(
         f"✓ app applicationId/namespace={BUNDLE} "
         f"versionName={APP_VERSION_NAME} versionCode={APP_VERSION_CODE} "
-        f"minSdk=26 compileSdk={COMPILE_SDK} targetSdk={TARGET_SDK}"
+        f"minSdk=26 compileSdk={COMPILE_SDK} targetSdk={target_sdk}"
     )
 
 
@@ -409,6 +491,39 @@ def configure_manifest() -> None:
     )
     p.write_text(text)
     print(f"✓ uniappx AndroidManifest appid={APPID} dcloud_appkey=***")
+
+
+def configure_app_manifest() -> None:
+    """沿用普通基座的定位配置，性能包还要合并项目清单并移除离线 SDK 附加权限。"""
+    project_manifest = ET.parse(PROJECT_ROOT / "AndroidManifest.xml").getroot()
+    host = PROJ / "app" / "src" / "main" / "AndroidManifest.xml"
+    android = "{http://schemas.android.com/apk/res/android}"
+    tools = "{http://schemas.android.com/tools}"
+    ET.register_namespace("android", android[1:-1])
+    ET.register_namespace("tools", tools[1:-1])
+    tree = ET.parse(host)
+    root = tree.getroot()
+    aligned = is_perf_host_534()
+    permissions = {p.get(android + "name"): p for p in project_manifest.findall("uses-permission")}
+    if aligned:
+        application = root.find("application")
+        if application is None:
+            die("性能宿主 AndroidManifest.xml 缺少 application")
+        application.set(android + "largeHeap", "true")
+        # 5.34 对照云包。显式项目声明优先，其他 SDK AAR 通过 Manifest Merger 排除。
+        for suffix in ("ACCESS_LOCATION_EXTRA_COMMANDS", "BODY_SENSORS", "CHANGE_NETWORK_STATE",
+                       "CHANGE_WIFI_STATE", "READ_CALENDAR", "READ_CONTACTS", "SCHEDULE_EXACT_ALARM",
+                       "USE_BIOMETRIC", "USE_FINGERPRINT", "WRITE_CALENDAR", "WRITE_CONTACTS"):
+            name = "android.permission." + suffix
+            permissions.setdefault(name, ET.Element("uses-permission", {android + "name": name, tools + "node": "remove"}))
+    for name, source in permissions.items():
+        if not aligned and name not in ("android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"):
+            continue
+        for current in root.findall("uses-permission"):
+            if current.get(android + "name") == name:
+                root.remove(current)
+        root.insert(0, source)
+    tree.write(host, encoding="utf-8", xml_declaration=True)
 
 
 def upsert_style(
@@ -848,13 +963,25 @@ def patch_sdk_libs_excludes(gradle_path: Path) -> None:
         "'**/APSecuritySDK-deepSec-*.aar'", "'**/Android-AliyunFaceGuard-*.aar'", "'**/aliyun-*.aar'",
         "'**/facialRecognitionVerify-*.aar'", "'**/uni-facialVerify-*.aar'",
     ]
+    perf = is_perf_host_534() and gradle_path == PROJ / "app/build.gradle"
+    if perf:
+        # 云包保留 Canvas，SDK 示例也已注册 CanvasComponent。
+        excludes.remove("'**/uni-canvas-component-release.aar'")
+        # 5.34 的广告适配器和广告 SDK 分开分发。缓存宿主也须刷新完整清单。
+        excludes += [
+            "'**/uni-live-player-release.aar'",
+            "'**/ms-sdk_*.aar'", "'**/wind-common.aar'", "'**/YmDCloudymSdk*.aar'",
+            # 官方 5.34 文件名是 DeepSec，原有 deepSec 通配符未命中。保留支付 SDK。
+            "'**/APSecuritySDK-DeepSec-*.aar'",
+            "'**/uni-verify-release.aar'", "'**/GY-*.aar'",
+        ]
     # vapor 模式（5.21+）：运行时由 app/vapor-libs 提供，排除 SDK/libs 副本以免重复类。
     # VDOM 模式（如 5.15）：运行时必须从 SDK/libs 取，绝不能排除，否则断运行时。
     is_vapor = (PROJ / "app" / "vapor-libs").is_dir()
     if is_vapor:
         excludes = ["'**/app-runtime-release.aar'", "'**/uts-runtime-release.aar'"] + excludes
     new_exclude = "exclude: [" + ", ".join(excludes) + "]"
-    if "**/uni-facialVerify-*.aar" in text:
+    if not perf and "**/uni-facialVerify-*.aar" in text:
         print(f"✓ SDK libs exclude 已是规范化清单(vapor={is_vapor}): {gradle_path.relative_to(PROJ)}")
         return
     text2, n = re.subn(
@@ -1034,8 +1161,10 @@ def main() -> None:
     hide_leakcanary_launcher_entry()
     patch_sdk_libs_excludes(PROJ / "app" / "build.gradle")
     patch_sdk_libs_excludes(PROJ / "uniappx" / "build.gradle")
+    configure_perf_modules()
     patch_gradle_properties()
     configure_manifest()
+    configure_app_manifest()
     configure_app_name()
     configure_splash_screen()
     configure_launcher_icon()

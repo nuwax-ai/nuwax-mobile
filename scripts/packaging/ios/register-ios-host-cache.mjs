@@ -4,6 +4,7 @@ import { readFile, readdir, copyFile, mkdir, rename, stat, cp, rm, symlink } fro
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { cleanOut, formatBytes } from '../../clean-out.mjs';
 const root = fileURLToPath(new URL('../../../', import.meta.url)).replace(/\/$/, '');
 const hx = '/Applications/HBuilderX.app/Contents/HBuilderX';
 const require = createRequire(import.meta.url);
@@ -107,4 +108,12 @@ await rm(stage, { recursive: true });
 await rm(`${root}/out/ios-packages/iOS_debug-latest.ipa`, { force: true });
 await symlink(ipa.split('/').at(-1), `${root}/out/ios-packages/iOS_debug-latest.ipa`);
 await copyFile(ipa, `${root}/unpackage/debug/iOS_debug.ipa`);
+if (process.env.NUWAX_OUT_SKIP_AUTO_CLEAN !== '1') {
+  try {
+    const report = cleanOut({ outDir: `${root}/out`, auto: true });
+    if (report.removed.length) {
+      console.log(`[clean-out] 自动清理 ${report.removed.length} 项，释放 ${formatBytes(report.freedBytes)}`);
+    }
+  } catch {}
+}
 console.log(`Registered ${modules.length} source-verified native modules already compiled into the signed HX host`);

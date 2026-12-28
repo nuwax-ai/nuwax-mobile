@@ -1,0 +1,113 @@
+import { apiCalendarListForImCard } from "@/servers/calendar/calendar";
+import { CalendarEventPageQueryReq, CalendarEventQueryReq } from "@/types/interfaces/calendar";
+import { apiResData, isApiSuccess } from "@/utils/apiResponse";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { imVoteParseTime, imVoteText } from "@/utils/im/imVoteDisplay";
+
+const PAGE_SIZE = 100;
+const MAX_PAGES = 20;
+
+function validId(value: string): boolean {
+  return /^[1-9][0-9]{0,18}$/.test(value) && !(value.length == 19 && value > "9223372036854775807");
+}
+
+function validRange(start: number, end: number): boolean {
+  return Number.isFinite(start) && Number.isFinite(end) && start > 0 && end > start &&
+    end <= 9007199254740991 && Math.floor(start) == start && Math.floor(end) == end;
+}
+
+/** Unsafe numeric IDs may already have lost precision and cannot safely identify the current event. */
+function eventIdOf(value: any | null): string {
+  if (typeof value == "string") {
+    const id = (value as string).trim();
+    return validId(id) ? id : "";
+  }
+  if (typeof value == "number") {
+    const n = value as number;
+    if (Number.isFinite(n) && n > 0 && n <= 9007199254740991 && Math.floor(n) == n) return `${n}`;
+  }
+  return "";
+}
+
+/** Exclude only the current ID; identical titles and even identical time ranges remain distinct. */
+export function countImCalendarConflicts(events: UTSJSONObject[], start: number, end: number, currentId: string): number | null {
+  if (!validId(currentId) || !validRange(start, end)) return null;
+  let count = 0;
+  const seen = new Set<string>();
+  for (let i = 0; i < events.length; i++) {
+    const item = events[i];
+    const id = eventIdOf(item["id"]);
+    const begin = imVoteParseTime(item["startTime"]);
+    const finish = imVoteParseTime(item["endTime"]);
+    if (id.length == 0 || seen.has(id) || begin <= 0 || finish <= begin) return null;
+    if (imVoteText(item, "category") != "WORK" || imVoteText(item, "status") != "ACTIVE") return null;
+    seen.add(id);
+    if (id != currentId && begin < end && finish > start) count++;
+  }
+  return count;
+}
+
+function pageNumber(obj: UTSJSONObject, key: string): number {
+  const raw = obj[key];
+  if (raw == null || !/^[0-9]+$/.test(`${raw}`)) return -1;
+  const value = parseFloat(`${raw}`);
+  return Number.isFinite(value) && value <= 9007199254740991 ? value : -1;
+}
+
+/**
+ * The busy endpoint omits IDs. The authenticated user's created-or-participated WORK/ACTIVE list
+ * uses the same overlap and non-refused filters and includes IDs. Return null if any page cannot
+ * be verified, rather than presenting an incomplete list as a conflict-free result.
+ */
+export async function fetchImCalendarConflicts(userId: string, start: number, end: number, currentId: string): Promise<number | null> {
+  if (!validId(userId) || !validId(currentId) || !validRange(start, end)) return null;
+  const stamp = getImSessionStamp();
+  const filter = new CalendarEventQueryReq();
+  filter.beginTime = `${start}`;
+  filter.endTime = `${end}`;
+  filter.category = "WORK";
+  filter.statuses = ["ACTIVE"];
+  const query = new CalendarEventPageQueryReq();
+  query.queryFilter = filter;
+  query.pageSize = PAGE_SIZE;
+  const events: UTSJSONObject[] = [];
+  let total = -1;
+  let pages = -1;
+  let size = -1;
+  try {
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      query.current = page;
+      const res = await apiCalendarListForImCard(query);
+      if (stamp != getImSessionStamp() || !isApiSuccess(res)) return null;
+      const data = apiResData<any>(res);
+      if (data == null || typeof data != "object" || Array.isArray(data)) return null;
+      const result = data as UTSJSONObject;
+      const pageTotal = pageNumber(result, "total");
+      const pageCount = pageNumber(result, "pages");
+      const pageSize = pageNumber(result, "size");
+      const pageCurrent = pageNumber(result, "current");
+      if (pageTotal < 0 || pageCount < 0 || pageSize < 1 || pageCount > MAX_PAGES || pageCurrent != page ||
+          Math.ceil(pageTotal / pageSize) != pageCount) return null;
+      if (total < 0) { total = pageTotal; pages = pageCount; size = pageSize; }
+      else if (total != pageTotal || pages != pageCount || size != pageSize) return null;
+      const raw = result["records"];
+      if (raw == null) return null;
+      const json = JSON.stringify(raw);
+      if (json == null || !json.startsWith("[")) return null;
+      const rows = JSON.parse<any[]>(json);
+      if (rows == null || rows.length > pageSize) return null;
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i] == null || typeof rows[i] != "object" || Array.isArray(rows[i])) return null;
+        events.push(rows[i] as UTSJSONObject);
+      }
+      if (events.length > total) return null;
+      if (pageCount == 0 || page >= pageCount) {
+        if (events.length != total) return null;
+        return countImCalendarConflicts(events, start, end, currentId);
+      }
+    }
+  } catch (_error) {
+    return null;
+  }
+  return null;
+}

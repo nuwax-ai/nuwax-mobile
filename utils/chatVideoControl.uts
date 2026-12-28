@@ -130,17 +130,7 @@ export function finishAndroidVideoProgress(key: string): void {
 }
 // #endif
 
-// ===== 全屏态（页面模板 :controls 直读） =====
-//
-// 为什么要页面跟着全屏态翻 controls：自绘控制条的前提是行内关掉系统 controls，而系统
-// 全屏里的退出键（标题栏左上返回）与系统控制条共用同一个闸门——runtime 里是
-// `fullscreen && controlsShow`、`controlsShow = !centerPlayBtnShow && controls && controlsVisible`。
-// 也就是说 controls=false 连全屏标题栏一起关掉：Android 的全屏是页面内的 JS 容器，
-// 框架不会替视频消费页面返回；消息页另用 onBackPress/边缘手势处理退出全屏。
-// 折中：行内 controls=false（自绘），一进全屏 controls=true（交回系统，退出键回来）。
-
-/** 全屏态（三端共用一份；页面 setup 里 `const videoFullscreen = chatVideoFullscreen;`
- *  别名后模板 :controls 直读，控制条请求时乐观置位。utils/chatAiHint.uts 同款写法）。 */
+/** 会话页直接挂载共享播放层，合并转发详情页仍需等待原生全屏回调。 */
 export const chatVideoFullscreen: Ref<boolean> = ref(false);
 
 /** 乐观置位版本号：fullscreenchange 事件到达即作废看门狗（见 beginChatVideoFullscreen）。 */
@@ -152,9 +142,15 @@ export const confirmedChatVideoControlsPlayerId: Ref<string> = ref("");
 /** 请求开始就隐藏行内自绘条，原生退出事件后恢复。 */
 export const fullscreenChatVideoHiddenBarPlayerId: Ref<string> = ref("");
 // #endif
+// #ifdef APP
+// 页面播放器的返回、下滑和关闭按钮共用一个退出动作。
+let overlayExit: (() => void) | null = null;
+// #endif
 // #ifdef APP-IOS
 let fullscreenBackPage: UniPage | null = null;
 let fullscreenPreviousDisableSwipeBack = false;
+// #endif
+// #ifdef APP
 let fullscreenSwipeArmed = false;
 let fullscreenSwipeStartX = 0;
 let fullscreenSwipeStartY = 0;
@@ -165,7 +161,6 @@ let fullscreenSwipeStartedAt = 0;
 function syncChatVideoBackGuard(fullscreen: boolean): void {
   // #ifdef APP-IOS
   if (!fullscreen) {
-    fullscreenSwipeArmed = false;
     const page = fullscreenBackPage;
     fullscreenBackPage = null;
     if (page != null) page.setPageStyle({ disableSwipeBack: fullscreenPreviousDisableSwipeBack });
@@ -182,10 +177,22 @@ function syncChatVideoBackGuard(fullscreen: boolean): void {
   // #endif
 }
 
-/** 消费本次返回，只退出原生全屏；不导航、不暂停、不重建播放器。 */
+/** 优先关闭会话播放层。合并转发详情页仍使用原生全屏返回。 */
 export function exitChatVideoFullscreenOnBack(): boolean {
-  // #ifdef APP-ANDROID || APP-IOS
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
   if (!chatVideoFullscreen.value) return false;
+  const close = overlayExit;
+  if (close != null) {
+    close();
+    return true;
+  }
+  // #ifdef APP-IOS || APP-HARMONY
+  const pages = getCurrentPages();
+  if (pages.length > 0 && pages[pages.length - 1].fullscreenElement != null) {
+    pages[pages.length - 1].exitFullscreen(null);
+    return true;
+  }
+  // #endif
   const playerId = fullscreenPlayerId;
   try {
     const player = uni.getElementById(playerId) as UniVideoElement | null;
@@ -194,20 +201,21 @@ export function exitChatVideoFullscreenOnBack(): boolean {
   // controls/手势守卫等 fullscreenchange(false) 再恢复，避免退出过程中穿透到聊天页。
   return true;
   // #endif
-  // #ifndef APP-ANDROID || APP-IOS
+  // #ifndef APP-ANDROID || APP-IOS || APP-HARMONY
   return false;
   // #endif
 }
 
-/** 全屏中的 iOS 左边缘右滑替代页面弹栈；普通进度拖动不触发。 */
+/** 三端全屏时观察单指下滑；iOS 继续支持左边缘右滑。 */
 export function startChatVideoBackSwipe(eventValue: Any): void {
-  // #ifdef APP-IOS
+  // #ifdef APP
   fullscreenSwipeArmed = false;
-  if (!chatVideoFullscreen.value || fullscreenBackPage == null) return;
+  if (!chatVideoFullscreen.value || !fullscreenPlayerId.startsWith("chatVideoPlayer-")) return;
   const event = eventValue as UniTouchEvent;
   if (event.touches.length != 1) return;
   const touch = event.touches[0];
-  if (touch.clientX < 0 || touch.clientX > 40) return;
+  // 底部控制条保留给播放/暂停和进度拖动。
+  if (touch.clientY >= uni.getWindowInfo().windowHeight * 0.82) return;
   fullscreenSwipeStartX = touch.clientX;
   fullscreenSwipeStartY = touch.clientY;
   fullscreenSwipeStartedAt = Date.now();
@@ -216,7 +224,7 @@ export function startChatVideoBackSwipe(eventValue: Any): void {
 }
 
 export function finishChatVideoBackSwipe(eventValue: Any): void {
-  // #ifdef APP-IOS
+  // #ifdef APP
   const armed = fullscreenSwipeArmed;
   fullscreenSwipeArmed = false;
   if (!armed || !chatVideoFullscreen.value) return;
@@ -225,7 +233,12 @@ export function finishChatVideoBackSwipe(eventValue: Any): void {
   const touch = event.changedTouches[0];
   const dx = touch.clientX - fullscreenSwipeStartX;
   const dy = touch.clientY - fullscreenSwipeStartY;
-  if (dx < 70 || Math.abs(dy) > dx * 0.6 || Date.now() - fullscreenSwipeStartedAt > 1200) return;
+  if (Date.now() - fullscreenSwipeStartedAt > 1200) return;
+  let dismiss = dy >= 80 && Math.abs(dx) <= dy * 0.6;
+  // #ifdef APP-IOS
+  if (fullscreenSwipeStartX <= 40 && dx >= 70 && Math.abs(dy) <= dx * 0.6) dismiss = true;
+  // #endif
+  if (!dismiss) return;
   exitChatVideoFullscreenOnBack();
   // #endif
 }
@@ -243,6 +256,12 @@ export function setChatVideoFullscreen(fullscreen: boolean): void {
   if (!fullscreen) {
     confirmedChatVideoControlsPlayerId.value = "";
     fullscreenChatVideoHiddenBarPlayerId.value = "";
+  }
+  // #endif
+  // #ifdef APP
+  if (!fullscreen) {
+    overlayExit = null;
+    fullscreenSwipeArmed = false;
   }
   // #endif
   if (!fullscreen) fullscreenPlayerId = "";
@@ -286,3 +305,10 @@ export function confirmChatVideoFullscreen(fullscreen: boolean, playerId: string
   }
   // #endif
 }
+
+// #ifdef APP
+export function openChatVideoOverlay(playerId: string, onExit: () => void): void {
+  confirmChatVideoFullscreen(true, playerId);
+  overlayExit = onExit;
+}
+// #endif

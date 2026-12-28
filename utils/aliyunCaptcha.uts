@@ -1,14 +1,60 @@
-/**
- * 阿里云验证码 web-view 回传参数解析。
- *
- * uni-app x 的 `__uniapp_x_` 桥会把 H5 侧 postMessage 的 payload 放进
- * `event.detail.data` 数组；不同运行时版本还可能再包一层 `data` / `arg`，
- * 因此这里统一递归取 `captchaVerifyParam`，供页内弹层与独立验证码页共用，
- * 避免两条链路各写一份解析逻辑而行为不一致。
- */
+/** App 登录只采用本次请求确认的策略。空串表示尚不可提交，和明确关闭滑块区分。
+ * 用小型 JSON 字符串传给表单，避免 Android 动态对象 prop 更新需要重建整个登录页。 */
+export function appLoginPolicy(config: UTSJSONObject | null): string {
+  if (config == null) return "";
+  const enabled = `${config["openCaptcha"] ?? ""}`;
+  if (enabled != "0" && enabled != "1") return "";
+  const sceneRaw = config["captchaSceneId"];
+  const prefixRaw = config["captchaPrefix"];
+  const scene = typeof sceneRaw == "string" ? (sceneRaw as string).trim() : "";
+  const prefix = typeof prefixRaw == "string" ? (prefixRaw as string).trim() : "";
+  if (enabled == "1" && (scene.length == 0 || prefix.length == 0)) return "";
+  const policy = new UTSJSONObject();
+  policy["openCaptcha"] = enabled;
+  policy["captchaSceneId"] = scene;
+  policy["captchaPrefix"] = prefix;
+  policy["openImageCaptcha"] = config["openImageCaptcha"];
+  policy["authType"] = config["authType"];
+  return JSON.stringify(policy) ?? "";
+}
+
+/** 旧站点的验证码页没有轮次。只适配自有页面的发送函数，不修改 SDK 或 uni 桥。
+ * 轮次必须来自发消息的文档本身，不能把 App 此刻打开的轮次补给迟到的旧消息。 */
+export const LEGACY_CAPTCHA_ROUND_SCRIPT = `(function(){
+  if (window.location.pathname !== '/static/aliyun-captcha.html' ||
+      typeof window.captchaRound !== 'undefined' ||
+      typeof window.postCaptchaVerifyParamToApp !== 'function') return;
+  var id = new URLSearchParams(window.location.search).get('captchaRound');
+  if (!id) return;
+  window.captchaRound = id;
+  var legacyPost = window.postCaptchaVerifyParamToApp;
+  window.postCaptchaVerifyParamToApp = function(param, retryCount) {
+    var bridge = window.uni && window.uni.webView;
+    if (!bridge || typeof bridge.postMessage !== 'function') {
+      return legacyPost(param, retryCount);
+    }
+    bridge.postMessage({data: {captchaRound: id, captchaVerifyParam: param}});
+  };
+})();`;
+
+/** App 页内滑块只接收同一层携带轮次和结果的消息。不能把外层轮次与其他消息的结果拼接。 */
+export function appCaptchaResult(value: any | null, round: string): string {
+  if (round.length == 0 || value == null || typeof value != "object" || Array.isArray(value)) return "";
+  const payload = value as UTSJSONObject;
+  const id = payload["captchaRound"];
+  if (id != null) {
+    const param = payload["captchaVerifyParam"];
+    if (typeof id != "string" || (id as string) != round || typeof param != "string") return "";
+    return param as string;
+  }
+  const nested = appCaptchaResult(payload["data"], round);
+  return nested.length > 0 ? nested : appCaptchaResult(payload["arg"], round);
+}
+
 /** H5 验证码回调要等业务接口结果，再告诉阿里云这次参数是否被接受。 */
 export const H5_CAPTCHA_SETTLE_EVENT = "h5_aliyun_captcha_settle";
 
+/** 小程序独立页沿用旧消息，兼容 data / arg 包装。App 登录弹层使用 appCaptchaResult 校验轮次。 */
 export function extractCaptchaVerifyParam(value: any): string {
   if (typeof value == "string") {
     return value as string;

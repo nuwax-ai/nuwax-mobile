@@ -5,7 +5,7 @@
  *
  * 用户在会话里发了一条含 `/repo/doc/{slugId}` 链接的消息 ⇒ 对方点开时本来就该能看。
  * 但资料库是按「人 / 空间」授权的，链接本身不带权限 ⇒ 接收方点开就是「没有权限」。
- * 于是**发送成功后**补一次授权，口径按会话类型分两条：
+ * 于是发送这条消息时并行补一次授权（不必等发送成功），口径按会话类型分两条：
  *
  * <ul>
  *   <li><b>单聊（非智能体、非自环、非系统通知）</b> ⇒
@@ -20,8 +20,8 @@
  *
  * <h2>★★为什么整条链路都必须"静默失败"</h2>
  *
- * <p>它是**发送成功之后的副作用**，不是发送本身。用户此刻已经看到消息发出去了，
- * 任何弹窗/红点都只能让他困惑（"消息到底发没发出去"）。而且失败是常态：
+ * <p>它是发送流程旁边的副作用，不是发送本身。授权失败不能拦住消息，
+ * 任何弹窗/红点都只能让用户困惑。而且失败是常态：
  *
  * <ul>
  *   <li>发送者对这份文档**只有只读权限** ⇒ 后端 `requireViewable` 之后会直接拒；</li>
@@ -29,10 +29,11 @@
  *   <li>对端是智能体 ⇒ 那条链路上根本没有"平台用户"可授权。</li>
  * </ul>
  *
- * <h2>★判据来源都在 chat-session，本模块只消费</h2>
+ * <h2>★判据来源由调用方传入，缺了由本模块兜底</h2>
  *
- * <p>convType / spaceId / peerUserId / isAgentP2p 全部由调用方（chat-delivery）从
- * [chat-session.uts](pages/message/components/chat-view-runtime/chat-session.uts) 取出传入。
+ * <p>聊天页由 chat-delivery 从
+ * [chat-session.uts](pages/message/components/chat-view-runtime/chat-session.uts) 取出传入；
+ * 转发页 / 网页分享面板传入目标会话上已知的 convType / spaceId / peerUserId。
  * 单聊"对端是不是智能体"只认 `subjectType`（本仓硬纪律：智能体 id 段位阈值可调，
  * 任何"大于某个数就是智能体"的写法都会在阈值调整后静默失效），且 **fail-open**：
  * 联系人没加载时按真人处理，宁可多发一次注定被拒的请求，也不要把正常单聊的授权吞掉。
@@ -41,16 +42,20 @@
  *
  * <p>会话详情（convDetail）是异步拉的，用户进页立刻发消息时这两个字段都可能为空。
  * 群聊没有 spaceId 就无法授权、单聊没有 peerUserId 同样不行 ⇒ 这里**兜底再拉一次
- * 会话详情**（静默、失败即放弃），而不是当成"不需要授权"悄悄跳过。
+ * 会话详情**；群空间 id 仍空时再查会话列表
+ * `GET /api/instant-message/conversations?cursor=&limit=50`。
+ * ★群授权用的是**会话自己的 spaceId**，不是 `/api/repo/s/{slug}` 返回的文档空间，
+ * 也不是 `/api/space/list` 的平台空间。
  */
 import {
   apiRepoGrantMentionAccess,
   apiRepoPageBySlug,
   apiRepoShareToSpaces,
 } from "@/servers/repo";
-import { apiImConvDetail } from "@/servers/im";
+import { apiImConvDetail, apiImConversations } from "@/servers/im";
 import { apiResData, isApiSuccess } from "@/utils/apiResponse";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
+import { readCachedContactSubjectType, readImConvCache } from "@/utils/im/imListCache";
 
 /** 文档链接的路径标记（`/repo/doc/{slugId}`）。 */
 const REPO_DOC_MARKER = "/repo/doc/";
@@ -137,10 +142,45 @@ class RepoDocLookup {
   spaceId: string = "";
 }
 
-/** 会话详情里补授权需要的两个字段（详情回程前的兜底拉取）。 */
+/** 会话详情 / 会话列表里补授权需要的字段（详情回程前的兜底拉取）。 */
 class ConvGrantInfo {
+  convType: number = 0;
   peerUserId: string = "";
   spaceId: string = "";
+}
+
+function readIdField(obj: UTSJSONObject, key: string): string {
+  const raw = obj[key];
+  if (raw == null) return "";
+  const text = `${raw}`.trim();
+  return usableId(text) ? text : "";
+}
+
+function fillConvGrantInfo(info: ConvGrantInfo, dataObj: UTSJSONObject): void {
+  const typeRaw = dataObj["convType"];
+  if (typeRaw != null) {
+    const parsed = parseInt(`${typeRaw}`, 10);
+    if (!isNaN(parsed) && parsed > 0) info.convType = parsed;
+  }
+  const peer = readIdField(dataObj, "peerUserId");
+  if (peer.length > 0) info.peerUserId = peer;
+  const space = readIdField(dataObj, "spaceId");
+  if (space.length > 0) info.spaceId = space;
+}
+
+function mergeConvGrantInfo(base: ConvGrantInfo, extra: ConvGrantInfo): ConvGrantInfo {
+  if (base.convType == 0 && extra.convType > 0) base.convType = extra.convType;
+  if (!usableId(base.peerUserId) && usableId(extra.peerUserId)) base.peerUserId = extra.peerUserId;
+  if (!usableId(base.spaceId) && usableId(extra.spaceId)) base.spaceId = extra.spaceId;
+  return base;
+}
+
+function findConvRecord(records: UTSJSONObject[], convId: string): UTSJSONObject | null {
+  for (let i = 0; i < records.length; i++) {
+    const raw = records[i]["convId"];
+    if (raw != null && `${raw}` == convId) return records[i];
+  }
+  return null;
 }
 
 /**
@@ -157,15 +197,68 @@ async function fetchConvGrantInfo(convId: string): Promise<ConvGrantInfo> {
     if (isApiSuccess(res) != true) return info;
     const dataRaw = apiResData<any>(res);
     if (dataRaw == null) return info;
-    const dataObj = dataRaw as UTSJSONObject;
-    const peerRaw = dataObj["peerUserId"];
-    info.peerUserId = peerRaw != null ? `${peerRaw}` : "";
-    const spaceRaw = dataObj["spaceId"];
-    info.spaceId = spaceRaw != null ? `${spaceRaw}` : "";
+    fillConvGrantInfo(info, dataRaw as UTSJSONObject);
     return info;
   } catch (_error) {
     return info;
   }
+}
+
+/** 会话列表缓存命中时直接取 spaceId / peerUserId，避免多一次网络。 */
+function readConvGrantInfoFromCache(convId: string): ConvGrantInfo {
+  const info = new ConvGrantInfo();
+  try {
+    const cache = readImConvCache();
+    if (cache == null) return info;
+    const hit = findConvRecord(cache.records, convId);
+    if (hit != null) fillConvGrantInfo(info, hit);
+    return info;
+  } catch (_error) {
+    return info;
+  }
+}
+
+/**
+ * 会话详情仍拿不到群空间 id 时，按用户口径查会话列表首页。
+ * GET /api/instant-message/conversations?cursor=&limit=50
+ */
+async function fetchConvGrantInfoFromList(convId: string): Promise<ConvGrantInfo> {
+  const info = new ConvGrantInfo();
+  try {
+    const res = await apiImConversations("", 50, true, true);
+    if (isApiSuccess(res) != true) return info;
+    const dataRaw = apiResData<any>(res);
+    if (dataRaw == null) return info;
+    const dataObj = dataRaw as UTSJSONObject;
+    const recordsRaw = dataObj["records"];
+    if (recordsRaw == null) return info;
+    const hit = findConvRecord(recordsRaw as UTSJSONObject[], convId);
+    if (hit != null) fillConvGrantInfo(info, hit);
+    return info;
+  } catch (_error) {
+    return info;
+  }
+}
+
+async function resolveConvGrantInfo(
+  convId: string,
+  needSpaceId: boolean,
+  needPeerUserId: boolean,
+  needConvType: boolean,
+): Promise<ConvGrantInfo> {
+  let info = readConvGrantInfoFromCache(convId);
+  const cacheEnough =
+    (!needConvType || info.convType > 0) &&
+    (!needSpaceId || usableId(info.spaceId)) &&
+    (!needPeerUserId || usableId(info.peerUserId));
+  if (cacheEnough) return info;
+  info = mergeConvGrantInfo(info, await fetchConvGrantInfo(convId));
+  const detailEnough =
+    (!needConvType || info.convType > 0) &&
+    (!needSpaceId || usableId(info.spaceId)) &&
+    (!needPeerUserId || usableId(info.peerUserId));
+  if (detailEnough) return info;
+  return mergeConvGrantInfo(info, await fetchConvGrantInfoFromList(convId));
 }
 
 /**
@@ -182,11 +275,20 @@ async function resolveGrantTarget(
   peerIsAgent: boolean,
 ): Promise<RepoDocGrantTarget> {
   const target = new RepoDocGrantTarget();
-  if (convType == 2 || convType == 4) {
-    target.spaceId = usableId(knownSpaceId) ? knownSpaceId : "";
+  let resolvedType = convType;
+  let spaceId = knownSpaceId;
+  let peerUserId = knownPeerUserId;
+  if (resolvedType == 0) {
+    const typed = await resolveConvGrantInfo(convId, false, false, true);
+    resolvedType = typed.convType;
+    if (!usableId(spaceId) && usableId(typed.spaceId)) spaceId = typed.spaceId;
+    if (!usableId(peerUserId) && usableId(typed.peerUserId)) peerUserId = typed.peerUserId;
+  }
+  if (resolvedType == 2 || resolvedType == 4) {
+    target.spaceId = usableId(spaceId) ? spaceId : "";
     if (target.spaceId.length == 0) {
-      // 会话详情还没回程（用户进页立刻发）：兜底拉一次，拿不到就放弃
-      const info = await fetchConvGrantInfo(convId);
+      // 会话详情还没回程，或搜索命中行没带 spaceId：缓存 → 详情 → 会话列表
+      const info = await resolveConvGrantInfo(convId, true, false, false);
       if (usableId(info.spaceId)) {
         target.spaceId = info.spaceId;
       }
@@ -196,17 +298,19 @@ async function resolveGrantTarget(
     }
     return target;
   }
-  if (convType != 1) return target;
-  // 智能体单聊：链路上没有"平台用户"可授权（PC 同口径，fail-open 由调用方保证）
-  if (peerIsAgent) return target;
-  target.userId = usableId(knownPeerUserId) ? knownPeerUserId : "";
+  if (resolvedType != 1) return target;
+  target.userId = usableId(peerUserId) ? peerUserId : "";
   if (target.userId.length == 0) {
-    const info = await fetchConvGrantInfo(convId);
+    const info = await resolveConvGrantInfo(convId, false, true, false);
     if (usableId(info.peerUserId)) {
       target.userId = info.peerUserId;
     }
   }
   if (target.userId.length == 0) return target;
+  // 智能体单聊：链路上没有"平台用户"可授权。调用方已判定、或联系人缓存 subjectType!=1
+  // 都跳过；缓存未命中按真人处理（fail-open）。
+  const cachedSubject = readCachedContactSubjectType(target.userId);
+  if (peerIsAgent || (cachedSubject != 0 && cachedSubject != 1)) return target;
   // 自环会话（"我与自己"）：授给自己没有意义，也避免在授权管理里多一行
   const mine = getMyUserIdSync();
   if (mine.length > 0 && mine == target.userId) return target;
@@ -218,7 +322,7 @@ async function resolveGrantTarget(
 async function lookupRepoDocPage(slug: string): Promise<RepoDocLookup> {
   const page = new RepoDocLookup();
   try {
-    // 静默：这条链路是发送成功后的副作用，任何失败都不该弹 toast
+    // 静默：这条链路是发送旁边的副作用，任何失败都不该弹 toast
     const res = await apiRepoPageBySlug(slug, "", true);
     if (isApiSuccess(res) != true) return page;
     const dataRaw = apiResData<any>(res);
@@ -277,11 +381,12 @@ async function runRepoDocGrant(
 }
 
 /**
- * 发送成功后补授权（对齐 PC `grantRepoDocAccessAfterSend`）。
+ * 发送资料库文档链接时补授权。可与发消息并行启动，不必等发送成功。
  *
- * ★调用方**不要 await**：它是消息已发出之后的副作用，不能反过来拖慢或打扰发送流程。
+ * ★调用方**不要 await**：整段授权在后台跑，失败静默，不能拖慢或打扰发送。
+ * ★模块内部仍按顺序执行：先 `GET /api/repo/s/{slug}` 拿文档 id，再调授权接口。
  *
- * @param text              已发出的正文（纯文本 / rich_text 的 text 部分）
+ * @param text              即将发出或正在发出的正文（纯文本 / rich_text 的 text 部分）
  * @param convId            当前会话 ID
  * @param convType          1=单聊 2=群聊 4=团队群；其余类型（3=系统通知等）直接忽略
  * @param knownSpaceId      会话资料库空间 ID（chat-session.convSpaceId，可能为空）
@@ -301,7 +406,7 @@ export function grantRepoDocAccessAfterSend(
   try {
     if (systemConv) return;
     if (convId.length == 0) return;
-    if (convType != 1 && convType != 2 && convType != 4) return;
+    if (convType != 0 && convType != 1 && convType != 2 && convType != 4) return;
     const slugs = extractRepoDocSlugs(text);
     if (slugs.length == 0) return;
     // 不 await：后台跑，失败静默（runRepoDocGrant 内部已全兜住）

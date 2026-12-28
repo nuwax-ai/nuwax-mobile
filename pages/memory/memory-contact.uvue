@@ -1,0 +1,1085 @@
+<template>
+  <!-- 记忆联系人详情：联系人信息、分类记忆列表、给 TA 记一条 / 删除联系人 -->
+  <view class="memory-contact">
+    <!-- 右侧「编辑备注」比默认 60px 安全区更宽，titleInset 加大后长称呼在安全区内省略，不再压到按钮上 -->
+    <custom-nav-bar :title="pageTitle" :subtitle="contactRemark" className="border-b" hasSafetyZone :show-back="true" :center-title="true" :title-inset="96">
+      <template #right>
+        <view v-if="contactMatched" class="memory-contact__edit-btn" @click="openEditContact">
+          <text class="memory-contact__edit-text">{{ t("Mobile.Memory.contactEditRemark") }}</text>
+        </view>
+      </template>
+    </custom-nav-bar>
+
+    <view class="memory-contact__tabs-wrap">
+      <scroll-view
+        class="memory-contact__tabs"
+        direction="horizontal"
+        :scroll-x="true"
+        :scroll-y="false"
+        :show-scrollbar="false"
+        :scroll-into-view="tabScrollInto"
+        :scroll-with-animation="true"
+      >
+        <!-- 行宽由实测写回：鸿蒙/原生端不认 max-content，仅靠 flex 撑不出横向滚动余量 -->
+        <view class="memory-contact__tab-row" :style="tabRowStyle">
+          <view
+            v-for="(tab, index) in tabItems"
+            :key="index"
+            :id="'memory-contact-tab-' + index"
+            class="memory-contact__tab"
+            @click="selectTab(index)"
+          >
+            <view class="memory-contact__tab-main">
+              <text class="memory-contact__tab-label" :class="index == activeIndex ? 'memory-contact__tab-label--on' : ''">{{ tab.label }}</text>
+              <text class="memory-contact__tab-count" :class="index == activeIndex ? 'memory-contact__tab-count--on' : ''">{{ tab.count }}</text>
+            </view>
+            <view class="memory-contact__tab-bar" :class="index == activeIndex ? 'memory-contact__tab-bar--on' : ''"></view>
+          </view>
+        </view>
+      </scroll-view>
+    </view>
+
+    <!-- 全端统一使用原生 swiper 左右横滑切换分类；各 Tab 列表独立保留滚动位置。
+         仅在列表判定为纵向滚动时暂时 disable-touch，避免上下滑被识别成左右滑。
+         activeIndex 是 Tab 选中态与 swiper 页面的唯一数据源：点击 Tab 改 activeIndex，滑动由 @change 回填。 -->
+    <view class="memory-contact__pager">
+      <swiper
+        class="memory-contact__pager-swiper"
+        :style="pagerSwiperStyle"
+        :current="swiperCurrent"
+        :disable-touch="memoryPagerSwipeLocked"
+        :circular="false"
+        :duration="swiperDuration"
+        @change="handleSwiperChange"
+      >
+        <swiper-item v-for="(tab, index) in tabItems" :key="index" class="memory-contact__pager-swiper-item">
+          <memory-list-pane
+            :category="categoryForIndex(index)"
+            :contact-id="contactIdValue"
+            :active="isTabActive(index)"
+            :refresh-token="refreshToken"
+            :pane-index="index"
+            :empty-title="contactEmptyTitle"
+            :empty-desc="categoryDescForIndex(index)"
+            @refresh="onPaneRefresh"
+            @edit="openEditMemory"
+          />
+        </swiper-item>
+      </swiper>
+    </view>
+
+    <!-- 页面底部操作：给 TA 记一条 / 删除联系人。 -->
+    <view class="memory-contact__bottom" :style="bottomStyle">
+      <view class="memory-contact__add" hover-class="memory-contact__add--active" :hover-stay-time="80" @click="openAddMemory">
+        <svg-icon name="icon-a-Pluscircle" size="18" unit="px" color="#5949df" />
+        <text class="memory-contact__add-text">{{ t("Mobile.Memory.contactAddMemory") }}</text>
+      </view>
+      <view class="memory-contact__delete" hover-class="memory-contact__delete--active" :hover-stay-time="80" @click="openDeleteConfirm">
+        <text class="memory-contact__delete-text">{{ t("Mobile.Memory.contactDelete") }}</text>
+      </view>
+    </view>
+
+    <memory-create-sheet
+      ref="memorySheetRef"
+      :contact-id="contactIdValue"
+      :contact-name="contactName"
+      @saved="onMemoryChanged"
+      @deleted="onMemoryChanged"
+    />
+    <memory-contact-create-sheet ref="contactSheetRef" @saved="onContactSaved" />
+
+    <!-- 删除联系人：确认弹窗 -->
+    <uni-modal-popup
+      ref="deleteSheetRef"
+      position="bottom"
+      height="auto"
+      :show-header="false"
+      :body-scroll="false"
+      :mask-click="!deletingContact"
+      :close-on-slide-down="false"
+      :lazy-mount="true"
+      :z-index="1700"
+      @afterleave="onDeleteSheetAfterLeave"
+    >
+      <view class="memory-contact__delete-sheet" :style="bottomStyle">
+        <view class="memory-contact__delete-handle"></view>
+        <text class="memory-contact__delete-title">{{ deleteTitleText }}</text>
+        <text class="memory-contact__delete-desc"><text class="memory-contact__delete-desc-strong">{{ t("Mobile.Memory.contactDeleteDescEmphasis") }}</text><text class="memory-contact__delete-desc-seg">{{ t("Mobile.Memory.contactDeleteDescSuffix") }}</text></text>
+        <view class="memory-contact__delete-actions">
+          <view
+            class="memory-contact__delete-cancel"
+            :class="deletingContact ? 'memory-contact__delete-btn--busy' : ''"
+            :hover-class="deletingContact ? 'none' : 'memory-contact__delete-btn--pressed'"
+            :hover-stay-time="80"
+            @click="closeDeleteConfirm"
+          >
+            <text class="memory-contact__delete-cancel-text">{{ t("Mobile.Memory.contactDeleteCancel") }}</text>
+          </view>
+          <view
+            class="memory-contact__delete-confirm"
+            :class="deletingContact ? 'memory-contact__delete-btn--busy' : ''"
+            :hover-class="deletingContact ? 'none' : 'memory-contact__delete-btn--pressed'"
+            :hover-stay-time="80"
+            @click="confirmDeleteContact"
+          >
+            <view v-if="deletingContact" class="memory-contact__delete-btn-loading">
+              <spin-loading size="16px" color="#ffffff" />
+            </view>
+            <text class="memory-contact__delete-confirm-text">{{ deletingContact ? t("Mobile.Common.deleting") : t("Mobile.Memory.contactDeleteConfirm") }}</text>
+          </view>
+        </view>
+      </view>
+    </uni-modal-popup>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, type ComponentPublicInstance } from "vue";
+  import { onLoad, onShow } from "@dcloudio/uni-app";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { apiMemoryContactDelete, apiMemoryContactList, apiMemorySummary } from "@/servers/memory.uts";
+  import { MemoryIdReq, MemorySummaryReq } from "@/types/interfaces/memory";
+  import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
+  import { getSafeAreaBottom, setCurrentPageNavigationBarTitle } from "@/utils/system";
+  import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
+  import MemoryCreateSheet from "./components/memory-create-sheet.uvue";
+  import MemoryContactCreateSheet from "./components/memory-contact-create-sheet.uvue";
+  import MemoryListPane from "./components/memory-list-pane.uvue";
+  import {
+    MEMORY_CATEGORY_LABEL_KEYS,
+    MEMORY_CATEGORY_VALUES,
+    blockMemoryRowTap,
+    isMemoryPagerVerticalGesture,
+    memoryPagerSwipeLocked,
+    memoryReadCountText,
+    memoryReadText,
+  } from "./memoryHelpers.uts";
+
+  class ContactTabView {
+    label: string = "";
+    count: string = "";
+  }
+
+  const CATEGORY_DESC_KEYS: string[] = [
+    "Mobile.Memory.grantProfileDesc",
+    "Mobile.Memory.grantPreferenceDesc",
+    "Mobile.Memory.grantHabitDesc",
+    "Mobile.Memory.grantFactDesc",
+    "Mobile.Memory.grantGoalDesc",
+  ];
+
+  /** 与 .memory-contact__tab 的 margin-right 同值，用于计算 Tab 行内容宽度。 */
+  const TAB_GAP = 16;
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  const contactIdValue = ref<string>("");
+  const contactMatched = ref<boolean>(false);
+  const contactName = ref<string>("");
+  const contactRemark = ref<string>("");
+  const activeIndex = ref<number>(0);
+  /** swiper 实际绑定的页码。鸿蒙在高度变化后可能丢掉 current，需要单独回写。 */
+  const swiperCurrent = ref<number>(0);
+  const swiperDuration = ref<number>(220);
+  const categoryTotals = ref<string[]>(["0", "0", "0", "0", "0"]);
+  const refreshToken = ref<number>(0);
+  const deletingContact = ref<boolean>(false);
+  /** closeImmediately 的 afterleave 兜底时长（正常无动画，afterleave 紧随关闭触发）。 */
+  const DELETE_POPUP_LEAVE_FALLBACK_MS = 400;
+  let pendingDeleteBack = false;
+  let pendingDeleteBackTimer = 0;
+  const memorySheetRef = ref<ComponentPublicInstance | null>(null);
+  const contactSheetRef = ref<ComponentPublicInstance | null>(null);
+  const deleteSheetRef = ref<ComponentPublicInstance | null>(null);
+  const tabScrollInto = ref<string>("");
+  const tabRowWidthPx = ref<number>(0);
+  /** 鸿蒙 swiper 必须有明确 px 高度，点击 Tab 改 current 才会切列表。量的是分页剩余区域，不是列表内容。 */
+  const pagerHeightPx = ref<number>(0);
+  const pageInstance = getCurrentInstance();
+  let infoSeq = 0;
+  let countsSeq = 0;
+
+  const pageTitle = computed((): string => {
+    if (!contactMatched.value) {
+      return "";
+    }
+    return contactName.value.length > 0 ? contactName.value : t("Mobile.Memory.tabContact");
+  });
+
+  const tabItems = computed((): ContactTabView[] => {
+    const result: ContactTabView[] = [];
+    for (let i = 0; i < MEMORY_CATEGORY_LABEL_KEYS.length; i++) {
+      const tab = new ContactTabView();
+      tab.label = t(MEMORY_CATEGORY_LABEL_KEYS[i]);
+      tab.count = i < categoryTotals.value.length ? categoryTotals.value[i] : "0";
+      result.push(tab);
+    }
+    return result;
+  });
+
+  const totalMemoryCount = computed((): number => {
+    let total = 0;
+    for (let i = 0; i < categoryTotals.value.length; i++) {
+      const value = parseInt(categoryTotals.value[i]);
+      if (!isNaN(value)) {
+        total = total + value;
+      }
+    }
+    return total;
+  });
+
+  /** 联系人 summary 是否有记忆数据，用于区分空状态文案。 */
+  const hasSummaryData = computed((): boolean => totalMemoryCount.value > 0);
+
+  /** 全部客户分类都没有记忆时提示「还没记过 TA 的事」，否则提示该分类为空。 */
+  const contactEmptyTitle = computed((): string => {
+    return hasSummaryData.value ? t("Mobile.Memory.contactCategoryEmptyTitle") : t("Mobile.Memory.contactEmptyTitle");
+  });
+
+  const deleteTitleText = computed((): string => {
+    const name = contactName.value.trim();
+    if (name.length == 0) {
+      return t("Mobile.Memory.contactDelete");
+    }
+    const params = new Map<string, string | number>();
+    params.set("name", name);
+    return translateFn("Mobile.Memory.contactDeleteTitle", toI18nParams(params), "");
+  });
+
+  function categoryForIndex(index: number): string {
+    if (index < 0 || index >= MEMORY_CATEGORY_VALUES.length) {
+      return "";
+    }
+    return MEMORY_CATEGORY_VALUES[index];
+  }
+
+  function categoryDescForIndex(index: number): string {
+    if (index < 0 || index >= CATEGORY_DESC_KEYS.length) {
+      return "";
+    }
+    return t(CATEGORY_DESC_KEYS[index]);
+  }
+
+  function isTabActive(index: number): boolean {
+    return index == activeIndex.value;
+  }
+
+  const bottomStyle = computed((): string => {
+    let bottom = 12;
+    try {
+      const safe = getSafeAreaBottom();
+      if (safe > bottom) {
+        bottom = safe;
+      }
+    } catch (_e) {
+      // 取不到安全区时使用默认底距
+    }
+    return `padding-bottom: ${bottom}px;`;
+  });
+
+  const tabRowStyle = computed((): UTSJSONObject => {
+    const style = new UTSJSONObject();
+    if (tabRowWidthPx.value > 0) {
+      style["width"] = `${tabRowWidthPx.value}px`;
+    }
+    return style;
+  });
+
+  /** 鸿蒙首屏实测完成前先给一个剩余高度近似值，保证 swiper 一开始就有 px 高度。 */
+  function harmonyPagerFallbackHeight(): number {
+    try {
+      const info = uni.getWindowInfo();
+      const windowHeight = info.windowHeight;
+      if (windowHeight > 280) {
+        return Math.floor(windowHeight - 220);
+      }
+    } catch (_e) {
+      // 取不到窗口高度时用常见剩余高度
+    }
+    return 420;
+  }
+
+  const pagerSwiperStyle = computed((): string => {
+    // #ifdef APP-HARMONY
+    const height = pagerHeightPx.value > 0 ? pagerHeightPx.value : harmonyPagerFallbackHeight();
+    return `height:${height}px;`;
+    // #endif
+    return "";
+  });
+
+  /** 鸿蒙高度或布局变化后，把 swiper 重新对齐到当前 Tab，避免列表停在旧页。 */
+  function resyncHarmonySwiperCurrent(): void {
+    // #ifdef APP-HARMONY
+    nextTick((): void => {
+      // 必须读最新 Tab，快速连点时不能把上一拍捕获的旧下标写回去
+      swiperCurrent.value = activeIndex.value;
+    });
+    // #endif
+  }
+
+  /**
+   * 量 Tab 行内容宽：超过滚动视口才写死宽度，scroll-view 才有横向滚动余量。
+   * 节点未布局完时重试；Tab 计数返回后宽度会变化，需要重测。
+   */
+  function measureTabRow(attempt: number): void {
+    if (pageInstance == null || pageInstance.proxy == null) {
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(pageInstance.proxy)
+      .select(".memory-contact__tabs")
+      .boundingClientRect()
+      .selectAll(".memory-contact__tab")
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        const ready = results.length >= 2 && results[0] != null && Array.isArray(results[1]);
+        if (ready != true) {
+          if (attempt < 3) {
+            setTimeout((): void => {
+              measureTabRow(attempt + 1);
+            }, 120);
+          }
+          return;
+        }
+        const viewport = results[0] as NodeInfo;
+        const tabRects = results[1] as NodeInfo[];
+        const viewportWidth = viewport.width != null ? parseFloat(`${viewport.width}`) : 0;
+        if (tabRects.length == 0 || viewportWidth <= 0) {
+          if (attempt < 3) {
+            setTimeout((): void => {
+              measureTabRow(attempt + 1);
+            }, 120);
+          } else {
+            tabRowWidthPx.value = 0;
+          }
+          return;
+        }
+        let contentWidth = 0;
+        for (let i = 0; i < tabRects.length; i++) {
+          const w = tabRects[i].width != null ? parseFloat(`${tabRects[i].width}`) : 0;
+          contentWidth = contentWidth + w;
+        }
+        contentWidth = contentWidth + tabRects.length * TAB_GAP;
+        tabRowWidthPx.value = contentWidth > viewportWidth + 1 ? Math.ceil(contentWidth) : 0;
+      });
+  }
+
+  function scheduleMeasureTabRow(): void {
+    setTimeout((): void => {
+      measureTabRow(0);
+    }, 120);
+  }
+
+  /**
+   * 鸿蒙端量分页容器剩余高度，写给 swiper。
+   * 与应用页按列表内容算高不同：这里只是让 swiper 拿到真实高度，点击 Tab 才能切页。
+   */
+  function measurePagerHeight(attempt: number): void {
+    // #ifndef APP-HARMONY
+    return;
+    // #endif
+    // #ifdef APP-HARMONY
+    if (pageInstance == null || pageInstance.proxy == null) {
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(pageInstance.proxy)
+      .select(".memory-contact__pager")
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        const ready = results.length >= 1 && results[0] != null;
+        if (ready != true) {
+          if (attempt < 3) {
+            setTimeout((): void => {
+              measurePagerHeight(attempt + 1);
+            }, 120);
+          }
+          return;
+        }
+        const rect = results[0] as NodeInfo;
+        const height = rect.height != null ? parseFloat(`${rect.height}`) : 0;
+        if (height <= 0) {
+          if (attempt < 3) {
+            setTimeout((): void => {
+              measurePagerHeight(attempt + 1);
+            }, 120);
+          }
+          return;
+        }
+        const nextHeight = Math.ceil(height);
+        if (nextHeight != pagerHeightPx.value) {
+          pagerHeightPx.value = nextHeight;
+          resyncHarmonySwiperCurrent();
+        }
+      });
+    // #endif
+  }
+
+  let pagerMeasureTimer: number = 0;
+
+  function clearPagerMeasureTimer(): void {
+    if (pagerMeasureTimer != 0) {
+      clearTimeout(pagerMeasureTimer);
+      pagerMeasureTimer = 0;
+    }
+  }
+
+  function scheduleMeasurePagerHeight(delayMs: number = 120): void {
+    // #ifdef APP-HARMONY
+    clearPagerMeasureTimer();
+    pagerMeasureTimer = setTimeout((): void => {
+      pagerMeasureTimer = 0;
+      measurePagerHeight(0);
+    }, delayMs) as number;
+    // #endif
+  }
+
+  function scrollTabIntoView(index: number): void {
+    tabScrollInto.value = "memory-contact-tab-" + `${index}`;
+  }
+
+  function decodeQuery(raw: string): string {
+    if (raw.indexOf("%") < 0) {
+      return raw;
+    }
+    try {
+      const decoded = decodeURIComponent(raw);
+      if (decoded != null) {
+        return decoded;
+      }
+    } catch (_e) {
+      // 解码失败使用原文
+    }
+    return raw;
+  }
+
+  async function loadContactInfo(seq: number): Promise<void> {
+    if (contactIdValue.value.length == 0) {
+      return;
+    }
+    try {
+      const res = await apiMemoryContactList(null);
+      if (seq != infoSeq) {
+        return;
+      }
+      if (apiResCode(res) != SUCCESS_CODE) {
+        return;
+      }
+      const raw = apiResData<any>(res);
+      if (raw == null || !Array.isArray(raw)) {
+        return;
+      }
+      const list = raw as any[];
+      let matched = false;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (item == null || typeof item != "object" || Array.isArray(item)) {
+          continue;
+        }
+        const obj = item as UTSJSONObject;
+        if (memoryReadText(obj, "id") != contactIdValue.value) {
+          continue;
+        }
+        matched = true;
+        const name = memoryReadText(obj, "name");
+        if (name.length > 0) {
+          contactName.value = name;
+        }
+        contactRemark.value = memoryReadText(obj, "remark");
+        break;
+      }
+      if (seq != infoSeq) {
+        return;
+      }
+      contactMatched.value = matched;
+    } catch (_e) {
+      // 联系人信息刷新失败保留已有展示
+    }
+  }
+
+  async function loadCategoryCounts(seq: number): Promise<void> {
+    if (contactIdValue.value.length == 0) {
+      return;
+    }
+    try {
+      const req = new MemorySummaryReq();
+      req.contactId = contactIdValue.value;
+      const res = await apiMemorySummary(req);
+      if (seq != countsSeq) {
+        return;
+      }
+      if (apiResCode(res) != SUCCESS_CODE) {
+        return;
+      }
+      const raw = apiResData<any>(res);
+      if (raw == null || typeof raw != "object" || Array.isArray(raw)) {
+        return;
+      }
+      const obj = raw as UTSJSONObject;
+      const tabsRaw = obj["tabs"];
+      const next: string[] = ["0", "0", "0", "0", "0"];
+      if (tabsRaw != null && Array.isArray(tabsRaw)) {
+        const list = tabsRaw as any[];
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          if (item == null || typeof item != "object" || Array.isArray(item)) {
+            continue;
+          }
+          const tabObj = item as UTSJSONObject;
+          const category = memoryReadText(tabObj, "category");
+          const index = MEMORY_CATEGORY_VALUES.indexOf(category);
+          if (index >= 0) {
+            next[index] = memoryReadCountText(tabObj["count"]);
+          }
+        }
+      }
+      categoryTotals.value = next;
+      if (activeIndex.value >= next.length) {
+        activeIndex.value = 0;
+        swiperCurrent.value = 0;
+      }
+      scheduleMeasureTabRow();
+      scheduleMeasurePagerHeight();
+    } catch (_e) {
+      // 汇总失败保留已有计数
+    }
+  }
+
+  /** 点击 Tab 后等待 swiper 落到目标页；快速连点时只认最后一次点击。 */
+  let pendingClickIndex: number = -1;
+  let pendingClickTimer: number = 0;
+
+  function clearPendingClickTimer(): void {
+    if (pendingClickTimer != 0) {
+      clearTimeout(pendingClickTimer);
+      pendingClickTimer = 0;
+    }
+  }
+
+  function restoreSwiperDuration(): void {
+    swiperDuration.value = 220;
+  }
+
+  function armPendingTabClick(index: number): void {
+    pendingClickIndex = index;
+    clearPendingClickTimer();
+    pendingClickTimer = setTimeout((): void => {
+      pendingClickTimer = 0;
+      pendingClickIndex = -1;
+      restoreSwiperDuration();
+      if (swiperCurrent.value != activeIndex.value) {
+        resyncHarmonySwiperCurrent();
+      }
+    }, 520) as number;
+  }
+
+  function selectTab(index: number): void {
+    if (activeIndex.value == index) {
+      return;
+    }
+    // #ifdef APP-HARMONY
+    // 连点时关掉过渡，避免上一次动画的 change 把列表带回旧页
+    swiperDuration.value = 0;
+    // #endif
+    armPendingTabClick(index);
+    activeIndex.value = index;
+    swiperCurrent.value = index;
+    scrollTabIntoView(index);
+    scheduleMeasurePagerHeight(360);
+  }
+
+  function handlePagerChange(index: number): void {
+    if (index == activeIndex.value) {
+      swiperCurrent.value = index;
+      return;
+    }
+    activeIndex.value = index;
+    swiperCurrent.value = index;
+    scrollTabIntoView(index);
+    scheduleMeasurePagerHeight(360);
+  }
+
+  /** 原生 swiper 切换后同步选中 Tab；滑动当拍屏蔽列表行点击，避免松手误触编辑弹窗。 */
+  function handleSwiperChange(e: UniSwiperChangeEvent): void {
+    const nextIndex = e.detail.current;
+    if (isMemoryPagerVerticalGesture()) {
+      if (nextIndex != activeIndex.value) {
+        swiperCurrent.value = activeIndex.value;
+        resyncHarmonySwiperCurrent();
+      }
+      return;
+    }
+    if (pendingClickIndex >= 0) {
+      if (nextIndex != activeIndex.value) {
+        resyncHarmonySwiperCurrent();
+      } else {
+        swiperCurrent.value = nextIndex;
+      }
+      return;
+    }
+    if (nextIndex == activeIndex.value) {
+      swiperCurrent.value = nextIndex;
+      return;
+    }
+    blockMemoryRowTap(200);
+    handlePagerChange(nextIndex);
+  }
+
+  /** 当前可见列表下拉刷新：同步刷新联系人信息与各分类计数（列表本身由 pane 自己重拉）。 */
+  function onPaneRefresh(): void {
+    loadContactInfo(++infoSeq);
+    loadCategoryCounts(++countsSeq);
+  }
+
+  function openEditContact(): void {
+    const proxy = contactSheetRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("openEdit", contactIdValue.value, contactName.value, contactRemark.value);
+    }
+  }
+
+  /** 编辑联系人保存成功：直接用表单回传的称呼/备注更新展示，避免再调用联系人列表接口。 */
+  function onContactSaved(name: string, remark: string): void {
+    // 使在途的联系人信息请求失效，避免旧响应覆盖刚保存的结果
+    infoSeq++;
+    if (name.length > 0) {
+      contactName.value = name;
+    }
+    contactRemark.value = remark;
+  }
+
+  function onMemoryChanged(): void {
+    refreshToken.value = refreshToken.value + 1;
+    loadCategoryCounts(++countsSeq);
+    loadContactInfo(++infoSeq);
+  }
+
+  function openAddMemory(): void {
+    const proxy = memorySheetRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("open", categoryForIndex(activeIndex.value));
+    }
+  }
+
+  function openEditMemory(payload: UTSJSONObject): void {
+    const id = memoryReadText(payload, "id");
+    if (id.length == 0) {
+      return;
+    }
+    const proxy = memorySheetRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("openEdit", id, payload);
+    }
+  }
+
+  function openDeleteConfirm(): void {
+    if (deletingContact.value || contactIdValue.value.length == 0) {
+      return;
+    }
+    const proxy = deleteSheetRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("open");
+    }
+  }
+
+  function closeDeleteConfirm(): void {
+    if (deletingContact.value) {
+      return;
+    }
+    const proxy = deleteSheetRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("close");
+    }
+  }
+
+  function clearPendingDeleteBackTimer(): void {
+    if (pendingDeleteBackTimer != 0) {
+      clearTimeout(pendingDeleteBackTimer);
+      pendingDeleteBackTimer = 0;
+    }
+  }
+
+  /** 删除成功后弹窗完全关闭再退栈；若页面栈只有一层则兜底回到记忆首页。 */
+  function finishPendingDeleteBack(): void {
+    clearPendingDeleteBackTimer();
+    if (!pendingDeleteBack) {
+      return;
+    }
+    pendingDeleteBack = false;
+    const pages = getCurrentPages();
+    if (pages.length > 1) {
+      uni.navigateBack({
+        delta: 1,
+        fail: () => {
+          uni.redirectTo({ url: "/pages/memory/memory" });
+        },
+      });
+    } else {
+      uni.redirectTo({ url: "/pages/memory/memory" });
+    }
+    setTimeout((): void => {
+      uni.showToast({ title: t("Mobile.Memory.contactDeleted"), icon: "none" });
+    }, 220);
+  }
+
+  /**
+   * 先关闭删除确认弹层，再等其离开动画结束返回上一页。
+   * Android 上 page-container 打开时会拦截 navigateBack（只关弹层不退页面），
+   * H5 上其 onBackPress 钩子挂在页面实例上，都须等 page-container 关闭完成后再退栈。
+   */
+  function closeDeletePopupThenBack(): void {
+    const proxy = deleteSheetRef.value as ComponentPublicInstance | null;
+    pendingDeleteBack = true;
+    if (proxy == null) {
+      finishPendingDeleteBack();
+      return;
+    }
+    clearPendingDeleteBackTimer();
+    pendingDeleteBackTimer = setTimeout(finishPendingDeleteBack, DELETE_POPUP_LEAVE_FALLBACK_MS) as number;
+    proxy.$callMethod("closeImmediately");
+  }
+
+  function onDeleteSheetAfterLeave(): void {
+    finishPendingDeleteBack();
+  }
+
+  async function onDeleteContact(): Promise<void> {
+    if (deletingContact.value || contactIdValue.value.length == 0) {
+      return;
+    }
+    deletingContact.value = true;
+    const req = new MemoryIdReq();
+    req.id = contactIdValue.value;
+    let ok = false;
+    try {
+      const res = await apiMemoryContactDelete(req);
+      ok = apiResCode(res) == SUCCESS_CODE;
+    } catch (_e) {
+      ok = false;
+    }
+    deletingContact.value = false;
+    if (ok) {
+      closeDeletePopupThenBack();
+    } else {
+      closeDeleteConfirm();
+      uni.showToast({ title: t("Mobile.Memory.deleteFailed"), icon: "none" });
+    }
+  }
+
+  function confirmDeleteContact(): void {
+    if (deletingContact.value) {
+      return;
+    }
+    void onDeleteContact();
+  }
+
+  onLoad((options: any) => {
+    setCurrentPageNavigationBarTitle();
+    if (options != null) {
+      const query = options as UTSJSONObject;
+      const idRaw = query["contactId"];
+      if (idRaw != null) {
+        contactIdValue.value = decodeQuery(`${idRaw}`.trim());
+      }
+    }
+  });
+
+  onShow(() => {
+    loadContactInfo(++infoSeq);
+    loadCategoryCounts(++countsSeq);
+    refreshToken.value = refreshToken.value + 1;
+    scheduleMeasureTabRow();
+    scheduleMeasurePagerHeight();
+  });
+
+  onMounted((): void => {
+    scheduleMeasureTabRow();
+    scheduleMeasurePagerHeight();
+  });
+
+  onUnmounted((): void => {
+    clearPendingClickTimer();
+    clearPagerMeasureTimer();
+    pendingClickIndex = -1;
+    clearPendingDeleteBackTimer();
+    pendingDeleteBack = false;
+  });
+</script>
+
+<style lang="scss" scoped>
+  .memory-contact {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+    /* #ifdef H5 */
+    height: 100vh;
+    /* #endif */
+  }
+
+  .memory-contact__edit-btn {
+    flex-shrink: 0;
+    padding: 2px 7px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #ecebf1;
+  }
+
+  .memory-contact__edit-text {
+    font-size: 11px;
+    line-height: 15px;
+    color: #b0afb8;
+  }
+
+  .memory-contact__tabs-wrap {
+    flex-shrink: 0;
+    padding: 0 16px;
+    background-color: #ffffff;
+  }
+
+  .memory-contact__tabs {
+    width: 100%;
+    height: 46px;
+    /* uni-app x 横向 scroll-view 须显式 row，否则部分端仍按列排 */
+    flex-direction: row;
+  }
+
+  /*
+   * 对齐记忆首页 Tab：Tab 不可压缩；H5 可用 max-content；
+   * App（含鸿蒙）由 tabRowStyle 实测写回宽度，保证 Tab 超出屏幕时可横向滚动。
+   */
+  .memory-contact__tab-row {
+    height: 46px;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: flex-end;
+    position: relative;
+    /* #ifdef H5 */
+    width: max-content;
+    /* #endif */
+  }
+
+  .memory-contact__tab {
+    margin-right: 16px;
+    height: 46px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    flex-shrink: 0;
+  }
+
+  .memory-contact__tab-main {
+    padding-top: 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .memory-contact__tab-label {
+    font-size: 15px;
+    color: #8a8a93;
+  }
+
+  .memory-contact__tab-label--on {
+    color: #141416;
+    font-weight: 600;
+  }
+
+  .memory-contact__tab-count {
+    margin-left: 3px;
+    font-size: 12px;
+    color: #b3b2bc;
+  }
+
+  .memory-contact__tab-count--on {
+    color: #8b8a93;
+    font-weight: 500;
+  }
+
+  .memory-contact__tab-bar {
+    width: 100%;
+    height: 2px;
+    margin-top: 8px;
+    border-radius: 2px;
+    background-color: transparent;
+  }
+
+  .memory-contact__tab-bar--on {
+    background-color: #141416;
+  }
+
+  .memory-contact__pager {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .memory-contact__pager-swiper {
+    flex: 1;
+    height: 0;
+    min-height: 0;
+    /* #ifdef APP-HARMONY */
+    /* 鸿蒙 swiper 不吃 height:0 / 百分比高度，需实测剩余区域后写 px */
+    flex: none;
+    flex-shrink: 0;
+    width: 100%;
+    height: auto;
+    /* #endif */
+  }
+
+  .memory-contact__pager-swiper-item {
+    height: 100%;
+  }
+
+  .memory-contact__bottom {
+    flex-shrink: 0;
+    padding: 8px 16px 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .memory-contact__add {
+    height: 48px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-contact__add--active {
+    opacity: 0.72;
+  }
+
+  .memory-contact__add-text {
+    margin-left: 6px;
+    font-size: 13px;
+    color: #6a5fd0;
+  }
+
+  .memory-contact__delete {
+    height: 44px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-contact__delete--active {
+    opacity: 0.72;
+  }
+
+  .memory-contact__delete-text {
+    font-size: 14px;
+    color: #e2483c;
+  }
+
+  .memory-contact__delete-sheet {
+    background-color: #ffffff;
+    padding: 8px 16px 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .memory-contact__delete-handle {
+    align-self: center;
+    width: 36px;
+    height: 4px;
+    border-radius: 2px;
+    background-color: #e5e5ea;
+    margin-bottom: 18px;
+  }
+
+  .memory-contact__delete-title {
+    font-size: 15px;
+    line-height: 24px;
+    font-weight: 600;
+    color: #141416;
+  }
+
+  .memory-contact__delete-desc {
+    margin-top: 10px;
+    font-size: 13px;
+    line-height: 20px;
+    color: #6f6e78;
+  }
+
+  /* uvue 嵌套 text 不继承外层字号/行高/颜色，每段需单独声明 */
+  .memory-contact__delete-desc-seg {
+    font-size: 13px;
+    line-height: 20px;
+    color: #6f6e78;
+  }
+
+  .memory-contact__delete-desc-strong {
+    font-size: 13px;
+    line-height: 20px;
+    font-weight: 600;
+    color: #3f3e48;
+  }
+
+  .memory-contact__delete-actions {
+    margin-top: 24px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .memory-contact__delete-cancel {
+    flex: 1;
+    height: 48px;
+    margin-right: 12px;
+    border-radius: 12px;
+    background-color: #f4f3f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-contact__delete-cancel-text {
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 600;
+    color: #3f3e48;
+  }
+
+  .memory-contact__delete-confirm {
+    flex: 1;
+    height: 48px;
+    border-radius: 12px;
+    background-color: #e2483c;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-contact__delete-confirm-text {
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 600;
+    color: #ffffff;
+  }
+
+  .memory-contact__delete-btn--pressed {
+    opacity: 0.72;
+  }
+
+  .memory-contact__delete-btn--busy {
+    opacity: 0.72;
+  }
+
+  .memory-contact__delete-btn-loading {
+    margin-right: 6px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+</style>

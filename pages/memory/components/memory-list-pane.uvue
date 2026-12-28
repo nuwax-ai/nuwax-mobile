@@ -1,0 +1,1042 @@
+<template>
+  <!-- 单个记忆 Tab 的列表：记忆分类 / 联系人列表 / 联系人名下记忆共用 -->
+  <view
+    class="memory-pane"
+    @touchstart="onPaneTouchStart"
+    @touchmove="onPaneTouchMove"
+    @touchend="onPaneTouchEnd"
+    @touchcancel="onPaneTouchCancel"
+  >
+    <!-- 首次加载 loading：列表尚未就绪且无数据时展示 -->
+    <view v-if="(loading || !loaded) && items.length == 0" class="memory-pane__state">
+      <text class="memory-pane__state-text">{{ t("Mobile.Common.loading") }}</text>
+    </view>
+    <!-- 空态放在滚动区外，flex:1 后在内容区垂直居中 -->
+    <view v-else-if="loaded && items.length == 0" class="memory-pane__empty" :class="emptyClass">
+      <text class="memory-pane__empty-text">{{ emptyText }}</text>
+      <text v-if="emptyDescValue.length > 0" class="memory-pane__empty-desc">{{ emptyDescValue }}</text>
+      <view v-if="isContactList" class="memory-pane__add-contact memory-pane__add-contact--empty" @click="onAddContact">
+        <svg-icon name="icon-a-Pluscircle" size="18" unit="px" color="#5949df" />
+        <text class="memory-pane__add-contact-text">{{ t("Mobile.Memory.contactAddTitle") }}</text>
+      </view>
+    </view>
+    <scroll-view
+      v-else
+      class="memory-pane__scroll"
+      direction="vertical"
+      :show-scrollbar="false"
+      :refresher-enabled="true"
+      :refresher-triggered="refreshing"
+      @refresherrefresh="onRefresh"
+      @refresherrestore="onRefreshEnd"
+      @refresherabort="onRefreshEnd"
+      @scrolltolower="loadMore"
+      @touchmove="onPaneTouchMove"
+    >
+      <!-- 联系人 Tab：称呼 + 备注，右侧记忆条数 -->
+      <view v-if="isContactList && items.length > 0" class="memory-pane__card">
+        <view v-for="(item, index) in items" :key="item.id" class="memory-pane__contact-row" @click="openRow(item)">
+          <view class="memory-pane__contact-main">
+            <view class="memory-pane__contact-name-row">
+              <text class="memory-pane__contact-name text-ellipsis" :lines="1">{{ item.label }}</text>
+            </view>
+            <text v-if="item.content.length > 0" class="memory-pane__contact-desc text-ellipsis" :lines="1">{{ item.content }}</text>
+          </view>
+          <view v-if="item.contactType == 'agent'" class="memory-pane__contact-bot">
+            <text class="memory-pane__contact-bot-text">{{ t("Mobile.Memory.contactBot") }}</text>
+          </view>
+          <text v-if="item.meta.length > 0" class="memory-pane__contact-count">{{ item.meta }}</text>
+          <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c9cdd4" />
+          <view v-if="index < items.length - 1" class="memory-pane__contact-divider"></view>
+        </view>
+      </view>
+      <view v-if="isContactList && loaded" class="memory-pane__add-contact" @click="onAddContact">
+        <svg-icon name="icon-a-Pluscircle" size="18" unit="px" color="#5949df" />
+        <text class="memory-pane__add-contact-text">{{ t("Mobile.Memory.contactAddTitle") }}</text>
+      </view>
+
+      <!-- 记忆列表：字段名 + 值（档案/普通分类） -->
+      <view v-if="!isContactList && !isCategoryCards && items.length > 0" class="memory-pane__card">
+        <view v-for="(item, index) in items" :key="item.id" class="memory-pane__row" @click="openRow(item)">
+          <text class="memory-pane__row-label text-ellipsis" :lines="1">{{ item.label }}</text>
+          <view class="memory-pane__row-main">
+            <text class="memory-pane__row-content text-ellipsis" :lines="1">{{ item.content }}</text>
+            <view v-if="item.sensitive" class="memory-pane__sensitive">
+              <text class="memory-pane__sensitive-text">{{ t("Mobile.Memory.sensitive") }}</text>
+            </view>
+          </view>
+          <text v-if="item.meta.length > 0" class="memory-pane__row-meta">{{ item.meta }}</text>
+          <view class="memory-pane__arrow">
+            <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c9cdd4" />
+          </view>
+          <view v-if="index < items.length - 1" class="memory-pane__row-divider"></view>
+        </view>
+      </view>
+
+      <!-- 非档案分类（偏好/习惯/事实/目标）：适用范围图标 + 内容 + 标签 + 来源·日期 -->
+      <view v-if="isCategoryCards && items.length > 0" class="memory-pane__cat-list">
+        <view v-for="item in items" :key="item.id" class="memory-pane__cat-row" @click="openRow(item)">
+          <view class="memory-pane__cat-icon">
+            <image
+              v-if="scopeIconSource(item).length > 0"
+              class="memory-pane__cat-icon-img"
+              :src="scopeIconSource(item)"
+              mode="aspectFit"
+            />
+            <view v-else class="memory-pane__cat-glyph" :style="categoryIconStyle(item.category)">
+              <svg-icon :name="categoryIconName(item.category)" size="16" unit="px" color="#5949df" />
+            </view>
+          </view>
+          <view class="memory-pane__cat-main">
+            <view class="memory-pane__cat-title-row">
+              <text class="memory-pane__cat-title text-ellipsis" :lines="1">{{ item.content }}</text>
+            </view>
+            <view v-if="item.sensitive || scopeTagsFor(item).length > 0 || hasStrengthTag(item) || hasMetaInfo(item)" class="memory-pane__cat-sub">
+              <view v-if="item.sensitive" class="memory-pane__cat-sensitive">
+                <text class="memory-pane__cat-sensitive-text">{{ t("Mobile.Memory.sensitive") }}</text>
+              </view>
+              <view v-for="(tag, tagIndex) in scopeTagsFor(item)" :key="tagIndex" class="memory-pane__cat-tag">
+                <text class="memory-pane__cat-tag-text">{{ tag }}</text>
+              </view>
+              <view v-if="hasStrengthTag(item)" class="memory-pane__cat-tag" :class="strengthTagClass(item)">
+                <text class="memory-pane__cat-tag-text" :class="strengthTagTextClass(item)">{{ strengthTagText(item) }}</text>
+              </view>
+              <view v-if="hasMetaInfo(item)" class="memory-pane__cat-meta-row">
+                <text v-if="sourceTextFor(item).length > 0" class="memory-pane__cat-meta text-ellipsis" :lines="1">{{ sourceTextFor(item) }}</text>
+                <text v-if="metaDateTextFor(item).length > 0" class="memory-pane__cat-meta-date">{{ metaDateTextFor(item) }}</text>
+              </view>
+            </view>
+          </view>
+          <view class="memory-pane__arrow">
+            <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c9cdd4" />
+          </view>
+        </view>
+      </view>
+      <view v-if="loadingMore" class="memory-pane__loading">
+        <text class="memory-pane__loading-text">{{ t("Mobile.Page.loadingMore") }}</text>
+      </view>
+      <view class="memory-pane__scroll-space"></view>
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, onMounted, ref, watch } from "vue";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { apiMemoryContactList, apiMemoryList } from "@/servers/memory.uts";
+  import { MemoryListReq } from "@/types/interfaces/memory";
+  import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
+  import { HorizontalGestureIntent } from "@/utils/horizontalGesture";
+  import { gestureTouchSlop } from "@/utils/gestureTouchSlop";
+  import iconScopeMeal from "@/static/icons/memory/scope-meal.svg";
+  import iconScopeWork from "@/static/icons/memory/scope-work.svg";
+  import iconScopeWeekend from "@/static/icons/memory/scope-weekend.svg";
+  import iconScopeTravel from "@/static/icons/memory/scope-travel.svg";
+  import iconScopePet from "@/static/icons/memory/scope-pet.svg";
+  import {
+    MEMORY_SCOPE_LABEL_KEYS,
+    MEMORY_SCOPE_VALUES,
+    MEMORY_STRENGTH_LABEL_KEYS,
+    MEMORY_STRENGTH_VALUES,
+    MemoryRow,
+    memoryCategoryIconName,
+    memoryParseContactRows,
+    memoryParseList,
+    memoryPrimaryScope,
+    blockMemoryRowTap,
+    isMemoryRowTapBlocked,
+    resetMemoryPagerGesture,
+    lockMemoryPagerVerticalSwipe,
+    unlockMemoryPagerSwipeTouch,
+  } from "../memoryHelpers.uts";
+
+  const props = withDefaults(
+    defineProps<{
+      /** 一级分类；空串且无 contactId 时表示联系人列表 */
+      category?: string;
+      /** 联系人 ID：非空时查该联系人名下的记忆 */
+      contactId?: string;
+      /** 当前是否可见（当前 Tab 或横滑预览目标） */
+      active?: boolean;
+      /** 页面 onShow 递增，触发当前可见 Tab 刷新 */
+      refreshToken?: number;
+      /** Tab 索引，随空态事件回传页面，用于控制提示文案显隐 */
+      paneIndex?: number;
+      /** 空态标题覆盖（不传沿用各列表类型默认文案） */
+      emptyTitle?: string;
+      /** 空态补充说明（如联系人详情页的分类说明） */
+      emptyDesc?: string;
+    }>(),
+    {
+      category: "",
+      contactId: "",
+      active: false,
+      refreshToken: 0,
+      paneIndex: -1,
+      emptyTitle: "",
+      emptyDesc: "",
+    },
+  );
+
+  const emit = defineEmits<{
+    (e: "refresh"): void;
+    (e: "empty", index: number, isEmpty: boolean): void;
+    (e: "edit", payload: UTSJSONObject): void;
+    (e: "add-contact"): void;
+  }>();
+
+  const PAGE_SIZE = 20;
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  const items = ref<MemoryRow[]>([]);
+  const loaded = ref<boolean>(false);
+  const loading = ref<boolean>(false);
+  const refreshing = ref<boolean>(false);
+  const loadingMore = ref<boolean>(false);
+  let currentPage = 1;
+  let hasMore = false;
+  let listSeq = 0;
+  let paneTouchStartX = 0;
+  let paneTouchStartY = 0;
+  let paneTouchTracking = false;
+  let paneTouchMoved = false;
+  const paneGestureIntent = new HorizontalGestureIntent();
+
+  /** 鸿蒙 gestureTouchSlop 为 0，至少用 8px 过滤按下抖动后再锁方向。 */
+  function paneGestureSlop(): number {
+    const slop = gestureTouchSlop();
+    return slop < 8 ? 8 : slop;
+  }
+
+  /** 可选 prop 归一为普通字符串，避免 Android 未传值时直接读 length 触发空指针。 */
+  const categoryValue = computed((): string => {
+    const raw = props.category;
+    return raw == null ? "" : `${raw}`;
+  });
+
+  const contactIdValue = computed((): string => {
+    const raw = props.contactId;
+    return raw == null ? "" : `${raw}`;
+  });
+
+  const isContactList = computed((): boolean => contactIdValue.value.length == 0 && categoryValue.value.length == 0);
+
+  /** 偏好/习惯/事实/目标分类统一使用新卡片样式，档案与联系人列表保持原样式。 */
+  const isCategoryCards = computed((): boolean => {
+    return categoryValue.value.length > 0 && categoryValue.value != "profile";
+  });
+
+  /** 按适用范围取图标：优先展示非「不限」的第一个适用范围；未匹配时回落分类图标。 */
+  function scopeIconSource(item: MemoryRow): string {
+    const scope = memoryPrimaryScope(item.scopes);
+    if (scope == "吃饭") return iconScopeMeal;
+    if (scope == "工作日") return iconScopeWork;
+    if (scope == "周末") return iconScopeWeekend;
+    if (scope == "出行") return iconScopeTravel;
+    if (scope == "带宠物") return iconScopePet;
+    return "";
+  }
+
+  function categoryIconName(category: string): string {
+    const iconName = memoryCategoryIconName(category);
+    return iconName.length > 0 ? iconName : "icon-Info";
+  }
+
+  /** 补偿 iconfont 字形 hmtx lsb 与 xMin 不一致导致的水平偏移。 */
+  function categoryIconStyle(category: string): string {
+    if (category == "fact") return "transform: translateX(2px);";
+    return "transform: translateX(1px);";
+  }
+
+  function scopeLabel(value: string): string {
+    const index = MEMORY_SCOPE_VALUES.indexOf(value);
+    if (index >= 0) {
+      return t(MEMORY_SCOPE_LABEL_KEYS[index]);
+    }
+    return value;
+  }
+
+  function strengthLabel(value: string): string {
+    const index = MEMORY_STRENGTH_VALUES.indexOf(value);
+    if (index >= 0) {
+      return t(MEMORY_STRENGTH_LABEL_KEYS[index]);
+    }
+    return value;
+  }
+
+  function scopeTagsFor(item: MemoryRow): string[] {
+    const tags: string[] = [];
+    const scopes = item.scopes;
+    for (let i = 0; i < scopes.length; i++) {
+      if (scopes[i] == "不限") {
+        continue;
+      }
+      const label = scopeLabel(scopes[i]);
+      if (label.length > 0 && tags.indexOf(label) < 0) {
+        tags.push(label);
+      }
+    }
+    return tags;
+  }
+
+  function strengthTagText(item: MemoryRow): string {
+    if (item.strength.length == 0) {
+      return "";
+    }
+    return strengthLabel(item.strength);
+  }
+
+  function hasStrengthTag(item: MemoryRow): boolean {
+    return strengthTagText(item).length > 0;
+  }
+
+  function strengthTagClass(item: MemoryRow): string {
+    if (item.strength == "必须") return "memory-pane__cat-tag--must";
+    if (item.strength == "无所谓") return "memory-pane__cat-tag--any";
+    return "memory-pane__cat-tag--best";
+  }
+
+  function strengthTagTextClass(item: MemoryRow): string {
+    if (item.strength == "必须") return "memory-pane__cat-tag-text--must";
+    if (item.strength == "无所谓") return "memory-pane__cat-tag-text--any";
+    return "memory-pane__cat-tag-text--best";
+  }
+
+  function createdDateLabel(created: string): string {
+    if (created.length < 10) {
+      return "";
+    }
+    const month = parseInt(created.substring(5, 7));
+    const day = parseInt(created.substring(8, 10));
+    if (isNaN(month) || isNaN(day)) {
+      return "";
+    }
+    const params = new Map<string, string | number>();
+    params.set("month", month);
+    params.set("day", day);
+    return translateFn("Mobile.Memory.createdMonthDay", toI18nParams(params), "");
+  }
+
+  function sourceTextFor(item: MemoryRow): string {
+    if (item.sourceType.length == 0) {
+      return "";
+    }
+    return item.sourceType == "manual" ? t("Mobile.Memory.sourceManualShort") : item.sourceType;
+  }
+
+  /** 日期单独成元素不参与省略；来源存在时前面带分隔点。 */
+  function metaDateTextFor(item: MemoryRow): string {
+    const dateText = createdDateLabel(item.created);
+    if (dateText.length == 0) {
+      return "";
+    }
+    return sourceTextFor(item).length > 0 ? `· ${dateText}` : dateText;
+  }
+
+  function hasMetaInfo(item: MemoryRow): boolean {
+    return sourceTextFor(item).length > 0 || metaDateTextFor(item).length > 0;
+  }
+
+  const emptyTitleValue = computed((): string => {
+    const raw = props.emptyTitle;
+    return raw == null ? "" : `${raw}`;
+  });
+
+  const emptyDescValue = computed((): string => {
+    const raw = props.emptyDesc;
+    return raw == null ? "" : `${raw}`;
+  });
+
+  const emptyClass = computed((): string => {
+    let cls = isContactList.value ? "memory-pane__empty--contact" : "";
+    if (emptyDescValue.value.length > 0) {
+      cls = cls.length > 0 ? cls + " memory-pane__empty--stacked" : "memory-pane__empty--stacked";
+    }
+    return cls;
+  });
+
+  const emptyText = computed((): string => {
+    if (emptyTitleValue.value.length > 0) {
+      return emptyTitleValue.value;
+    }
+    if (contactIdValue.value.length > 0) {
+      return t("Mobile.Memory.contactMemoriesEmpty");
+    }
+    if (isContactList.value) {
+      return t("Mobile.ContactPick.noContacts");
+    }
+    return t("Mobile.Memory.empty");
+  });
+
+  function notifyEmptyState(): void {
+    const raw = props.paneIndex;
+    let index = -1;
+    if (typeof raw == "number") {
+      index = raw as number;
+    } else if (raw != null) {
+      const parsed = parseInt(`${raw}`);
+      if (!isNaN(parsed)) {
+        index = parsed;
+      }
+    }
+    emit("empty", index, loaded.value && items.value.length == 0);
+  }
+
+  function buildListReq(pageNo: number): MemoryListReq {
+    const req = new MemoryListReq();
+    // 联系人详情页同时按联系人和分类筛选；普通分类 Tab / 联系人 Tab 只传其中一项
+    if (contactIdValue.value.length > 0) {
+      req.contactId = contactIdValue.value;
+    }
+    if (categoryValue.value.length > 0) {
+      req.category = categoryValue.value;
+    }
+    req.page = pageNo;
+    req.pageSize = PAGE_SIZE;
+    return req;
+  }
+
+  async function reloadList(fromPull: boolean = false): Promise<void> {
+    const seq = ++listSeq;
+    currentPage = 1;
+    hasMore = false;
+    loadingMore.value = false;
+    loading.value = true;
+    if (isContactList.value) {
+      try {
+        const res = await apiMemoryContactList(null);
+        if (seq != listSeq) {
+          return;
+        }
+        items.value = apiResCode(res) == SUCCESS_CODE ? memoryParseContactRows(apiResData<any>(res)) : [];
+        loaded.value = true;
+        notifyEmptyState();
+      } catch (_e) {
+        if (seq == listSeq) {
+          items.value = [];
+          loaded.value = true;
+          notifyEmptyState();
+        }
+      }
+      if (seq == listSeq) {
+        loading.value = false;
+        if (fromPull) {
+          refreshing.value = false;
+        }
+      }
+      return;
+    }
+    try {
+      const res = await apiMemoryList(buildListReq(1));
+      if (seq != listSeq) {
+        return;
+      }
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const pageData = memoryParseList(apiResData<any>(res));
+        items.value = pageData.rows;
+        hasMore = pageData.rows.length < pageData.total;
+      } else {
+        items.value = [];
+        hasMore = false;
+      }
+      loaded.value = true;
+      notifyEmptyState();
+    } catch (_e) {
+      if (seq == listSeq) {
+        items.value = [];
+        hasMore = false;
+        loaded.value = true;
+        notifyEmptyState();
+      }
+    }
+    if (seq == listSeq) {
+      loading.value = false;
+      if (fromPull) {
+        refreshing.value = false;
+      }
+    }
+  }
+
+  async function loadMore(): Promise<void> {
+    if (isContactList.value || !loaded.value || loadingMore.value || !hasMore) {
+      return;
+    }
+    loadingMore.value = true;
+    const seq = listSeq;
+    const nextPage = currentPage + 1;
+    try {
+      const res = await apiMemoryList(buildListReq(nextPage));
+      if (seq != listSeq) {
+        return;
+      }
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const pageData = memoryParseList(apiResData<any>(res));
+        if (pageData.rows.length > 0) {
+          const merged: MemoryRow[] = [];
+          for (let i = 0; i < items.value.length; i++) {
+            merged.push(items.value[i]);
+          }
+          for (let i = 0; i < pageData.rows.length; i++) {
+            merged.push(pageData.rows[i]);
+          }
+          items.value = merged;
+          currentPage = nextPage;
+        }
+        hasMore = items.value.length < pageData.total && pageData.rows.length > 0;
+      } else {
+        hasMore = false;
+      }
+    } catch (_e) {
+      // 加载更多失败时保留已加载列表，等待下次触底重试
+    }
+    if (seq == listSeq) {
+      loadingMore.value = false;
+    }
+  }
+
+  function onRefresh(): void {
+    refreshing.value = true;
+    emit("refresh");
+    reloadList(true);
+  }
+
+  function onRefreshEnd(): void {
+    refreshing.value = false;
+  }
+
+  function onPaneTouchStart(event: UniTouchEvent): void {
+    resetMemoryPagerGesture();
+    if (event == null || event.touches == null || event.touches.length == 0) {
+      paneTouchTracking = false;
+      paneTouchMoved = false;
+      return;
+    }
+    const touch = event.touches[0];
+    paneTouchStartX = touch.clientX;
+    paneTouchStartY = touch.clientY;
+    paneTouchTracking = true;
+    paneTouchMoved = false;
+    paneGestureIntent.begin(paneGestureSlop());
+  }
+
+  function finishPaneTouch(event: UniTouchEvent): void {
+    unlockMemoryPagerSwipeTouch();
+    if (!paneTouchTracking) {
+      return;
+    }
+    paneTouchTracking = false;
+    let moved = paneTouchMoved;
+    paneTouchMoved = false;
+    if (!moved && event != null && event.changedTouches != null && event.changedTouches.length > 0) {
+      const touch = event.changedTouches[0];
+      const dx = Math.abs(touch.clientX - paneTouchStartX);
+      const dy = Math.abs(touch.clientY - paneTouchStartY);
+      moved = dx > 10 || dy > 10;
+    }
+    if (moved) {
+      blockMemoryRowTap();
+    }
+  }
+
+  function onPaneTouchEnd(event: UniTouchEvent): void {
+    finishPaneTouch(event);
+  }
+
+  function onPaneTouchCancel(event: UniTouchEvent): void {
+    finishPaneTouch(event);
+  }
+
+  /** 触摸位移超阈值即提前屏蔽行点击，避免 swiper 横滑或列表纵滚抬手后派生点击误开弹窗。 */
+  function onPaneTouchMove(event: UniTouchEvent): void {
+    if (!paneTouchTracking || event == null || event.touches == null || event.touches.length == 0) {
+      return;
+    }
+    const touch = event.touches[0];
+    const dx = touch.clientX - paneTouchStartX;
+    const dy = touch.clientY - paneTouchStartY;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      paneTouchMoved = true;
+      blockMemoryRowTap(200);
+    }
+    // 越过抖动容差后按主轴锁定：纵向交给列表滚动并暂时禁 swiper，横向继续交给原生 swiper 跟手。
+    if (paneGestureIntent.move(dx, dy) < 0) {
+      lockMemoryPagerVerticalSwipe();
+    }
+  }
+
+  function onAddContact(): void {
+    if (isMemoryRowTapBlocked()) {
+      return;
+    }
+    emit("add-contact");
+  }
+
+  function openRow(item: MemoryRow): void {
+    if (isMemoryRowTapBlocked()) {
+      return;
+    }
+    if (item.kind == "contact") {
+      if (item.id.length == 0) {
+        return;
+      }
+      const url = "/pages/memory/memory-contact?contactId=" + encodeURIComponent(item.id);
+      uni.navigateTo({ url: url });
+      return;
+    }
+    if (item.id.length == 0) {
+      return;
+    }
+    // 列表数据已含编辑弹窗所需字段，直接回传用于编辑回显，避免再次请求详情接口
+    const payload = new UTSJSONObject();
+    payload["id"] = item.id;
+    payload["category"] = item.category;
+    payload["fieldName"] = item.category == "profile" ? item.label : "";
+    payload["content"] = item.content;
+    payload["scopes"] = item.scopes;
+    payload["strength"] = item.strength;
+    payload["isSensitive"] = item.sensitive;
+    payload["sourceType"] = item.sourceType;
+    payload["sourceRef"] = item.sourceRef;
+    payload["created"] = item.created;
+    emit("edit", payload);
+  }
+
+  watch(
+    (): boolean => props.active == true,
+    (isActive: boolean): void => {
+      if (isActive) {
+        reloadList(false);
+      }
+    },
+  );
+
+  watch(
+    (): number => {
+      const raw = props.refreshToken;
+      return raw == null ? 0 : raw as number;
+    },
+    (_token: number): void => {
+      if (props.active == true && loaded.value) {
+        reloadList(false);
+      }
+    },
+  );
+
+  onMounted((): void => {
+    if (props.active == true) {
+      reloadList(false);
+    }
+  });
+</script>
+
+<style lang="scss" scoped>
+  .memory-pane {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .memory-pane__scroll {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .memory-pane__state {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-pane__state-text {
+    font-size: 12px;
+    color: #9a99a3;
+  }
+
+  .memory-pane__empty {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-pane__empty-text {
+    font-size: 13px;
+    color: #b0afb8;
+  }
+
+  .memory-pane__empty--stacked {
+    flex-direction: column;
+  }
+
+  .memory-pane__empty-desc {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 18px;
+    color: #c8c7d0;
+    text-align: center;
+  }
+
+  .memory-pane__card {
+    margin: 0 12px;
+    border-radius: 12px;
+    background-color: #ffffff;
+    overflow: hidden;
+  }
+
+  .memory-pane__row {
+    position: relative;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    min-height: 46px;
+    padding: 13px 14px;
+  }
+
+  .memory-pane__row-label {
+    width: 70px;
+    flex-shrink: 0;
+    margin-right: 12px;
+    font-size: 13px;
+    color: #9a99a3;
+    line-height: 20px;
+  }
+
+  .memory-pane__row-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .memory-pane__row-content {
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 14px;
+    line-height: 20px;
+    color: #3f3e48;
+  }
+
+  .memory-pane__sensitive {
+    flex-shrink: 0;
+    margin-left: 6px;
+    margin-right: 6px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background-color: #fdeef0;
+  }
+
+  .memory-pane__sensitive-text {
+    font-size: 11px;
+    line-height: 16px;
+    color: #c0455a;
+  }
+
+  .memory-pane__row-meta {
+    flex-shrink: 0;
+    margin-left: 8px;
+    font-size: 12px;
+    color: #9a9aa3;
+  }
+
+  .memory-pane__row-divider {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 1px;
+    background-color: #f2f1f5;
+  }
+
+  .memory-pane__cat-list {
+    padding: 4px 16px 0;
+  }
+
+  .memory-pane__cat-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 14px 0;
+  }
+
+  .memory-pane__arrow {
+    flex-shrink: 0;
+    margin-left: 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-pane__cat-icon {
+    width: 34px;
+    height: 34px;
+    margin-right: 12px;
+    border-radius: 17px;
+    background-color: #f2f0ff;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-pane__cat-icon-img {
+    width: 16px;
+    height: 16px;
+  }
+
+  .memory-pane__cat-glyph {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-pane__cat-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .memory-pane__cat-title-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .memory-pane__cat-title {
+    flex-shrink: 1;
+    min-width: 0;
+    font-size: 15px;
+    line-height: 22px;
+    color: #141416;
+  }
+
+  .memory-pane__cat-sub {
+    margin-top: 6px;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    overflow: hidden;
+  }
+
+  .memory-pane__cat-tag {
+    flex-shrink: 0;
+    margin-right: 6px;
+    margin-bottom: 2px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background-color: #f2f0ff;
+  }
+
+  .memory-pane__cat-sensitive {
+    flex-shrink: 0;
+    margin-right: 6px;
+    margin-bottom: 2px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background-color: #ffecec;
+  }
+
+  .memory-pane__cat-sensitive-text {
+    font-size: 12px;
+    line-height: 17px;
+    color: #e5484d;
+  }
+
+  .memory-pane__cat-tag-text {
+    font-size: 12px;
+    line-height: 17px;
+    color: #6a5fd0;
+  }
+
+  /* 偏好强度标签：与适用范围标签区分背景色与文字颜色 */
+  .memory-pane__cat-tag--must {
+    background-color: #ece7ff;
+  }
+
+  .memory-pane__cat-tag--best {
+    background-color: #f2f0ff;
+  }
+
+  .memory-pane__cat-tag--any {
+    background-color: #f4f3f7;
+  }
+
+  .memory-pane__cat-tag-text--must {
+    color: #4a3fd0;
+    font-weight: 600;
+  }
+
+  .memory-pane__cat-tag-text--best {
+    color: #6a5fd0;
+  }
+
+  .memory-pane__cat-tag-text--any {
+    color: #9a99a3;
+  }
+
+  .memory-pane__cat-meta-row {
+    flex: 1;
+    min-width: 0;
+    margin-bottom: 2px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    overflow: hidden;
+  }
+
+  .memory-pane__cat-meta {
+    flex-grow: 0;
+    flex-shrink: 1;
+    min-width: 0;
+    margin-right: 4px;
+    font-size: 12px;
+    line-height: 17px;
+    color: #9a99a3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .memory-pane__cat-meta-date {
+    flex-shrink: 0;
+    font-size: 12px;
+    line-height: 17px;
+    color: #9a99a3;
+    white-space: nowrap;
+  }
+
+  .memory-pane__loading {
+    padding: 12px 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-pane__loading-text {
+    font-size: 12px;
+    color: #9a9aa3;
+  }
+
+  .memory-pane__empty--contact {
+    flex-direction: column;
+    padding-left: 12px;
+    padding-right: 12px;
+    box-sizing: border-box;
+  }
+
+  .memory-pane__contact-row {
+    position: relative;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 12px 15px;
+  }
+
+  .memory-pane__contact-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .memory-pane__contact-name-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    min-width: 0;
+  }
+
+  .memory-pane__contact-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 20px;
+    color: #141416;
+  }
+
+  .memory-pane__contact-bot {
+    flex-shrink: 0;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background-color: #eef2ff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-pane__contact-bot-text {
+    font-size: 11px;
+    line-height: 16px;
+    color: #5949df;
+  }
+
+  .memory-pane__contact-desc {
+    font-size: 12px;
+    line-height: 18px;
+    color: #9a99a3;
+  }
+
+  .memory-pane__contact-count {
+    flex-shrink: 0;
+    margin-left: 8px;
+    margin-right: 8px;
+    font-size: 12px;
+    color: #b0afb8;
+  }
+
+  .memory-pane__contact-divider {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 1px;
+    background-color: #f4f3f7;
+  }
+
+  .memory-pane__add-contact {
+    margin: 8px 12px 0;
+    height: 52px;
+    border-radius: 12px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-pane__add-contact--empty {
+    width: 100%;
+    margin: 16px 0 0;
+  }
+
+  .memory-pane__add-contact-text {
+    margin-left: 6px;
+    font-size: 15px;
+    color: #5949df;
+  }
+
+  .memory-pane__scroll-space {
+    height: 12px;
+  }
+</style>

@@ -5,7 +5,7 @@
     <app-privacy-consent v-if="appEntryStage == 'privacy'" @accepted="acceptPrivacy" />
     <!-- #endif -->
     <login-content v-if="appEntryStage == 'login'" :initial-redirect="appEntryLoginReturn" />
-    <main-tab-content v-if="appEntryStage == 'main'" ref="mainContentRef" :visible="pageVisible" :page-ready="pageReady" />
+    <main-tab-content v-if="appEntryStage == 'main' && !deferMainForIncomingShare" ref="mainContentRef" :visible="pageVisible" :page-ready="pageReady" />
     <meeting-invite-banner v-if="appEntryStage == 'main' && pageVisible" />
     <!-- #ifdef APP-ANDROID || APP-IOS || APP-HARMONY -->
     <return-to-call v-if="appEntryStage == 'main' && pageVisible" />
@@ -23,7 +23,7 @@
 </template>
 
 <script setup lang="uts">
-import { ref, nextTick, type ComponentPublicInstance } from "vue";
+import { ref, nextTick, provide, watch, type ComponentPublicInstance } from "vue";
 import { onLoad, onShow, onHide, onReady, onUnload, onBackPress, onResize } from "@dcloudio/uni-app";
 import MainTabContent from "@/components/main-tab-content/main-tab-content.uvue";
 import MeetingInviteBanner from "@/components/meeting-invite-banner/meeting-invite-banner.uvue";
@@ -31,12 +31,18 @@ import MeetingActiveBanner from "@/components/meeting-active-banner/meeting-acti
 // #ifdef APP-HARMONY
 import HarmonyMeetingMediaKeeper from "@/components/harmony-meeting-media-keeper/harmony-meeting-media-keeper.uvue";
 // #endif
-import { isMainTabPath, mainTabPathOnly, selectMainTabPath } from "@/utils/mainTabNavigation";
+import { isMainTabPath, mainTabPathOnly, mainTabShellVisible, selectMainTabPath } from "@/utils/mainTabNavigation";
+import { appForegroundRevision } from "@/utils/appLifecycle";
 // #ifdef APP
+import { MESSAGE_SHELL_OWNER, recordMessageNavigation } from "@/utils/diagnostics/messageNavigation";
 import LoginContent from "@/subpackages/pages/login/login-content.uvue";
-import { appEntryStage, appEntryLoginReturn, attachAppEntry, detachAppEntry, resolveAppEntryStage, hasAppEntryToken, takeAppEntryColdStart } from "@/utils/appEntryState";
+import { appEntryStage, appEntryLoginReturn, attachAppEntry, detachAppEntry, markAppEntryReady, resolveAppEntryStage, hasAppEntryToken, takeAppEntryColdStart } from "@/utils/appEntryState";
+import { prefetchLoginGuideStep } from "@/utils/loginGuide";
+import eventBus from "@/utils/eventBus";
+import { IM_SESSION_READY } from "@/utils/im/imSessionScope";
 import { hasAppPrivacyConsent, prepareAppPrivacyConsent } from "@/utils/appPrivacyConsent";
 import { routeIncomingQrLogin } from "@/utils/qrLoginNavigation";
+import { consumePendingIncomingShare, hasPendingIncomingShare, isIncomingShareOpening } from "@/utils/share/incomingShare";
 import { scheduleImPushAfterLogin } from "@/utils/im/imPushClient";
 // #endif
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
@@ -47,15 +53,60 @@ import AppPrivacyConsent from "@/components/app-privacy-consent/app-privacy-cons
 import { schedulePushBackgroundGuideAfterLogin } from "@/utils/push/pushBackgroundGuide";
 // #endif
 
-const pageVisible = ref<boolean>(false);
+// 主容器显隐放模块级共享，页面生命周期丢事件时各层（底栏/消息页）可在真实触摸时自愈。
+const pageVisible = mainTabShellVisible;
 const pageReady = ref<boolean>(false);
 const mainContentRef = ref<ComponentPublicInstance | null>(null);
+const deferMainForIncomingShare = ref<boolean>(false);
 let disposed = false;
 // #ifdef APP
 // 首次渲染就选择有内容的界面，不创建空白中转页，也不等待业务网络请求。
 const entryOwner = attachAppEntry();
+provide(MESSAGE_SHELL_OWNER, entryOwner);
+// 冷启动时若收件箱已有第三方分享，先不挂载消息主界面，进入分享处理流程，避免消息页闪一下。
+deferMainForIncomingShare.value = hasPendingIncomingShare();
 let coldStartPending = true;
 let pushScheduled = false;
+
+// 登录成功落 token 时会广播会话就绪：趁登录成功提示/回跳前预取引导判定结果，
+// 让首页展示后能立即跳引导（不遮挡首页，不先白屏）。
+function handleImSessionReady(_event: any): void {
+  prefetchLoginGuideStep();
+}
+eventBus.on(IM_SESSION_READY, handleImSessionReady);
+
+function openPendingShareAndReleaseHold(): void {
+  if (disposed) {
+    return;
+  }
+  void consumePendingIncomingShare().then((opened: boolean): void => {
+    if (disposed) {
+      return;
+    }
+    if (!opened) {
+      if (hasPendingIncomingShare() && hasAppEntryToken() && isIncomingShareOpening()) {
+        // 另一次消费已发起跳转 / 正在重试：保持底层隐藏，等成功回调或超时兜底再恢复。
+        return;
+      }
+      if (hasPendingIncomingShare() && hasAppEntryToken()) {
+        setTimeout((): void => {
+          if (!disposed && !isIncomingShareOpening()) {
+            deferMainForIncomingShare.value = false;
+          }
+        }, 1200);
+        return;
+      }
+      deferMainForIncomingShare.value = false;
+      return;
+    }
+    // navigateTo 已经发起，等页面切换完成后再恢复底层主界面；用户从分享页面返回时 onShow 也会立即恢复。
+    setTimeout((): void => {
+      if (!disposed) {
+        deferMainForIncomingShare.value = false;
+      }
+    }, 300);
+  });
+}
 
 function continueEntry(): void {
   if (disposed || !hasAppPrivacyConsent()) return;
@@ -70,10 +121,32 @@ function continueEntry(): void {
   coldStartPending = false;
   // 仅显式扫码意图可打开确认页；普通冷启动没有任何 reLaunch/switchTab。
   nextTick((): void => {
-    if (disposed || !takeAppEntryColdStart()) return;
-    routeIncomingQrLogin(hasAppEntryToken(), "", true);
+    if (disposed) return;
+    if (takeAppEntryColdStart()) {
+      const handledQr = routeIncomingQrLogin(hasAppEntryToken(), "", true);
+      if (handledQr) {
+        deferMainForIncomingShare.value = false;
+      } else {
+        openPendingShareAndReleaseHold();
+      }
+    } else if (appEntryStage.value == "main" && hasAppEntryToken()) {
+      // 根页面被登录回跳 / reLaunch 重建时，不重放冷启动链接，但收件箱仍要继续消费。
+      openPendingShareAndReleaseHold();
+    } else {
+      deferMainForIncomingShare.value = false;
+    }
   });
 }
+
+// 登录成功进入主界面后，如收件箱里有第三方分享，打开相应的分享页面。
+watch(appEntryStage, (stage: string) => {
+  if (disposed || stage != "main" || !pageReady.value || !hasAppEntryToken()) return;
+  nextTick((): void => {
+    if (!disposed) {
+      openPendingShareAndReleaseHold();
+    }
+  });
+});
 function acceptPrivacy(): void {
   if (disposed) return;
   appEntryStage.value = resolveAppEntryStage();
@@ -83,6 +156,9 @@ function acceptPrivacy(): void {
 
 onLoad((options: OnLoadOptions) => {
   const tab = options["tab"];
+  // #ifdef APP
+  recordMessageNavigation(tab != null ? "load_tab" : "load", entryOwner);
+  // #endif
   if (tab != null) {
     // 兼容旧入口传入的编码 Tab 地址。
     let path = `${tab}`;
@@ -98,11 +174,45 @@ onLoad((options: OnLoadOptions) => {
   });
   // #endif
 });
-onShow(() => { pageVisible.value = true; });
-onHide(() => { pageVisible.value = false; });
+onShow(() => {
+  pageVisible.value = true;
+  // #ifdef APP
+  recordMessageNavigation("show", entryOwner);
+  if (pageReady.value && appEntryStage.value == "main") {
+    // #ifdef APP-IOS
+    // iOS 从 im-forward 返回或收件箱残留解析失败的旧分享时，必须恢复主界面；
+    // 若继续按 hasPendingIncomingShare() 保持隐藏，根页面会只剩空白背景。
+    deferMainForIncomingShare.value = false;
+    // #endif
+    // #ifndef APP-IOS
+    // Android / 鸿蒙保持原有判断：回前台等待系统分享时先隐藏消息页，避免先闪现消息页再进 im-forward。
+    deferMainForIncomingShare.value = hasPendingIncomingShare() && hasAppEntryToken();
+    // #endif
+  }
+  // #endif
+});
+onHide(() => {
+  pageVisible.value = false;
+  // #ifdef APP
+  recordMessageNavigation("hide", entryOwner);
+  // #endif
+});
+// 回前台补同步主容器显隐：个别 Android 场景页面 onShow 可能丢失或晚到，
+// 若页面栈顶仍是主容器则强制恢复，避免 mainTabPageVisible 卡在 false 让整页点击失效。
+watch((): number => appForegroundRevision.value, (): void => {
+  if (disposed) return;
+  // #ifdef APP
+  if (appEntryStage.value != "main") return;
+  // #endif
+  const pages = getCurrentPages();
+  if (pages.length == 0) return;
+  if (`${pages[pages.length - 1].route}` != "pages/tab-shell/tab-shell") return;
+  if (!pageVisible.value) pageVisible.value = true;
+});
 onReady(() => {
   pageReady.value = true;
   // #ifdef APP
+  markAppEntryReady(entryOwner);
   continueEntry();
   // #endif
 });
@@ -110,6 +220,8 @@ onUnload(() => {
   disposed = true;
   pageVisible.value = false;
   // #ifdef APP
+  eventBus.off(IM_SESSION_READY, handleImSessionReady);
+  recordMessageNavigation("unload", entryOwner);
   detachAppEntry(entryOwner);
   // #endif
 });

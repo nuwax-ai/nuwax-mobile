@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /** App 编译前安装已验证资源；产物缺失或源码已变化时自动重建，调用方无需单独执行 build。 */
+import './prepare-im-location.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';

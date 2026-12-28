@@ -1,6 +1,6 @@
 # 本地离线自定义基座（仅出包，不安装/不唤起设备）
 # 详见 docs/engineering/custom-base-distribution-s3.md
-.PHONY: help base-env base-android base-ios-device base-ios-simulator base-all base-ship base-harmony base-publish base-promote base-fetch base-info base-list sdk-publish sdk-fetch meeting-rtc-fetch meeting-rtc-publish app-resource android-tester android-release ios-tester ios-cloud-release-prepare
+.PHONY: help base-env base-android base-ios-device base-ios-simulator base-all base-ship base-harmony base-publish base-promote base-fetch base-info base-list sdk-publish sdk-fetch meeting-rtc-fetch meeting-rtc-publish app-resource android-tester android-release ios-tester ios-cloud-release-prepare out-clean
 
 ROOT := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 HX_CLI ?= /Applications/HBuilderX.app/Contents/MacOS/cli
@@ -16,6 +16,7 @@ help:
 	@echo "  make base-ship            # 一键：appResource → 出包 → 上传 S3"
 	@echo "  make base-env             # 打印路径"
 	@echo "  make app-resource         # 生成本地打包App资源（HX CLI，iOS+Android，需 HX 已启动）"
+	@echo "  make out-clean            # 清理 out/ 历史旧包与非活跃临时目录（保留 SDK/音频库缓存）"
 	@echo "  make android-tester       # 发测试：appResource → Release APK（无 HX 调试）"
 	@echo "  make android-release      # 正式上架：生产资源 → 正式签名 APK+AAB"
 	@echo ""
@@ -59,7 +60,8 @@ ios-tester:
 	@HX_CLI="$(HX_CLI)" bash "$(ROOT)scripts/packaging/ios/package-ios-tester.sh"
 
 ios-cloud-release-prepare:
-	@signing_dir="$${NUWAX_SIGNING_HOME:-$$HOME/workspace/nuwax-signing}/ios-app"; \
+	@signing_home="$${NUWAX_SIGNING_HOME:-}"; if [ -z "$$signing_home" ]; then if [ -d "$(ROOT)local-signing" ]; then signing_home="$(ROOT)local-signing"; elif [ -d "$(ROOT).local-signing" ]; then signing_home="$(ROOT).local-signing"; else signing_home="$(ROOT)local-signing"; fi; fi; \
+	signing_dir="$$signing_home/ios-app"; \
 	python3 "$(ROOT)scripts/ios-broadcast/prepare_cloud.py" \
 	  --app-store --bundle-id com.nuwax.app --app-group group.com.nuwax.app \
 	  --appex "$${NUWAX_IOS_DISTRIBUTION_BROADCAST_APPEX:-$$signing_dir/AppStore/MeetingBroadcast.appex}" \
@@ -115,3 +117,6 @@ meeting-rtc-publish:
 # 生成本地打包 App 资源（iOS+Android；HX CLI，需 HBuilderX 已启动 + 项目已导入）
 app-resource:
 	@HX_CLI="$(HX_CLI)" bash "$(ROOT)scripts/hx-cli.sh" publish app --type appResource --project "$(ROOT:%/=%)"
+
+out-clean:
+	@node "$(ROOT)scripts/clean-out.mjs" --all-scratch

@@ -1,4 +1,5 @@
-import { readFile, writeFile, mkdir, copyFile, cp, realpath, stat } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, copyFile, cp, realpath, stat, rename, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { delimiter, dirname, resolve, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,19 @@ import { build } from 'esbuild';
 import { prepareVoipMedia } from './prepare-voip-media.mjs';
 import { pinVoiceQaBridge, stageVoiceQa, verifyVoiceQaTarget, wireMeetingTaskReturn } from './voip-native/harmony-voice-qa/stage.mjs';
 import { stageMeetingNativeAudio } from './meeting-native/harmony-audio/stage.mjs';
+import { ensureSharePermission, ensureShareSkill, stageSharePlugin, wireShareTarget } from './prepare-harmony-share.mjs';
+
+async function writeJsonAtomically(path, value) {
+  const contents = JSON.stringify(value, null, 2) + '\n';
+  if (await readFile(path, 'utf8').catch(() => '') === contents) return;
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, contents, { flag: 'wx' });
+    await rename(temporary, path);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
 
 function prepareEntryAbility(source) {
   const marker = '// nuwax-voip-entry-hook';
@@ -42,6 +56,7 @@ function prepareEntryAbility(source) {
 const root = await realpath(fileURLToPath(new URL('../', import.meta.url)));
 const project = await realpath(resolve(process.argv[2] ?? `${root}/unpackage/dist/dev/app-harmony`));
 let distribution = project === resolve(root, 'unpackage/dist/build/app-harmony');
+let standardDevelopment = project === resolve(root, 'unpackage/dist/dev/app-harmony');
 if (!distribution) {
   const launchFile = await readFile(resolve(root, '.hbuilderx/launch.json'), 'utf8').catch(error => {
     if (error.code === 'ENOENT') return '{}';
@@ -59,6 +74,7 @@ if (!distribution) {
   })));
   const matched = outputPaths.filter(output => output.path === project);
   distribution = matched.some(output => output.key === 'distPathBuild');
+  standardDevelopment ||= matched.some(output => output.key === 'distPathDev');
   if (!matched.length && !['out', 'unpackage'].some(dir => relative(root, project).startsWith(dir + sep))) {
     throw new Error('[voip] 鸿蒙工程必须位于当前项目的构建目录，或由 .hbuilderx/launch.json 的 distPathDev / distPathBuild 指定');
   }
@@ -66,7 +82,17 @@ if (!distribution) {
 const voiceQaLibrary = process.env.NUWAX_HARMONY_VOICE_LIBRARY;
 const meetingAudioLibrary = resolve(root, process.env.NUWAX_HARMONY_RTC_LIBRARY ||
   'out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so');
-const meetingAudioEnabled = !voiceQaLibrary && (distribution ||
+if (!voiceQaLibrary && (distribution || standardDevelopment) && !process.env.NUWAX_HARMONY_RTC_LIBRARY &&
+    !(await stat(meetingAudioLibrary).catch(() => null))?.isFile()) {
+  console.log('[meeting] 鸿蒙 RTC 库缺失，按锁文件自动获取…');
+  const fetch = spawnSync('bash', [resolve(root, 'scripts/fetch-harmony-rtc-s3.sh')], {
+    cwd: root, stdio: 'inherit',
+    env: { ...process.env, PATH: dirname(process.execPath) + delimiter + (process.env.PATH || '') },
+  });
+  if (fetch.error) throw fetch.error;
+  if (fetch.status !== 0) throw new Error('[meeting] 自动获取鸿蒙 RTC 库失败，请检查网络与锁文件');
+}
+const meetingAudioEnabled = !voiceQaLibrary && (distribution || standardDevelopment ||
   process.env.NUWAX_HARMONY_NATIVE_MEETING_AUDIO === '1' ||
   (await stat(meetingAudioLibrary).catch(() => null))?.isFile() === true);
 if (meetingAudioEnabled && !(await stat(meetingAudioLibrary).catch(() => null))?.isFile()) {
@@ -84,7 +110,7 @@ const abilityPath = await realpath(resolve(entry, main.srcEntry ?? './ets/entrya
 if (!relative(entry, abilityPath).startsWith('ets' + sep)) throw new Error('EntryAbility must be inside the generated entry source directory');
 const abilitySource = (await readFile(abilityPath, 'utf8')).replace(
   "from '../../../../../uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge'", "from '@uni_modules/nuwax-voip'");
-const preparedAbility = wireMeetingTaskReturn(prepareEntryAbility(abilitySource));
+const preparedAbility = wireShareTarget(wireMeetingTaskReturn(prepareEntryAbility(abilitySource)));
 if (!voiceQaLibrary && preparedAbility.includes('// nuwax-voice-qa-hook')) {
   throw new Error('Generated QA output contains native voice. Supply NUWAX_HARMONY_VOICE_LIBRARY or regenerate the standard project.');
 }
@@ -130,7 +156,7 @@ const pluginModule = `${project}/uni_modules/nuwax-voip/src/main/module.json5`;
 const plugin = JSON5.parse(await readFile(pluginModule, 'utf8'));
 delete plugin.requestPermissions;
 plugin.module.requestPermissions = permissions;
-await writeFile(pluginModule, JSON.stringify(plugin, null, 2) + '\n');
+await writeJsonAtomically(pluginModule, plugin);
 await cp(`${root}/uni_modules/nuwax-voip/utssdk/app-harmony/resources`, `${project}/uni_modules/nuwax-voip/src/main/resources`, { recursive: true });
 const bridgePath = 'uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge.ets';
 const bridgeSource = await readFile(`${root}/${bridgePath}`, 'utf8');
@@ -174,7 +200,7 @@ if (meetingAudioEnabled) {
   const stagedAbility = await readFile(abilityPath, 'utf8');
   await stageMeetingNativeAudio(project, meetingAudioLibrary, abilityPath, stagedAbility);
   // HBuilderX can run ohpm before this hook adds the Entry dependency on a clean export.
-  if (distribution && !(await stat(`${project}/entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts`).catch(() => null))?.isFile()) {
+  if ((distribution || standardDevelopment) && !(await stat(`${project}/entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts`).catch(() => null))?.isFile()) {
     const studio = process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents';
     const ohpm = resolve(studio, 'tools/ohpm/bin/ohpm');
     const install = spawnSync(ohpm, ['install', '--all'], {
@@ -185,6 +211,9 @@ if (meetingAudioEnabled) {
   }
   console.log('[meeting] 已装入鸿蒙会议原生音频库 libnuwax_harmony_rtc.so');
 }
+ensureShareSkill(config);
+ensureSharePermission(config);
+await stageSharePlugin(project, root);
 const meeting = `${entry}/resources/rawfile/nuwax-meeting`;
 await mkdir(meeting, { recursive: true });
 await build({
@@ -193,5 +222,5 @@ await build({
   loader: { '.png': 'dataurl', '.svg': 'dataurl' },
 });
 await copyFile(`${root}/scripts/meeting-harmony/media.html`, `${meeting}/media.html`);
-await writeFile(modulePath, JSON.stringify(config, null, 2) + '\n');
+await writeJsonAtomically(modulePath, config);
 console.log('[voip] Harmony native call host / push / background configuration regenerated');

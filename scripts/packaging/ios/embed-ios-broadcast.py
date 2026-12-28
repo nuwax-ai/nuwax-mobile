@@ -18,8 +18,9 @@ from signed_extension import copy_signed_extension, signed_entitlements, signing
 GROUP = 'group.com.nuwax.app'
 EXTENSION_ID = 'com.nuwax.app.broadcast'
 app = Path(sys.argv[1]).resolve()
-workspace = Path(os.environ.get('NUWAX_WORKSPACE_ROOT') or Path.home() / 'workspace').expanduser()
-signing_home = Path(os.environ.get('NUWAX_SIGNING_HOME') or workspace / 'nuwax-signing').expanduser()
+project_root = Path(__file__).resolve().parents[3]
+project_signing = project_root / ('local-signing' if (project_root / 'local-signing').is_dir() else '.local-signing')
+signing_home = Path(os.environ.get('NUWAX_SIGNING_HOME') or (project_signing if project_signing.is_dir() else project_root / 'local-signing')).expanduser()
 default_extension = signing_home / 'ios-app/MeetingBroadcast.appex'
 extension = Path(os.environ.get('NUWAX_IOS_BROADCAST_APPEX') or default_extension).expanduser().resolve()
 
@@ -31,8 +32,10 @@ def info(path):
 host_info, ext_info = info(app), info(extension)
 assert host_info.get('RTCAppGroupIdentifier') == GROUP and host_info.get('RTCScreenSharingExtension') == EXTENSION_ID
 assert ext_info.get('CFBundleIdentifier') == EXTENSION_ID and ext_info.get('RTCAppGroupIdentifier') == GROUP
-for key in ('CFBundleVersion', 'CFBundleShortVersionString'):
-    assert str(host_info.get(key)) == str(ext_info.get(key)), f'Broadcast extension {key} differs from the host'
+host_version = (str(host_info.get('CFBundleShortVersionString')), str(host_info.get('CFBundleVersion')))
+extension_version = (str(ext_info.get('CFBundleShortVersionString')), str(ext_info.get('CFBundleVersion')))
+if extension_version != host_version:
+    print(f'Broadcast extension version {extension_version} differs from host {host_version}; repackaging copy will use host version')
 
 profile = selected_profile()
 ext_profile = plistlib.loads(subprocess.check_output(['security', 'cms', '-D', '-i', str(extension / 'embedded.mobileprovision')]))
@@ -62,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix='nuwax-broadcast-sign-', dir=app.parent)
     assert identity in identities, 'Matching signing identity is unavailable'
     destination = app / 'PlugIns' / 'MeetingBroadcast.appex'
     staged = temp_dir / destination.name
-    copy_signed_extension(extension, staged, identity=identity)
+    copy_signed_extension(extension, staged, identity=identity, version=host_version)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         shutil.rmtree(destination)

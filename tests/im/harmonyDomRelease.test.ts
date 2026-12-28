@@ -1,11 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { loadUtsClass } from "./runtimeHarness";
 
 // 鸿蒙运行时把 <image> / 可点击 <text> 的回调交给原生持有，闭包又捕获元素自身；已移除节点的原生
 // FrameNode 也不会随 JS 包装对象回收。节点离屏后要把整棵子树显式 dispose。
 // 这里用普通对象模拟元素（isConnected / parentNode / children），不依赖真实 DOM。
-const source = "utils/harmonyDomRelease.uts";
-
 type MeasureSize = { width: number; height: number };
 type Measure = (width: number, widthMode: number, height: number, heightMode: number) => MeasureSize;
 
@@ -94,8 +92,8 @@ function tracking(disposed: FakeNode[]): { dispose: (node: FakeNode) => void } {
 }
 
 const Core = loadUtsClass(
-  source,
-  "({ DetachedDomReleaser, ReleaseQueue, collectElements, collectSubtreeElements, disposeElement })",
+  "utils/harmonyDomRelease.uts",
+  "({ DetachedDomReleaser, ReleaseQueue, collectElements, collectSubtreeElements, disposeElement, hasPendingDetachedDomReleases, whenDetachedDomReleasesSettled })",
   {},
 );
 
@@ -106,18 +104,66 @@ describe("Harmony release queue", () => {
     return { queue, disposed, wait };
   }
 
-  it("hands queued nodes to the deferred task", () => {
-    const { queue, disposed, wait } = setup();
-    queue.add(detached("a", "b"));
-    expect(disposed).toEqual([]);
+  it("reports batch counts only with diagnostics enabled and never interrupts release", () => {
+    const wait = holder();
+    const events: unknown[][] = [];
+    let enabled = true;
+    const telemetry = {
+      enabled: (): boolean => enabled,
+      report: (...args: unknown[]): void => { events.push(args); },
+    };
+    const disposed: string[] = [];
+    const queue = new Core.ReleaseQueue((node: FakeNode): void => {
+      if (node.name === "broken") throw new Error("ignored");
+      disposed.push(node.name!);
+    }, wait.defer, telemetry);
+    const connected = element("connected", "VIEW");
+    queue.add([detached("good")[0], connected, detached("broken")[0]]);
     runAll(wait.tasks);
-    expect(labelled(disposed)).toEqual(["a", "b"]);
+    expect(disposed).toEqual(["good"]);
+    expect(events[0].slice(0, 5)).toEqual(["queued", 3, 0, 0, 0]);
+    expect(events[1].slice(0, 5)).toEqual(["flushed", 3, 1, 1, 1]);
+    enabled = false;
+    queue.add(detached("disabled"));
+    runAll(wait.tasks);
+    expect(events).toHaveLength(2);
+    expect(disposed).toEqual(["good", "disabled"]);
+
+    const badTelemetry = { enabled: (): boolean => { throw new Error("ignored"); }, report: (): void => {} };
+    const another = new Core.ReleaseQueue((node: FakeNode): void => { disposed.push(node.name!); }, wait.defer, badTelemetry);
+    another.add(detached("still-released"));
+    runAll(wait.tasks);
+    expect(disposed).toContain("still-released");
+
+    const throwingReport = { enabled: (): boolean => true, report: (): void => { throw new Error("ignored"); } };
+    const last = new Core.ReleaseQueue((node: FakeNode): void => { disposed.push(node.name!); }, wait.defer, throwingReport);
+    last.add(detached("report-failed"));
+    runAll(wait.tasks);
+    expect(disposed).toContain("report-failed");
+  });
+
+  it("tracks queued releases and notifies waiters only after they settle", () => {
+    const wait = holder();
+    const queue = new Core.ReleaseQueue(tracking([]).dispose, wait.defer, null, true);
+    const immediate = vi.fn();
+    const settled = vi.fn();
+    expect(Core.hasPendingDetachedDomReleases()).toBe(false);
+    Core.whenDetachedDomReleasesSettled(immediate);
+    expect(immediate).toHaveBeenCalledOnce();
+    queue.add(detached("a", "b"));
+    expect(Core.hasPendingDetachedDomReleases()).toBe(true);
+    Core.whenDetachedDomReleasesSettled(settled);
+    expect(settled).not.toHaveBeenCalled();
+    runAll(wait.tasks);
+    expect(Core.hasPendingDetachedDomReleases()).toBe(false);
+    expect(settled).toHaveBeenCalledOnce();
   });
 
   it("keeps one deferred task while more nodes are queued", () => {
     const { queue, disposed, wait } = setup();
     queue.add(detached("a"));
     queue.add(detached("b"));
+    expect(disposed).toEqual([]);
     expect(wait.tasks).toHaveLength(1);
     runAll(wait.tasks);
     expect(labelled(disposed)).toEqual(["a", "b"]);
@@ -201,10 +247,25 @@ describe("Harmony element disposal", () => {
     return node;
   }
 
-  it("disposes the element", () => {
-    const calls: string[] = [];
-    Core.disposeElement({ name: "a", tagName: "VIEW", isConnected: false, parentNode: null, children: [], dispose: (): void => calls.push("a") });
-    expect(calls).toEqual(["a"]);
+  it("常驻文档反复替换预载页不积累已释放节点的索引，保留同 ID 的新节点", () => {
+    const idMap = new Map<string, WeakRef<object>>();
+    const page = { document: { store: { idMap } } };
+    const make = (id: string) => {
+      const node = { ...element(id, "VIEW"), isConnected: false, page: page as typeof page | null,
+        getNodeId: () => id, dispose: () => { node.page = null; } };
+      idMap.set(id, new WeakRef(node));
+      return node;
+    };
+    const old = make("slot");
+    const current = make("slot");
+    Core.disposeElement(old, "chat-window-origin");
+    for (let i = 0; i < 500; i++) Core.disposeElement(make(String(i)), "chat-window-origin");
+    expect(idMap.size).toBe(1);
+    expect(idMap.get("slot")?.deref()).toBe(current);
+    const failed = make("failed");
+    failed.dispose = () => { throw new Error("native dispose failed"); };
+    expect(() => Core.disposeElement(failed, "chat-window-origin")).toThrow();
+    expect(idMap.get("failed")?.deref()).toBe(failed);
   });
 
   it("replaces a text's measure function so a late layout pass cannot hit the disposed element", () => {
@@ -225,6 +286,7 @@ describe("Harmony element disposal", () => {
   });
 
   it("leaves the measure function of elements that have none", () => {
+    const dispose = vi.fn();
     const set: Measure[] = [];
     Core.disposeElement({
       name: "a",
@@ -233,8 +295,9 @@ describe("Harmony element disposal", () => {
       parentNode: null,
       children: [],
       layoutNode: { setMeasureFunction: (measure: Measure): void => set.push(measure) },
-      dispose: (): void => {},
+      dispose,
     });
+    expect(dispose).toHaveBeenCalledOnce();
     expect(set).toEqual([]);
   });
 
@@ -278,14 +341,6 @@ describe("Harmony element disposal", () => {
     Core.disposeElement(node);
     expect(calls).toEqual(["remove:label", "dispose"]);
     expect(parent.children).toEqual([node]);
-  });
-
-  it("does not go through a parent for a node that was removed directly", () => {
-    const calls: string[] = [];
-    // 父指针已清空：removeChild 已经走过，排队中的挂载那时就撤销了
-    const node = { name: "label", tagName: "TEXT", isConnected: false, parentNode: null, children: [], dispose: (): void => calls.push("dispose") };
-    Core.disposeElement(node);
-    expect(calls).toEqual(["dispose"]);
   });
 
   it("still disposes when the parent cannot take the node off", () => {
@@ -397,6 +452,35 @@ describe("Harmony detached DOM release", () => {
     expect(labelled(disposed)).toEqual(["avatar", "name", "bubble", "picture", "tail", "row"]);
     runAll(wait.tasks);
     expect(disposed).toHaveLength(6);
+  });
+
+  it("releases nodes added and removed by an independently updating vote card", () => {
+    const loading = element("loading", "TEXT");
+    const card = element("vote-card", "VIEW", [loading]);
+    const row = element("row", "VIEW", [card]);
+    element("slot", "VIEW", [row]);
+    const disposed: FakeNode[] = [];
+    const wait = holder();
+    const queue = new Core.ReleaseQueue(tracking(disposed).dispose, wait.defer);
+    const rowRelease = new Core.DetachedDomReleaser((): FakeNode => row, queue);
+    const cardRelease = new Core.DetachedDomReleaser((): FakeNode => card, queue);
+    rowRelease.sweep();
+    cardRelease.sweep();
+
+    // 详情加载完成：卡片更新，不触发消息行更新。
+    remove(loading);
+    const retry = element("retry", "TEXT");
+    retry.parentNode = card;
+    card.children.push(retry);
+    cardRelease.sweep();
+    runAll(wait.tasks);
+    expect(labelled(disposed)).toEqual(["loading"]);
+
+    // 重试节点又被卡片自己的渲染移除，消息行自首次挂载以来仍未更新。
+    remove(retry);
+    cardRelease.sweep();
+    runAll(wait.tasks);
+    expect(labelled(disposed)).toEqual(["loading", "retry"]);
   });
 
   it("also releases nodes a child removed after the last sweep when the owner unmounts", () => {
@@ -515,7 +599,7 @@ describe("useReleaseDetachedDom on Harmony", () => {
   function loadHarmony(rootOf: () => FakeNode | null): { hooks: Record<string, () => void>; use: () => void } {
     const hooks: Record<string, () => void> = {};
     const use = loadUtsClass(
-      source,
+      "utils/harmonyDomRelease.uts",
       "useReleaseDetachedDom",
       {
         getCurrentInstance: (): unknown => ({
@@ -552,6 +636,58 @@ describe("useReleaseDetachedDom on Harmony", () => {
   }
 
   const nextTask = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+
+  it("文档引用失效后释放队列仍能结算，重新挂回的节点保留", async () => {
+    const page = pageDocument();
+    const row = chatRow();
+    row.page = page.page;
+    const disposed: string[] = [];
+    const [head, body] = row.children;
+    disposable([head, body], disposed);
+    detach(row);
+    const api = loadUtsClass("utils/harmonyDomRelease.uts",
+      "({ enqueueNativeRelease, whenDetachedDomReleasesSettled })", {
+        WeakRef: class { deref() { return undefined; } },
+      }, "APP-HARMONY");
+    const settled = vi.fn();
+    api.enqueueNativeRelease(row, "anchor", [head, body]);
+    api.whenDetachedDomReleasesSettled(settled);
+    expect(page.renders).toHaveLength(0);
+    expect(disposed).toEqual([]);
+    expect(settled).not.toHaveBeenCalled();
+    body.isConnected = true;
+    await nextTask();
+    expect(disposed).toEqual(["avatar"]);
+    expect(settled).toHaveBeenCalledTimes(1);
+  });
+
+  it("预载聊天换代后清理整页其它节点，已排队的消息行不重复释放，仍连接的节点不动", () => {
+    const page = pageDocument();
+    const disposed: string[] = [];
+    const header = element("header", "TEXT");
+    const row = element("row", "VIEW", [element("body", "TEXT")]);
+    const editor = element("editor", "VIEW");
+    const root = element("chat", "VIEW", [header, row, editor]);
+    root.page = row.page = page.page;
+    disposable([root, header, row, row.children[0], editor], disposed);
+    let current = row;
+    const unmount: Task[] = [];
+    const api = loadUtsClass("utils/harmonyDomRelease.uts", "({ useReleaseDetachedDom, useReleaseUnmountedDom })", {
+      getCurrentInstance: () => ({ proxy: { $el: current } }),
+      onMounted: (hook: Task) => hook(), onUpdated: () => {},
+      onUnmounted: (hook: Task) => unmount.push(hook),
+    }, "APP-HARMONY");
+    api.useReleaseDetachedDom("chat-window-origin");
+    current = root;
+    api.useReleaseUnmountedDom("chat-window-origin", () => true);
+    detach(root);
+    unmount.forEach(fn => fn());
+    expect(disposed).toEqual([]);
+    editor.isConnected = true;
+    page.pass();
+    page.frame();
+    expect(disposed).toEqual(["body", "row", "header", "chat"]);
+  });
 
   it("binds the releaser to the component lifecycle", () => {
     const { hooks, use } = loadHarmony((): FakeNode | null => null);
@@ -737,7 +873,7 @@ describe("useReleaseDetachedDom on Harmony", () => {
     const disposed: string[] = [];
     disposable([avatar, row], disposed);
     detach(row);
-    const enqueue = loadUtsClass(source, "enqueueNativeRelease", {}, "APP-HARMONY");
+    const enqueue = loadUtsClass("utils/harmonyDomRelease.uts", "enqueueNativeRelease", {}, "APP-HARMONY");
     enqueue(avatar, "im-conv-window-origin", [avatar]);
     enqueue(row, "im-conv-window-origin", [avatar, row]);
 
@@ -750,7 +886,7 @@ describe("useReleaseDetachedDom on Harmony", () => {
 
   it("is inert without a component instance", () => {
     const use = loadUtsClass(
-      source,
+      "utils/harmonyDomRelease.uts",
       "useReleaseDetachedDom",
       {
         getCurrentInstance: (): null => null,

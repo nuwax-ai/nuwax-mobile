@@ -46,11 +46,20 @@
   import { redirectToLoginOnce, LOGIN_PAGE_PATH } from "@/utils/authNavigation";
   import { runAuthKickSideEffect } from "@/utils/authKickSideEffects";
   // #endif
+  import { clearChatSnapshots } from "@/utils/im/chatSnapshots";
   import { clearImChatCache } from "@/utils/im/imChatCache";
   import { clearImForwardSession } from "@/utils/im/imForwardSession";
   import { bindImCallEvents, clearImCallSession } from "@/utils/im/imCallSession";
   // #ifdef APP-HARMONY
   import { resumeHarmonyMeetingInvite } from "@/utils/im/imCallSession";
+  // #endif
+  // #ifdef APP
+  import { cleanupIncomingShareStale, consumePendingIncomingShare } from "@/utils/share/incomingShare";
+  // #endif
+  // #ifdef APP-IOS
+  import { observeIosGestureResume } from "@/uni_modules/nuwax-ios-gestures";
+  import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+  import { noteIncomingShareScheme } from "@/utils/share/incomingShare";
   // #endif
   import eventBus from "@/utils/eventBus";
   import { bootstrapVoip, clearVoipSession, setVoipBackground, syncVoipAccessToken } from "@/features/voip/integration";
@@ -74,7 +83,6 @@
   // #endif
   import { ACCESS_TOKEN } from "@/constants/home.constants";
   import { notifyStreamAppForeground } from "@/utils/streamRequest.uts";
-  import { clearLoginCheckPending } from "@/utils/profileSetupGate";
   import { primeSafeAreaBottom } from "@/utils/safeAreaBottom.uts";
   import { clearNotificationsOnAppOpen } from "@/utils/notificationClear.uts";
   // 桌面角标：App 前台/退后台生命周期清零；后台收到新推送时重新允许厂商角标落地。
@@ -177,6 +185,11 @@
   function initializeApplication(): void {
     if (applicationInitialized || !hasAppPrivacyConsent()) return;
     applicationInitialized = true;
+    // #ifdef APP-IOS
+    observeIosGestureResume((measurements: string): void => {
+      recordDiagnosticMeasurements("ios_gesture_resume", "", measurements);
+    });
+    // #endif
     // #ifdef APP
     configureDiagnosticFrameScheduler(
       (callback: (timestamp: number) => void): number => requestAnimationFrame(callback),
@@ -186,12 +199,14 @@
     recordDiagnosticEvent("app_ready");
     // #endif
     registerDiagnosticMemoryWarning();
+    // #ifdef APP
+    cleanupIncomingShareStale();
+    // #endif
   // 打开 App 清空通知栏里的推送通知（Android 首启协议弹窗期间 onShow 已提前返回，
   // 同意后不会再触发第二次 onShow，这里补一次；见 utils/notificationClear.uts）
   clearNotificationsOnAppOpen();
-  // 冷启动一律清「待做新用户引导判定」标记：只有登录页真实调登录接口（saveAccessToken
-  // 写新 token）才重新置位——保证杀 App 重开（持久登录态）不再弹引导（utils/profileSetupGate.uts）
-  clearLoginCheckPending();
+  // 不清「待做新用户引导判定」标记：登录后引导未完成时杀 App 重开需要续上引导，
+  // 由 tab-shell 在主界面渲染前判定（utils/profileSetupGate.uts）。
   // 底部安全区预热（见 utils/safeAreaBottom.uts）：鸿蒙页面 setup 阶段两种口径都可能
   // 取不到底部 insets，页面首帧会按 0 垫底、下一拍才校正。启动后取到的第一个真值先记下来，
   // 后续页面 setup 期直接命中；首帧可能仍未就绪，补两拍重试。
@@ -241,6 +256,7 @@
     clearImUnreadBadge();
     clearImNoticeState();
     clearImChatCache();
+    clearChatSnapshots();
     clearImForwardSession();
     clearImCallSession();
     void meetingMediaDisconnect();
@@ -487,12 +503,23 @@
       const scheme = options.appScheme != null ? options.appScheme : "";
       const link = options.appLink != null ? options.appLink : "";
       const incoming = scheme.length > 0 ? scheme : link;
+      // #ifdef APP-IOS
+      if (incoming.length > 0) {
+        noteIncomingShareScheme(incoming);
+      }
+      // #endif
       if (!isColdShow) {
         const tokenRaw = uni.getStorageSync(ACCESS_TOKEN);
         const token = tokenRaw != null ? `${tokenRaw}`.trim() : "";
+        let handledIncomingLink = false;
         if (incoming.length > 0) {
           // 冷启动的扫码登录由 tab-shell 根页面处理，本段只覆盖回前台再次带入的链接。
-          routeIncomingQrLogin(token.length > 0, incoming);
+          handledIncomingLink = routeIncomingQrLogin(token.length > 0, incoming);
+        }
+        if (applicationInitialized && !handledIncomingLink) {
+          // 从系统分享面板切回 App 时立即消费收件箱，进入所选操作，避免消息页停留；
+          // 冷启动由 tab-shell 根页面就绪后消费，避免这里过早 navigateTo。
+          void consumePendingIncomingShare();
         }
       }
       // #endif

@@ -5,11 +5,13 @@ import { appendDiagnosticEvent, describeDiagnosticError } from "@/uni_modules/nu
 // #ifdef APP-IOS || APP-HARMONY
 import { recordPortableDiagnosticEvent, recordPortableStartupEvent } from "./portable";
 // #endif
-import { canRecordLocalDiagnosticLogs, localDiagnosticLogsReady } from "./reports";
+import { canRecordLocalDiagnosticLogs, localDiagnosticLogsReady, localDiagnosticSettingsRevision } from "./reports";
 
 import type { DiagnosticDetails, DiagnosticEvent, DiagnosticEventSink } from "./types";
 
 // #ifdef APP
+import { observeAppMemory } from "./appMemory";
+
 const localFileSink: DiagnosticEventSink = (event: DiagnosticEvent): void => {
   // #ifdef APP-ANDROID
   appendDiagnosticEvent(event.name, event.status, event.route, event.time, event.errorSummary, event.measurements);
@@ -46,6 +48,7 @@ function summarizeDiagnosticError(error: any | null): string {
 // Reporting adapters can subscribe here with their own upload consent and failure handling.
 function dispatchDiagnosticEvent(event: DiagnosticEvent): void {
   localFileSink(event);
+  observeAppMemory(event, localFileSink);
 }
 // #endif
 
@@ -135,6 +138,80 @@ export function trackDiagnosticError(event: string, error: any): void {
   trackDiagnostic(event, { error } as DiagnosticDetails);
 }
 
+// 只输出固定的接口类别。路径参数、查询串和系统错误原文均可能包含用户数据。
+function requestGroup(url: string): string {
+  const path = url.split("?")[0];
+  if (path == "/api/vote/submit") return "im_vote_submit";
+  if (path == "/api/vote/detail") return "im_vote_detail";
+  if (/^\/api\/instant-message\/conversations\/[^/]+\/messages$/.test(path)) return "im_messages";
+  if (path.startsWith("/api/instant-message/conversations/") && path.includes("/members")) return "im_members";
+  if (path.startsWith("/api/instant-message/conversations")) return "im_conversations";
+  if (path.startsWith("/api/instant-message/contacts")) return "im_contacts";
+  if (path.startsWith("/api/instant-message/")) return "im_other";
+  if (path.startsWith("/api/f/")) return "file";
+  return "other";
+}
+
+type RequestVolume = { count: number; failed: number; slow: number; maxMs: number; nextAt: number };
+const requestVolumes = new Map<string, RequestVolume>();
+let requestVolumeRevision = -1;
+
+/** Aggregate completed useRequest calls by fixed category; never record a URL or start a timer. */
+export function recordRequestVolume(route: string, url: string, startedAt: number, failed: boolean): void {
+  // #ifdef APP
+  try {
+    if (!canRecordLocalDiagnosticLogs()) return;
+    const revision = localDiagnosticSettingsRevision();
+    if (revision != requestVolumeRevision) {
+      requestVolumeRevision = revision;
+      requestVolumes.clear();
+    }
+    const group = requestGroup(url);
+    const now = Date.now();
+    let sample = requestVolumes.get(group);
+    if (sample == null) {
+      sample = { count: 0, failed: 0, slow: 0, maxMs: 0, nextAt: 0 } as RequestVolume;
+      requestVolumes.set(group, sample);
+    }
+    const elapsed = Math.max(0, now - startedAt);
+    sample.count++;
+    if (failed) sample.failed++;
+    if (elapsed >= 2000) sample.slow++;
+    sample.maxMs = Math.max(sample.maxMs, elapsed);
+    if (now < sample.nextAt) return;
+    recordDiagnosticMeasurements("request_volume", route,
+      `group=${group} completed=${sample.count} failed=${sample.failed} slow=${sample.slow} max_ms=${sample.maxMs}`);
+    sample.count = 0;
+    sample.failed = 0;
+    sample.slow = 0;
+    sample.maxMs = 0;
+    sample.nextAt = now + 10000;
+  } catch (_error) {}
+  // #endif
+}
+
+export function recordRequestFailure(route: string, url: string, startedAt: number, code: string, message: string): void {
+  // #ifdef APP
+  try {
+    if (!canRecordLocalDiagnosticLogs()) return;
+    const reason = message.toLowerCase();
+    let kind = "other";
+    if (code == "100001" || code == "100002" || code == "100003") kind = "parse";
+    else if (code == "600008" || code == "600009") kind = "invalid_request";
+    else if (code == "5" || reason.includes("timeout") || reason.includes("timed out")) kind = "timeout";
+    else if (reason.includes("abort") || reason.includes("cancel")) kind = "cancel";
+    else if (reason.includes("dns") || reason.includes("resolve host")) kind = "dns";
+    else if (reason.includes("ssl") || reason.includes("certificate")) kind = "tls";
+    else if (reason.includes("offline") || reason.includes("network is unreachable")) kind = "offline";
+    else if (reason.includes("connect")) kind = "connection";
+    else if (code == "600003") kind = "interrupted";
+    const safeCode = /^-?[0-9]{1,9}$/.test(code) ? code : "unknown";
+    writeDiagnosticEvent("request_failed", 0, route, null,
+      `group=${requestGroup(url)} kind=${kind} err_code=${safeCode} duration_ms=${Math.max(0, Date.now() - startedAt)}`);
+  } catch (_error) {}
+  // #endif
+}
+
 export function captureDiagnosticRoute(): string {
   // #ifdef APP
   try {
@@ -178,13 +255,27 @@ export function recordDiagnosticLoginShown(): void {
   // #endif
 }
 
+// 每个路由最近一次页面 onShow 的时刻。只留内存、不落盘，供页面内的耗时统计取「页面显示」作起点。
+const pageShownAt = new Map<string, number>();
+
+function pageShownKey(route: string): string {
+  return route.startsWith("/") ? route.slice(1) : route;
+}
+
+/** 指定页面最近一次 onShow 的时刻；没有记录返回 0。 */
+export function diagnosticPageShownAt(route: string): number {
+  const at = pageShownAt.get(pageShownKey(route));
+  return at == null ? 0 : at;
+}
+
 export function recordDiagnosticPageShow(): void {
   // #ifdef APP
   try {
-    if (!canRecordLocalDiagnosticLogs()) return;
     const pages = getCurrentPages();
     if (pages.length == 0) return;
     const page = pages[pages.length - 1];
+    pageShownAt.set(pageShownKey(page.route), Date.now());
+    if (!canRecordLocalDiagnosticLogs()) return;
     loadedPages = loadedPages.filter((loaded: UniPage): boolean => pages.includes(loaded));
     if (!loadedPages.includes(page)) {
       loadedPages.push(page);

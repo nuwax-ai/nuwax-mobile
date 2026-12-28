@@ -20,7 +20,7 @@ import {
   SUCCESS_CODE,
   USER_NO_LOGIN,
 } from "@/constants/codes.constants";
-import { applyBearerAuthorization, bootstrapH5AccessTokenFromUrl } from "@/utils/authSession";
+import { applyBearerAuthorization, bootstrapH5AccessTokenFromUrl, hasH5CookieLoginSession } from "@/utils/authSession";
 
 // #ifdef APP
 import { waitForAccessTokenRefresh } from "@/utils/accessTokenRefresh";
@@ -55,6 +55,8 @@ import {
   AUTH_TRACE_SERVER_4011,
   authTraceFields,
   captureDiagnosticRoute,
+  recordRequestFailure,
+  recordRequestVolume,
   recordDiagnosticEvent,
   trackAuthLifecycle,
 } from "@/utils/diagnostics/index";
@@ -223,6 +225,9 @@ function dispatchRequest(options: any, replayed: boolean = false): Promise<any> 
     // servers/vox/* 均显式传入 baseUrl: VOX_BASE_URL，主站接口不传，故以「调用方是否显式指定」区分。
     const isVox = baseUrlRaw != null && baseUrl == getVoxBaseUrl();
     const logTag = isVox ? "[VoxReq]" : "[ApiReq]";
+    // #ifdef APP
+    const requestStartedAt = Date.now();
+    // #endif
     uni.request<UTSJSONObject>({
       url: fullUrl,
       method: method,
@@ -246,6 +251,7 @@ function dispatchRequest(options: any, replayed: boolean = false): Promise<any> 
       // #endif
       success: (res) => {
         // #ifdef APP
+        recordRequestVolume(diagnosticRequestRoute, url, requestStartedAt, res.statusCode >= 400);
         if (res.statusCode >= 400 && res.statusCode <= 599) {
           recordDiagnosticEvent("http_error", res.statusCode);
         }
@@ -372,7 +378,7 @@ function dispatchRequest(options: any, replayed: boolean = false): Promise<any> 
           // 仅在本地确实存有登录态时才清缓存：游客冷启动时多个接口都会返回 4010，
           // 无条件 clearStorage 会把 i18n 文案与租户配置缓存一并清掉，登录页文案/站点名
           // 先落默认值再被接口刷新，直观表现就是闪烁。
-          if (hadAccessToken) {
+          if (hadAccessToken || hasH5CookieLoginSession()) {
             // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
             // 解绑推送并清通知。不 await：失败或未完成都不拦住下面的清态和跳登录页。
             runAuthKickSideEffect();
@@ -400,7 +406,7 @@ function dispatchRequest(options: any, replayed: boolean = false): Promise<any> 
           // #endif
           // 重定向到登录页（4011 或 IM 网关 IM_10402：平台要求跳 message 指定地址登录）
           // 与 4010 分支同理：本地没有登录态时不清缓存（否则会连带清掉 i18n/租户配置缓存）
-          if (hadAccessToken) {
+          if (hadAccessToken || hasH5CookieLoginSession()) {
             // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
             // 同 4010：只发起解绑，不根据结果决定是否跳登录页。
             runAuthKickSideEffect();
@@ -476,9 +482,10 @@ function dispatchRequest(options: any, replayed: boolean = false): Promise<any> 
           resolve(resolvedResponseData);
         }
       },
-      fail: (error: any) => {
+      fail: (error) => {
         // #ifdef APP
-        recordDiagnosticEvent("request_failed");
+        recordRequestVolume(diagnosticRequestRoute, url, requestStartedAt, true);
+        recordRequestFailure(diagnosticRequestRoute, url, requestStartedAt, `${error.errCode}`, error.errMsg ?? "");
         // #endif
         console.error(`${logTag} ✕ ${method} ${fullUrl} | 网络/请求失败:`, error);
         // 网络错误或其他错误，也返回错误信息（不 toast，静默 reject 由调用方决定提示）

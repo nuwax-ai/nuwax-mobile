@@ -40,6 +40,8 @@
           :contact-total="contactTotal"
           :space-total="spaceTotal"
           :group-total="groupTotal"
+          :bot-total="paBotTotal"
+          :bot-enabled="paEnabled"
           :loading="contactLoading"
           :failed="contactFailed"
           :groups-loaded="groupsLoaded"
@@ -216,6 +218,7 @@
     apiImWhoami,
   } from "@/servers/im";
   import { apiUserInfo } from "@/servers/account";
+  import { apiPersonalAgentList } from "@/servers/personalAgent";
   import { readCachedTenantConfig, readDefaultAgentPrompts } from "@/utils/tenantAgentConfig";
   import type { RequestResponse } from "@/types/interfaces/request";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
@@ -227,16 +230,19 @@
     readCachedContactSubjectType,
     readImContactsCache,
     readImConvCache,
+    readImBotTotalCache,
     readImGroupsCache,
     readImSpacesCache,
     saveImContactsCache,
     saveImConvCache,
+    saveImBotTotalCache,
     saveImGroupsCache,
     saveImSpacesCache,
   } from "@/utils/im/imListCache";
   // 会话草稿（微信式）：聊天页未发文案，列表摘要行显示「[草稿]xxx」
   import { chatDraftHasContent, chatDraftRecency, chatDraftsVersion } from "@/utils/im/chatDrafts";
   import { initImWsClient, stopImWsClient } from "@/utils/im/imWsClient";
+  import { isTenantFeatureEnabled } from "@/utils/tenantFeatures";
   import { isWorkCommercialBlockedSync, resolveWorkCommercialBlocked } from "@/utils/workCommercial";
   import eventBus from "@/utils/eventBus";
   import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
@@ -717,6 +723,15 @@
   /** 本次回页前打开过团队列表：回来静默刷新团队数量（可能新建了团队）。 */
   let spacesEntryOpened = false;
 
+  // ===== 我的 Bot（个人智能体：assistant + bot）=====
+  const paBotTotal = ref<number>(0);
+  const paEnabled = ref<boolean>(isTenantFeatureEnabled("paEnabled"));
+  /** 「我的 Bot」数量已从缓存或网络拿到过（避免缓存覆盖新值）。 */
+  let paBotTotalLoaded = false;
+  let paBotLoading = false;
+  /** 本次回页前打开过「我的 Bot」页：回来刷新数量（可能删除过）。 */
+  let botPageOpened = false;
+
   // ===== 右上角「+」锚定气泡 / 创建群组・加入群组・添加伙伴子包页 + 扫一扫 =====
   const pageInstance = getCurrentInstance();
   // 页头组件 ref：加号测量经 $callMethod("measurePlus") 调起（Android 组件 ref 为
@@ -1160,6 +1175,10 @@
     row.convId = readString(obj, "convId");
     row.convType = readNumber(obj, "convType", 1);
     row.peerUserId = readString(obj, "peerUserId");
+    row.peerAgentId = readNumber(obj, "peerAgentId", 0);
+    // 身份标签（与消息页同口径，见 im-row-helpers.imIdentityTagLabel）：
+    // 会话列表接口字段是 peerTag
+    row.tag = readString(obj, "peerTag");
     const name = readString(obj, "name");
     const peerName = readString(obj, "peerName");
     const avatar = readString(obj, "avatar");
@@ -1230,6 +1249,8 @@
     row.userId = readString(obj, "userId");
     row.subjectType = readNumber(obj, "subjectType", 1);
     row.status = readNumber(obj, "status", 1);
+    // 身份标签（CloudAssistant/CloudBot/LocalAssistant/LocalBot 展示胶囊）
+    row.tag = readString(obj, "tag");
     // displayName 服务端已按 remark > nickName > userName 算好，仅在缺键时逐级回落。
     const display = readString(obj, "displayName");
     const nickName = readString(obj, "nickName");
@@ -1594,7 +1615,7 @@
       const next = incoming[i];
       if (old.userId == next.userId && old.subjectType == next.subjectType && old.status == next.status &&
           old.displayName == next.displayName && old.avatarUrl == next.avatarUrl && old.remark == next.remark &&
-          old.applyMsg == next.applyMsg && old.time == next.time) {
+          old.applyMsg == next.applyMsg && old.time == next.time && old.tag == next.tag) {
         incoming[i] = old;
       } else {
         changed = true;
@@ -1844,6 +1865,49 @@
     }
   }
 
+  /**
+   * 刷新「我的 Bot」入口数量（个人智能体接口，assistant + bot 合计）。
+   * 失败保持原值：入口显隐不该因一次网络抖动反复跳。
+   */
+  async function loadPaBotTotal(): Promise<void> {
+    // 工作商业版未授权：个人智能体请求同样不出（与四个 load 口径一致）
+    if (workGateBlocked.value || !isTenantFeatureEnabled("paEnabled")) return;
+    if (paBotLoading) return;
+    if (!hasLoginSession()) {
+      // App / 小程序 token 缺失即纯匿名，不发包；H5 生产可能读不到 HttpOnly 的 ticket
+      // Cookie，放行请求由 4010 兜底（与 loadContacts / loadGroups / loadSpaces 同口径）。
+      // #ifndef H5 || WEB
+      return;
+      // #endif
+    }
+    paBotLoading = true;
+    try {
+      const res = await apiPersonalAgentList(null);
+      paBotLoading = false;
+      if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+      if (apiResCode(res) != SUCCESS_CODE) return;
+      const dataRaw = apiResData<any>(res);
+      if (dataRaw == null || !Array.isArray(dataRaw)) return;
+      const total = (dataRaw as any[]).length;
+      paBotTotal.value = total;
+      paBotTotalLoaded = true;
+      saveImBotTotalCache(total);
+    } catch (_e) {
+      paBotLoading = false;
+      // 静默：入口数量是增强信息，失败不打扰
+    }
+  }
+
+  function hydratePaBotTotalFromCache(): void {
+    if (workGateBlocked.value) return;
+    if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+    if (paBotTotalLoaded) return;
+    const cached = readImBotTotalCache();
+    if (cached == null) return;
+    paBotTotal.value = cached.total;
+    paBotTotalLoaded = true;
+  }
+
   // ===== 工作商业版闸门函数（声明在四个 load 之后：UTS 不提升声明）=====
 
   /** 闸门判定为未授权：停 WS + 清 tab 未读角标（对齐 PC 授权撤销即卸载微应用）。幂等。 */
@@ -2009,6 +2073,8 @@
       loadGroups();
       hydrateSpacesFromCache();
       loadSpaces();
+      hydratePaBotTotalFromCache();
+      loadPaBotTotal();
     }
   }
 
@@ -2041,6 +2107,8 @@
         hydrateSpacesFromCache();
         loadSpaces();
       }
+      hydratePaBotTotalFromCache();
+      loadPaBotTotal();
     }
   }
 
@@ -2421,8 +2489,6 @@
     (): boolean => messagePageVisible.value && !messagePageDisposed && !isAppInBackground() && messagePageSession == getImSessionStamp());
 
   function openConversation(conv: ImConvRow): void {
-    const ticket = conversationNavigation.begin("conversation");
-    if (ticket == 0) return;
     // 单聊对端主体类型：从本地联系人缓存同步算好带过去，详情页首帧就能定合规提示显隐
     // （否则要等两条异步回包，文案晚到会把输入坞顶高 22px）；0=未知，详情页回落异步判定
     const peerSubject = conv.convType == 1
@@ -2436,7 +2502,12 @@
       `&avatar=${encodeURIComponent(conv.avatarUrl)}` +
       `&unread=${conv.unreadCount}` +
       (peerSubject > 0 ? `&peerSubject=${peerSubject}` : ``) +
+      (conv.tag.length > 0 ? `&peerTag=${encodeURIComponent(conv.tag)}` : ``) +
+      (conv.convType == 1 && conv.peerAgentId > 0 ? `&agentId=${conv.peerAgentId}` : ``) +
       (conv.convType == 1 && conv.peerUserId.length > 0 ? `&peerId=${encodeURIComponent(conv.peerUserId)}` : ``);
+    // 同步读缓存和组装地址完成后再占用跳转名额，避免准备异常影响后续会话。
+    const ticket = conversationNavigation.begin("conversation");
+    if (ticket == 0) return;
     conversationNavigation.open(ticket, chatUrl);
   }
 
@@ -2877,8 +2948,8 @@
     }
     const ticket = conversationNavigation.begin("contact");
     if (ticket == 0) return;
-    flashRowPressed(`ct-${contact.userId}`);
     try {
+      flashRowPressed(`ct-${contact.userId}`);
       const res = await apiImCreateP2pConversation(contact.userId);
       if (!conversationNavigation.canContinue(ticket)) return;
       const dataRaw = apiResData<any>(res);
@@ -2894,7 +2965,8 @@
           `&name=${encodeURIComponent(contact.displayName)}` +
           `&avatar=${encodeURIComponent(contact.avatarUrl)}` +
           // 联系人行自带主体类型（apiImContacts 原值）：直接带给详情页首帧定合规提示
-          (contact.subjectType > 0 ? `&peerSubject=${contact.subjectType}` : ``),
+          (contact.subjectType > 0 ? `&peerSubject=${contact.subjectType}` : ``) +
+          (contact.tag.length > 0 ? `&peerTag=${encodeURIComponent(contact.tag)}` : ``),
       );
     } catch (_error) {
       if (!conversationNavigation.canContinue(ticket)) return;
@@ -3011,8 +3083,10 @@
   }
 
   /** 我的 Bot 入口：本版只提示，不展开列表。 */
+  /** 「我的 Bot」入口行：进独立页（列表/删除），返回时刷新入口数量。 */
   function handleBotEntryClick(): void {
-    uni.showToast({ title: t("Mobile.Common.comingSoon"), icon: "none" });
+    botPageOpened = true;
+    uni.navigateTo({ url: "/subpackages/pages/my-bots/my-bots" });
   }
 
   /** 联系人行：点按 get-or-create 单聊后进详情页。 */
@@ -3660,6 +3734,9 @@
     selfContactRow.value = null;
     myGroups.value = [];
     mySpaces.value = [];
+    paBotTotal.value = 0;
+    paBotTotalLoaded = false;
+    paBotLoading = false;
     clearMessageUiResources();
     // 列表缓存同清：登出/换账号/切域名不串号（信封账号 tag 校验兜底）
     clearImListCache();
@@ -3792,11 +3869,19 @@
   onShow(() => {
     syncNativeTabBarState();
     messagePageVisible.value = true;
+    const wasPaEnabled = paEnabled.value;
+    paEnabled.value = isTenantFeatureEnabled("paEnabled");
+    if (!wasPaEnabled && paEnabled.value) loadPaBotTotal();
     resolveVisibleContactIcons();
     // 从团队列表页返回：静默刷新团队数量（该页可能刚创建了团队）
     if (spacesEntryOpened) {
       spacesEntryOpened = false;
       loadSpaces();
+    }
+    // 从「我的 Bot」页返回：刷新入口数量（该页可能刚删过 Bot）
+    if (botPageOpened) {
+      botPageOpened = false;
+      loadPaBotTotal();
     }
     setCurrentPageNavigationBarTitle();
     scheduleTabImUnreadBadge();
@@ -3823,6 +3908,8 @@
         loadGroups();
         hydrateSpacesFromCache();
         loadSpaces();
+        hydratePaBotTotalFromCache();
+        loadPaBotTotal();
       }
       // 解锁也是「进 IM」：blocked 期间从未触发过补建，随首拉一并补上
       pingWhoamiForAgentProvision();

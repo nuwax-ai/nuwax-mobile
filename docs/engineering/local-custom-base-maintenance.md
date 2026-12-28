@@ -71,7 +71,7 @@ NUWAX_HX_VERSION=5.34 NUWAX_BASE_VERSION=2.1.0 NUWAX_BASE_NO_PROMOTE=1 make base
 | `SKIP_PUBLISH=1` | 跳过 S3，只本地出包 |
 | `TARGETS=android` 等 | 只打部分平台（同 `package-custom-bases.sh`） |
 
-实现：[`scripts/ship-custom-bases.sh`](../scripts/ship-custom-bases.sh)。
+实现：[`scripts/ship-custom-bases.sh`](../../scripts/ship-custom-bases.sh)。
 
 ### 3.2 仅出包（不上传）
 
@@ -87,7 +87,7 @@ make base-all              # 三份一起打（不装设备、不上 S3）
 
 | 文件 | 用途 |
 |------|------|
-| `android_debug.apk` | Android 真机 / 模拟器（同一包；默认含 HX `debug-server`，见 `ENABLE_HX_DEBUG`） |
+| `android_debug.apk` | 支持 arm64-v8a 的 Android 真机或模拟器，默认含 HX `debug-server`，见 `ENABLE_HX_DEBUG` |
 | `android_release.apk` | `make android-tester` 生成的完整可安装测试 APK，使用团队 Android 签名 |
 | `iOS_debug.ipa` | **iOS 真机** HX 自定义基座，含 VoIP 和其他原生插件。见 [iOS 本地调试与测试包](voip-ios-qa-package.md) |
 | `Pandora_simulator_debug.app` | **iOS 模拟器**（官方命名；**Release + 默认 x86_64/Rosetta**，对齐 ExtAPI 仅有的 x86_64-sim；与真机包勿混用） |
@@ -96,7 +96,7 @@ make base-all              # 三份一起打（不装设备、不上 S3）
 
 Android 调试基座：`configure_app.py` 默认 `ENABLE_HX_DEBUG=1`（`app/libs/debug-server` + `DCLOUD_DEBUG`），否则 HX 控制台无 `console.log`。正式向 / 发测试包用 `ENABLE_HX_DEBUG=0`，并建议 `ANDROID_BUILD_TYPE=release`（`assembleRelease`，debuggable=false）。`configure_app.py` 会把官方示例的 LeakCanary 改为 `debugImplementation`，避免 Release 启动闪退。
 
-Android 基座和测试 APK 共用标准打包入口。脚本根据 HBuilderX 导出资源选择同版本的离线 SDK，首次使用 5.34 时会自动从 S3 拉取。标准本地包读取应用级的 [`config/android/unipush-client.json`](../../config/android/unipush-client.json)，复用已发布 APK 中的个推、华为、荣耀、vivo、小米和 OPPO 客户端配置。签名及 DCloud 离线 AppKey 复用 `scripts/local-secrets.env` 或团队的 `nuwax-signing/local-secrets.env`。Android 测试包使用测试环境，调试基座在测试环境下同样启用 VoIP。
+Android 基座和测试 APK 共用标准打包入口。脚本根据 HBuilderX 导出资源选择同版本的离线 SDK，首次使用 5.34 时会自动从 S3 拉取。标准本地包读取应用级的 [`config/android/unipush-client.json`](../../config/android/unipush-client.json)，复用已发布 APK 中的个推、华为、荣耀、vivo、小米和 OPPO 客户端配置。签名及 DCloud 离线 AppKey 复用项目内 `scripts/local-secrets.env` 和 `local-signing/`。Android 测试包使用测试环境，调试基座在测试环境下同样启用 VoIP。
 
 iOS 模拟器注意：官方 5.15 `DCloudUTSExtAPI` 无 arm64-simulator slice。Apple Silicon 上若出现「UTS-Storage / uni-getSystemInfo 模块不存在」，请用脚本默认的 `SIM_FORCE_X86_64=1` 重打，并安装/选用 **支持 Rosetta** 的 iOS Simulator runtime（见 DCloud 模拟器文档）。
 
@@ -138,6 +138,6 @@ rm -rf "$NUWAX_OFFLINE_SDK_HOME/work/ios"
 # 再按 iOS 文档跑 A→D
 ```
 
-## 8. 鸿蒙预留
+## 8. 鸿蒙本地打包
 
-`sdk/harmony/`、`work/harmony/`、`scripts/harmony-esp/`、`docs/engineering/harmony-esp-provisioning-local-base.md` 已占位；官方 SDK 就绪后按 Android/iOS 同构补齐。
+鸿蒙独立基座脚本尚未实现。当前使用 HBuilderX 生成工程、DevEco 工具链组装 HAP，见[本地打包与模拟器调试](hbuilderx-build-and-debug.md#本地打包与模拟器调试)。

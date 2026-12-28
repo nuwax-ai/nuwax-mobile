@@ -8,7 +8,7 @@
 > - [原生联调](https://doc.dcloud.net.cn/uni-app-x/native/debug/ios.html)
 > - [SDK 下载](https://doc.dcloud.net.cn/uni-app-x/native/download/ios.html)
 >
-> 脚本：[`scripts/ios-esp/`](../scripts/ios-esp/)（含 [`official/`](../scripts/ios-esp/official/)）  
+> 脚本：[`scripts/ios-esp/`](../../scripts/ios-esp/)（含 [`official/`](../../scripts/ios-esp/official/)）  
 > 维护规范：[local-custom-base-maintenance.md](./local-custom-base-maintenance.md)
 
 ## 官方对齐总表
@@ -34,7 +34,7 @@
 
 ## 环境
 
-路径全部由 [`scripts/local-base-env.sh`](../scripts/local-base-env.sh) 统一派生（基于 `NUWAX_OFFLINE_SDK_HOME`，默认 `$HOME/workspace/nuwax-mobile-offline-sdk`）。**不要写死 `/Users/xxx`**；本机没有 SDK 时先拉取（见 [offline-sdk-distribution-s3.md](./offline-sdk-distribution-s3.md)）：
+路径全部由 [`scripts/local-base-env.sh`](../../scripts/local-base-env.sh) 统一派生（基于 `NUWAX_OFFLINE_SDK_HOME`，默认 `$HOME/workspace/nuwax-mobile-offline-sdk`）。**不要写死 `/Users/xxx`**；本机没有 SDK 时先拉取（见 [offline-sdk-distribution-s3.md](./offline-sdk-distribution-s3.md)）：
 
 ```bash
 cd <本仓根目录>                       # nuwax-mobile

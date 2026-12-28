@@ -1,0 +1,1 @@
+let n=0;const t=[],e=new Map;function s(n){return UTS.mapGet(e,n)}function r(n,t){e.set(n,t)}function u(){return new Promise(((e,s)=>{if(n<3)return n++,e(!0),null;t.push((()=>{n++,e(!0)}))}))}function c(){if(n--,t.length>0){const n=t[0];t.splice(0,1),n()}}export{u as a,r as c,s as g,c as r};

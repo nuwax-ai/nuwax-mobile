@@ -1,0 +1,98 @@
+// #ifdef APP-ANDROID
+import View from "android.view.View";
+import ViewTreeObserver from "android.view.ViewTreeObserver";
+import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+
+/**
+ * Android 的 UniResizeObserver.disconnect() 不会将自己从 PageNode 注销。
+ * 使用可对称注销的原生布局监听，并以 uni 元素的逻辑尺寸判断真实变化。
+ */
+export class AndroidElementSizeObserver implements ViewTreeObserver.OnGlobalLayoutListener {
+  private element: UniElement | null;
+  private host: View | null;
+  private observer: ViewTreeObserver | null = null;
+  private handler: ((width: number, height: number) => void) | null;
+  private label: string;
+  private width: number = -1;
+  private height: number = -1;
+  private changes: number = 0;
+  private started: boolean = false;
+
+  constructor(element: UniElement, host: View, label: string, handler: (width: number, height: number) => void) {
+    this.element = element;
+    this.host = host;
+    this.label = label;
+    this.handler = handler;
+  }
+
+  start(): boolean {
+    const host = this.host;
+    if (this.started || host == null) return false;
+    const observer = host.getViewTreeObserver();
+    if (!observer.isAlive()) return false;
+    this.observer = observer;
+    this.started = true;
+    observer.addOnGlobalLayoutListener(this);
+    recordDiagnosticMeasurements("android_element_size", "/pages/message/chat", `target=${this.label} stage=attach`);
+    this.measure();
+    return true;
+  }
+
+  override onGlobalLayout(): void {
+    this.measure();
+  }
+
+  private measure(): void {
+    const element = this.element;
+    const handler = this.handler;
+    if (!this.started || element == null || handler == null) return;
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    if (Math.abs(rect.width - this.width) < 0.5 && Math.abs(rect.height - this.height) < 0.5) return;
+    this.width = rect.width;
+    this.height = rect.height;
+    this.changes += 1;
+    if (this.changes <= 2) {
+      recordDiagnosticMeasurements("android_element_size", "/pages/message/chat", `target=${this.label} stage=${this.changes == 1 ? "ready" : "change"}`);
+    }
+    handler(rect.width, rect.height);
+  }
+
+  dispose(): void {
+    if (!this.started) return;
+    this.started = false;
+    const observer = this.observer;
+    const host = this.host;
+    // 先释放业务回调，即使原生 ViewTreeObserver 已失效也不会持有聊天状态。
+    this.handler = null;
+    this.element = null;
+    this.observer = null;
+    this.host = null;
+    if (observer != null && observer.isAlive()) observer.removeOnGlobalLayoutListener(this);
+    if (host != null) {
+      const current = host.getViewTreeObserver();
+      if (current != observer && current.isAlive()) current.removeOnGlobalLayoutListener(this);
+    }
+    recordDiagnosticMeasurements("android_element_size", "/pages/message/chat", `target=${this.label} stage=detach changes=${this.changes}`);
+  }
+}
+
+/** 元素尚未产生原生 View 时使用所属 Activity 的根 View 监听布局。 */
+export function observeAndroidElementSize(element: UniElement, label: string, handler: (width: number, height: number) => void): AndroidElementSizeObserver | null {
+  let host = element.getAndroidView<View>();
+  if (host == null) {
+    const activity = element.getAndroidActivity();
+    if (activity != null) host = activity.getWindow().getDecorView();
+  }
+  if (host == null) {
+    recordDiagnosticMeasurements("android_element_size", "/pages/message/chat", `target=${label} stage=no_host`);
+    return null;
+  }
+  const observer = new AndroidElementSizeObserver(element, host, label, handler);
+  if (!observer.start()) {
+    recordDiagnosticMeasurements("android_element_size", "/pages/message/chat", `target=${label} stage=start_failed`);
+    return null;
+  }
+  return observer;
+}
+// #endif

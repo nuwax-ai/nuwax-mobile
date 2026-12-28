@@ -6,6 +6,7 @@ import { getMyUserIdSync } from "@/utils/imNoticeBar";
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
 import { ACCESS_TOKEN } from "@/constants/home.constants";
 import { apiImDeviceRegister } from "@/servers/im";
+import { appEntryStage, isAppEntryMainReady } from "@/utils/appEntryState";
 import { isAppInBackground } from "@/utils/appLifecycle.uts";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { NOTIFY_PERMISSION_ASKED_KEY } from "@/utils/installScopedStorage";
@@ -16,7 +17,6 @@ import eventBus from "@/utils/eventBus";
 import { IM_PUSH_PREFERENCE_CHANGED } from "@/utils/im/imPushPreference";
 // #endif
 // #ifdef APP-HARMONY
-import { appEntryStage } from "@/utils/appEntryState";
 import { buildMeetingInviteUrl } from "@/utils/meeting/meetingLink";
 import { openMeetingInvite } from "@/utils/meeting/meetingInviteNavigation";
 import { meetingMediaSupported } from "@/utils/meeting/meetingMedia";
@@ -74,6 +74,7 @@ const PUSH_CID_STORAGE_KEY = "im_push_client_id";
 const PUSH_CLICK_NAV_DELAY_MS = 300;
 /** 页面栈/启动页未就绪时最长重试次数（每次 300ms，合计约 6s）。 */
 const PUSH_CLICK_NAV_MAX_RETRY = 20;
+const PUSH_CHAT_NAV_TIMEOUT_MS = 3000;
 /** 冷启动中转页：它的 onReady 会 reLaunch 到主 Tab，此期间跳会话会被冲掉，需等它走完。 */
 const LAUNCH_PAGE_ROUTE = "pages/launch/launch";
 /** 登录页：未登录时跳过去，此时不跳会话（登录后落首页，会话上下文已无意义）。 */
@@ -86,6 +87,10 @@ const LOGIN_PAGE_ROUTE = "subpackages/pages/login/login";
  * 现在仅作为排查状态保留（日志/后续深链分流可用），不再影响任何 UI。
  */
 let pushClickReceived = false;
+// 连点不同通知时只保留最新意图。已交给原生的跳转等待 complete，回调丢失时有界恢复。
+let convClickRevision = 0;
+let convRouteOwner = 0;
+let convRouteBusyUntil = 0;
 
 /** 是否已收到通知点击（见 pushClickReceived 注释）。 */
 export function hasPushClickSinceLaunch(): boolean {
@@ -551,6 +556,7 @@ function registerPushListener(): void {
       // 排查用（保留）：点通知到底是「事件没到」还是「payload 没带 convId」一眼可分
       const convType = pushPayloadField(data, "convType");
       console.log(`[ImPush] click convId=${convId} convType=${convType}`);
+      convClickRevision += 1;
       openConvWithRetry(
         convId,
         convType,
@@ -558,6 +564,7 @@ function registerPushListener(): void {
         pushPayloadField(data, "avatar"),
         0,
         getImSessionStamp(),
+        convClickRevision,
       );
     });
   } catch (e) {
@@ -1304,13 +1311,7 @@ function showIosMeetingPush(data: UTSJSONObject, stamp: string, attempt: number 
 }
 // #endif
 
-/**
- * 点击通知打开会话：等页面栈与登录态就绪后再跳。
- * - 未登录直接丢弃：登录流程会落首页，此时续跳会话无意义（且可能撞未授权接口）
- * - 页面栈为空 / 栈顶是冷启动中转页（pages/launch/launch）：此时跳转会被它随后的
- *   reLaunch 冲掉，必须等它落到主 Tab 再跳（最多等 6s）
- * - 栈顶已是会话页 → redirectTo 换会话，不堆叠重页（chat 页实例很重）
- */
+/** 每次重试重新判断前台、账号及栈顶。准备超时丢弃，避免在旧页面或登录页上开聊天。 */
 function openConvWithRetry(
   convId: string,
   convType: string,
@@ -1318,23 +1319,20 @@ function openConvWithRetry(
   avatar: string,
   attempt: number,
   stamp: string,
+  revision: number,
+  retriedLock: boolean = false,
 ): void {
   setTimeout((): void => {
-    if (stamp != getImSessionStamp()) return;
-    if (!isLoggedIn()) {
-      console.error("[ImPush] click dropped: not logged in");
-      return;
-    }
+    if (revision != convClickRevision || stamp != getImSessionStamp() || !isLoggedIn()) return;
     const pages = getCurrentPages();
     const top = pages.length > 0 ? pages[pages.length - 1] : null;
     const topRoute = top != null ? `${top.route}` : "";
-    const notReady = pages.length == 0 || topRoute == LAUNCH_PAGE_ROUTE || topRoute == LOGIN_PAGE_ROUTE;
-    if (notReady && attempt < PUSH_CLICK_NAV_MAX_RETRY) {
-      openConvWithRetry(convId, convType, name, avatar, attempt + 1, stamp);
-      return;
-    }
-    if (topRoute == LOGIN_PAGE_ROUTE) {
-      console.error("[ImPush] click dropped: still on login page");
+    if (isAppInBackground() || Date.now() < convRouteBusyUntil || topRoute.length == 0 ||
+        topRoute == LAUNCH_PAGE_ROUTE || topRoute == LOGIN_PAGE_ROUTE ||
+        (topRoute == "pages/tab-shell/tab-shell" && !isAppEntryMainReady())) {
+      if (attempt < PUSH_CLICK_NAV_MAX_RETRY) {
+        openConvWithRetry(convId, convType, name, avatar, attempt + 1, stamp, revision, retriedLock);
+      }
       return;
     }
     const type = convType.length > 0 ? convType : "1";
@@ -1345,16 +1343,31 @@ function openConvWithRetry(
     if (avatar.length > 0) {
       url += `&avatar=${encodeURIComponent(avatar)}`;
     }
-    const failHandler = (err: any): void => {
-      // 冷启动落在启动页/登录跳转中：navigateTo 可能失败，不再重试（避免重复开页）
-      console.error(`[ImPush] nav fail: ${JSON.stringify(err)}`);
+    convRouteOwner += 1;
+    const owner = convRouteOwner;
+    convRouteBusyUntil = Date.now() + PUSH_CHAT_NAV_TIMEOUT_MS;
+    const finish = (): void => {
+      if (owner == convRouteOwner) convRouteBusyUntil = 0;
     };
-    if (topRoute == "pages/message/chat") {
-      uni.redirectTo({ url: url, fail: failHandler });
-      return;
+    const failHandler = (reason: string): void => {
+      finish();
+      if (revision != convClickRevision) return;
+      if (!retriedLock && attempt < PUSH_CLICK_NAV_MAX_RETRY && reason.indexOf("locked") >= 0) {
+        openConvWithRetry(convId, convType, name, avatar, attempt + 1, stamp, revision, true);
+        return;
+      }
+      console.error("[ImPush] chat navigation failed");
+    };
+    try {
+      if (topRoute == "pages/message/chat") {
+        uni.redirectTo({ url: url, fail: (err) => { failHandler(err.errMsg); }, complete: () => { finish(); } });
+      } else {
+        uni.navigateTo({ url: url, fail: (err) => { failHandler(err.errMsg); }, complete: () => { finish(); } });
+      }
+    } catch (error) {
+      failHandler(`${error}`);
     }
-    uni.navigateTo({ url: url, fail: failHandler });
-  }, attempt == 0 ? PUSH_CLICK_NAV_DELAY_MS : 300);
+  }, PUSH_CLICK_NAV_DELAY_MS);
 }
 
 // #ifndef APP-IOS

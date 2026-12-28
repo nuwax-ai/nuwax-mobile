@@ -21,11 +21,12 @@ HBuilderX 云打包不会编译 Widget 源码，只消费预先编好、签好�
 
 项目里固定使用 ``nativeResources/ios/NuwaxVoiceNoteWidget.mobileprovision`` 这个文件名，
 开发/发行只是替换文件内容，``ios-extension.json`` 不需要跟着改。
-缺少 appex 时默认只单独编译 Widget Extension（不生成完整宿主、不跑页面资源/
-CocoaPods）；需要 Xcode + xcodegen。版本不一致时脚本会用 ``--retag-version``
-自动改写版本并重签。
+默认按源码、构建脚本、版本及描述文件指纹判断是否需要单独重编 Widget Extension
+（不生成完整宿主、不跑页面资源/CocoaPods）；重编需要 Xcode + xcodegen。显式
+指定的扩展由调用方负责确认源码版本，版本不一致时可用 ``--retag-version`` 重签。
 """
 import argparse
+import hashlib
 import json
 import os
 import plistlib
@@ -34,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -52,7 +54,7 @@ RELEASE_APPEX_CANDIDATES = [
     ROOT / 'out/ios-host-production-derived/Build/Products/Release-iphoneos/UniAppX.app/PlugIns' / APPEX_NAME,
     ROOT / 'out/ios-host-derived/Build/Products/Release-iphoneos/UniAppX.app/PlugIns' / APPEX_NAME,
 ]
-SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or Path.home() / 'workspace/nuwax-signing')
+SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or (ROOT / 'local-signing' if (ROOT / 'local-signing').is_dir() else ROOT / '.local-signing' if (ROOT / '.local-signing').is_dir() else ROOT / 'local-signing'))
 
 
 def fail(message):
@@ -277,13 +279,13 @@ def detect_profile_mode(path):
 
 
 def resolve_profile(distribution):
-    """优先项目 nativeResources/ios，找不到再回退签名目录。"""
+    """优先签名目录中按类型命名的材料，兼容旧的项目内位置。"""
     mode = 'dist' if distribution else 'dev'
     mode_name = DIST_PROFILE_NAME if distribution else DEV_PROFILE_NAME
     candidates = [
+        SIGNING_HOME / 'ios-app' / mode_name,
         PROJECT_PROFILE_DIR / mode_name,
         PROJECT_PROFILE_DIR / STAGED_PROFILE_NAME,
-        SIGNING_HOME / 'ios-app' / mode_name,
     ]
     for candidate in candidates:
         if candidate == PROJECT_PROFILE_DIR / STAGED_PROFILE_NAME:
@@ -329,11 +331,58 @@ LIVE_ACTIVITY_ATTRIBUTES = (
 WIDGET_BUILD_DIR = ROOT / 'out/voice-note-live-activity-build'
 
 
+def widget_fingerprint(distribution, profile):
+    """Only reuse a widget built by this script for identical inputs."""
+    digest = hashlib.sha256()
+    files = [Path(__file__), ROOT / 'manifest.json', LIVE_ACTIVITY_ATTRIBUTES, Path(profile)]
+    files += sorted(path for path in LIVE_ACTIVITY_DIR.rglob('*') if path.is_file())
+    digest.update(b'distribution' if distribution else b'development')
+    for path in files:
+        digest.update(str(path).encode() + b'\0')
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def cached_widget(distribution, fingerprint):
+    configuration = 'Release' if distribution else 'Debug'
+    appex = WIDGET_BUILD_DIR / 'build' / (configuration + '-iphoneos') / APPEX_NAME
+    stamp = WIDGET_BUILD_DIR / 'source-fingerprint.json'
+    try:
+        data = json.loads(stamp.read_text())
+        if data == {'fingerprint': fingerprint} and appex.is_dir():
+            return appex
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def run_build_command(command, what):
     print('[voice-note] %s：%s' % (what, ' '.join(command)))
     result = subprocess.run(command, cwd=ROOT)
     if result.returncode != 0:
         fail('%s失败（exit=%s）。' % (what, result.returncode))
+
+
+def install_build_profile(profile, profile_uuid, directory=None):
+    """Make the selected profile visible to Xcode without replacing existing files."""
+    try:
+        canonical_uuid = str(uuid.UUID(profile_uuid))
+    except (ValueError, AttributeError):
+        fail('描述文件 UUID 无效：%s' % profile_uuid)
+    directory = directory or Path.home() / 'Library/Developer/Xcode/UserData/Provisioning Profiles'
+    destination = directory / (canonical_uuid + '.mobileprovision')
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        contents = Path(profile).read_bytes()
+        try:
+            with destination.open('xb') as output:
+                output.write(contents)
+        except FileExistsError:
+            if destination.read_bytes() != contents:
+                fail('Xcode 中的描述文件与所选文件内容不同，未覆盖：%s' % destination)
+        print('[voice-note] Xcode 描述文件已就绪：%s' % canonical_uuid)
+    except OSError as error:
+        fail('无法安装 Xcode 描述文件：%s（%s）' % (destination, error))
 
 
 def build_widget_appex(distribution, profile):
@@ -373,6 +422,8 @@ def build_widget_appex(distribution, profile):
     profile_uuid = str(profile_data.get('UUID', '')).strip()
     if not team or not profile_uuid:
         fail('Live Activity 描述文件缺少 TeamIdentifier / UUID：%s' % profile)
+
+    install_build_profile(profile, profile_uuid)
 
     version_name, version_code = manifest_version()
     configuration = 'Release' if distribution else 'Debug'
@@ -519,10 +570,20 @@ def main():
         fail('找不到扩展描述文件：%s\n签名材料可放在 nativeResources/ios/ 或 %s 下。'
              % (profile, SIGNING_HOME / 'ios-app'))
 
-    # 默认路径缺失时，只单独编译 Widget 扩展（显式 --appex / --check / --no-auto-build 除外）。
-    if not appex.is_dir() and args.appex is None and not args.check and not args.no_auto_build \
+    # 旧宿主产物没有源码来源记录，不能确认包含当前 Widget 代码。
+    # 默认只复用本脚本构建且输入指纹匹配的产物；显式指定及只检查路径保持原有行为。
+    fingerprint = None
+    rebuilt = False
+    if args.appex is None and not args.check and not args.no_auto_build \
             and not (args.distribution and args.allow_debug_appex):
-        appex = build_widget_appex(args.distribution, profile)
+        fingerprint = widget_fingerprint(args.distribution, profile)
+        appex = cached_widget(args.distribution, fingerprint)
+        if appex is None:
+            print('[voice-note] 扩展源码或构建输入已变化，重新编译。')
+            appex = build_widget_appex(args.distribution, profile)
+            rebuilt = True
+        else:
+            print('[voice-note] 扩展源码和构建输入未变化，复用已验证产物。')
 
     # 先确认 appex 存在，再进入 retag（retag 会读 Info.plist，缺失时只会抛原始 traceback）。
     if not appex.is_dir():
@@ -536,6 +597,10 @@ def main():
 
     embedded = check_appex(appex)
     check_profile(profile, embedded, os.environ.get('IOS_DEVELOPMENT_TEAM'), distribution=args.distribution)
+    if rebuilt:
+        if widget_fingerprint(args.distribution, profile) != fingerprint:
+            fail('编译期间扩展源码或签名输入发生变化，请重新打包。')
+        (WIDGET_BUILD_DIR / 'source-fingerprint.json').write_text(json.dumps({'fingerprint': fingerprint}) + '\n')
     version_name, version_code = manifest_version()
 
     if args.check:

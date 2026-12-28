@@ -1,0 +1,123 @@
+<template>
+  <view class="vote-card" :class="loading ? 'vote-card--loading' : ''" @touchstart="pressStart" @touchend="pressEnd" @touchcancel="pressEnd">
+    <view class="vote-head">
+      <text class="vote-badge">{{ view.ended ? t("Mobile.ImVote.statusEnded") : t("Mobile.ImVote.cardTitle") }}</text>
+      <text v-if="!loading && !failed" class="vote-muted">{{ votedText }}</text>
+    </view>
+    <text v-if="loading" class="vote-muted">{{ t("Mobile.Common.loading") }}</text>
+    <chat-card-load-error v-else-if="failed" :message="failureMessage" @retry="retry" />
+    <template v-else>
+      <text class="vote-title" :lines="2">{{ view.title }}</text>
+      <view v-for="option in view.options" :key="option.no" class="vote-option" @click.stop="cast(option.no)">
+        <view class="vote-option-row">
+          <text :class="selected.indexOf(option.no) >= 0 ? 'vote-mark vote-mark--on' : 'vote-mark'">{{ selected.indexOf(option.no) >= 0 ? '✓' : '○' }}</text>
+          <text class="vote-label">{{ option.label }}</text>
+          <text v-if="!view.hidden" class="vote-count">{{ option.count }} · {{ option.percent }}%</text>
+        </view>
+        <view v-if="!view.hidden" class="vote-bar"><view class="vote-bar-fill" :style="{ width: option.percent + '%' }" /></view>
+      </view>
+      <text v-if="view.hidden" class="vote-muted">{{ t("Mobile.ImVote.resultsHidden") }}</text>
+      <view class="vote-footer">
+        <text class="vote-meta">{{ view.multi ? t("Mobile.ImVote.multiSelect") : t("Mobile.ImVote.singleSelect") }} · {{ view.anonymous ? t("Mobile.ImVote.anonymousMode") : t("Mobile.ImVote.realName") }} · {{ deadlineText }}</text>
+        <text class="vote-detail" @click.stop="openDetail">{{ t("Mobile.Message.cardViewDetail") }}</text>
+      </view>
+    </template>
+  </view>
+</template>
+<script setup lang="uts">
+import { computed, onUnmounted, ref, watch } from "vue";
+import { validateImVoteId } from "@/servers/imVote/imVote";
+import { acquireImVoteCard } from "@/utils/im/imVoteCardState";
+import { ImVoteCardView, imVoteCardSelection, parseImVoteCard } from "@/utils/im/imVoteCard";
+import { imVoteRelativeTime } from "@/utils/im/imVoteDisplay";
+import { t as translate } from "@/utils/i18n";
+import { objectI18nParams } from "@/utils/i18nParams";
+import { t } from "@/pages/message/components/chat-view-runtime/chat-text";
+import { useReleaseDetachedDom } from "@/utils/harmonyDomRelease.uts";
+import ChatCardLoadError from "./chat-card-load-error.uvue";
+
+const props = defineProps<{ dataId: string; convId: string; canActivate: () => boolean; preview?: UTSJSONObject | null; releaseAnchorId?: string; deferLoad?: boolean }>();
+const emit = defineEmits(["openLink", "loaded"]);
+// 卡片独立更新时，外层消息行不会重新跟踪它新增又移除的节点。
+useReleaseDetachedDom(props.releaseAnchorId ?? "");
+const preview = props.preview;
+const card = preview == null ? acquireImVoteCard(props.dataId, props.deferLoad == true) : null;
+if (card != null && props.deferLoad == true) {
+  watch((): boolean => props.deferLoad == true, (defer: boolean): void => {
+    if (!defer) card?.startDetail();
+  });
+}
+const view = card != null ? card.view : ref<ImVoteCardView>(parseImVoteCard(preview as UTSJSONObject, Date.now()));
+const selected = card != null ? card.selected : ref<number[]>(view.value.myVotes.slice());
+const loading = card != null ? card.loading : ref(false);
+const failed = card != null ? card.failed : ref(false);
+const failureMessage = card != null ? card.failureMessage : ref("");
+watch(loading, (value: boolean, previous: boolean): void => {
+  if (previous && !value && !failed.value) emit("loaded");
+});
+const votedText = computed((): string => translate("Mobile.ImVote.metaVoted", objectI18nParams({ voted: view.value.votedCount }), ""));
+const deadlineText = computed((): string => view.value.deadline > 0
+  ? translate("Mobile.ImVote.metaDeadline", objectI18nParams({ time: imVoteRelativeTime(view.value.deadline, Date.now()) }), "")
+  : t("Mobile.ImVote.noDeadline"));
+let pressAt = 0;
+let longPress = false;
+function pressStart(): void { pressAt = Date.now(); longPress = false; }
+function pressEnd(): void { longPress = pressAt > 0 && Date.now() - pressAt >= 450; pressAt = 0; }
+function openDetail(): void {
+  if (longPress) { longPress = false; return; }
+  if (!props.canActivate() || loading.value || failed.value) return;
+  if (props.preview != null) { emit("openLink"); return; }
+  if (!validateImVoteId(props.dataId) || !validateImVoteId(props.convId)) return;
+  uni.navigateTo({
+    url: `/subpackages/pages/im-vote-detail/im-vote-detail?voteId=${encodeURIComponent(props.dataId)}&convId=${encodeURIComponent(props.convId)}`,
+  });
+}
+function retry(): void { if (props.canActivate()) card?.retry(); }
+function cast(no: number): void {
+  if (longPress) { longPress = false; return; }
+  if (!props.canActivate()) return;
+  if (card != null) {
+    card.cast(no);
+    return;
+  }
+  // 演示卡只切换本地选中态，不参与真实投票的请求或订阅。
+  const choices = imVoteCardSelection(view.value, no, selected.value);
+  if (choices.length > 0) selected.value = choices;
+}
+onUnmounted((): void => { card?.release(); });
+</script>
+<style scoped lang="scss">
+.vote-card { width: 100%; max-width: 250px; box-sizing: border-box; padding: 12px; border: 1px solid #e3e9f7; border-radius: 12px; background-color: #ffffff; }
+/* 与消息窗口的投票卡估高一致，避免一串加载行挤成半屏。 */
+.vote-card--loading { min-height: 190px; }
+.vote-badge { align-self: flex-start; padding: 3px 8px; border-radius: 8px; background-color: $nuwax-card-tag-bg; color: $nuwax-selection-color; font-size: 12px; }
+.vote-head { flex-direction: row; justify-content: space-between; align-items: center; }
+.vote-title {
+  margin-top: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #1f2329;
+  lines: 2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  /* #ifdef H5 || MP-WEIXIN */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+  /* #endif */
+}
+.vote-option { margin-top: 8px; padding: 8px; border-radius: 8px; background-color: #f6f8fc; }
+.vote-option-row { flex-direction: row; align-items: center; }
+.vote-mark { color: #8c96a7; margin-right: 6px; font-size: 14px; }
+.vote-mark--on { color: $nuwax-selection-color; }
+.vote-label { flex: 1; color: #1f2329; font-size: 13px; }
+.vote-count { color: #777d88; font-size: 12px; }
+.vote-bar { height: 3px; margin-top: 5px; background-color: #e5e9f2; }
+.vote-bar-fill { height: 3px; background-color: #245bdb; }
+.vote-muted { margin-top: 8px; }
+.vote-muted, .vote-meta { color: #777d88; font-size: 12px; }
+.vote-footer { margin-top: 8px; flex-direction: row; align-items: flex-end; }
+.vote-meta { flex: 1; min-width: 0; }
+.vote-detail { flex-shrink: 0; margin-left: 6px; color: $nuwax-selection-color; font-size: 12px; }
+</style>

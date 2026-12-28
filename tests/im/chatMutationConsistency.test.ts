@@ -1,5 +1,7 @@
 import { expect, it, vi } from "vitest";
-import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
+import { loadUtsClass } from "./runtimeHarness";
+import { chatTimelineImports } from "./chatTimelineHarness";
+import { ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
 
 const ref = (value: unknown) => ({ value });
 const computed = (fn: () => unknown) => ({ get value() { return fn(); } });
@@ -42,7 +44,8 @@ it.each(["edit", "revoke"])("invalidates and emits a completed %s even after lea
   const emit = vi.fn();
   const dto = { convId: "group", msgId: "one", body: { text: "new" }, editTime: 2, revokeTime: 2 };
   const scope = {
-    ref, computed, invalidateCachedChatRecords: c.invalidateCachedChatRecords,
+    ref, computed, ImQuickCreateRange, invalidateCachedChatRecords: c.invalidateCachedChatRecords,
+    readCachedTenantConfig: () => null, readDefaultIMAgentId: () => 0, readDefaultIMAgentUserId: () => "",
     apiImEditMsg: async () => ({ code: "ok", data: dto }), apiImRevokeMsg: async () => ({ code: "ok", data: dto }),
     apiResCode: (r: any) => r.code, apiResData: (r: any) => r.data, SUCCESS_CODE: "ok",
     eventBus: { emit }, EVENT_TYPE: { ImMessageEdited: "edited", ImMessageRevoked: "revoked" },
@@ -93,12 +96,13 @@ it("retries a first history page changed while the request was in flight", async
 
 it("follows a filtered page and reconciles only covered rows present before sync", async () => {
   const row = (seq: number) => ({ seq, convId: "group", msgId: String(seq), status: 1 });
+  const save = vi.fn();
   const history = vi.fn()
     .mockResolvedValueOnce({ data: { records: [], nextCursor: "21", hasMore: true } })
     .mockResolvedValueOnce({ data: { records: [row(20)], nextCursor: "10", hasMore: true } });
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), apiImMessages: history,
-    apiResCode: () => "ok", SUCCESS_CODE: "ok", apiResData: (r: any) => r.data, setCachedChatRecords: vi.fn(),
+    apiResCode: () => "ok", SUCCESS_CODE: "ok", apiResData: (r: any) => r.data, setCachedChatRecords: save,
     ...loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "({readString, readNumber, readBool})", {}),
   }, "APP-ANDROID");
   const timeline = new Timeline({ session: { convId: ref("group"), isChatCurrent: () => true }, realtime: { scheduleReadRefresh: vi.fn() } });
@@ -109,6 +113,8 @@ it("follows a filtered page and reconciles only covered rows present before sync
   timeline.messages.value.push(row(41));
   await sync;
   expect(history.mock.calls.map(args => args[1])).toEqual([0, 21]);
+  expect(history.mock.calls.map(args => args[3])).toEqual([true, true]);
+  expect(save).toHaveBeenLastCalledWith("group", [row(20)], true);
   expect(timeline.messages.value).toEqual([row(2), row(20), pending, row(41)]);
   expect(timeline.hasMore.value).toBe(false); // already reached the beginning via older pages
 });

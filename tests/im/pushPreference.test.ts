@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from 'node:timers/promises';
 import {beforeEach, expect, it, vi} from 'vitest';
 
 const fixture=vi.hoisted(()=>({origin:'https://service-a.example', request:vi.fn()}));
@@ -31,7 +32,9 @@ it('NW329 preference survives token rotation/logout but is isolated by user and 
 it('NW329 closing push is serialized after an older registration; reconnect and cid refresh remain disabled',async()=>{
  const p=await import('@/utils/im/imPushPreference.uts');const api=await import('@/servers/im.uts');p.bindImPushPreferenceUser('7');
  const pending=deferred<any>();fixture.request.mockImplementationOnce(()=>pending.promise);
- const older=api.apiImDeviceRegister('cid-a');await vi.waitFor(()=>expect(fixture.request).toHaveBeenCalledTimes(1));
+ const older=api.apiImDeviceRegister('cid-a');
+ await flushPromises();
+ expect(fixture.request).toHaveBeenCalledTimes(1);
  expect(fixture.request.mock.calls[0][0].data.pushEnabled).toBe(true);
  p.writeImPushEnabled(false);const close=api.apiImDeviceRegister('cid-a');expect(fixture.request).toHaveBeenCalledTimes(1);
  pending.resolve({code:'0000',data:{}});await older;await close;await api.apiImDeviceRegister('cid-b');
@@ -44,7 +47,9 @@ it('NW329 stale identity lookup and queued registrations cannot bind to another 
  storage.set('ACCESS_TOKEN','account-b-token');pending.resolve({code:'0000',data:{userId:'7'}});
  expect(await lookup).toBe(false);expect(p.hasImPushPreferenceUser()).toBe(false);
  p.bindImPushPreferenceUser('8');const held=deferred<any>();fixture.request.mockImplementationOnce(()=>held.promise);
- const first=api.apiImDeviceRegister('cid');await vi.waitFor(()=>expect(fixture.request).toHaveBeenCalledTimes(2));
+ const first=api.apiImDeviceRegister('cid');
+ await flushPromises();
+ expect(fixture.request).toHaveBeenCalledTimes(2);
  const queued=api.apiImDeviceRegister('cid').catch(e=>e.message);storage.set('ACCESS_TOKEN','account-c-token');held.resolve({code:'0000',data:{}});await first;
  expect(await queued).toBe('IM device session changed');expect(fixture.request).toHaveBeenCalledTimes(2);
 });

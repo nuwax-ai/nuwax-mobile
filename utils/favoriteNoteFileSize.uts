@@ -1,0 +1,151 @@
+/**
+ * 笔记文件附件大小本地缓存（按文件路径 → 字节数）。
+ *
+ * 笔记正文里的文件附件只存 `[文件名](/api/f/key)`，服务端回包不携带 size；
+ * 上传选文件时本地/上传响应已知大小，按 URL 记下并持久化，列表/详情重开笔记时回填展示。
+ */
+import { getAuthSessionIdentity } from "@/utils/authSessionIdentity";
+import { readStorageString } from "@/utils/readStorageString";
+
+const MAX_CACHED_FILE_SIZES = 300;
+
+let loadedStorageKey = "";
+const fileSizes = new Map<string, number>();
+
+function storageKeyOf(): string {
+  return "favorite_note_file_sizes_v2_" + getAuthSessionIdentity();
+}
+
+/** 去掉协议宿主和 query/hash，统一按站内文件路径匹配（相对 /api/f/ 与绝对地址同键）。 */
+function normalizeFileKey(url: string): string {
+  let key = url.trim();
+  if (key.length == 0) return "";
+  const hashIndex = key.indexOf("#");
+  if (hashIndex >= 0) key = key.substring(0, hashIndex);
+  const queryIndex = key.indexOf("?");
+  if (queryIndex >= 0) key = key.substring(0, queryIndex);
+  const schemeIndex = key.indexOf("://");
+  if (schemeIndex >= 0) {
+    const pathStart = key.indexOf("/", schemeIndex + 3);
+    key = pathStart >= 0 ? key.substring(pathStart) : "";
+  } else if (key.indexOf("//") == 0) {
+    const pathStart = key.indexOf("/", 2);
+    key = pathStart >= 0 ? key.substring(pathStart) : "";
+  }
+  return key.trim();
+}
+
+function persistFileSizes(): void {
+  try {
+    const obj = {} as UTSJSONObject;
+    fileSizes.forEach((size: number, key: string): void => {
+      obj[key] = size;
+    });
+    uni.setStorageSync(storageKeyOf(), JSON.stringify(obj));
+  } catch (_e) {
+    // 本地缓存失败不影响业务
+  }
+}
+
+function ensureFileSizesLoaded(): void {
+  const storageKey = storageKeyOf();
+  if (loadedStorageKey == storageKey) return;
+  loadedStorageKey = storageKey;
+  fileSizes.clear();
+  const raw = readStorageString(storageKey);
+  if (raw.length == 0) return;
+  try {
+    const parsed = JSON.parse(raw) as UTSJSONObject | null;
+    if (parsed == null) return;
+    const keys = UTSJSONObject.keys(parsed);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const value = parsed[key];
+      if (value == null) continue;
+      const size = parseFloat(`${value}`);
+      if (!isNaN(size) && size > 0) {
+        fileSizes.set(key, size);
+      }
+    }
+  } catch (_e) {
+    fileSizes.clear();
+  }
+}
+
+export function rememberFavoriteNoteFileSize(url: string, sizeBytes: number): void {
+  if (sizeBytes <= 0) return;
+  const key = normalizeFileKey(url);
+  if (key.length == 0) return;
+  ensureFileSizesLoaded();
+  if (!fileSizes.has(key) && fileSizes.size >= MAX_CACHED_FILE_SIZES) {
+    fileSizes.clear();
+  }
+  fileSizes.set(key, sizeBytes);
+  persistFileSizes();
+}
+
+export function getFavoriteNoteFileSize(url: string): number {
+  const key = normalizeFileKey(url);
+  if (key.length == 0) return 0;
+  ensureFileSizesLoaded();
+  const size = fileSizes.get(key);
+  return size != null ? size : 0;
+}
+
+function readFileSizeFromHeader(headerRaw: any): number {
+  if (headerRaw == null) return 0;
+  let contentLength = 0;
+  let rangeTotal = 0;
+  try {
+    const header = headerRaw as UTSJSONObject;
+    const keys = UTSJSONObject.keys(header);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const lower = key.toLowerCase();
+      const raw = header[key];
+      if (raw == null) continue;
+      const text = `${raw}`;
+      if (lower == "content-range") {
+        const slash = text.lastIndexOf("/");
+        if (slash >= 0) {
+          const n = parseFloat(text.substring(slash + 1));
+          if (!isNaN(n) && n > 0) rangeTotal = n;
+        }
+      } else if (lower == "content-length") {
+        const n = parseFloat(text);
+        if (!isNaN(n) && n > 0) contentLength = n;
+      }
+    }
+  } catch (_e) {
+    return 0;
+  }
+  // Range 响应 content-length 只是本次区间长度（bytes=0-0 时为 1），优先取 content-range 总长
+  return rangeTotal > 0 ? rangeTotal : contentLength;
+}
+
+/**
+ * 对可访问地址取文件大小：GET Range bytes=0-0 读 Content-Range / Content-Length。
+ * 不用 HEAD：ak 预签名通常只签 GET，HEAD 可能 403；Range 只取 1 字节。
+ */
+export function probeFavoriteNoteFileSize(url: string): Promise<number> {
+  return new Promise<number>((resolve) => {
+    if (url.length == 0) {
+      resolve(0);
+      return;
+    }
+    const header = {} as UTSJSONObject;
+    header["Range"] = "bytes=0-0";
+    uni.request({
+      url: url,
+      method: "GET",
+      header: header,
+      timeout: 8000,
+      success: (res) => {
+        resolve(res.statusCode == 200 || res.statusCode == 206 ? readFileSizeFromHeader(res.header) : 0);
+      },
+      fail: (_err) => {
+        resolve(0);
+      },
+    });
+  });
+}

@@ -1,5 +1,15 @@
+// #ifdef APP
+import { ImLocationCard } from "@/utils/im/imLocationCard";
+import { openLocationPicker } from "@/utils/im/imLocationPickSession";
+import { sendImPlace } from "@/servers/imLocation";
+// #endif
 import { ImMsgAtt, ImMsgRow } from "../chat-view-model/message-types";
 import { buildConfirmedRow } from "../chat-view-model/message-record";
+// #ifdef APP
+import { prepareVideoPreview, VideoPreview } from "./video-preview";
+import { rememberReceivedChatRecord } from "@/utils/im/imChatCache";
+import { videoAspectRatio } from "../chat-view-model/video-layout";
+// #endif
 import { ChatOutbox } from "../chat-view-model/outbox";
 // #ifdef APP-ANDROID
 import Uri from "android.net.Uri";
@@ -10,6 +20,7 @@ import type { RequestResponse } from "@/types/interfaces/request";
 import { chatMuteRejectText } from "@/utils/im/chatMuteState";
 import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
 import { ChatStagedMedia as StagedImage, stagedMediaName, stagedMediaMime } from "@/utils/im/chatStagedMedia";
+import { imMessageBizType } from "@/utils/im/imCreationEntries";
 import { classifyKind } from "@/utils/imChatAttachments";
 import { generateUUID } from "@/utils/common";
 import { grantRepoDocAccessAfterSend } from "@/utils/repoDocGrant";
@@ -68,10 +79,9 @@ export class ChatDelivery {
   }
 
   /**
-   * 资料库文档链接自动授权（对齐 PC `store/chat.ts` 在 ack 之后调 `grantRepoDocAccessAfterSend`）。
+   * 资料库文档链接自动授权。与发消息并行启动，不必等发送成功。
    *
-   * ★只在发送**成功**后调：授权失败不该拦住消息，消息发不出去也不该白授一次权。
-   * ★不 await、不提示：见 utils/repoDocGrant.uts 文件头的「静默失败」。
+   * ★不 await、不提示：见 utils/repoDocGrant.uts。模块内部仍先查文档再授权。
    * ★会话上下文全部来自 chat-session：convType / convSpaceId / peerUserIdFromDetail
    *   可能还没回程，模块内部会兜底拉一次会话详情（拿不到就放弃）。
    */
@@ -91,9 +101,53 @@ export class ChatDelivery {
     );
   }
 
+  // #ifdef APP
+  /** Keep the picker open on failure. Commit only a server-confirmed location,
+   * without modifying the current input, quote or staged attachments. */
+  pickLocation(): void {
+    const session = this.view.session;
+    const convId = session.convId.value;
+    if (convId.length == 0 || !session.isChatCurrent()) return;
+    openLocationPicker(false, async (point: ImLocationCard, clientId: string): Promise<boolean> => {
+      if (!session.isChatCurrent() || session.convId.value != convId || this.view.composer.rejectIfMuted()) return false;
+      const res = await sendImPlace(convId, clientId, point);
+      if (!session.isChatCurrent() || session.convId.value != convId) return false;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        if (apiResCode(res) == "IM_20105") session.convDisbanded.value = true;
+        this.handleMuteRejection(res, clientId);
+        return false;
+      }
+      const data = apiResData<any>(res);
+      if (data == null) return false;
+      const row = new ImMsgRow();
+      row.msgType = "location";
+      row.clientMsgId = clientId;
+      row.sendTime = Date.now();
+      const confirmed = buildConfirmedRow(data as UTSJSONObject, row);
+      if (confirmed.msgId.length == 0 || confirmed.seq <= 0) return false;
+      confirmed.location = point;
+      confirmed.locationValid = true;
+      confirmed.digest = point.name;
+      const messages = this.view.timeline.messages.value;
+      if (messages.findIndex((item: ImMsgRow): boolean => item.msgId == confirmed.msgId) < 0) {
+        this.chatOutbox.replaceByClientMsgId(confirmed);
+      }
+      this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
+      this.view.realtime.refreshReadStatus();
+      this.view.timeline.scrollToBottom();
+      return true;
+    });
+  }
+  // #endif
+  /** 当前输入框所属创建入口对应的组件 bizType（普通消息为空串）。 */
+  private composerBizType(): string {
+    return imMessageBizType(this.view.composer.quickCreateKind.value);
+  }
+
   /** 发送核心：占位行 → 置发送中 → 落库确认后原位替换（幂等键复用支持失败重试）。 */
   async sendWithRow(row: ImMsgRow): Promise<void> {
     row.status = 0;
+    this.grantRepoDocAccessFor(row.bodyText);
     try {
       const res = await apiImSendTextMsg(
         this.view.session.convId.value,
@@ -102,20 +156,21 @@ export class ChatDelivery {
         row.mentionIds.length > 0 ? row.mentionIds : null,
         row.mentionAll,
         row.replyId.length > 0 ? row.replyId : "",
+        row.bizType,
       );
       if (!this.view.session.isChatCurrent()) return;
       if (apiResCode(res) == SUCCESS_CODE) {
         const dataRaw = apiResData<any>(res);
         const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
         this.chatOutbox.replaceByClientMsgId(buildConfirmedRow(dataObj, row));
-        this.view.composer.quoteTarget.value = null;
-        this.view.composer.resetQuoteMentionSnapshot();
+        const quote = this.view.composer.quoteTarget.value;
+        if (quote != null && row.replyId.length > 0 && quote.msgId == row.replyId) {
+          this.view.composer.quoteTarget.value = null;
+          this.view.composer.resetQuoteMentionSnapshot();
+        }
         this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
         this.view.realtime.refreshReadStatus();
-        this.view.timeline.scrollToBottom();
-        // ★资料库链接自动授权：消息已经发成功了，这一步是**副作用**，不 await、不提示失败。
-        //   判据（哪些链接、这次该授给谁）全在 utils/repoDocGrant.uts，这里只把会话上下文交出去。
-        this.grantRepoDocAccessFor(row.bodyText);
+        this.view.timeline.scrollToBottom(true);
       } else {
         // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
         if (this.handleMuteRejection(res, row.clientMsgId)) return;
@@ -144,9 +199,14 @@ export class ChatDelivery {
     row: ImMsgRow,
     localPath: string,
     displayName: string,
+    mediaWidth: number = 0,
+    mediaHeight: number = 0,
   ): Promise<void> {
     row.status = 0;
     try {
+      // #ifdef APP
+      const previewTask = row.videoUrl.length > 0 ? prepareVideoPreview(row.videoCoverUrl, mediaWidth, mediaHeight) : null;
+      // #endif
       const up = await uploadSingleFile(localPath, row.clientMsgId, null, displayName);
       if (!this.view.session.isImSessionCurrent()) {
         this.chatOutbox.endMediaSend(row.clientMsgId);
@@ -207,6 +267,21 @@ export class ChatDelivery {
         });
       }
       // #endif
+      let width = row.imageNaturalWidth;
+      let height = row.imageNaturalHeight;
+      let preview = "";
+      // #ifdef APP
+      if (kind == "video" && previewTask != null) {
+        const info = await previewTask;
+        width = info.width;
+        height = info.height;
+        preview = info.jpeg;
+        if (!this.view.session.isImSessionCurrent()) {
+          this.chatOutbox.endMediaSend(row.clientMsgId);
+          return;
+        }
+      }
+      // #endif
       const res = await apiImSendMediaMsg(
         this.view.session.convId.value,
         kind,
@@ -216,6 +291,11 @@ export class ChatDelivery {
         mediaMime,
         row.clientMsgId,
         row.replyId.length > 0 ? row.replyId : "",
+        -1,
+        row.bizType,
+        width,
+        height,
+        preview,
       );
       if (!this.view.session.isImSessionCurrent()) {
         this.chatOutbox.endMediaSend(row.clientMsgId);
@@ -245,6 +325,15 @@ export class ChatDelivery {
           }
           // #endif
           confirmed.imageUrl = imageStartUrl;
+          const pending = this.chatOutbox.findRowByClientMsgId(row.clientMsgId) ?? row;
+          // 同一张本地图的节点继续使用原来的地址和加载状态。
+          if (imageStartUrl == pending.imageUrl && !pending.imageFailed) {
+            confirmed.imageThumbnailUrl = pending.imageThumbnailUrl;
+            confirmed.imageLoaded = pending.imageLoaded;
+            confirmed.imageRetry = pending.imageRetry;
+          }
+          confirmed.imageNaturalWidth = pending.imageNaturalWidth;
+          confirmed.imageNaturalHeight = pending.imageNaturalHeight;
           confirmed.linkAtts = [];
         } else if (kind == "video") {
           // 确认后保留本机预览能力。对外仍只使用服务端文件地址。
@@ -255,6 +344,18 @@ export class ChatDelivery {
           confirmed.videoLocalSource = up.uploadPath;
           confirmed.videoCoverUrl = row.videoCoverUrl;
           confirmed.videoDuration = row.videoDuration;
+          confirmed.videoAspect = row.videoAspect;
+          // 服务端不向发送设备推送自己的视频。发完即退出、随后收到回复时，
+          // 这条已确认的消息也要能补齐缓存。只复用上行的远端资源，不能保留本机路径。
+          if (confirmed.seq > 0 && confirmed.msgId.length > 0 && confirmed.senderId.length > 0 && row.replyId.length == 0) {
+            rememberReceivedChatRecord({
+              convId: this.view.session.convId.value, msgId: confirmed.msgId, seq: confirmed.seq,
+              clientMsgId: confirmed.clientMsgId, sendTime: confirmed.sendTime, msgType: kind, bizType: row.bizType,
+              senderId: confirmed.senderId, senderName: confirmed.senderName, senderAvatar: confirmed.senderAvatar,
+              body: { url: file.url, fileName: file.name, size: file.size, mime: mediaMime,
+                width: width, height: height, videoPreview: preview },
+            } as UTSJSONObject);
+          }
           // #endif
           confirmed.videoFileName = file.name;
           confirmed.videoSize = file.size;
@@ -291,7 +392,7 @@ export class ChatDelivery {
         this.view.media.preloadChatVideos();
         this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
         this.view.realtime.refreshReadStatus();
-        this.view.timeline.scrollToBottom();
+        this.view.timeline.scrollToBottom(true);
       } else {
         // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
         if (this.handleMuteRejection(res, row.clientMsgId)) return;
@@ -321,12 +422,22 @@ export class ChatDelivery {
    */
   private async sendRichTextWithRow(row: ImMsgRow, media: StagedImage[]): Promise<void> {
     row.status = 0;
+    this.grantRepoDocAccessFor(row.bodyText);
     try {
       const files: UploadFileInfo[] = [];
       // #ifdef APP
       let videoSource = "";
+      // 每条混排消息只有一个内联播放器，额外视频按原规则单独发送。
+      let previewTask: Promise<VideoPreview> | null = null;
+      let previewIndex = -1;
       // #endif
       for (let i = 0; i < media.length; i++) {
+        // #ifdef APP
+        if (media[i].kind == "video" && previewIndex < 0) {
+          previewIndex = i;
+          previewTask = prepareVideoPreview(media[i].poster, media[i].width, media[i].height);
+        }
+        // #endif
         // 保留选择器的类型，无扩展名本地 URI 也能按正确媒体类型上传。
         const up = await uploadSingleFile(media[i].localPath, `${row.clientMsgId}-${i}`, null, stagedMediaName(media[i]));
         if (!this.view.session.isImSessionCurrent()) {
@@ -360,7 +471,25 @@ export class ChatDelivery {
         const urlJson = JSON.stringify(files[i].url);
         const nameJson = JSON.stringify(files[i].name);
         const mimeJson = JSON.stringify(stagedMediaMime(media[i], files[i].type));
-        attsJson += `{"kind":"${media[i].kind}","url":${urlJson},"fileName":${nameJson},"size":${files[i].size},"mime":${mimeJson}}`;
+        attsJson += `{"kind":"${media[i].kind}","url":${urlJson},"fileName":${nameJson},"size":${files[i].size},"mime":${mimeJson}`;
+        let width = media[i].width;
+        let height = media[i].height;
+        // #ifdef APP
+        if (i == previewIndex && previewTask != null) {
+          const preview = await previewTask;
+          if (!this.view.session.isImSessionCurrent()) {
+            this.chatOutbox.endMediaSend(row.clientMsgId);
+            return;
+          }
+          width = preview.width;
+          height = preview.height;
+          if (preview.jpeg.length > 0) attsJson += `,"videoPreview":${JSON.stringify(preview.jpeg)}`;
+        }
+        // #endif
+        if ((media[i].kind == "image" || media[i].kind == "video") && width > 0 && height > 0) {
+          attsJson += `,"width":${Math.round(width)},"height":${Math.round(height)}`;
+        }
+        attsJson += "}";
       }
       attsJson += "]";
       const res = await apiImSendRichTextMsg(
@@ -371,6 +500,7 @@ export class ChatDelivery {
         row.mentionIds.length > 0 ? row.mentionIds : null,
         row.mentionAll,
         row.replyId.length > 0 ? row.replyId : "",
+        row.bizType,
       );
       if (!this.view.session.isImSessionCurrent()) {
         this.chatOutbox.endMediaSend(row.clientMsgId);
@@ -388,6 +518,7 @@ export class ChatDelivery {
         // 本地优先（同 sendMediaWithRow）：每张先用本地文件展示，远端地址随后异步补齐；
         // 鸿蒙 <image> 对 /api/f/ 受保护地址加载不出，直接换远端会整片灰块。
         const localPreviews: string[] = [];
+        const pending = this.chatOutbox.findRowByClientMsgId(row.clientMsgId) ?? row;
         confirmed.imageAtts = [];
         for (let i = 0; i < files.length; i++) {
           const localPreview = this.view.media.localSendPreviewOf(media[i].localPath);
@@ -397,6 +528,22 @@ export class ChatDelivery {
           att.fileName = files[i].name;
           att.mime = stagedMediaMime(media[i], files[i].type);
           if (media[i].kind == "image") {
+            // 确认行沿用入队时量得的宽高，避免乐观行→确认行盒子跳变
+            att.width = media[i].width;
+            att.height = media[i].height;
+            const imageIndex = confirmed.imageAtts.length;
+            if (imageIndex < pending.imageAtts.length) {
+              const previous = pending.imageAtts[imageIndex];
+              if (att.url == previous.url) {
+                att.width = previous.width;
+                att.height = previous.height;
+                if (!previous.imageFailed) {
+                  att.thumbnailUrl = previous.thumbnailUrl;
+                  att.loaded = previous.loaded;
+                  att.imageRetry = previous.imageRetry;
+                }
+              }
+            }
             confirmed.imageAtts.push(att);
           } else if (confirmed.videoUrl.length == 0) {
             confirmed.videoUrl = files[i].url;
@@ -404,6 +551,7 @@ export class ChatDelivery {
             confirmed.videoLocalSource = videoSource;
             confirmed.videoCoverUrl = row.videoCoverUrl;
             confirmed.videoDuration = row.videoDuration;
+            confirmed.videoAspect = row.videoAspect;
             // #endif
             // #ifndef APP
             confirmed.videoPlayUrl = localPreview;
@@ -442,9 +590,7 @@ export class ChatDelivery {
         this.view.media.preloadChatVideos();
         this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
         this.view.realtime.refreshReadStatus();
-        this.view.timeline.scrollToBottom();
-        // ★资料库链接自动授权（带图混排同样可能只贴文档链接）
-        this.grantRepoDocAccessFor(row.bodyText);
+        this.view.timeline.scrollToBottom(true);
       } else {
         // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
         if (this.handleMuteRejection(res, row.clientMsgId)) return;
@@ -511,6 +657,7 @@ export class ChatDelivery {
         row.clientMsgId,
         row.replyId.length > 0 ? row.replyId : "",
         durationSec,
+        row.bizType,
       );
       if (!this.view.session.isChatCurrent()) return;
       if (apiResCode(res) == SUCCESS_CODE) {
@@ -526,7 +673,7 @@ export class ChatDelivery {
         this.chatOutbox.replaceByClientMsgId(confirmed);
         this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
         this.view.realtime.refreshReadStatus();
-        this.view.timeline.scrollToBottom();
+        this.view.timeline.scrollToBottom(true);
       } else {
         // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
         if (this.handleMuteRejection(res, row.clientMsgId)) return;
@@ -556,7 +703,7 @@ export class ChatDelivery {
    * H5 文件入口传 false，上传后按返回 mime 判定最终类型。
    * 发送按入队顺序串行（mediaSendChain，见其头注）。
    */
-  queueMediaRow(localPath: string, displayName: string, isImage: boolean, isVideo: boolean = false, poster: string = ""): void {
+  queueMediaRow(localPath: string, displayName: string, isImage: boolean, isVideo: boolean = false, poster: string = "", bizType: string = "", mediaWidth: number = 0, mediaHeight: number = 0): void {
     if (this.view.session.convId.value.length == 0 || localPath.length == 0) {
       return;
     }
@@ -566,12 +713,14 @@ export class ChatDelivery {
     row.clientMsgId = clientMsgId;
     row.local = true;
     row.localPath = localPath;
-    row.sendTime = Date.now();
-    row.status = 0;
-    row.anchorSeq = this.view.timeline.maxSeq();
+    row.bizType = bizType;
     if (isImage) {
       row.msgType = "image";
       row.imageUrl = localPath;
+      // 乐观行带宽高：发出瞬间即最终比例盒（方盒→比例盒的二次跳变不可见）；
+      // sendMediaWithRow 随 body 上行同一份
+      row.imageNaturalWidth = mediaWidth;
+      row.imageNaturalHeight = mediaHeight;
     } else if (isVideo || classifyKind("", displayName) == "video") {
       // App 先用选择器封面，未点播时无需创建原生播放器。
       row.msgType = "file";
@@ -579,6 +728,7 @@ export class ChatDelivery {
       // #ifdef APP
       row.videoLocalSource = localPath;
       row.videoCoverUrl = poster;
+      row.videoAspect = videoAspectRatio(mediaWidth, mediaHeight);
       // #endif
       // #ifndef APP
       row.videoPlayUrl = localPath;
@@ -595,12 +745,12 @@ export class ChatDelivery {
     // 多选媒体逐张入队：引用只挂在第一张上（飞书同款），随即消费掉
     this.view.composer.quoteTarget.value = null;
     this.view.composer.resetQuoteMentionSnapshot();
-    this.view.timeline.messages.value.push(row);
+    this.view.timeline.appendOutgoingMessage(row);
     this.chatOutbox.journalOutgoingRow(row);
     this.chatOutbox.beginMediaSend(row.clientMsgId);
     this.view.timeline.scrollToBottom();
     this.mediaSendChain = this.mediaSendChain
-      .then((): Promise<void> => this.sendMediaWithRow(row, localPath, displayName))
+      .then((): Promise<void> => this.sendMediaWithRow(row, localPath, displayName, mediaWidth, mediaHeight))
       .catch((_e: any | null): void => {});
   }
 
@@ -611,7 +761,7 @@ export class ChatDelivery {
    * 都会被降级成文件卡片（只剩文件名 + 未下载文案）；无文案的多选视频不走这里，
    * 由 dispatchStagedSend 逐条拆成独立视频消息。
    */
-  private sendStagedRichTextWithRow(text: string, media: StagedImage[]): void {
+  private sendStagedRichTextWithRow(text: string, media: StagedImage[], bizType: string = ""): void {
     const richBody = this.view.composer.applyActiveMarks(text);
     this.view.composer.inputText.value = "";
     const clientMsgId = generateUUID();
@@ -620,6 +770,7 @@ export class ChatDelivery {
     row.clientMsgId = clientMsgId;
     row.local = true;
     row.msgType = "rich_text";
+    row.bizType = bizType;
     row.bodyText = richBody;
     const scan = this.view.composer.scanMentions(richBody);
     row.mentionIds = scan.ids;
@@ -632,6 +783,9 @@ export class ChatDelivery {
       att.url = media[i].localPath;
       att.fileName = stagedMediaName(media[i]);
       att.mime = stagedMediaMime(media[i], "");
+      // 附件图同主图口径：宽高随 body 上行 + 乐观行按比例盒渲染
+      att.width = media[i].width;
+      att.height = media[i].height;
       if (media[i].kind == "image") {
         row.imageAtts.push(att);
       } else if (row.videoUrl.length == 0) {
@@ -639,6 +793,7 @@ export class ChatDelivery {
         // #ifdef APP
         row.videoLocalSource = media[i].localPath;
         row.videoCoverUrl = media[i].poster;
+        row.videoAspect = videoAspectRatio(media[i].width, media[i].height);
         // #endif
         // #ifndef APP
         row.videoPlayUrl = media[i].localPath;
@@ -648,10 +803,7 @@ export class ChatDelivery {
         row.linkAtts.push(att);
       }
     }
-    row.sendTime = Date.now();
-    row.status = 0;
-    row.anchorSeq = this.view.timeline.maxSeq();
-    this.view.timeline.messages.value.push(row);
+    this.view.timeline.appendOutgoingMessage(row);
     this.chatOutbox.journalOutgoingRow(row);
     this.chatOutbox.beginMediaSend(row.clientMsgId);
     this.view.timeline.scrollToBottom();
@@ -672,11 +824,12 @@ export class ChatDelivery {
       return false;
     }
     const media = this.view.attachments.stagedImages.value;
+    const bizType = this.composerBizType();
     this.view.attachments.stagedImages.value = [];
     if (text.length == 0 && media.length == 1) {
       // 单附件走既有媒体队列，保留图片/视频类型；清掉残留的纯空白输入。
       this.view.composer.inputText.value = "";
-      this.queueMediaRow(media[0].localPath, stagedMediaName(media[0]), media[0].kind == "image", media[0].kind == "video", media[0].poster);
+      this.queueMediaRow(media[0].localPath, stagedMediaName(media[0]), media[0].kind == "image", media[0].kind == "video", media[0].poster, bizType, media[0].width, media[0].height);
       return true;
     }
     if (text.length == 0) {
@@ -691,20 +844,20 @@ export class ChatDelivery {
         const item = media[i];
         if (item.kind == "video") {
           if (images.length == 1) {
-            this.queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false);
+            this.queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false, "", bizType, images[0].width, images[0].height);
           } else if (images.length > 1) {
-            this.sendStagedRichTextWithRow("", images);
+            this.sendStagedRichTextWithRow("", images, bizType);
           }
           images = [] as StagedImage[];
-          this.queueMediaRow(item.localPath, stagedMediaName(item), false, true, item.poster);
+          this.queueMediaRow(item.localPath, stagedMediaName(item), false, true, item.poster, bizType, item.width, item.height);
         } else {
           images.push(item);
         }
       }
       if (images.length == 1) {
-        this.queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false);
+        this.queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false, "", bizType, images[0].width, images[0].height);
       } else if (images.length > 1) {
-        this.sendStagedRichTextWithRow("", images);
+        this.sendStagedRichTextWithRow("", images, bizType);
       }
       return true;
     }
@@ -724,9 +877,9 @@ export class ChatDelivery {
       }
       richMedia.push(media[i]);
     }
-    this.sendStagedRichTextWithRow(text, richMedia);
+    this.sendStagedRichTextWithRow(text, richMedia, bizType);
     for (let i = 0; i < extraVideos.length; i++) {
-      this.queueMediaRow(extraVideos[i].localPath, stagedMediaName(extraVideos[i]), false, true, extraVideos[i].poster);
+      this.queueMediaRow(extraVideos[i].localPath, stagedMediaName(extraVideos[i]), false, true, extraVideos[i].poster, bizType, extraVideos[i].width, extraVideos[i].height);
     }
     return true;
   }
@@ -734,9 +887,9 @@ export class ChatDelivery {
   /** 超长文案转文件的字数阈值（企微同款口径：会话消息超长即询问转文档发出）。 */
   private readonly LONG_TEXT_AS_FILE_THRESHOLD = 2000;
 
-  /** 纯文本直发：handleSend 尾段抽函数——超长弹窗的「直接发送 / 回落」分支复用同一路径。 */
   private sendPlainTextNow(text: string): void {
     const body = this.view.composer.applyActiveMarks(text);
+    const bizType = this.composerBizType();
     this.view.composer.inputText.value = "";
     const clientMsgId = generateUUID();
     const row = new ImMsgRow();
@@ -744,15 +897,13 @@ export class ChatDelivery {
     row.clientMsgId = clientMsgId;
     row.local = true;
     row.bodyText = body;
+    row.bizType = bizType;
     const scan = this.view.composer.scanMentions(body);
     row.mentionIds = scan.ids;
     row.mentionAll = scan.all;
     this.view.presentation.applyRichToRow(row);
     this.view.composer.applyQuoteToRow(row);
-    row.sendTime = Date.now();
-    row.status = 0;
-    row.anchorSeq = this.view.timeline.maxSeq();
-    this.view.timeline.messages.value.push(row);
+    this.view.timeline.appendOutgoingMessage(row);
     this.chatOutbox.journalOutgoingRow(row);
     this.view.timeline.scrollToBottom();
     this.sendWithRow(row);
@@ -814,8 +965,9 @@ export class ChatDelivery {
         // 写成 "utf8" Android 运行时写盘失败 → 回落纯文本发送
         encoding: "utf-8",
         success: (_res): void => {
+          const bizType = this.composerBizType();
           this.view.composer.inputText.value = "";
-          this.queueMediaRow(filePath, this.longTextFileName(text), false);
+          this.queueMediaRow(filePath, this.longTextFileName(text), false, false, "", bizType);
         },
         fail: (err): void => {
           const errMsg = err != null ? `${err.errMsg ?? ""}` : "";
@@ -868,6 +1020,8 @@ export class ChatDelivery {
     if (this.view.gestures.pageTapSwallowed()) {
       return;
     }
+    // 发送键同时收起引导提示词浮窗（飘窗开着时点发送先关浮窗，有内容照常发送）
+    this.view.composer.closeGuidePromptSheet();
     // 群已解散：入口禁发（服务端 IM_20105 兜底，这里挡住误触）
     if (this.view.session.convDisbanded.value) {
       uni.showToast({ title: t("Mobile.Message.groupDisbandedSendTip"), icon: "none" });

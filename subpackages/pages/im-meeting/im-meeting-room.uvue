@@ -479,17 +479,17 @@
           <view class="mr-audio-option" :class="{ 'mr-audio-option--selected': audioChoice == 'speaker' }" hover-class="mr-audio-option--active" @click="selectAudioChoice('speaker')">
             <image class="mr-audio-option__icon" src="/static/voip/call-icons/speaker-ink.png" mode="aspectFit" />
             <text class="mr-audio-option__label">{{ t("Mobile.Meeting.speakerLabel") }}</text>
-            <svg-icon v-if="audioChoice == 'speaker'" name="icon-Check" size="18" unit="px" color="#2878e5" />
+            <svg-icon v-if="audioChoice == 'speaker'" name="icon-Check" size="18" unit="px" :color="NUWAX_SELECTION_COLOR" />
           </view>
           <view class="mr-audio-option" :class="{ 'mr-audio-option--selected': audioChoice == 'earpiece' }" hover-class="mr-audio-option--active" @click="selectAudioChoice('earpiece')">
             <image class="mr-audio-option__icon" src="/static/voip/call-icons/ear-ink.png" mode="aspectFit" />
             <text class="mr-audio-option__label">{{ t("Mobile.Voip.earpiece") }}</text>
-            <svg-icon v-if="audioChoice == 'earpiece'" name="icon-Check" size="18" unit="px" color="#2878e5" />
+            <svg-icon v-if="audioChoice == 'earpiece'" name="icon-Check" size="18" unit="px" :color="NUWAX_SELECTION_COLOR" />
           </view>
           <view class="mr-audio-option" :class="{ 'mr-audio-option--selected': audioChoice == 'mute' }" hover-class="mr-audio-option--active" @click="selectAudioChoice('mute')">
             <image class="mr-audio-option__icon" src="/static/voip/call-icons/speaker-muted-ink.png" mode="aspectFit" />
             <text class="mr-audio-option__label">{{ t("Mobile.Voip.mute") }}</text>
-            <svg-icon v-if="audioChoice == 'mute'" name="icon-Check" size="18" unit="px" color="#2878e5" />
+            <svg-icon v-if="audioChoice == 'mute'" name="icon-Check" size="18" unit="px" :color="NUWAX_SELECTION_COLOR" />
           </view>
         </view>
       </view>
@@ -748,9 +748,10 @@
 </template>
 
 <script setup lang="uts">
+  import { NUWAX_SELECTION_COLOR } from "@/constants/ui-colors.uts";
   // ★onUnmounted 是 Vue 的 API；onLoad/onBackPress 是 uni-app 的页面钩子
   import { defaultAvatarInitial } from "@/utils/im/defaultAvatar.uts";
-  import { computed, onUnmounted, ref } from "vue";
+  import { computed, nextTick, onUnmounted, ref } from "vue";
   // #ifdef APP-HARMONY
   import { watch } from "vue";
   // #endif
@@ -783,12 +784,12 @@
   // 头像展示地址统一解析（受保护地址/尺寸规则，见该文件头）。
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import {
-    buildMeetingInviteText,
     buildMeetingInviteUrl,
     formatMeetingId,
     meetingDisplayTitle,
     shareKeyOf,
   } from "@/utils/meeting/meetingLink";
+  import { buildAppMeetingInviteText } from "@/utils/meeting/meetingInviteText";
   // 邀请链接的前缀来自部署配置（多环境各有站点），端上不硬编码域名
   import { getApiBaseUrl } from "@/constants/config";
   // 弹幕飘屏：入队/清空（逐帧动画在 <meeting-danmaku> 子组件里，不拖累本页重渲）
@@ -814,6 +815,7 @@
     meetingMediaSetCamera,
     meetingMediaSetHandRaised,
     meetingMediaSetMic,
+    meetingMediaMicOn,
     meetingMediaSetRemoteAudioMuted,
     meetingMediaSetSpeaker,
     meetingMediaRemoteVideoIdentities,
@@ -846,7 +848,7 @@
     openContactPicker,
   } from "@/utils/im/contactPicker";
   // #ifdef APP-HARMONY
-  import { bindMeetingStage, releaseMeetingStage, setMeetingStageLayout, consumeMeetingStageTap } from "@/uni_modules/nuwax-livekit";
+  import { bindMeetingStage, releaseMeetingStage, restoreMeetingStage, setMeetingStageLayout, consumeMeetingStageTap } from "@/uni_modules/nuwax-livekit";
   import { meetingMediaCanCaptureScreen, meetingMediaConsumeDeviceError } from "@/utils/meeting/meetingMedia";
   import { resolveHarmonyMeetingAvatarData } from "@/utils/meeting/harmonyMeetingAvatar";
   // #endif
@@ -960,6 +962,9 @@
 
   /** 舞台卡片（会中在线成员；空 = 还没拉到，退回「只有我」的样式）。 */
   const tiles = ref<StageTile[]>([]);
+  // 邀请只排除实时在线席位，会议详情的历史成员和鸿蒙占位格不参与过滤。
+  let inviteParticipantTiles: StageTile[] = [];
+  let participantRemovalVersion = 0;
   /** userId → 头像原始地址（旧服务端/成员快照空头像时的联系人兜底）。 */
   let avatarByUser = new Map<string, string>();
   /** 联系人展示名（服务端已按 备注>昵称>账号 算好）：参与者接口的名字可能只是「用户+id」。 */
@@ -1065,6 +1070,17 @@
   // #endif
   const screenShareAvailable = ref<boolean>(true);
   const micOn = ref<boolean>(false);
+  const pendingMicOn = ref<boolean | null>(null);
+  const micIconOn = computed((): boolean => pendingMicOn.value ?? micOn.value);
+  let micToggleTimer = -1;
+
+  function clearPendingMic(): void {
+    if (micToggleTimer != -1) {
+      clearInterval(micToggleTimer);
+      micToggleTimer = -1;
+    }
+    pendingMicOn.value = null;
+  }
   const cameraOn = ref<boolean>(false);
   /** 旧 iOS 基座还把 UIView 返回给页面，不能挂载原生预览。 */
   const videoBridgeReady = ref<boolean>(true);
@@ -2329,7 +2345,7 @@
     const all: StageAction[] = [];
     // 音视频开关：开/关是两张图标（同一 ink 颜色），所以不加高亮底
     all.push(makeAction("mic", t("Mobile.Meeting.micLabel"), "",
-      micOn.value ? "/static/voip/call-icons/microphone-ink.png" : "/static/voip/call-icons/microphone-off-ink.png", false));
+      micIconOn.value ? "/static/voip/call-icons/microphone-ink.png" : "/static/voip/call-icons/microphone-off-ink.png", false));
     all.push(makeAction("camera", t("Mobile.Meeting.cameraLabel"), "",
       cameraOn.value ? "/static/voip/call-icons/video-ink.png" : "/static/voip/call-icons/video-off-ink.png", false));
     all.push(makeAction("speaker", audioChoiceLabel.value, "", audioChoiceImage.value, false));
@@ -2702,23 +2718,13 @@
   }
 
 
-  /** 当前已在会里的 userId 集合（LiveKit 在线成员 + 详情参会人快照）。
-   *  选人页打开时整行过滤掉：已入会的人再邀请是纯噪音（旧面板是置灰，用户要求直接隐藏）。 */
+  /** 当前在线成员的 userId，选人页直接隐藏这些候选人。 */
   function currentMeetingUserIds(): string[] {
     const ids: string[] = [];
     const seen = new Set<string>();
-    const tileRows = tiles.value;
+    const tileRows = inviteParticipantTiles;
     for (let i = 0; i < tileRows.length; i++) {
       const uid = tileRows[i].userId;
-      if (uid.length == 0 || seen.has(uid)) {
-        continue;
-      }
-      seen.add(uid);
-      ids.push(uid);
-    }
-    const memberRows = members.value;
-    for (let i = 0; i < memberRows.length; i++) {
-      const uid = memberRows[i].userId;
       if (uid.length == 0 || seen.has(uid)) {
         continue;
       }
@@ -2737,7 +2743,7 @@
   function currentMeetingAgentNames(): string[] {
     const names: string[] = [];
     const seen = new Set<string>();
-    const tileRows = tiles.value;
+    const tileRows = inviteParticipantTiles;
     for (let i = 0; i < tileRows.length; i++) {
       const tile = tileRows[i];
       if (!tile.isAgent || tile.name.length == 0 || seen.has(tile.name)) {
@@ -3726,9 +3732,10 @@
       return;
     }
     peopleLoading = true;
+    const removalVersion = participantRemovalVersion;
     try {
       const res = await apiImMeetingParticipants(roomRaw.value, true);
-      if (!mediaConnected.value || meetingClosing) {
+      if (!mediaConnected.value || meetingClosing || removalVersion != participantRemovalVersion) {
         return;
       }
       if (apiResCode(res) != SUCCESS_CODE) {
@@ -3950,6 +3957,7 @@
         }
         next.push(tile);
       }
+      inviteParticipantTiles = next.slice(0);
       if (next.length > 0) {
         // 举手的人排最前（按举起时间先来后到），其余保持服务端顺序
         tiles.value = orderTilesByHand(next);
@@ -4245,7 +4253,11 @@
     tile.busy = true;
     try {
       const res = await apiImMeetingKick(roomRaw.value, target);
-      if (apiResCode(res) != SUCCESS_CODE) {
+      if (apiResCode(res) == SUCCESS_CODE) {
+        // 主持人可能马上打开邀请页。移除该用户的所有席位，并忽略移出前发起的轮询。
+        participantRemovalVersion += 1;
+        inviteParticipantTiles = inviteParticipantTiles.filter((row: StageTile): boolean => tileTarget(row) != target);
+      } else {
         const message = apiResMessage(res);
         uni.showToast({ title: message.length > 0 ? message : t("Mobile.Meeting.failed"), icon: "none" });
       }
@@ -4325,8 +4337,10 @@
         setTimeout(() => { void syncGroupConvId(); }, 1200);
       }
     } else {
+      clearPendingMic();
       stopPeoplePoll();
       stopChatPolling();
+      inviteParticipantTiles = [];
       tiles.value = [];
       pageIndex.value = 0;
       roomMuteAll.value = false;
@@ -4443,8 +4457,9 @@
     connectMedia();
   }
 
-  /** 麦克风：未接入/未连上只提示；连上后切本地采集并同步图标态。 */
+  /** 权限检查通过后先更新底栏，设备状态由媒体层确认。 */
   function handleMicTap(): void {
+    if (pendingMicOn.value != null) return;
     if (!mediaSupported.value || !mediaConnected.value) {
       mediaUnavailableToast("mic");
       return;
@@ -4466,8 +4481,28 @@
       // 用户主动静音：后续解除全员禁言时不得自动替用户打开。
       mutedByRoomPolicy.value = false;
     }
-    meetingMediaSetMic(next);
-    refreshMediaState();
+    pendingMicOn.value = next;
+    nextTick((): void => {
+      // 让视图先提交，再进入原生权限或设备调用。
+      setTimeout(() => {
+        if (pageUnmounted || meetingClosing || pendingMicOn.value == null || meetingMediaActiveRoom() != roomRaw.value) {
+          clearPendingMic();
+          return;
+        }
+        meetingMediaSetMic(next);
+        const expiresAt = Date.now() + 2000;
+        micToggleTimer = setInterval(() => {
+          if (meetingClosing || meetingMediaActiveRoom() != roomRaw.value) {
+            clearPendingMic();
+            return;
+          }
+          // 有些原生失败没有回调，届时显示实际状态，迟到的状态仍由媒体层同步。
+          if (meetingMediaMicOn() != next && Date.now() < expiresAt) return;
+          refreshMediaState();
+          clearPendingMic();
+        }, 100);
+      }, 0);
+    });
   }
 
   /** 我方头像加载失败：退回首字（只置标记，不改行）。 */
@@ -4960,7 +4995,7 @@
     }
     const passcode = passcodeState.value == "value" ? passcodeValue.value : "";
     const url = buildMeetingInviteUrl(getApiBaseUrl(), shareKeyOf(shareSlugRaw.value, roomRaw.value));
-    const text = buildMeetingInviteText(myName.value, titleRaw.value, roomRaw.value, url, passcode);
+    const text = buildAppMeetingInviteText(myName.value, titleRaw.value, roomRaw.value, url, passcode);
     copyText(text, "Mobile.Meeting.copied");
   }
 
@@ -5111,6 +5146,12 @@
     // 原生收到可见状态后会重建 Camera2 capturer，新 native-view 随后绑定新画面。
     meetingMediaSetPageVisible(true);
     meetingMediaConfirmPageVisible(roomRaw.value);
+    // #ifdef APP-HARMONY
+    // 从邀请选人等子页返回时，会议页仍在栈里，native-view 不会重新触发 init。
+    if (restoreMeetingStage(harmonyStageId)) {
+      setMeetingStageLayout(harmonyStageId, harmonyStagePresentation.value);
+    }
+    // #endif
     refreshMediaState();
     refreshRoomMetadata();
   });
@@ -5123,6 +5164,7 @@
 
   onUnmounted(() => {
     pageUnmounted = true;
+    clearPendingMic();
     eventBus.off(CONTACT_PICK_RESULT_EVENT, onContactPicked);
     invitePickRequestId = "";
     stopClock();
@@ -5481,7 +5523,7 @@
     font-size: 34px;
     line-height: 42px;
     font-weight: 600;
-    color: #5147ff;
+    color: $nuwax-selection-color;
   }
 
   /* 铺满态：头像区吃满整格（★用 flex-basis 0 + grow，height 会被 flex 覆盖） */
@@ -5703,7 +5745,7 @@
     font-size: 18px;
     line-height: 24px;
     font-weight: 600;
-    color: #5147ff;
+    color: $nuwax-selection-color;
   }
 
   /* ===== 单格放大（点宫格放大到整个舞台容器） ===== */
@@ -6124,7 +6166,7 @@
   }
 
   .mr-audio-option--selected .mr-audio-option__label {
-    color: #2878e5;
+    color: $nuwax-selection-color;
   }
 
   .mr-audio-option__icon {
@@ -6351,7 +6393,7 @@
     flex: 1;
     height: 44px;
     padding: 0 14px;
-    border: 1px solid #5147ff;
+    border: 1px solid $nuwax-selection-color;
     border-radius: 12px;
     background-color: #ffffff;
     font-size: 16px;
@@ -6363,7 +6405,7 @@
     height: 44px;
     margin-left: 12px;
     border-radius: 22px;
-    background-color: #5147ff;
+    background-color: #2a2a2e;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -6457,7 +6499,7 @@
     background-color: #f2f1f7;
     font-size: 12px;
     line-height: 16px;
-    color: #5147ff;
+    color: $nuwax-selection-color;
     flex-shrink: 0;
   }
 
@@ -6650,7 +6692,7 @@
     font-size: 13px;
     line-height: 18px;
     font-weight: 600;
-    color: #5147ff;
+    color: $nuwax-selection-color;
   }
 
   .mr-member__name {

@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const fake = vi.hoisted(() => ({
@@ -234,7 +235,8 @@ describe('outgoing call races', () => {
     const capability = deferred<any>();
     fake.capabilities.mockReturnValue(capability.promise);
     const pending = startVoipCall('chat', 'audio');
-    await vi.waitFor(() => expect(fake.capabilities).toHaveBeenCalled());
+    await flushPromises();
+    expect(fake.capabilities).toHaveBeenCalled();
     clearVoipSession();
     capability.resolve({ enabled: true, audio: true });
     await pending;
@@ -258,6 +260,15 @@ describe('incoming actions and event isolation', () => {
     }));
     expect(uni.hideKeyboard).toHaveBeenCalledBefore(vi.mocked(uni.navigateTo));
   });
+
+  it.each([['mediaFailed', 'mediaFailed'], ['ended', 'ended'], ['sensitive-data', 'other']])(
+    'records only approved native end reasons (%s)', async (reason, expected) => {
+      await incoming();
+      event({ type: 'localEnded', callId: 'incoming', reason });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(diagnostics.track).toHaveBeenCalledWith('media.session.end',
+        expect.objectContaining({ fields: expect.stringContaining(` reason=${expected} `) }));
+    });
 
   it('does not accept a call that ended during the permission request', async () => {
     await incoming(); const permission = deferred<boolean>(); fake.permissions.mockReturnValue(permission.promise);

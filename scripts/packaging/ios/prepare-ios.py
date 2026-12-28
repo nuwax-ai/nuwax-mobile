@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate isolated iOS 5.34 test or full App hosts; never print signing material."""
+"""Generate isolated iOS test or full App hosts; never print signing material."""
 import os, json, plistlib, re, shutil, subprocess
 from pathlib import Path
 from ios_push_config import IOS_INVITATION_RINGTONE, IOS_LAUNCH_STORYBOARD, selected_profile, selected_push_configuration
@@ -18,11 +18,12 @@ if QA_PROJECT:
  assert qa['flavor']=='voip-business-qa' and qa['apiOrigin']=='https://testagent.xspaceagi.com', 'Invalid QA source variant'
 HX_DEV_ROOT=ROOT/'unpackage/dist/dev/app-ios'
 PROJECT='NuwaxApp' if FULL_APP else 'VoipDeviceTest'
-OUT=ROOT/('out/ios-host-production' if FORMAL else 'out/ios-host-tester' if STANDALONE else 'out/ios-host' if FULL_APP else 'out/voip-device-ios')
+PERF=STANDALONE and os.environ.get('NUWAX_IOS_PERF')=='1'
+OUT=ROOT/('out/ios-host-production' if FORMAL else 'out/ios-host-perf' if PERF else 'out/ios-host-tester' if STANDALONE else 'out/ios-host' if FULL_APP else 'out/voip-device-ios')
 RES=ROOT/('unpackage/resources/app-ios' if FULL_APP else 'out/voip-device-project/unpackage/resources/app-ios')
 if QA_PROJECT: RES=QA_PROJECT/'unpackage/resources/app-ios'
 MANIFEST=json.loads((ROOT/'manifest.json').read_text())
-assert SDK.name == 'UniAppX-iOS@5.34' and (SDK/'SDK/Libs').is_dir(), 'Select the iOS 5.34 offline SDK via UNIAPPX_SDK_ROOT'
+assert (SDK/'SDK/Libs').is_dir(), 'Select the iOS offline SDK via UNIAPPX_SDK_ROOT'
 assert (RES/'__UNI__8BF05E4/www/app-service.js').is_file(), 'Export device project app resources in HBuilderX first'
 if HX_DEV:
  assert (HX_DEV_ROOT/'app-service.js').is_file(), 'HX development resources missing: finish the HBuilderX iOS compile before building the development host; never fall back to release resources'
@@ -34,6 +35,10 @@ if STANDALONE:
  if group not in selected_profile()['Entitlements'].get('com.apple.security.application-groups', []):
   raise ValueError('The standalone iOS profile must authorize the meeting broadcast App Group')
  push_entitlements['com.apple.security.application-groups']=[group]
+elif FULL_APP:
+ group='group.com.nuwax.app'
+ if group in selected_profile().get('Entitlements', {}).get('com.apple.security.application-groups', []):
+  push_entitlements['com.apple.security.application-groups']=[group]
 OUT.mkdir(parents=True,exist_ok=True)
 APP=OUT/'App'
 shutil.copytree(SDK/'UniAppXDemo/UniAppXDemo',APP,dirs_exist_ok=True)
@@ -107,7 +112,9 @@ int main(int argc, char * argv[]) {
 }
 @end
 ''')
+from ios_url_schemes import merge_query_schemes
 info=plistlib.loads((APP/'Info.plist').read_bytes())
+merge_query_schemes(info, MANIFEST)
 version=json.loads((RES/'__UNI__8BF05E4/www/manifest.json').read_text())['version']
 info.update(CFBundleIdentifier='$(PRODUCT_BUNDLE_IDENTIFIER)',CFBundleExecutable='$(EXECUTABLE_NAME)',CFBundleName='$(PRODUCT_NAME)',CFBundlePackageType='APPL',CFBundleInfoDictionaryVersion='6.0',
  CFBundleDisplayName='Nuwax VoIP Test',CFBundleShortVersionString=str(version['name']),CFBundleVersion=str(version['code']),NuwaxVoipDeviceTest=True,
@@ -116,7 +123,7 @@ info.update(CFBundleIdentifier='$(PRODUCT_BUNDLE_IDENTIFIER)',CFBundleExecutable
  NSLocalNetworkUsageDescription='连接您指定的局域网 VoIP 测试服务，验证两台手机之间的语音和视频通话。',
  UILaunchStoryboardName='LaunchScreen',
  UIBackgroundModes=['audio','remote-notification'])
-info['uniapp-x']={'appid':'__UNI__8BF05E4','uniRuntimeVersion':'5.34','ipatype':2,'dcloud_appkey':os.environ['DCLOUD_APPKEY']}
+info['uniapp-x']={'appid':'__UNI__8BF05E4','uniRuntimeVersion':info['uniapp-x']['uniRuntimeVersion'],'ipatype':2,'dcloud_appkey':os.environ['DCLOUD_APPKEY']}
 info['NSAppTransportSecurity']={'NSAllowsLocalNetworking':True,'NSAllowsArbitraryLoads':True}
 # UIKit uses the launch storyboard declaration to size the app on older iPhones.
 assert (APP/'Base.lproj'/f'{IOS_LAUNCH_STORYBOARD}.storyboard').is_file(), 'Missing SDK launch storyboard'
@@ -128,6 +135,9 @@ for scenes in info.get('UIApplicationSceneManifest',{}).get('UISceneConfiguratio
 if FULL_APP:
  info.pop('NuwaxVoipDeviceTest',None)
  info['CFBundleDisplayName']=MANIFEST['name']
+ # 根 Info.plist 同时用于云打包和离线宿主，定位用途说明必须随真实 App 一起签名。
+ location_usage=plistlib.loads((ROOT/'Info.plist').read_bytes()).get('NSLocationWhenInUseUsageDescription')
+ if location_usage: info['NSLocationWhenInUseUsageDescription']=location_usage
  info['uniapp-x']['ipatype']=2 if STANDALONE else 1
  if QA_PROJECT:
   info['NuwaxBuildFlavor']='voip-business-qa'
@@ -139,6 +149,27 @@ if FULL_APP:
  # 录音的 Live Activity（锁屏 / 灵动岛计时）。Widget Extension 在下面和 App 一起生成。
  info['NSSupportsLiveActivities']=True
 info.update(push_info)
+# 本地独立安装包/调试宿主同样要写入 manifest 的 iOS URL scheme。
+# HBuilderX 云打包会自动生成 urltypes，但本脚本基于 SDK Demo 的 Info.plist，
+# 漏掉后分享扩展的 nuwax://share-forward 无法唤起主 App。
+_urltypes = MANIFEST.get('app-ios', {}).get('distribute', {}).get('urltypes')
+if _urltypes:
+ _raw_schemes = _urltypes if isinstance(_urltypes, list) else [_urltypes]
+ _schemes = []
+ for _raw in _raw_schemes:
+  for _part in str(_raw).split(','):
+   _scheme = _part.strip()
+   if _scheme and _scheme not in _schemes:
+    _schemes.append(_scheme)
+ if _schemes:
+  _url_entries = info.get('CFBundleURLTypes') or []
+  if not any(set(_schemes).issubset(set(entry.get('CFBundleURLSchemes') or [])) for entry in _url_entries):
+   _url_entries.append({
+    'CFBundleTypeRole': 'Editor',
+    'CFBundleURLName': 'Nuwax',
+    'CFBundleURLSchemes': _schemes,
+   })
+  info['CFBundleURLTypes'] = _url_entries
 if STANDALONE:
  info['RTCAppGroupIdentifier']='group.com.nuwax.app'
  info['RTCScreenSharingExtension']='com.nuwax.app.broadcast'

@@ -8,7 +8,9 @@ import { fileURLToPath } from 'node:url';
 const root = realpathSync(fileURLToPath(new URL('..', import.meta.url)));
 const lock = JSON.parse(readFileSync(join(root, 'custom-base.lock.json'), 'utf8'));
 const result = spawnSync('git', ['-C', root, 'symbolic-ref', '--quiet', 'HEAD'], { encoding: 'utf8' });
-const branch = result.stdout?.trim().replace(/^refs\/heads\//, '') ?? '';
+// Gitea 按事件 SHA 检出，detached HEAD 时仍按触发分支选择锁定的 SDK。
+const ref = result.stdout?.trim() || (process.env.GITHUB_REPOSITORY === 'ci/nuwax-mobile' ? process.env.GITHUB_REF : '');
+const branch = ref?.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : '';
 const matched = branch && Object.hasOwn(lock.branches ?? {}, branch);
 const profile = matched ? lock.branches[branch] : (lock.default ?? {});
 const label = matched ? branch : 'default';
@@ -25,6 +27,10 @@ if (matched && (!baseVersion || !sdkVersion)) {
 }
 
 switch (process.argv[2]) {
+  case 'locked-sdk':
+    if (!sdkVersion) throw new Error('custom-base.lock.json 缺少 sdkVersion');
+    process.stdout.write(sdkVersion);
+    break;
   case 'publish-base':
     if (matched) process.stdout.write(baseVersion);
     break;
@@ -49,5 +55,5 @@ switch (process.argv[2]) {
     break;
   }
   default:
-    throw new Error('Usage: node scripts/resolve-package-profile.mjs base|publish-base|info|sdk [HX_VERSION]');
+    throw new Error('Usage: node scripts/resolve-package-profile.mjs base|publish-base|info|locked-sdk|sdk [HX_VERSION]');
 }

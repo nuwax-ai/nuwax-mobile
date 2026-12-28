@@ -1,0 +1,106 @@
+import { apiGuideConfigPage, GUIDE_BIZ_TASK } from "@/servers/guideConfig";
+import { apiResData, isApiSuccess } from "@/utils/apiResponse";
+import { taskField } from "@/utils/taskExecution";
+import { trackDiagnostic } from "@/utils/diagnostics/index";
+import type { DiagnosticDetails } from "@/utils/diagnostics/types";
+
+export class GuideTaskItem {
+  name: string;
+  prompt: string;
+
+  constructor(name: string, prompt: string) {
+    this.name = name;
+    this.prompt = prompt;
+  }
+}
+
+// 每个聊天页单独持有，预取和打开浮层共享同一次请求。只复用非空的后台配置。
+export class GuideTaskStore {
+  private context = "";
+  private version = 0;
+  private expires = 0;
+  private items: GuideTaskItem[] = [];
+  private inFlight: Promise<GuideTaskItem[]> | null = null;
+
+  load(context: string, force: boolean = false): Promise<GuideTaskItem[]> {
+    if (context != this.context) {
+      this.context = context;
+      this.version++;
+      this.items = [] as GuideTaskItem[];
+      this.inFlight = null;
+    }
+    if (context.length == 0) return Promise.resolve([] as GuideTaskItem[]);
+    const pending = this.inFlight;
+    if (pending != null) return pending;
+    if (!force && this.items.length > 0 && Date.now() < this.expires) return Promise.resolve(this.items);
+
+    const version = this.version;
+    this.items = [] as GuideTaskItem[];
+    const request = this.fetchTasks(version).then((): GuideTaskItem[] => {
+      if (version != this.version) return [] as GuideTaskItem[];
+      this.inFlight = null;
+      return this.items;
+    });
+    this.inFlight = request;
+    return request;
+  }
+
+  private async fetchTasks(version: number): Promise<void> {
+    const now = Date.now();
+    const out: GuideTaskItem[] = [];
+    const seen = new Set<string>();
+    let current = 1;
+    let ttl = 300;
+    let result = "failed";
+    try {
+      while (true) {
+        const res = await apiGuideConfigPage(GUIDE_BIZ_TASK, current, 100);
+        if (this.version != version) return;
+        if (!isApiSuccess(res)) return;
+        const data = apiResData<any>(res) as UTSJSONObject | null;
+        if (data == null || !Array.isArray(data["records"])) return;
+        const rows = data["records"] as UTSJSONObject[];
+        if (rows.length == 0) break;
+        const seconds = parseFloat(taskField(data, "ttl"));
+        if (seconds > 0) ttl = Math.min(300, seconds);
+        for (let i = 0; i < rows.length; i++) {
+          const prompt = taskField(rows[i], "prompt").trim();
+          if (prompt.length == 0 || seen.has(prompt)) continue;
+          const name = taskField(rows[i], "name").trim();
+          out.push(new GuideTaskItem(name.length > 0 ? name : prompt, prompt));
+          seen.add(prompt);
+        }
+        const total = parseFloat(taskField(data, "total"));
+        if (!(total > current * 100)) break;
+        current++;
+      }
+      if (out.length > 0) {
+        this.items = out;
+        this.expires = Date.now() + ttl * 1000;
+        result = "ready";
+      } else {
+        result = "empty";
+      }
+    } catch (_error) {
+      // 保持空列表，重新打开或点击刷新时重试。
+    } finally {
+      if (this.version == version) {
+        trackDiagnostic("guide.task.fetch", {
+          durationMs: Date.now() - now,
+          fields: `result=${result} rows=${this.items.length}`,
+        } as DiagnosticDetails);
+      }
+    }
+  }
+}
+
+export function guideTaskBatch(pool: GuideTaskItem[], start: number): GuideTaskItem[] {
+  const out: GuideTaskItem[] = [];
+  for (let i = 0; i < Math.min(3, pool.length); i++) {
+    out.push(pool[(start + i) % pool.length]);
+  }
+  trackDiagnostic("guide.task.batch", {
+    fields: `configured=${out.length}`,
+  } as DiagnosticDetails);
+  return out;
+}

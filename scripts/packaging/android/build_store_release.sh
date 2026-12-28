@@ -13,6 +13,10 @@ source "$SCRIPT_DIR/ensure_env.sh"
 PROJ="${ANDROID_ESP_PROJECT:-$ANDROID_ESP_WORK/project}"
 OUTPUT_DIR="${ANDROID_RELEASE_OUTPUT_DIR:-$ROOT_DIR/unpackage/release}"
 FORMATS="${ANDROID_RELEASE_FORMATS:-apk,aab}"
+if [[ "${NUWAX_ANDROID_PERF:-0}" == 1 && "$FORMATS" != apk ]]; then
+  echo "独立性能宿主仅用于本地 APK 对照，不生成上架包" >&2
+  exit 1
+fi
 SKIP_APP_RESOURCE="${SKIP_APP_RESOURCE:-0}"
 EXPECTED_BUNDLE="com.nuwax.app"
 
@@ -113,8 +117,12 @@ HX_CLI="${HX_CLI:-/Applications/HBuilderX.app/Contents/MacOS/cli}"
 [[ -n "${ANDROID_HOME:-}" && -d "$ANDROID_HOME/platforms" ]] \
   || fail "ANDROID_HOME 无效或缺少 platforms/"
 
+export APP_RESOURCES_DIR="$ROOT_DIR/unpackage/resources/app-android"
+if [[ "${NUWAX_ANDROID_PERF:-0}" == 1 && "$SKIP_APP_RESOURCE" == 1 ]]; then
+  APP_RESOURCES_DIR="${NUWAX_ANDROID_PERF_RESOURCES:-$APP_RESOURCES_DIR}"
+fi
 if [[ "$SKIP_APP_RESOURCE" == "1" ]]; then
-  [[ -d "$ROOT_DIR/unpackage/resources/app-android" ]] \
+  [[ -d "$APP_RESOURCES_DIR" ]] \
     || fail "缺少 app-android 资源，不能跳过资源导出"
   echo "✓ 使用已有 appResource"
 else
@@ -126,26 +134,14 @@ else
     --project "$ROOT_DIR"
 fi
 
-[[ -d "$ROOT_DIR/unpackage/resources/app-android" ]] || fail "未生成 app-android 资源"
-RESOURCE_MANIFEST="$ROOT_DIR/unpackage/resources/app-android/$APPID/www/manifest.json"
-[[ -f "$RESOURCE_MANIFEST" ]] || fail "缺少 appResource manifest: $RESOURCE_MANIFEST"
-RESOURCE_COMPILER_VERSION="$(python3 - "$RESOURCE_MANIFEST" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as stream:
-    manifest = json.load(stream)
-print(str(manifest.get("uni-app-x", {}).get("compilerVersion", "")).strip())
-PY
-)"
-[[ -n "$RESOURCE_COMPILER_VERSION" ]] || fail "无法读取 appResource compilerVersion"
-[[ "$RESOURCE_COMPILER_VERSION" == "$NUWAX_HX_VERSION" ]] \
-  || fail "版本不一致：appResource 由 HBuilderX ${RESOURCE_COMPILER_VERSION} 生成，但 NUWAX_HX_VERSION=${NUWAX_HX_VERSION}"
-
-# 即使 SKIP_APP_RESOURCE=1 使用了 tester 留下的资源，也必须恢复为生产接口。
-python3 "$SCRIPT_DIR/set_app_resource_api_env.py" \
-  production "$ROOT_DIR/unpackage/resources/app-android"
-export APP_RESOURCES_DIR="$ROOT_DIR/unpackage/resources/app-android"
+[[ -d "$APP_RESOURCES_DIR" ]] || fail "未生成 app-android 资源"
+RESOURCE_COMPILER_VERSION="$(python3 "$SCRIPT_DIR/../check_sdk.py" --resources "$APP_RESOURCES_DIR" --print-version)"
+# 性能包只读取本轮导出，不改写正在与 iOS 共用的工程资源。
+api_args=(production "$APP_RESOURCES_DIR")
+if [[ "${NUWAX_ANDROID_PERF:-0}" == 1 ]]; then
+  api_args+=(--check)
+fi
+python3 "$SCRIPT_DIR/set_app_resource_api_env.py" "${api_args[@]}"
 export ENABLE_HX_DEBUG=0
 export ANDROID_BUILD_TYPE=release
 export ANDROID_SIGNING_MODE=release
@@ -154,17 +150,18 @@ export SKIP_INSTALL=1
 # network_security_config，这里必须强制关掉；第 4 步还会校验产物。
 export NUWAX_ANDROID_TRUST_USER_CA=0
 
-SDK_WORK_ROOT="$(cd "$PROJ/.." 2>/dev/null && pwd -P || true)"
+SDK_WORK_ROOT="$(cd -P "$PROJ/.." 2>/dev/null && pwd -P || true)"
 SDK_WORK_NAME="$(basename "$SDK_WORK_ROOT")"
 if [[ ! -e "$PROJ/settings.gradle" || "$SDK_WORK_NAME" != Android-uni-app-x-SDK@*-"$RESOURCE_COMPILER_VERSION" ]]; then
   echo "==== 2) 初始化 Android 离线 SDK 工作副本 ===="
   FORCE_BOOTSTRAP=1 bash "$SCRIPT_DIR/official/setup_sdk.sh"
 fi
-SDK_WORK_ROOT="$(cd "$PROJ/.." 2>/dev/null && pwd -P || true)"
+SDK_WORK_ROOT="$(cd -P "$PROJ/.." 2>/dev/null && pwd -P || true)"
 SDK_WORK_NAME="$(basename "$SDK_WORK_ROOT")"
 [[ "$SDK_WORK_NAME" == Android-uni-app-x-SDK@*-"$RESOURCE_COMPILER_VERSION" ]] \
   || fail "版本不一致：appResource=${RESOURCE_COMPILER_VERSION}，Android 离线 SDK=${SDK_WORK_NAME:-unknown}。请用同版本 SDK 重新初始化工作副本"
 echo "✓ HBuilderX/appResource/Android SDK 版本一致: $RESOURCE_COMPILER_VERSION"
+python3 "$SCRIPT_DIR/../check_sdk.py" --android-project "$PROJ"
 ensure_gradle_wrapper_jar "$PROJ"
 write_local_properties "$PROJ"
 
@@ -208,6 +205,11 @@ if contains_format aab; then
 fi
 
 echo "==== 4) 正式产物验收 ===="
+for artifact in "$APK_DEST" "$AAB_DEST"; do
+  [[ -n "$artifact" ]] || continue
+  python3 "$SCRIPT_DIR/../check_sdk.py" --android-project "$PROJ" "$artifact"
+  python3 "$ROOT_DIR/scripts/verify-im-location-resources.py" "$artifact"
+done
 if [[ -n "$APK_DEST" ]]; then
   AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort | tail -1)"
   BUILD_TOOLS="$(dirname "$AAPT")"

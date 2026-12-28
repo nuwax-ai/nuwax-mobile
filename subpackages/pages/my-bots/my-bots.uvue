@@ -1,0 +1,981 @@
+<template>
+  <!--
+    我的 Bot（智联录「我的 Bot」入口进入）。
+    数据源：GET /api/personal/agent/list（当前用户的个人智能体，数据量小不分页）。
+    列表含两类：paType=assistant（助理，行上打「助理」标签）、paType=bot（可删除）。
+    创建和编辑使用同一张配置表单。
+  -->
+  <view class="mb-page">
+    <custom-nav-bar
+      :title="t('Mobile.Message.myBots')"
+      className="border-b"
+      hasSafetyZone
+      :show-back="true"
+      :centerTitle="true"
+    >
+      <template #right>
+        <!-- 与消息列表页右上角一致：圆形加号（im-header-tabs 的 icon-a-Pluscircle / 22px / #111111） -->
+        <view class="mb-add" hover-class="mb-add--active" @click="handleAdd">
+          <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#111111" />
+        </view>
+      </template>
+    </custom-nav-bar>
+
+    <scroll-view class="mb-scroll" direction="vertical" :show-scrollbar="false">
+      <view v-if="loading && rows.length == 0" class="mb-state">
+        <text class="mb-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
+      </view>
+      <view v-else-if="loadFailed && rows.length == 0" class="mb-state" @click="loadRows">
+        <text class="mb-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
+      </view>
+      <view v-else-if="rows.length == 0" class="mb-state">
+        <text class="mb-state__text">{{ t("Mobile.Message.myBotsEmpty") }}</text>
+      </view>
+      <view v-else class="mb-list">
+        <view
+          v-for="(row, index) in rows"
+          :key="row.id"
+          class="mb-row"
+          :class="index == rows.length - 1 ? 'mb-row--last' : ''"
+          @click="editBot(row)"
+        >
+          <view class="mb-avatar-wrap">
+            <view
+              v-if="row.avatarLoaded != true || row.avatarFailed == true"
+              class="mb-avatar"
+              :style="{ backgroundImage: avatarGradient(row.name) }"
+            >
+              <text class="mb-avatar__letter">{{ avatarLetter(row.name) }}</text>
+            </view>
+            <image
+              v-if="row.avatarDisplay.length > 0 && row.avatarFailed != true"
+              class="mb-avatar mb-avatar--img"
+              :src="row.avatarDisplay"
+              mode="aspectFill"
+              @load="handleAvatarLoaded(row)"
+              @error="handleAvatarError(row)"
+            />
+          </view>
+          <text class="mb-name text-ellipsis">{{ row.name }}</text>
+          <!-- 我的 Bot 页按接口 paType 区分：assistant 打「助理」标签，其他不展示 -->
+          <view v-if="isAssistantRow(row)" class="mb-tag">
+            <text class="mb-tag__text">{{ t("Mobile.Message.personalAssistantTag") }}</text>
+          </view>
+          <view class="mb-row__spacer" />
+          <view
+            v-if="isBotRow(row)"
+            class="mb-del"
+            :class="deletingId == row.id ? 'mb-del--busy' : ''"
+            hover-class="mb-del--active"
+            @click.stop="handleDelete(row)"
+          >
+            <svg-icon name="icon-a-trashcan" size="20" unit="px" color="#b0aebc" />
+          </view>
+        </view>
+      </view>
+    </scroll-view>
+
+    <!-- 快速创建 / 自定义配置：复用公共二选一弹层（与聊天页、待办页同款样式） -->
+    <im-create-choice-sheet
+      ref="createChoiceRef"
+      :quick-hint="t('Mobile.Bot.quickCreateHint')"
+      :custom-hint="t('Mobile.Bot.customCreateHint')"
+      @select="handleCreateMode"
+    />
+
+    <uni-modal-popup ref="formPopupRef" position="bottom" height="92%" :show-header="false" :body-scroll="false" round :z-index="900" @update-visible="handleFormVisibility">
+      <view class="bot-form">
+        <view class="bot-form__header">
+          <text class="bot-form__title">{{ editingId > 0 ? t("Mobile.Bot.editTitle") : t("Mobile.Bot.createTitle") }}</text>
+          <view class="bot-form__close" @click="closeForm">
+            <svg-icon name="icon-X" size="20" unit="px" color="#81818b" />
+          </view>
+        </view>
+        <scroll-view class="bot-form__scroll" direction="vertical" :show-scrollbar="false">
+          <view class="bot-form__name-row"><text class="bot-form__label">{{ t("Mobile.Bot.name") }}</text><view class="bot-form__spacer" /><text class="bot-form__change" @click="openAvatarPicker">{{ t("Mobile.Bot.changeAvatar") }}</text></view>
+          <!-- 头像与输入框并排：头像右下角挂编辑角标（同 login-guide 的 guide-avatar__badge） -->
+          <view class="bot-form__name-field">
+            <input v-model="formName" class="bot-form__input" :placeholder="t('Mobile.Bot.namePlaceholder')" maxlength="64" />
+            <view class="bot-form__avatar-wrap" @click="openAvatarPicker">
+              <image class="bot-form__avatar" :src="avatarSource" mode="aspectFill" />
+              <view class="bot-form__avatar-badge">
+                <svg-icon name="icon-Edit" size="12" unit="px" color="#1457f0" />
+              </view>
+            </view>
+          </view>
+          <text class="bot-form__label bot-form__section-label">{{ t("Mobile.Bot.role") }}</text>
+          <textarea v-model="formPrompt" class="bot-form__prompt" :placeholder="t('Mobile.Bot.rolePlaceholder')" maxlength="200" />
+          <view class="bot-form__option" @click="openModelPicker">
+            <text class="bot-form__option-lead">{{ t("Mobile.Bot.model") }}</text>
+            <text class="bot-form__inline-value">{{ modelText }}</text>
+            <text class="bot-form__arrow">›</text>
+          </view>
+          <view class="bot-form__option" @click="openToolSheet">
+            <text class="bot-form__option-lead">{{ t("Mobile.Bot.tools") }}</text>
+            <text class="bot-form__inline-value">{{ toolNamesText }}</text>
+            <text class="bot-form__arrow">›</text>
+          </view>
+          <!-- 已选技能直接跟在「技能」后面，顿号分隔，超宽省略 -->
+          <view class="bot-form__option" @click="skillPickerVisible = true">
+            <text class="bot-form__option-lead">{{ t("Mobile.Bot.skills") }}</text>
+            <text class="bot-form__inline-value">{{ skillNamesText }}</text>
+            <text class="bot-form__arrow">›</text>
+          </view>
+          <view class="bot-form__option" @click="openComputerPicker">
+            <text class="bot-form__option-lead">{{ t("Mobile.Bot.runtime") }}</text>
+            <text class="bot-form__inline-value">{{ computerText }}</text>
+            <text class="bot-form__arrow">›</text>
+          </view>
+        </scroll-view>
+        <view class="bot-form__actions">
+          <view class="bot-form__cancel" @click="closeForm"><text class="bot-form__cancel-text">{{ t("Mobile.Common.cancel") }}</text></view>
+          <view class="bot-form__submit" :class="busy ? 'bot-form__submit--busy' : ''" @click="saveBot">
+            <view v-if="busy" class="bot-form__submit-spinner">
+              <chat-staged-spinner :size="16" />
+            </view>
+            <text class="bot-form__submit-text">{{ editingId > 0 ? t("Mobile.Common.save") : t("Mobile.Bot.create") }}</text>
+          </view>
+        </view>
+        <safety-zone />
+      </view>
+    </uni-modal-popup>
+    <!-- 选择工具：底部弹层（同模型/技能弹层的标题 + 完成 + 列表结构） -->
+    <uni-modal-popup ref="toolSheetRef" position="bottom" height="72%" :show-header="false" :body-scroll="false" round :z-index="950">
+      <view class="tool-sheet">
+        <view class="tool-sheet__handle" />
+        <view class="tool-sheet__header">
+          <text class="tool-sheet__title">{{ t("Mobile.Bot.selectTools") }}</text>
+          <text class="tool-sheet__done" @click="closeToolSheet">{{ t("Mobile.Common.done") }}</text>
+        </view>
+        <scroll-view class="tool-sheet__list" direction="vertical" :show-scrollbar="false">
+          <view v-if="plugins.length == 0" class="tool-sheet__empty"><text>{{ t("Mobile.Page.loading") }}</text></view>
+          <view v-for="plugin in plugins" :key="plugin.id" class="tool-sheet__row" @click="togglePlugin(plugin)">
+            <text class="tool-sheet__name">{{ plugin.name }}</text>
+            <svg-icon v-if="hasId(selectedToolIds, plugin.id)" name="icon-Check" size="18" unit="px" :color="NUWAX_SELECTION_COLOR" />
+          </view>
+        </scroll-view>
+        <safety-zone />
+      </view>
+    </uni-modal-popup>
+
+    <avatar-picker-sheet :visible="avatarPickerVisible" :selected-file="avatarFile" @close="avatarPickerVisible = false" @select="handleAvatarPicked" />
+    <model-select-sheet v-if="defaultAgentId > 0" :visible="modelPickerVisible" :agent-id="defaultAgentId" :current-model-id="modelId" @close="modelPickerVisible = false" @select="handleModelSelected" @sync="handleModelSync" />
+    <skill-select-sheet :visible="skillPickerVisible" @close="handleSkillSheetClose" @select="handleSkillSelected" @payment-required="handleSkillPaymentRequired" />
+    <!-- 付费技能：与聊天输入框同款，弹层收起后再开订阅弹窗 -->
+    <skill-payment-modal ref="skillPaymentModalRef" @select="handleSkillPaymentSelect" />
+    <computer-select-sheet :visible="computerPickerVisible" :current-value="sandboxId" :auto-select="false" @close="computerPickerVisible = false" @select="handleComputerSelected" @sync="handleComputerSync" @syncName="handleComputerNameSync" />
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { NUWAX_SELECTION_COLOR } from "@/constants/ui-colors.uts";
+  import { computed, nextTick, ref } from "vue";
+  import { onLoad, onUnload } from "@dcloudio/uni-app";
+  import type { ComponentPublicInstance } from "vue";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiPersonalAgentDelete, apiPersonalAgentList, apiPersonalAgentUpdate, apiPersonalBotCreate, apiPublishedPluginList, PA_TYPE_ASSISTANT, PA_TYPE_BOT } from "@/servers/personalAgent";
+  import { apiPublishedSkillEnable } from "@/servers/square";
+  import { apiImConversations, apiImCreateAgentConversation } from "@/servers/im";
+  import { resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
+  import { readImConvCache } from "@/utils/im/imListCache";
+  import { notifyPersonalAgentUpdated } from "@/utils/im/personalAgentEvents";
+  import { setChatDraft } from "@/utils/im/chatDrafts";
+  import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
+  import AvatarPickerSheet from "@/components/avatar-picker-sheet/avatar-picker-sheet.uvue";
+  import ModelSelectSheet from "@/components/conversation-input/model-select-sheet/model-select-sheet.uvue";
+  import SkillSelectSheet from "@/components/conversation-input/skill-select-sheet/skill-select-sheet.uvue";
+  import ComputerSelectSheet from "@/components/conversation-input/computer-select-sheet/computer-select-sheet.uvue";
+  import ChatStagedSpinner from "@/components/chat-staged-spinner/chat-staged-spinner.uvue";
+  import ImCreateChoiceSheet from "@/components/im-create-choice-sheet/im-create-choice-sheet.uvue";
+  import SkillPaymentModal from "@/components/skill-list-view/skill-payment-modal/skill-payment-modal.uvue";
+  import { getUploadFileAction } from "@/constants/common.constants";
+  import { ACCESS_TOKEN } from "@/constants/home.constants";
+  import { applyBearerAuthorization } from "@/utils/authSession";
+  import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
+  import { avatarGradient as avatarGradientOf } from "@/pages/message/components/im-row-helpers.uts";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  type BotComponentRef = { id: number; name: string };
+
+  /** 列表行展示模型（只保留列表要用的字段）。 */
+  class PaAgentRow {
+    id: number = 0;
+    name: string = "";
+    icon: string = "";
+    paType: string = "";
+    prompt: string = "";
+    modelId: number = 0;
+    modelName: string = "";
+    sandboxId: string = "-1";
+    tools: BotComponentRef[] = [];
+    skills: BotComponentRef[] = [];
+    avatarDisplay: string = "";
+    avatarLoaded: boolean = false;
+    avatarFailed: boolean = false;
+    constructor(id: number, name: string, icon: string, paType: string) {
+      this.id = id;
+      this.name = name;
+      this.icon = icon;
+      this.paType = paType;
+    }
+  }
+
+  /**
+   * 快速创建的目标会话：一个账号只有一个 peerTag=CloudAssistant 的云助理单聊
+   * （与消息列表里点「云助理」行进的是同一个会话）。
+   */
+  class CloudAssistantConv {
+    convId: string = "";
+    name: string = "";
+  }
+
+  /** 后端身份标签：云助理（会话列表 peerTag；联系人列表为 tag）。 */
+  const CLOUD_ASSISTANT_TAG = "CloudAssistant";
+  /** 会话列表最多翻几页找云助理（正常置顶在第一页，翻页只防置顶被取消）。 */
+  const CLOUD_ASSISTANT_SCAN_PAGES = 3;
+
+  const rows = ref<PaAgentRow[]>([] as PaAgentRow[]);
+  const loading = ref<boolean>(false);
+  const loadFailed = ref<boolean>(false);
+  const deletingId = ref<number>(0);
+  const createChoiceRef = ref<any | null>(null);
+  const formPopupRef = ref<any | null>(null);
+  const toolSheetRef = ref<any | null>(null);
+  const skillPaymentModalRef = ref<any | null>(null);
+  const formName = ref<string>("");
+  const formPrompt = ref<string>("");
+  const editingId = ref<number>(0);
+  const busy = ref<boolean>(false);
+  const avatarPickerVisible = ref<boolean>(false);
+  const avatarFile = ref<string>("nuwa-default.jpg");
+  const avatarUrl = ref<string>("");
+  const avatarSource = ref<string>("/static/images/bot-avatars/nuwa-default.jpg");
+  const modelPickerVisible = ref<boolean>(false);
+  const skillPickerVisible = ref<boolean>(false);
+  const computerPickerVisible = ref<boolean>(false);
+  const defaultAgentId = ref<number>(0);
+  const modelId = ref<number>(0);
+  const modelName = ref<string>("");
+  const sandboxId = ref<string>("-1");
+  const computerName = ref<string>("");
+  const plugins = ref<BotComponentRef[]>([]);
+  const selectedToolIds = ref<number[]>([]);
+  const selectedSkills = ref<BotComponentRef[]>([]);
+  /** 付费技能的待处理项（弹层收起后再开订阅弹窗，避免点击穿透）。 */
+  const pendingSkillPayment = ref<UTSJSONObject | null>(null);
+  let paymentFromSkillSheet = false;
+  /** 已选技能名：顿号分隔跟手展示，超宽由样式省略。 */
+  const skillNamesText = computed((): string => {
+    const names: string[] = [];
+    for (let i = 0; i < selectedSkills.value.length; i++) names.push(selectedSkills.value[i].name);
+    return names.length > 0 ? names.join("、") : t("Mobile.Bot.notSelected");
+  });
+  /** 已选工具名（顿号分隔，行内中间展示）。 */
+  const toolNamesText = computed((): string => {
+    const names: string[] = [];
+    for (let i = 0; i < plugins.value.length; i++) {
+      if (selectedToolIds.value.indexOf(plugins.value[i].id) >= 0) names.push(plugins.value[i].name);
+    }
+    return names.length > 0 ? names.join("、") : t("Mobile.Bot.notSelected");
+  });
+  const modelText = computed((): string => modelName.value.length > 0 ? modelName.value : t("Mobile.Bot.systemDefault"));
+  const computerText = computed((): string => {
+    if (sandboxId.value == "-1") return t("Mobile.CreateHub.cloudComputer");
+    return computerName.value.length > 0 ? computerName.value : sandboxId.value;
+  });
+  let pageDisposed = false;
+
+  // ===== 模板不能直接调导入函数，统一包一层本地转发 =====
+  function avatarGradient(name: string): string {
+    return avatarGradientOf(name);
+  }
+
+  function avatarLetter(name: string): string {
+    const trimmed = name.trim();
+    return trimmed.length > 0 ? trimmed.substring(0, 1) : "?";
+  }
+
+  function isAssistantRow(row: PaAgentRow): boolean {
+    return row.paType == PA_TYPE_ASSISTANT;
+  }
+
+  function isBotRow(row: PaAgentRow): boolean {
+    return row.paType == PA_TYPE_BOT;
+  }
+
+  // ===== 数据加载 =====
+  function readText(raw: any | null): string {
+    return raw != null ? `${raw}` : "";
+  }
+
+  function readNumberValue(raw: any | null): number {
+    if (raw == null) return 0;
+    const parsed = parseFloat(`${raw}`);
+    return parsed != parsed ? 0 : parsed;
+  }
+
+  function parseComponentRefs(raw: any | null): BotComponentRef[] {
+    const result: BotComponentRef[] = [];
+    if (raw == null || !Array.isArray(raw)) return result;
+    const values = raw as any[];
+    for (let i = 0; i < values.length; i++) {
+      const item = values[i] as UTSJSONObject;
+      const id = readNumberValue(item["id"]);
+      if (id > 0) result.push({ id, name: readText(item["name"]) });
+    }
+    return result;
+  }
+
+  function parseRows(dataRaw: any | null): PaAgentRow[] {
+    const out: PaAgentRow[] = [];
+    if (dataRaw == null || !Array.isArray(dataRaw)) {
+      return out;
+    }
+    const list = dataRaw as any[];
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (item == null) continue;
+      const obj = item as UTSJSONObject;
+      const id = readNumberValue(obj["id"]);
+      if (id <= 0) continue;
+      out.push(
+        new PaAgentRow(
+          id,
+          readText(obj["name"]),
+          readText(obj["icon"]),
+          readText(obj["paType"]),
+        ),
+      );
+      const row = out[out.length - 1];
+      row.prompt = readText(obj["description"]);
+      row.modelId = readNumberValue(obj["modelId"]);
+      row.modelName = readText(obj["modelName"]);
+      row.sandboxId = obj["sandboxId"] != null ? `${obj["sandboxId"]}` : "-1";
+      row.tools = parseComponentRefs(obj["tools"]);
+      row.skills = parseComponentRefs(obj["skills"]);
+    }
+    return out;
+  }
+
+  // ===== 头像 =====
+  // ★UTS 同级函数必须先声明后使用（error18），以下顺序不能随意调整：
+  //   findRow → replaceRowAvatar → resolveRowAvatar → applyRows；deleteRow → handleDelete。
+  function findRow(id: number): PaAgentRow | null {
+    const list = rows.value;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].id == id) return list[i];
+    }
+    return null;
+  }
+
+  function replaceRowAvatar(id: number, display: string, loaded: boolean, failed: boolean): void {
+    const list = rows.value;
+    const next: PaAgentRow[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const row = list[i];
+      if (row.id != id) {
+        next.push(row);
+        continue;
+      }
+      const updated = new PaAgentRow(row.id, row.name, row.icon, row.paType);
+      updated.prompt = row.prompt;
+      updated.modelId = row.modelId;
+      updated.modelName = row.modelName;
+      updated.sandboxId = row.sandboxId;
+      updated.tools = row.tools;
+      updated.skills = row.skills;
+      updated.avatarDisplay = display;
+      updated.avatarLoaded = loaded;
+      updated.avatarFailed = failed;
+      next.push(updated);
+    }
+    rows.value = next;
+  }
+
+  function resolveRowAvatar(row: PaAgentRow): void {
+    const raw = row.icon;
+    if (raw.length == 0) return;
+    // 包内静态头像 / 受保护地址的首帧地址（H5 的 /m 前缀由 imAvatarDisplayUrl 处理）
+    const initial = imAvatarDisplayUrl(raw, 96);
+    if (initial.length > 0 && initial != row.avatarDisplay) {
+      replaceRowAvatar(row.id, initial, false, false);
+    }
+    resolveImAvatarDisplay(raw, 96)
+      .then((display: string): void => {
+        if (pageDisposed || display.length == 0) return;
+        const live = findRow(row.id);
+        if (live != null && display != live.avatarDisplay) {
+          replaceRowAvatar(row.id, display, false, false);
+        }
+      })
+      .catch((_e: any | null): void => {});
+  }
+
+  function handleAvatarLoaded(row: PaAgentRow): void {
+    replaceRowAvatar(row.id, row.avatarDisplay, true, false);
+  }
+
+  function handleAvatarError(row: PaAgentRow): void {
+    replaceRowAvatar(row.id, row.avatarDisplay, false, true);
+  }
+
+  // ===== 数据加载 =====
+  /** 整表替换并逐行解析头像（类实例属性原地改不触发 Android 渲染，统一换数组身份）。 */
+  function applyRows(next: PaAgentRow[]): void {
+    rows.value = next;
+    for (let i = 0; i < next.length; i++) {
+      resolveRowAvatar(next[i]);
+    }
+  }
+
+  async function loadRows(): Promise<void> {
+    if (loading.value) return;
+    loading.value = true;
+    loadFailed.value = false;
+    try {
+      const res = await apiPersonalAgentList(null);
+      if (pageDisposed) return;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        loadFailed.value = true;
+        return;
+      }
+      applyRows(parseRows(apiResData<any>(res)));
+    } catch (_e) {
+      if (!pageDisposed) {
+        loadFailed.value = true;
+      }
+    } finally {
+      if (!pageDisposed) {
+        loading.value = false;
+      }
+    }
+  }
+
+  // ===== 删除 =====
+  async function deleteRow(row: PaAgentRow): Promise<void> {
+    if (deletingId.value != 0) return;
+    deletingId.value = row.id;
+    try {
+      const res = await apiPersonalAgentDelete(row.id);
+      if (pageDisposed) return;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        uni.showToast({ title: t("Mobile.Message.deleteBotFailed"), icon: "none" });
+        return;
+      }
+      const next: PaAgentRow[] = [];
+      const list = rows.value;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].id != row.id) next.push(list[i]);
+      }
+      rows.value = next;
+      uni.showToast({ title: t("Mobile.Message.deleteBotSuccess"), icon: "none" });
+    } catch (_e) {
+      if (!pageDisposed) {
+        uni.showToast({ title: t("Mobile.Message.deleteBotFailed"), icon: "none" });
+      }
+    } finally {
+      if (!pageDisposed) {
+        deletingId.value = 0;
+      }
+    }
+  }
+
+  function handleDelete(row: PaAgentRow): void {
+    if (deletingId.value != 0) return;
+    uni.showModal({
+      title: t("Mobile.Message.deleteBotTitle"),
+      content: t("Mobile.Message.deleteBotTip"),
+      confirmText: t("Mobile.Common.delete"),
+      cancelText: t("Mobile.Common.cancel"),
+      confirmColor: "#e5484d",
+      success: (res) => {
+        if (res.confirm) {
+          deleteRow(row);
+        }
+      },
+    });
+  }
+
+  function callPopup(target: any | null, method: string): void {
+    if (target != null) (target as ComponentPublicInstance).$callMethod(method);
+  }
+
+  function resetForm(): void {
+    editingId.value = 0;
+    formName.value = "";
+    formPrompt.value = "";
+    avatarFile.value = "nuwa-default.jpg";
+    avatarUrl.value = "";
+    avatarSource.value = "/static/images/bot-avatars/nuwa-default.jpg";
+    modelId.value = 0;
+    modelName.value = "";
+    sandboxId.value = "-1";
+    computerName.value = "";
+    selectedToolIds.value = [];
+    selectedSkills.value = [];
+  }
+
+  async function loadPlugins(): Promise<void> {
+    try {
+      const res = await apiPublishedPluginList();
+      if (apiResCode(res) != SUCCESS_CODE) return;
+      const raw = apiResData<any>(res);
+      const page = raw != null ? raw as UTSJSONObject : null;
+      const values = page != null && page["records"] != null ? page["records"] as any[] : [] as any[];
+      const next: BotComponentRef[] = [];
+      for (let i = 0; i < values.length; i++) {
+        const item = values[i] as UTSJSONObject;
+        const id = readNumberValue(item["targetId"]);
+        if (id > 0) next.push({ id, name: readText(item["name"]) });
+      }
+      plugins.value = next;
+    } catch (_e) {}
+  }
+
+  function openCreate(): void {
+    resetForm();
+    callPopup(formPopupRef.value, "open");
+    loadPlugins();
+  }
+
+  function editBot(row: PaAgentRow): void {
+    resetForm();
+    editingId.value = row.id;
+    formName.value = row.name;
+    formPrompt.value = row.prompt;
+    modelId.value = row.modelId;
+    modelName.value = row.modelName;
+    sandboxId.value = row.sandboxId;
+    avatarUrl.value = row.icon;
+    avatarFile.value = "";
+    avatarSource.value = row.icon;
+    selectedToolIds.value = row.tools.map((item) => item.id);
+    selectedSkills.value = row.skills;
+    callPopup(formPopupRef.value, "open");
+    loadPlugins();
+  }
+
+  function hasId(ids: number[], id: number): boolean { return ids.indexOf(id) >= 0; }
+  function togglePlugin(item: BotComponentRef): void {
+    const next = selectedToolIds.value.filter((id) => id != item.id);
+    if (!hasId(selectedToolIds.value, item.id)) next.push(item.id);
+    selectedToolIds.value = next;
+  }
+  function openModelPicker(): void {
+    if (defaultAgentId.value > 0) { modelPickerVisible.value = true; return; }
+    resolveDefaultIMAgentId().then((id: number): void => {
+      if (id <= 0) { uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" }); return; }
+      // 先让 v-if 把弹层挂载出来，下一拍再置 visible，否则组件内的 watch 收不到打开信号
+      defaultAgentId.value = id;
+      nextTick((): void => { modelPickerVisible.value = true; });
+    });
+  }
+  function handleModelSelected(id: number, name: string): void { modelId.value = id; modelName.value = name; modelPickerVisible.value = false; }
+  /** 弹层加载完按「当前值 > options 首项」回填默认模型（同 conversation-input 的处理）。 */
+  function handleModelSync(id: number, name: string, _icon: string): void { modelId.value = id; modelName.value = name; }
+  function openToolSheet(): void {
+    if (plugins.value.length == 0) loadPlugins();
+    callPopup(toolSheetRef.value, "open");
+  }
+  function closeToolSheet(): void { callPopup(toolSheetRef.value, "close"); }
+  function addSkill(item: UTSJSONObject): void {
+    const id = readNumberValue(item["targetId"]);
+    if (id <= 0 || hasId(selectedSkills.value.map((skill) => skill.id), id)) return;
+    selectedSkills.value = [...selectedSkills.value, { id, name: readText(item["name"]) }];
+  }
+
+  function handleSkillSelected(item: UTSJSONObject): void {
+    addSkill(item);
+    skillPickerVisible.value = false;
+  }
+
+  /** 付费技能：先收起技能弹层，离场结束再打开订阅弹窗（对齐聊天输入框的做法）。 */
+  function handleSkillPaymentRequired(item: UTSJSONObject): void {
+    pendingSkillPayment.value = item;
+    skillPickerVisible.value = false;
+  }
+
+  function handleSkillSheetClose(): void {
+    skillPickerVisible.value = false;
+    const item = pendingSkillPayment.value;
+    if (item == null) return;
+    pendingSkillPayment.value = null;
+    paymentFromSkillSheet = true;
+    nextTick((): void => {
+      if (skillPaymentModalRef.value == null) return;
+      (skillPaymentModalRef.value as ComponentPublicInstance).$callMethod("open", item);
+    });
+  }
+
+  /** 订阅成功回包：select=加入已选技能；enable=把开关打开（列表下次打开会自己刷新）。 */
+  function handleSkillPaymentSelect(item: UTSJSONObject): void {
+    if (!paymentFromSkillSheet) return;
+    paymentFromSkillSheet = false;
+    const actionRaw = item["action"];
+    const action = actionRaw != null ? `${actionRaw}` : "select";
+    if (action == "enable") {
+      const id = readNumberValue(item["targetId"]);
+      if (id > 0) apiPublishedSkillEnable(id);
+      return;
+    }
+    addSkill(item);
+    skillPickerVisible.value = false;
+  }
+  function handleComputerSelected(id: string, name: string): void { sandboxId.value = id; computerName.value = name; computerPickerVisible.value = false; }
+  function handleComputerSync(id: string, name: string): void { sandboxId.value = id; computerName.value = name; }
+  function handleComputerNameSync(id: string, name: string): void {
+    if (id == sandboxId.value) computerName.value = name;
+  }
+  function openComputerPicker(): void { if (editingId.value <= 0) computerPickerVisible.value = true; }
+  function openAvatarPicker(): void { avatarPickerVisible.value = true; }
+  function handleAvatarPicked(payload: UTSJSONObject): void {
+    if (readText(payload["kind"]) == "upload") {
+      avatarUrl.value = readText(payload["url"]);
+      avatarFile.value = "";
+      avatarSource.value = avatarUrl.value;
+    } else {
+      avatarFile.value = readText(payload["file"]);
+      avatarUrl.value = "";
+      avatarSource.value = `/static/images/bot-avatars/${avatarFile.value}`;
+    }
+  }
+
+  function closeForm(): void { callPopup(formPopupRef.value, "close"); }
+  /** 表单收起时一并收起工具弹层，避免弹层悬空在无宿主内容上。 */
+  function handleFormVisibility(visible: boolean): void {
+    if (!visible) callPopup(toolSheetRef.value, "close");
+  }
+
+  function uploadAvatar(filePath: string): Promise<string> {
+    const header = new UTSJSONObject();
+    const token = uni.getStorageSync(ACCESS_TOKEN);
+    applyBearerAuthorization(header, token != null ? `${token}` : null);
+    applyXClientTypeHeader(header);
+    return new Promise<string>((resolve, reject) => {
+      uni.uploadFile({
+        url: getUploadFileAction(), filePath, name: "file", header, formData: { type: "tmp" },
+        success: (res) => {
+          const response = JSON.parse(res.data) as UTSJSONObject;
+          const data = apiResData<any>(response);
+          const url = data != null ? readText((data as UTSJSONObject)["url"]) : "";
+          if (apiResCode(response) == SUCCESS_CODE && url.length > 0) resolve(url);
+          else reject(new Error(t("Mobile.Error.avatarUploadFailed")));
+        },
+        fail: (error) => reject(error),
+      });
+    });
+  }
+
+  async function saveBot(): Promise<void> {
+    if (busy.value) return;
+    const name = formName.value.trim();
+    if (name.length == 0) { uni.showToast({ title: t("Mobile.Bot.nameRequired"), icon: "none" }); return; }
+    busy.value = true;
+    try {
+      let icon = avatarUrl.value;
+      if (icon.length == 0 && avatarFile.value.length > 0) icon = await uploadAvatar(`/static/images/bot-avatars/${avatarFile.value}`);
+      const toolIds = selectedToolIds.value;
+      const skillIds = selectedSkills.value.map((item) => item.id);
+      const res = editingId.value > 0
+        ? await apiPersonalAgentUpdate(editingId.value, name, icon, formPrompt.value, modelId.value, toolIds, skillIds)
+        : await apiPersonalBotCreate(name, icon, formPrompt.value, modelId.value, toolIds, skillIds, sandboxId.value);
+      if (apiResCode(res) != SUCCESS_CODE) { uni.showToast({ title: t("Mobile.Bot.saveFailed"), icon: "none" }); return; }
+      const savedByEdit = editingId.value > 0;
+      closeForm();
+      uni.showToast({ title: savedByEdit ? t("Mobile.Bot.saveSuccess") : t("Mobile.Bot.createSuccess"), icon: "none" });
+      await loadRows();
+      if (savedByEdit) notifyPersonalAgentUpdated();
+    } catch (_e) {
+      uni.showToast({ title: t("Mobile.Bot.saveFailed"), icon: "none" });
+    } finally { busy.value = false; }
+  }
+
+  /** 从会话列表 records 原文里挑 peerTag=CloudAssistant 的单聊行。 */
+  function pickCloudAssistantConv(records: UTSJSONObject[]): CloudAssistantConv | null {
+    for (let i = 0; i < records.length; i++) {
+      const obj = records[i];
+      if (readText(obj["peerTag"]) != CLOUD_ASSISTANT_TAG) continue;
+      const convId = readText(obj["convId"]);
+      if (convId.length == 0) continue;
+      const target = new CloudAssistantConv();
+      target.convId = convId;
+      const peerName = readText(obj["peerName"]);
+      target.name = peerName.length > 0 ? peerName : readText(obj["name"]);
+      return target;
+    }
+    return null;
+  }
+
+  /**
+   * 找云助理会话：先读伙伴页会话缓存（秒回），未命中再翻会话列表
+   * （服务端补建的云助理会话通常置顶在第一页）。
+   * ★一个账号只有一个 CloudAssistant，命中第一条即返回；都不命中返回 null。
+   */
+  async function findCloudAssistantConv(): Promise<CloudAssistantConv | null> {
+    const cached = readImConvCache();
+    if (cached != null) {
+      const hit = pickCloudAssistantConv(cached.records);
+      if (hit != null) return hit;
+    }
+    let cursor = "";
+    for (let page = 0; page < CLOUD_ASSISTANT_SCAN_PAGES; page++) {
+      const res = await apiImConversations(cursor, 50);
+      if (pageDisposed) return null;
+      if (apiResCode(res) != SUCCESS_CODE) return null;
+      const dataRaw = apiResData<any>(res);
+      const data = dataRaw != null ? dataRaw as UTSJSONObject : null;
+      if (data == null) return null;
+      const recordsRaw = data["records"];
+      if (recordsRaw != null) {
+        const hit = pickCloudAssistantConv(recordsRaw as UTSJSONObject[]);
+        if (hit != null) return hit;
+      }
+      const nextRaw = data["nextCursor"];
+      const next = nextRaw != null ? `${nextRaw}` : "";
+      // nextCursor 缺键/为空 = 没有下一页（契约），与当前游标相同也视为到底防死循环
+      if (next.length == 0 || next == cursor) return null;
+      cursor = next;
+    }
+    return null;
+  }
+
+  /** 进云助理会话详情页，并预填「新建 Bot：」草稿（云助理据此帮你建 Bot）。 */
+  function openCloudAssistantChat(convId: string, name: string): void {
+    setChatDraft(convId, t("Mobile.Bot.quickComposeLead"));
+    const displayName = name.length > 0 ? name : t("Mobile.Message.tagCloudAssistant");
+    uni.navigateTo({ url: `/pages/message/chat?convId=${encodeURIComponent(convId)}&convType=1&name=${encodeURIComponent(displayName)}&peerSubject=2&peerTag=CloudAssistant` });
+  }
+
+  /**
+   * 快速创建：进「云助理」（peerTag=CloudAssistant）会话说一句，由云助理把 Bot 建好。
+   * 云助理会话由服务端 whoami 旁路补建，极端情况下还没建出来时才回落到
+   * 租户默认 IM 智能体现建会话，避免入口点不动。
+   */
+  async function quickCreate(): Promise<void> {
+    try {
+      const cloud = await findCloudAssistantConv();
+      if (cloud != null) {
+        openCloudAssistantChat(cloud.convId, cloud.name);
+        return;
+      }
+      const agentId = await resolveDefaultIMAgentId();
+      if (agentId <= 0) { uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" }); return; }
+      const res = await apiImCreateAgentConversation(`${agentId}`, "", true);
+      const raw = apiResCode(res) == SUCCESS_CODE ? apiResData<any>(res) : null;
+      const data = raw != null ? raw as UTSJSONObject : null;
+      const convId = data != null ? readText(data["convId"]) : "";
+      if (convId.length == 0) { uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" }); return; }
+      const name = await resolveDefaultIMAgentName(agentId);
+      openCloudAssistantChat(convId, name);
+    } catch (_e) { uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" }); }
+  }
+
+  /** 「+」打开快速创建与自定义配置菜单。 */
+  function handleAdd(): void {
+    callPopup(createChoiceRef.value, "open");
+  }
+
+  /** 弹层收起后回调：quick=进云助理会话；custom=打开配置表单。 */
+  function handleCreateMode(mode: string): void {
+    if (mode == "quick") quickCreate();
+    else if (mode == "custom") openCreate();
+  }
+
+  onLoad((_options: any) => {
+    loadRows();
+    // 模型弹层挂在 v-if="defaultAgentId > 0" 下，先解析好让弹层常驻，点行即可打开
+    if (defaultAgentId.value <= 0) {
+      resolveDefaultIMAgentId().then((id: number): void => { defaultAgentId.value = id; });
+    }
+  });
+
+  /** 页面销毁：异步回包不再写响应式（Android 原生事件栈外写也会报警）。 */
+  onUnload(() => {
+    pageDisposed = true;
+  });
+</script>
+
+<style lang="scss">
+  .mb-page {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    background-color: #ffffff;
+  }
+
+  .mb-add {
+    width: 40px;
+    height: 40px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mb-add--active {
+    opacity: 0.6;
+  }
+
+  .mb-scroll {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .mb-state {
+    padding: 80px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .mb-state__text {
+    font-size: 14px;
+    color: #9999a3;
+  }
+
+  .mb-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .mb-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 14px 20px;
+    border-bottom-width: 0.5px;
+    border-bottom-style: solid;
+    border-bottom-color: #f0eff4;
+  }
+
+  .mb-row--last {
+    border-bottom-width: 0;
+  }
+
+  .mb-avatar-wrap {
+    width: 48px;
+    height: 48px;
+    flex-shrink: 0;
+    position: relative;
+  }
+
+  .mb-avatar {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 48px;
+    height: 48px;
+    border-radius: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .mb-avatar--img {
+    position: absolute;
+  }
+
+  .mb-avatar__letter {
+    font-size: 18px;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .mb-name {
+    margin-left: 14px;
+    font-size: 17px;
+    color: #16181f;
+    font-weight: 600;
+    max-width: 180px;
+  }
+
+  /* 「助理」标签（仅 paType=assistant 展示） */
+  /* 我的 Bot 页标签保持原紫色方案，不跟随消息列表/智联录的中性灰 */
+  .mb-tag {
+    margin-left: 8px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background-color: #eeedff;
+    flex-shrink: 0;
+  }
+
+  .mb-tag__text {
+    font-size: 11px;
+    line-height: 15px;
+    color: $nuwax-selection-color;
+  }
+
+  .mb-row__spacer {
+    flex: 1;
+    min-width: 8px;
+  }
+
+  .mb-del {
+    width: 36px;
+    height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .mb-del--active {
+    opacity: 0.5;
+  }
+
+  .mb-del--busy {
+    opacity: 0.4;
+  }
+
+  .bot-form { height: 100%; display: flex; flex-direction: column; background-color: #ffffff; border-radius: 28px 28px 0 0; }
+  .bot-form__header { height: 60px; flex-shrink: 0; display: flex; flex-direction: row; align-items: center; justify-content: space-between; border-bottom-width: 0.5px; border-bottom-style: solid; border-bottom-color: #edecf0; padding: 0 20px; }
+  /* 关闭按钮放右上角；标题仍在左侧 */
+  .bot-form__close { width: 34px; height: 40px; margin-right: -6px; display: flex; flex-direction: row; align-items: center; justify-content: flex-end; }
+  .bot-form__title { font-size: 18px; line-height: 25px; color: #19191d; font-weight: 600; }
+  .bot-form__scroll { flex: 1; min-height: 0; padding: 18px 20px 12px; }
+  .bot-form__name-row { display: flex; flex-direction: row; align-items: center; margin: 0 0 10px; }
+  .bot-form__label { font-size: 14px; line-height: 20px; color: #8b8a93; font-weight: 400; }
+  .bot-form__spacer { flex: 1; }
+  /* 与左侧「名称」标签同字号，避免右侧提示显得偏小 */
+  .bot-form__change { font-size: 14px; line-height: 20px; font-weight: 400; color: #9998a1; }
+  .bot-form__name-field { display: flex; flex-direction: row; align-items: center; }
+  .bot-form__input { flex: 1; height: 56px; box-sizing: border-box; padding: 0 16px; border-radius: 14px; background-color: #f4f3f7; font-size: 16px; color: #23232a; }
+  /* gap 在部分平台不生效，改 margin 保证头像与输入框留白 */
+  .bot-form__avatar-wrap { position: relative; width: 56px; height: 56px; margin-left: 12px; flex-shrink: 0; }
+  .bot-form__avatar { width: 56px; height: 56px; border-radius: 28px; }
+  /* 头像右下角编辑角标（对齐 login-guide 的 guide-avatar__badge） */
+  .bot-form__avatar-badge { position: absolute; right: -2px; bottom: -2px; width: 20px; height: 20px; display: flex; flex-direction: row; align-items: center; justify-content: center; border-radius: 10px; background-color: #ffffff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16); }
+  .bot-form__section-label { display: block; margin-top: 20px; margin-bottom: 10px; }
+  .bot-form__prompt { width: 100%; height: 132px; box-sizing: border-box; padding: 16px; border-radius: 16px; background-color: #f4f3f7; font-size: 16px; line-height: 24px; color: #25252b; }
+  /* 选项行：白底通栏行（左标题 / 右取值 / 箭头），不再做卡片 */
+  .bot-form__option { min-height: 60px; box-sizing: border-box; padding: 0; display: flex; flex-direction: row; align-items: center; justify-content: space-between; background-color: #ffffff; }
+  .bot-form__option-lead { flex-shrink: 0; font-size: 16px; line-height: 22px; color: #202026; }
+  /* 行内取值靠右展示（未选择/已选名称/电脑名），超宽省略 */
+  .bot-form__inline-value { flex: 1; min-width: 0; margin: 0 8px 0 16px; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8b8a93; font-size: 16px; line-height: 22px; }
+  .bot-form__arrow { flex-shrink: 0; font-size: 20px; line-height: 22px; color: #b0aebc; }
+  .bot-form__actions { flex-shrink: 0; display: flex; flex-direction: row; padding: 10px 20px 12px; }
+  .bot-form__cancel, .bot-form__submit { height: 52px; flex: 1; display: flex; align-items: center; justify-content: center; border-radius: 14px; font-size: 17px; font-weight: 600; }
+  .bot-form__cancel { border: 1px solid #dedde3; color: #29292f; }
+  /* 按钮间距用 margin（gap 部分平台不生效）；创建按钮用项目黑色主按钮风格。
+     uvue 的 <text> 不继承父级 color，文案颜色必须写在 text 自己的 class 上。 */
+  .bot-form__submit { margin-left: 12px; flex-direction: row; background-color: #111111; }
+  .bot-form__submit-spinner { position: relative; width: 16px; height: 16px; flex-shrink: 0; margin-right: 8px; }
+  .bot-form__cancel-text { font-size: 17px; font-weight: 600; color: #29292f; }
+  .bot-form__submit-text { font-size: 17px; line-height: 24px; font-weight: 600; color: #ffffff; }
+  .bot-form__submit--busy { opacity: 0.55; }
+
+  /* ===== 选择工具弹层：标题左 / 完成右 + 单列可点行（同模型、技能弹层的观感） ===== */
+  .tool-sheet { height: 100%; display: flex; flex-direction: column; background-color: #ffffff; border-radius: 24px 24px 0 0; }
+  .tool-sheet__handle { width: 36px; height: 4px; margin: 8px auto 0; border-radius: 2px; background-color: #e3e2e8; }
+  .tool-sheet__header { flex-shrink: 0; display: flex; flex-direction: row; align-items: center; justify-content: space-between; padding: 14px 20px 10px; }
+  .tool-sheet__title { font-size: 18px; line-height: 25px; font-weight: 600; color: #19191d; }
+  .tool-sheet__done { font-size: 16px; line-height: 22px; font-weight: 600; color: $nuwax-selection-color; }
+  .tool-sheet__list { flex: 1; min-height: 0; padding: 0 20px; }
+  .tool-sheet__empty { padding: 40px 0; }
+  .tool-sheet__row { min-height: 56px; display: flex; flex-direction: row; align-items: center; justify-content: space-between; border-bottom-width: 0.5px; border-bottom-style: solid; border-bottom-color: #edecf0; }
+  .tool-sheet__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 22px; color: #202026; }
+</style>

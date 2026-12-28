@@ -1,0 +1,51 @@
+// #ifdef APP
+import { isAppInBackground } from "@/utils/appLifecycle";
+import { getApiBaseUrl } from "@/constants/config";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+import { peekLocalVideoCover } from "@/utils/im/localMediaCache";
+import { ChatVideoRangeServer } from "@/utils/im/chatVideoRange";
+import { deleteVideoCover } from "@/uni_modules/nuwax-video-cover";
+import { loadVideoCover } from "./chat-video-cover";
+
+/** 旧客户端没有随消息发送微缩图。只处理刚收到的站内视频，绝不访问消息指定的外站或文件。 */
+export function receivedVideoSource(kind: string, body: UTSJSONObject): string {
+  if (kind == "rich_text") {
+    const values = body["attachments"];
+    if (!Array.isArray(values)) return "";
+    const attachments = values as UTSJSONObject[];
+    for (let i = 0; i < attachments.length; i++) {
+      const item = attachments[i];
+      if (item["kind"] == "video") return receivedVideoSource("video", item);
+    }
+    return "";
+  }
+  if (kind != "video" && !(kind == "file" && body["mime"] != null && `${body["mime"]}`.startsWith("video/"))) return "";
+  if (body["url"] == null || body["videoPreview"] != null) return "";
+  const url = `${body["url"]}`;
+  const key = localMediaResourceKey(url, getApiBaseUrl());
+  if (!key.startsWith("/api/f/s3/") || key.indexOf("?") >= 0 || key.indexOf("..") >= 0) return "";
+  return url;
+}
+
+let warming = false;
+
+/** 仅前台新推送取一张首帧。单任务、不排历史、不创建播放器，进群复用媒体缓存的在途请求。 */
+export async function warmReceivedVideoCover(kind: string, body: UTSJSONObject, conversation: string): Promise<void> {
+  if (warming || isAppInBackground()) return;
+  const url = receivedVideoSource(kind, body);
+  if (url.length == 0 || peekLocalVideoCover(url, conversation).length > 0) return;
+  const stamp = getImSessionStamp();
+  const current = (): boolean => stamp == getImSessionStamp() && !isAppInBackground();
+  const server = new ChatVideoRangeServer(current);
+  const temporary = new Set<string>();
+  warming = true;
+  try {
+    await loadVideoCover(url, conversation, server, current, temporary, "", "", 0, (_show: boolean): void => {});
+  } finally {
+    warming = false;
+    server.close();
+    temporary.forEach((path: string): void => { deleteVideoCover(path); });
+  }
+}
+// #endif

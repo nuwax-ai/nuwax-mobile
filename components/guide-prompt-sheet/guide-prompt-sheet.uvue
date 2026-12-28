@@ -1,0 +1,612 @@
+<template>
+  <!-- 通用引导提示词浮窗（输入框上方）：
+       - Bot 等 scene 模式：按 bizType 拉引导配置，随机展示名称，可点「换一批」；
+       - 灵感（Inspiration）模式：按 categoryName 分 tab，列表区左右滑动切换分类；
+       - 任务（Task）模式：每批最多展示三个后台配置的任务名，点选将提示词填入聊天输入框，发送时走普通消息流程；
+       - 轻应用（LightApp）模式：随机展示最多 10 个应用的名称，点选对应提示词，可刷新。
+       点条目上抛选中、点遮罩/关闭键上抛关闭。
+       位置由父级决定：根节点 absolute 铺满父容器（父级需 position: relative），面板贴底。 -->
+  <view
+    v-if="visible"
+    class="gps-layer"
+    @click="handleMaskTap"
+    @touchstart.stop="handleSheetTouch"
+    @touchmove.stop="handleSheetTouch"
+    @touchend.stop="handleSheetTouch"
+    @touchcancel.stop="handleSheetTouch"
+  >
+    <view class="gps-panel gps-panel--fixed" @click.stop>
+      <view class="gps-header">
+        <text class="gps-title text-ellipsis">{{ title }}</text>
+        <view v-if="!isInspiration" class="gps-refresh" hover-class="gps-btn--pressed" @click="handleRefreshTap">
+          <svg-icon name="icon-refresh" size="20" unit="px" color="#777782" />
+        </view>
+        <!-- 对齐新建任务技能弹窗：标题居左、关闭键在右（双细线样式） -->
+        <view class="gps-close-right" hover-class="gps-btn--pressed" @click="handleCloseTap">
+          <view class="gps-close-line gps-close-line--left" />
+          <view class="gps-close-line gps-close-line--right" />
+        </view>
+      </view>
+      <view v-if="isInspiration && categories.length > 0" class="gps-tabs-wrap">
+        <scroll-view
+          class="gps-tabs"
+          direction="horizontal"
+          :scroll-x="true"
+          :scroll-y="false"
+          :show-scrollbar="false"
+        >
+          <view class="gps-tabs__row" :style="tabsRowStyle">
+            <view
+              v-for="(category, index) in categories"
+              :key="category.name + '-' + index"
+              class="gps-tab"
+              @click="handleCategoryTap(index)"
+            >
+              <text class="gps-tab__text" :class="index == activeCategory ? 'gps-tab__text--active' : ''">{{ category.name }}</text>
+              <view class="gps-tab__indicator" :class="index == activeCategory ? 'gps-tab__indicator--active' : ''" />
+            </view>
+          </view>
+        </scroll-view>
+      </view>
+      <scroll-view v-if="isTask" class="gps-list gps-list--fixed-scroll" direction="vertical" :show-scrollbar="false">
+        <view v-if="shownTasks.length == 0" class="gps-task-state">
+          <text class="gps-task-state__text">{{ taskLoading ? t("Mobile.Common.loading") : t("Mobile.Common.noData") }}</text>
+          <text v-if="!taskLoading" class="gps-task-state__retry" @click="handleRefreshTap">{{ t("Mobile.Common.retry") }}</text>
+        </view>
+        <view
+          v-for="(item, index) in shownTasks"
+          :key="index"
+          class="gps-item"
+          :class="index == shownTasks.length - 1 ? 'gps-item--last' : ''"
+          @click="handlePick(item.prompt)"
+        >
+          <text class="gps-item__text">{{ item.name }}</text>
+        </view>
+      </scroll-view>
+      <scroll-view v-else-if="isBotPrompt" class="gps-list gps-list--fixed-scroll" direction="vertical" :show-scrollbar="false">
+        <view
+          v-for="(item, index) in shownPrompts"
+          :key="index"
+          class="gps-item"
+          :class="index == shownPrompts.length - 1 ? 'gps-item--last' : ''"
+          @click="handlePick(item.prompt)"
+        >
+          <text class="gps-item__text">{{ item.name }}</text>
+        </view>
+      </scroll-view>
+      <swiper
+        v-else-if="isInspiration"
+        class="gps-inspiration-swiper"
+        :current="activeCategory"
+        :duration="220"
+        :circular="false"
+        :indicator-dots="false"
+        @change="handleInspirationSwipeChange"
+      >
+        <swiper-item v-for="(category, ci) in categories" :key="category.name + '-' + ci">
+          <scroll-view class="gps-inspiration-pane" direction="vertical" :show-scrollbar="false">
+            <view
+              v-for="(item, index) in category.items"
+              :key="index"
+              class="gps-item"
+              :class="index == category.items.length - 1 ? 'gps-item--last' : ''"
+              @click="handlePick(item.prompt)"
+            >
+              <text class="gps-item__text">{{ item.name }}</text>
+            </view>
+          </scroll-view>
+        </swiper-item>
+      </swiper>
+      <scroll-view v-else class="gps-list gps-list--fixed-scroll" direction="vertical" :show-scrollbar="false">
+        <view
+          v-for="(item, index) in shownLightApps"
+          :key="index"
+          class="gps-item"
+          :class="index == shownLightApps.length - 1 ? 'gps-item--last' : ''"
+          @click="handlePick(item.prompt)"
+        >
+          <text class="gps-item__text">{{ item.name }}</text>
+        </view>
+      </scroll-view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, getCurrentInstance, nextTick, onUnmounted, ref, watch } from "vue";
+  import { GuidePromptItem, loadGuidePrompts } from "@/utils/guidePromptStore.uts";
+  import { loadGuideInspiration, GuideInspirationCategory } from "@/utils/guideInspirationStore.uts";
+  import { loadGuideLightApps, GuideLightAppItem } from "@/utils/guideLightAppStore.uts";
+  import { GUIDE_BIZ_INSPIRATION, GUIDE_BIZ_LIGHT_APP, GUIDE_BIZ_TASK } from "@/servers/guideConfig.uts";
+  import { GuideTaskItem, GuideTaskStore, guideTaskBatch } from "@/utils/guideTaskStore";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+
+  const props = defineProps<{ visible: boolean; title: string; bizType: string; taskContext: string }>();
+  const emit = defineEmits<{
+    (e: "close"): void;
+    (e: "select", prompt: string): void;
+  }>();
+
+  /** 灵感模式：按 categoryName 分 tab 展示，无刷新。 */
+  const isInspiration = computed((): boolean => props.bizType == GUIDE_BIZ_INSPIRATION);
+
+  const isLightApp = computed((): boolean => props.bizType == GUIDE_BIZ_LIGHT_APP);
+
+  /** Bot 等引导提示词模式：与灵感、轻应用共用标题左置 + 右侧细线关闭键 + 固定高度列表。 */
+  const isTask = computed((): boolean => props.bizType == GUIDE_BIZ_TASK);
+  const isBotPrompt = computed((): boolean => !isTask.value && !isInspiration.value && !isLightApp.value);
+  const taskStore = new GuideTaskStore();
+  const shownTasks = ref<GuideTaskItem[]>([]);
+  const taskLoading = ref<boolean>(false);
+  let taskSeq = 0;
+  let taskPool: GuideTaskItem[] = [];
+  let taskStart = 0;
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  async function loadTasks(force: boolean = false): Promise<void> {
+    taskSeq += 1;
+    const seq = taskSeq;
+    taskLoading.value = true;
+    shownTasks.value = [] as GuideTaskItem[];
+    const list = await taskStore.load(props.taskContext, force);
+    if (seq != taskSeq || !props.visible || !isTask.value) return;
+    taskLoading.value = false;
+    taskPool = list;
+    taskStart = 0;
+    shownTasks.value = guideTaskBatch(taskPool, taskStart);
+  }
+
+  watch((): string => props.taskContext, (context: string): void => {
+    if (props.visible && isTask.value) {
+      void loadTasks();
+    } else {
+      void taskStore.load(context);
+    }
+  }, { immediate: true });
+
+  /** 从池里随机取 count 条不重复项。 */
+  function pickRandom(pool: GuidePromptItem[], count: number): GuidePromptItem[] {
+    const copy: GuidePromptItem[] = [] as GuidePromptItem[];
+    for (let i = 0; i < pool.length; i++) {
+      copy.push(pool[i]);
+    }
+    const out: GuidePromptItem[] = [] as GuidePromptItem[];
+    const size = Math.min(count, copy.length);
+    for (let i = 0; i < size; i++) {
+      const idx = Math.floor(Math.random() * copy.length);
+      out.push(copy[idx]);
+      copy.splice(idx, 1);
+    }
+    return out;
+  }
+
+  const allPrompts = ref<GuidePromptItem[]>([] as GuidePromptItem[]);
+  const shownPrompts = ref<GuidePromptItem[]>([] as GuidePromptItem[]);
+  let loadSeq = 0;
+
+  const categories = ref<GuideInspirationCategory[]>([] as GuideInspirationCategory[]);
+  const activeCategory = ref<number>(0);
+  let inspirationSeq = 0;
+
+  // ===== 灵感分类页签横向滚动：内层行宽实测写回 =====
+  // Android 上 scroll-view 里的 flex 行会被压成视口宽，内容再宽也拿不到滚动余量
+  // （同 components/chat-subpage-tabs 的 measureRow 配方），超出视口时须写回实测宽度。
+  const componentInstance = getCurrentInstance();
+  let sheetUnmounted = false;
+  onUnmounted((): void => { sheetUnmounted = true; });
+  /** 页签之间的间距，必须与下方 .gps-tab 的 margin-right 同一数值。 */
+  const TAB_MARGIN = 19;
+  /** 内层行写回宽度（px）；0 = 内容没超视口，交给 flex 自然排布。 */
+  const tabsRowWidthPx = ref<number>(0);
+
+  const tabsRowStyle = computed((): UTSJSONObject => {
+    const style = new UTSJSONObject();
+    if (tabsRowWidthPx.value > 0) {
+      style["width"] = `${tabsRowWidthPx.value}px`;
+    }
+    return style;
+  });
+
+  function measureTabsRow(attempt: number): void {
+    if (sheetUnmounted || componentInstance == null || componentInstance.proxy == null) return;
+    if (!props.visible || !isInspiration.value) return;
+    uni.createSelectorQuery()
+      .in(componentInstance.proxy)
+      .select(".gps-tabs")
+      .boundingClientRect()
+      .selectAll(".gps-tab")
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        const ready = results.length >= 2 && results[0] != null && Array.isArray(results[1]);
+        if (ready != true) {
+          if (attempt < 2) setTimeout((): void => measureTabsRow(attempt + 1), 120);
+          return;
+        }
+        const viewport = results[0] as NodeInfo;
+        const tabRects = results[1] as NodeInfo[];
+        const viewportWidth = viewport.width != null ? parseFloat(`${viewport.width}`) : 0;
+        if (tabRects.length == 0 || viewportWidth <= 0) {
+          if (attempt < 2) setTimeout((): void => measureTabsRow(attempt + 1), 120);
+          else tabsRowWidthPx.value = 0;
+          return;
+        }
+        let contentWidth = 0;
+        for (let i = 0; i < tabRects.length; i++) {
+          contentWidth += tabRects[i].width != null ? parseFloat(`${tabRects[i].width}`) : 0;
+        }
+        contentWidth += tabRects.length * TAB_MARGIN;
+        tabsRowWidthPx.value = contentWidth > viewportWidth + 1 ? Math.ceil(contentWidth) : 0;
+      });
+  }
+
+  watch((): number => categories.value.length, (length: number): void => {
+    tabsRowWidthPx.value = 0;
+    if (length > 0) {
+      nextTick((): void => measureTabsRow(0));
+    }
+  });
+
+  const allLightApps = ref<GuideLightAppItem[]>([] as GuideLightAppItem[]);
+  const shownLightApps = ref<GuideLightAppItem[]>([] as GuideLightAppItem[]);
+  let lightAppSeq = 0;
+
+  /** 从轻应用池里随机取 count 条不重复项。 */
+  function pickRandomLightApps(pool: GuideLightAppItem[], count: number): GuideLightAppItem[] {
+    const copy: GuideLightAppItem[] = [] as GuideLightAppItem[];
+    for (let i = 0; i < pool.length; i++) {
+      copy.push(pool[i]);
+    }
+    const out: GuideLightAppItem[] = [] as GuideLightAppItem[];
+    const size = Math.min(count, copy.length);
+    for (let i = 0; i < size; i++) {
+      const idx = Math.floor(Math.random() * copy.length);
+      out.push(copy[idx]);
+      copy.splice(idx, 1);
+    }
+    return out;
+  }
+
+  function applyRandom(): void {
+    shownPrompts.value = pickRandom(allPrompts.value, 5);
+  }
+
+  function applyLightAppRandom(): void {
+    shownLightApps.value = pickRandomLightApps(allLightApps.value, 10);
+  }
+
+  async function loadPrompts(): Promise<void> {
+    loadSeq += 1;
+    const seq = loadSeq;
+    const bizType = props.bizType;
+    allPrompts.value = [] as GuidePromptItem[];
+    shownPrompts.value = [] as GuidePromptItem[];
+    if (bizType.length == 0) return;
+    try {
+      const list: GuidePromptItem[] = await loadGuidePrompts(bizType);
+      if (seq != loadSeq) return;
+      allPrompts.value = list;
+      applyRandom();
+    } catch (_e) {
+      if (seq != loadSeq) return;
+      allPrompts.value = [] as GuidePromptItem[];
+      shownPrompts.value = [] as GuidePromptItem[];
+    }
+  }
+
+  async function loadInspiration(): Promise<void> {
+    inspirationSeq += 1;
+    const seq = inspirationSeq;
+    try {
+      const list: GuideInspirationCategory[] = await loadGuideInspiration();
+      if (seq != inspirationSeq) return;
+      categories.value = list;
+      activeCategory.value = 0;
+    } catch (_e) {
+      if (seq != inspirationSeq) return;
+      categories.value = [] as GuideInspirationCategory[];
+      activeCategory.value = 0;
+    }
+  }
+
+  async function loadLightApps(): Promise<void> {
+    lightAppSeq += 1;
+    const seq = lightAppSeq;
+    allLightApps.value = [] as GuideLightAppItem[];
+    shownLightApps.value = [] as GuideLightAppItem[];
+    try {
+      const list: GuideLightAppItem[] = await loadGuideLightApps();
+      if (seq != lightAppSeq) return;
+      allLightApps.value = list;
+      applyLightAppRandom();
+    } catch (_e) {
+      if (seq != lightAppSeq) return;
+      allLightApps.value = [] as GuideLightAppItem[];
+      shownLightApps.value = [] as GuideLightAppItem[];
+    }
+  }
+
+  function handleMaskTap(): void {
+    emit("close");
+  }
+
+  /** 弹窗内触摸不冒泡到会话页：横向滑页签/列表时不触发页面左滑抽屉（右侧悬浮窗）。 */
+  function handleSheetTouch(): void {
+  }
+
+  function handleCloseTap(): void {
+    emit("close");
+  }
+
+  function handleRefreshTap(): void {
+    if (isTask.value) {
+      if (taskLoading.value) return;
+      if (taskPool.length <= 3) {
+        void loadTasks(true);
+        return;
+      }
+      taskStart = (taskStart + 3) % taskPool.length;
+      shownTasks.value = guideTaskBatch(taskPool, taskStart);
+      return;
+    }
+    if (isLightApp.value) {
+      applyLightAppRandom();
+      return;
+    }
+    applyRandom();
+  }
+
+  function handleCategoryTap(index: number): void {
+    if (index >= 0 && index < categories.value.length) {
+      activeCategory.value = index;
+    }
+  }
+
+  /** 灵感分类列表左右滑动：同步选中页签。 */
+  function handleInspirationSwipeChange(e: UniSwiperChangeEvent): void {
+    const nextIndex = e.detail.current;
+    if (nextIndex >= 0 && nextIndex < categories.value.length) {
+      activeCategory.value = nextIndex;
+    }
+  }
+
+  function handlePick(prompt: string): void {
+    emit("select", prompt);
+  }
+
+  watch(
+    (): string => props.visible ? props.bizType : "",
+    (bizType: string): void => {
+      if (bizType.length == 0) return;
+      if (isTask.value) {
+        void loadTasks();
+      } else if (isLightApp.value) {
+        void loadLightApps();
+      } else if (isInspiration.value) {
+        void loadInspiration();
+      } else {
+        void loadPrompts();
+      }
+    },
+  );
+</script>
+
+<style scoped>
+  .gps-layer {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    background-color: rgba(0, 0, 0, 0.35);
+  }
+
+  .gps-panel {
+    flex-shrink: 1;
+    background-color: #ffffff;
+    border-top-left-radius: 24px;
+    border-top-right-radius: 24px;
+  }
+
+  /* Bot / 灵感 / 轻应用：面板高度固定，列表吃满剩余高度后内部滚动 */
+  .gps-panel--fixed {
+    display: flex;
+    flex-direction: column;
+    height: 400px;
+  }
+
+  .gps-task-state {
+    align-items: center;
+    padding-top: 52px;
+  }
+
+  .gps-task-state__text {
+    font-size: 14px;
+    color: #777782;
+  }
+
+  .gps-task-state__retry {
+    padding: 12px 20px;
+    font-size: 14px;
+    color: #1457f0;
+  }
+
+  .gps-header {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 15px 18px 0;
+  }
+
+  .gps-title {
+    flex: 1;
+    min-width: 0;
+    /* 对齐会话页顶部标题（chat-header__title）：16.5/23、常规字重、#1f2329 */
+    font-size: 16.5px;
+    line-height: 23px;
+    font-weight: 500;
+    color: #1f2329;
+  }
+
+  .gps-refresh {
+    width: 34px;
+    height: 34px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  /* 关闭键：对齐新建任务技能弹窗的双细线样式 */
+  .gps-close-right {
+    position: relative;
+    width: 29px;
+    height: 29px;
+    flex-shrink: 0;
+    margin-left: 12px;
+  }
+
+  .gps-close-line {
+    position: absolute;
+    left: 6.5px;
+    top: 14px;
+    width: 17px;
+    height: 2px;
+    border-radius: 999px;
+    background-color: #8b8b96;
+  }
+
+  .gps-close-line--left {
+    transform: rotate(45deg);
+  }
+
+  .gps-close-line--right {
+    transform: rotate(-45deg);
+  }
+
+  .gps-btn--pressed {
+    opacity: 0.6;
+  }
+
+  /* 分类 tab：对齐新建任务技能弹窗（46 高、底部分割线、品牌蓝整宽指示条）。
+     横向滚动页签参照 memory/todo 页结构：外包裹负责边距与底线，
+     scroll-view 须显式 width:100% + flex-direction: row，内层行宽由实测写回。 */
+  .gps-tabs-wrap {
+    flex-shrink: 0;
+    margin-top: 6px;
+    padding: 0 18px;
+    border-bottom-width: 1px;
+    border-bottom-style: solid;
+    border-bottom-color: #f1f1f4;
+  }
+
+  .gps-tabs {
+    width: 100%;
+    height: 46px;
+    /* uni-app x 横向 scroll-view 须显式 row，否则部分端仍按列排 */
+    flex-direction: row;
+  }
+
+  .gps-tabs__row {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    height: 46px;
+    /* #ifdef H5 */
+    width: max-content;
+    /* #endif */
+  }
+
+  .gps-tab {
+    position: relative;
+    height: 46px;
+    margin-right: 19px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .gps-tab__text {
+    font-size: 14.5px;
+    line-height: 20px;
+    font-weight: 600;
+    color: #92929c;
+    white-space: nowrap;
+  }
+
+  .gps-tab__text--active {
+    color: #202027;
+  }
+
+  .gps-tab__indicator {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    border-radius: 999px;
+    background-color: #1457f0;
+    opacity: 0;
+  }
+
+  .gps-tab__indicator--active {
+    opacity: 1;
+  }
+
+  .gps-list {
+    max-height: 360px;
+    padding: 0 18px;
+  }
+
+  .gps-list--fixed-scroll {
+    flex: 1;
+    height: 0;
+    min-height: 0;
+  }
+
+  /* 灵感分类列表：左右滑动切分类（swiper），每页内部纵向滚动 */
+  .gps-inspiration-swiper {
+    flex: 1;
+    height: 0;
+    min-height: 0;
+  }
+
+  .gps-inspiration-pane {
+    height: 100%;
+    padding: 0 18px;
+  }
+
+  .gps-item {
+    padding: 12px 0;
+    background-color: #ffffff;
+    border-bottom-width: 1px;
+    border-bottom-style: solid;
+    border-bottom-color: #eeeef3;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .gps-item--last {
+    border-bottom-width: 0px;
+  }
+
+  .gps-item__text {
+    flex: 1;
+    min-width: 0;
+    /* 字号对齐会话消息正文（chat-bubble__text）：16/25，颜色取比正文 #22212a 更浅的次级色 */
+    font-size: 16px;
+    line-height: 25px;
+    color: #6b6976;
+    word-break: break-all;
+  }
+
+</style>

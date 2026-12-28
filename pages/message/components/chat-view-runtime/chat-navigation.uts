@@ -4,8 +4,10 @@ import { readString } from "../chat-view-model/message-record";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImConvEnsureSpace, apiImConvPins } from "@/servers/im";
 import { ChatSubpageTab } from "@/types/interfaces/chatSubpageTab";
-import { CHAT_TAB_LIBRARY, chatTabDefOf, isChatTabAllowedIn } from "@/utils/im/chatSubpageTabs";
-import { bindChatTabsContext, ChatTabsContext, chatCustomLinks, chatCustomLinksConvId, chatTabPrefs } from "@/utils/im/chatTabsStore";
+import { CHAT_TAB_LIBRARY, CHAT_TAB_TASK, CHAT_TAB_VOTE, chatTabDefOf, isChatTabAllowedIn } from "@/utils/im/chatSubpageTabs";
+import { isTenantFeatureEnabled } from "@/utils/tenantFeatures";
+import { readCachedTenantConfig, readDefaultIMAgentId, readDefaultIMAgentUserId } from "@/utils/tenantAgentConfig";
+import { bindChatTabsContext, ChatTabsContext, chatCustomLinks, chatCustomLinksConvId, chatTabPrefs, currentChatTabsContext } from "@/utils/im/chatTabsStore";
 import { CUSTOM_TAB_KEY_PREFIX, customLinkIdOfKey, isCustomLinkTabKey } from "@/utils/im/chatCustomTabs";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import { startOutgoingImCall } from "@/utils/im/imCallSession";
@@ -14,6 +16,7 @@ import { handleExternalLinkInWebview } from "@/utils/system";
 import { openNativeRepoLibraryPage, resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
 import { getApiBaseUrl } from "@/constants/config";
 import { ImMergeRecordSession, openImMergeRecord } from "@/utils/im/imMergeRecordSession";
+import { canOpenChatTasks, chatTaskScope } from "@/utils/taskCenterEntry";
 import { chatMoreDrawerShown } from "@/utils/chatMoreDrawerState.uts";
 import type { ChatViewRuntime } from "./chat-view-runtime";
 import { t } from "./chat-text";
@@ -45,6 +48,20 @@ export class ChatNavigation {
     return tab;
   }
 
+  taskScopedAgentId(): number {
+    const session = this.view.session;
+    if (session.isCloudAssistant()) return 0;
+    const tag = session.peerTag.value;
+    if (!session.isAgentPeerConversation() && tag.length == 0) return 0;
+    const config = readCachedTenantConfig();
+    const defaultId = config != null ? parseFloat(readString(config, "defaultAgentId")) : 0;
+    return chatTaskScope(tag, session.taskAgentId(), readDefaultIMAgentId(config), defaultId);
+  }
+
+  private taskTabIsAi(): boolean {
+    return this.view.session.isCloudAssistant() || this.taskScopedAgentId() != 0;
+  }
+
   /**
    * 会话详情抽屉的入口集（★放 members 之后：isAgentP2p 引用它，UTS→Kotlin 不允许前向引用）。
    *
@@ -66,8 +83,8 @@ export class ChatNavigation {
       if (def == null) {
         continue;
       }
-      // 会话类型 / 对端主体 / 系统会话三条投影：判据全部由页面算好传进去
-      if (!isChatTabAllowedIn(def, this.view.session.isGroupLike.value, this.view.session.isAgentP2p.value, this.view.session.isSystemConvLike.value)) {
+      // 会话类型 / 对端主体 / 系统会话 / ChatBot 四条投影：判据全部由页面算好传进去
+      if (!isChatTabAllowedIn(def, this.view.session.isGroupLike.value, this.view.session.isAgentP2p.value, this.view.session.isSystemConvLike.value, this.view.session.isChatBotPeer())) {
         continue;
       }
       // 资料库多一道「判定齐料」闸门：普通单聊要等对端是不是智能体算出来才出现，
@@ -75,7 +92,8 @@ export class ChatNavigation {
       if (def.key == CHAT_TAB_LIBRARY && !this.view.session.showLibraryTab.value) {
         continue;
       }
-      tabs.push(this.makeSubpageTab(def.key, def.labelKey, def.icon));
+      const labelKey = def.key == CHAT_TAB_TASK && this.taskTabIsAi() ? "Mobile.TaskCenter.taskAi" : def.labelKey;
+      tabs.push(this.makeSubpageTab(def.key, labelKey, def.icon));
     }
     // 自定义链接：只在「这批链接确实属于本会话」时追加
     if (chatCustomLinksConvId.value == this.view.session.convId.value && chatCustomLinksConvId.value.length > 0) {
@@ -142,7 +160,7 @@ export class ChatNavigation {
 
   /** 点击历史语音/视频通话记录：按原媒体类型重新发起一通新通话。 */
   redialVoipRecord(msg: ImMsgRow): void {
-    if (msg.revoked) return;
+    if (msg.revoked || !isTenantFeatureEnabled("videoEnabled")) return;
     if (msg.voipMediaType != "audio" && msg.voipMediaType != "video") {
       uni.showToast({ title: t("Mobile.Voip.unknownMediaType"), icon: "none" });
       return;
@@ -201,6 +219,23 @@ export class ChatNavigation {
     uni.navigateTo({ url: url });
   }
 
+  private startConversationCall(media: string): void {
+    if (!isTenantFeatureEnabled("videoEnabled")) return;
+    const session = this.view.session;
+    if (session.isGroupLike.value) {
+      uni.navigateTo({
+        url: "/subpackages/pages/im-call/im-group-call-select?convId=" + session.convId.value
+          + "&name=" + encodeURIComponent(session.titleName.value) + "&media=" + media,
+      });
+      return;
+    }
+    if (isNativeImVoipEnabled()) {
+      startVoipCall(session.convId.value, media);
+      return;
+    }
+    startOutgoingImCall(session.convId.value, session.titleName.value, session.peerAvatar.value, media);
+  }
+
   /** 顶栏与会话工具入口统一分发，避免聊天页渲染 lambda 增加捕获参数（Android 255 参数上限）。
    *  todo：群会话带 groupConvId 进群待办，单聊进个人待办。
    *  call：普通单聊/群聊弹底部动作单（视频/语音二选一；群聊选完进选人页，只叫被勾选的人）；
@@ -220,6 +255,8 @@ export class ChatNavigation {
       if (this.view.composer.expanded.value) {
         this.view.composer.closeExpandSheet();
       }
+      // 引导浮窗层级高于右侧抽屉，保留它会遮住任务菜单。
+      this.view.composer.closeGuidePromptSheet();
       this.view.keyboard.dismissInputLift();
       // toggle 而非 open：首次打开的 40ms 起始帧内再点一次仍按「收起」处理（幂等）。
       this.view.gestures.callMoreDrawer("toggle");
@@ -237,6 +274,7 @@ export class ChatNavigation {
       return;
     }
     if (kind == "call") {
+      if (!isTenantFeatureEnabled("videoEnabled")) return;
       // 对齐 PC 2026-11-30：系统通知会话没有对端人，整根拦；智能体单聊一期只有音频
       // （代理侧只发布 LocalAudioTrack，视频邀请会被 CALL_UNSUPPORTED_MEDIA 拒且不降级），
       // 统一拨语音、不弹动作单；旧链路没有智能体接听路径，维持原提示。
@@ -249,34 +287,15 @@ export class ChatNavigation {
         uni.showToast({ title: t("Mobile.Voip.unsupportedConversation"), icon: "none" });
         return;
       }
-      // 智能体单聊：只有语音一条路，直接拨号，不再弹二选一动作单
-      // （加号面板磁贴此时已显示为「语音通话」）。agentPeer 只在 convType==1 成立，
-      // 群聊仍走下面的动作单/选人页。
       if (agentPeer) {
-        startVoipCall(this.view.session.convId.value, "audio");
+        this.startConversationCall("audio");
         return;
       }
-      // 顺序：视频通话在上、语音通话在下（加号面板「视频通话」复用本动作单）
-      const items: string[] = [];
-      if (!agentPeer) {
-        items.push("视频通话");
-      }
-      items.push("语音通话");
+      // 普通单聊和群聊共用视频 / 语音选择。
       uni.showActionSheet({
-        itemList: items,
+        itemList: [t("Mobile.Chat.videoCall"), t("Mobile.Chat.voiceCall")],
         success: (res) => {
-          const media = !agentPeer && res.tapIndex == 0 ? "video" : "audio";
-          if (this.view.session.isGroupLike.value) {
-            uni.navigateTo({
-              url: `/subpackages/pages/im-call/im-group-call-select?convId=${this.view.session.convId.value}&name=${encodeURIComponent(this.view.session.titleName.value)}&media=${media}`,
-            });
-            return;
-          }
-          if (isNativeImVoipEnabled()) {
-            startVoipCall(this.view.session.convId.value, media);
-            return;
-          }
-          startOutgoingImCall(this.view.session.convId.value, this.view.session.titleName.value, this.view.session.peerAvatar.value, media);
+          this.startConversationCall(res.tapIndex == 0 ? "video" : "audio");
         },
       });
       return;
@@ -330,6 +349,40 @@ export class ChatNavigation {
   openWelcomeMembers(): void {
     if (this.view.gestures.pageTapSwallowed()) return;
     this.navGroupWelcome("members");
+  }
+
+  /** 行尾搜索键：进「本会话内搜索」页（ES 服务端搜全量，与文件页只看已加载窗口的口径不同）。 */
+  private handleSearchTap(): void {
+    if (this.view.session.convId.value.length == 0) {
+      return;
+    }
+    uni.navigateTo({
+      url: `/subpackages/pages/im-chat-search/im-chat-search?convId=${this.view.session.convId.value}`,
+    });
+  }
+
+  /**
+   * 抽屉底部「标签管理」入口：进 subpackages/pages/im-chat-tabs（原页签行行尾「+」的行为）。
+   * ★会话上下文（convId / 是否群聊 / 能否改链接 / 资料库可用）从 chatTabsStore 现取——
+   *   页内 onShow 已注册 provider；管理页跳转后要自己重新注册（见该页头注）。
+   */
+  private openChatTabsManager(): void {
+    const ctx = currentChatTabsContext();
+    if (ctx.convId.length == 0) {
+      return;
+    }
+    const isGroup = ctx.isGroup ? "1" : "0";
+    const isAgentP2pFlag = ctx.isAgentP2p ? "1" : "0";
+    const isSystemConvFlag = ctx.isSystemConv ? "1" : "0";
+    const canEditLinks = ctx.canEditLinks ? "1" : "0";
+    const canShowLibrary = ctx.canShowLibrary ? "1" : "0";
+    uni.navigateTo({
+      url:
+        `/subpackages/pages/im-chat-tabs/im-chat-tabs?convId=${ctx.convId}` +
+        `&isGroup=${isGroup}&isAgentP2p=${isAgentP2pFlag}&isSystemConv=${isSystemConvFlag}` +
+        `&canEditLinks=${canEditLinks}&canShowLibrary=${canShowLibrary}&taskIsAgent=${this.taskTabIsAi() ? '1' : '0'}` +
+        `&isChatBot=${ctx.isChatBot ? "1" : "0"}`,
+    });
   }
 
   // ===== 会话资料库（子页签「资料库」：站内 webview 打开空间 docs 页，对齐 PC DEV-247 ChatDocsPanel） =====
@@ -464,6 +517,27 @@ export class ChatNavigation {
    * - files：复用群文件页（翻历史消息聚合附件），入参带标题「文件」。
    */
   private handleSubpageSelect(id: string): void {
+    if (id == CHAT_TAB_TASK) {
+      if (!canOpenChatTasks(this.view.session.isGroupLike.value, this.view.session.isSystemConvLike.value)) return;
+      const session = this.view.session;
+      const scope = this.taskScopedAgentId();
+      // 主助理仍使用个人自动化入口，但执行记录始终绑定本次单聊的智能体。
+      let agentId = session.taskAgentId();
+      if (agentId <= 0 && session.isCloudAssistant()) {
+        const config = readCachedTenantConfig();
+        const peer = session.peerUserIdFromDetail.value;
+        if (peer.length > 0 && peer == readDefaultIMAgentUserId(config)) agentId = readDefaultIMAgentId(config);
+      }
+      let query = "";
+      if (scope > 0) query = `?agentId=${scope}`;
+      else if (agentId > 0) query = `?executionAgentId=${agentId}`;
+      else if (scope < 0 || session.isCloudAssistant() || session.peerUserIdFromDetail.value.length == 0) {
+        // 详情慢于点击时先打开任务页，补查成功前不发列表请求。
+        query = "?sourceConvId=" + encodeURIComponent(session.convId.value);
+      }
+      uni.navigateTo({ url: "/pages/task-center/task-center" + query });
+      return;
+    }
     // ★自定义链接分支必须在最前面：它的 key 带 link: 前缀，落进下面任何一个
     //   id == "xxx" 判断都会静默穿过，表现就是「点了没反应」
     if (isCustomLinkTabKey(id)) {
@@ -489,6 +563,31 @@ export class ChatNavigation {
       return;
     }
     if (id == "schedule") {
+      const session = this.view.session;
+      // 真人单聊：进「对方与我」日程对比页；智能体单聊与群聊保持原日程页逻辑。
+      if (
+        session.convType.value == 1 &&
+        !session.isGroupLike.value &&
+        !session.isSystemConvLike.value &&
+        !session.isSelfP2p.value &&
+        !session.isAgentPeerConversation() &&
+        session.peerUserIdFromDetail.value.length > 0
+      ) {
+        const now = new Date();
+        let compareUrl = "/pages/schedule/schedule-compare?userId=" + encodeURIComponent(session.peerUserIdFromDetail.value);
+        compareUrl = compareUrl + "&name=" + encodeURIComponent(session.titleName.value);
+        compareUrl = compareUrl + "&avatar=" + encodeURIComponent(session.peerAvatar.value);
+        compareUrl =
+          compareUrl +
+          "&year=" +
+          now.getFullYear() +
+          "&month=" +
+          (now.getMonth() + 1) +
+          "&day=" +
+          now.getDate();
+        uni.navigateTo({ url: compareUrl });
+        return;
+      }
       // 日程页：群会话带 groupConvId（列表按来源群过滤、新建沿用该群），单聊进个人日程
       let scheduleUrl = "/pages/schedule/schedule";
       if (this.view.session.convId.value.length > 0 && this.view.session.isGroupLike.value) {
@@ -509,6 +608,15 @@ export class ChatNavigation {
         url:
           `/subpackages/pages/im-group-files/im-group-files?convId=${this.view.session.convId.value}` +
           `&title=${encodeURIComponent(t("Mobile.Message.chatTabFiles"))}`,
+      });
+      return;
+    }
+    if (id == CHAT_TAB_VOTE) {
+      if (this.view.session.convId.value.length == 0) {
+        return;
+      }
+      uni.navigateTo({
+        url: `/subpackages/pages/im-vote-list/im-vote-list?convId=${this.view.session.convId.value}`,
       });
       return;
     }
@@ -543,6 +651,7 @@ export class ChatNavigation {
       // 单聊双方都可改；群聊仅群主/管理员（myRole>=2，见 loadConvInfo）
       ctx.canEditLinks = this.view.session.isGroupLike.value != true || this.view.session.myRole.value >= 2;
       ctx.canShowLibrary = this.view.session.showLibraryTab.value;
+      ctx.isChatBot = this.view.session.isChatBotPeer();
       return ctx;
     });
   }

@@ -131,6 +131,33 @@ describe('Harmony meeting native stage', () => {
     expect(host.controller.runJavaScript).not.toHaveBeenCalled();
   });
 
+  it('restores the existing meeting page after an in-app picker borrows its ArkWeb frame', () => {
+    const { session, stages } = nativeStage();
+    const page = session.attach({});
+    const frame = page.makeNode({});
+    const host = session.host;
+    host.ready = true;
+    session.connect('wss://room.test', 'seat-token');
+    session.connection = 'connected';
+    const roomGeneration = session.id;
+    host.controller.runJavaScript.mockClear();
+
+    const keeper = session.attach({}, true);
+    expect(page.makeNode({})).toBeNull();
+    expect(keeper.makeNode({})).toBe(frame);
+
+    expect(session.restoreView(page.id)).toBe(true);
+    expect(keeper.makeNode({})).toBeNull();
+    expect(page.makeNode({})).toBe(frame);
+    expect(page.rebuild).toHaveBeenCalledTimes(2);
+    expect(session.releaseView(keeper.id)).toBe(false);
+    expect(session.restoreView(page.id)).toBe(false);
+    expect(stages).toHaveLength(1);
+    expect(session.id).toBe(roomGeneration);
+    expect(session.isConnected()).toBe(true);
+    expect(host.controller.runJavaScript).not.toHaveBeenCalled();
+  });
+
   it('opens the host microphone once after the first connection through the native permission path', async () => {
     const { session, permissions } = nativeStage();
     session.attach({ applicationInfo: { accessTokenId: 43 } });

@@ -2153,8 +2153,28 @@ object VoipBridge {
      */
     private fun maybeReady() { if (connected && peerReady && !readySent) {
         readySent = true; val id = current?.optString("callId"); val run = generation
+        val call = current
+        if (call != null && call.optString("mediaType") == "audio" && call.optString("scene") != "meeting") {
+            vibrateOnVoiceCallConnected()
+        }
         scope.launch { if (run == generation && current?.optString("callId") == id) act("ready") }
     } }
+
+    private fun vibrateOnVoiceCallConnected() {
+        val ctx = context ?: return
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                ctx.getSystemService(VibratorManager::class.java)?.defaultVibrator
+            } else {
+                ctx.getSystemService(Vibrator::class.java)
+            }
+            val attributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            vibrator?.vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE), attributes)
+        }
+    }
     private fun announceMediaReady() {
         val target = room ?: return; val id = current?.optString("callId") ?: return; val run = generation
         if (!connected) return

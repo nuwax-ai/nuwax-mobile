@@ -1,0 +1,118 @@
+/** 外部分享直接收藏，失败重试复用已上传的资源。 */
+import { ImForwardSession } from "@/utils/im/imForwardSession";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { generateFileUid, uploadSingleFile } from "@/utils/fileUploader";
+import { favoriteAttachmentBlock, favoriteResourceUrl, saveDirectFavorite } from "@/utils/share/favoriteResource";
+import { isIncomingSharePlaceholder } from "@/utils/share/sharePlaceholder";
+import { SharedLinkPreview, singleSharedHttpUrl, sharedLinkCaption, siteNameOfUrl } from "@/utils/share/linkPreview";
+import { classifyKind } from "@/utils/imChatAttachments";
+import { rememberFavoriteNoteFileSize } from "@/utils/favoriteNoteFileSize";
+import { t } from "@/utils/i18n";
+import { ImLocationCard } from "@/utils/im/imLocationCard";
+import { locationBody } from "@/utils/im/imLocationPicker";
+import { resolveSharedLocation } from "@/servers/sharedLocation";
+
+export class IncomingShareFavorite {
+  private sessionStamp: string = getImSessionStamp();
+  private attachments: UTSJSONObject[] = [];
+  private saved: boolean = false;
+  private locationTask: Promise<ImLocationCard | null> | null = null;
+
+  location(session: ImForwardSession): Promise<ImLocationCard | null> {
+    if (session.attachments.length > 0 || session.shareHasMarkdown) return Promise.resolve(null);
+    if (this.locationTask == null) this.locationTask = resolveSharedLocation(session.shareBody);
+    return this.locationTask!;
+  }
+
+  async save(session: ImForwardSession, preview: SharedLinkPreview | null = null): Promise<void> {
+    if (this.saved) return;
+    this.checkSession();
+    for (let i = this.attachments.length; i < session.attachments.length; i++) {
+      const attachment = session.attachments[i];
+      const result = await uploadSingleFile(attachment.localPath, generateFileUid(), null, attachment.fileName);
+      this.checkSession();
+      const file = result.file;
+      if (!result.success || file == null) throw new Error(t("Mobile.FileUploader.uploadFailed"));
+      let url = file.url;
+      const key = file.key;
+      if (key != null && key.length > 0) {
+        url = key.startsWith("/") || key.startsWith("https://") || key.startsWith("http://")
+          ? key : `/api/f/${key}`;
+      }
+      const resourceUrl = favoriteResourceUrl(url);
+      if (resourceUrl.length == 0) throw new Error(t("Mobile.FileUploader.uploadFailed"));
+      const mime = file.type.length > 0 && file.type != "application/octet-stream" ? file.type : attachment.mime;
+      const size = file.size > 0 ? file.size : attachment.size;
+      const kind = attachment.kind == "file" ? classifyKind(mime, attachment.fileName) : attachment.kind;
+      const resource = new UTSJSONObject();
+      resource["fileUrl"] = resourceUrl;
+      if (resourceUrl.startsWith("/api/f/")) resource["fileKey"] = resourceUrl.substring("/api/f/".length);
+      resource["fileName"] = attachment.fileName;
+      resource["mimeType"] = mime;
+      resource["fileSize"] = size;
+      resource["kind"] = kind;
+      this.attachments.push(resource);
+      rememberFavoriteNoteFileSize(resourceUrl, size);
+    }
+
+    const body = session.shareBody.trim();
+    const text = this.attachments.length > 0 && isIncomingSharePlaceholder(body) ? "" : body;
+    const data = new UTSJSONObject();
+    let itemType = "text";
+    const sharedUrl = !session.shareHasMarkdown && this.attachments.length == 0 ? singleSharedHttpUrl(text) : "";
+    const location = await this.location(session);
+    this.checkSession();
+    if (this.attachments.length == 1) {
+      const resource = this.attachments[0];
+      const kind = `${resource["kind"]}`;
+      itemType = kind == "image" || kind == "video" ? kind : "file";
+      data["fileUrl"] = resource["fileUrl"];
+      const key = resource["fileKey"];
+      if (key != null) data["fileKey"] = key;
+      data["fileName"] = resource["fileName"];
+      data["mimeType"] = resource["mimeType"];
+      data["fileSize"] = resource["fileSize"];
+      if (text.length > 0) data["text"] = text;
+    } else if (this.attachments.length > 1) {
+      itemType = "markdown";
+      const blocks: string[] = [];
+      if (text.length > 0) blocks.push(text.replace(/^(\s*)(~~~|```)/gm, "$1\\$2"));
+      for (let i = 0; i < this.attachments.length; i++) {
+        const resource = this.attachments[i];
+        blocks.push(favoriteAttachmentBlock(`${resource["kind"]}`, `${resource["fileName"]}`, `${resource["fileUrl"]}`));
+      }
+      data["text"] = blocks.join("\n\n");
+    } else if (location != null) {
+      itemType = "location";
+      data["location"] = JSON.parse(locationBody(location));
+    } else if (sharedUrl.length > 0) {
+      itemType = "link";
+      const url = favoriteResourceUrl(sharedUrl);
+      if (url.length == 0) throw new Error(t("Mobile.Message.favoriteFailed"));
+      data["url"] = url;
+      const caption = sharedLinkCaption(text, sharedUrl);
+      const title = session.linkTitle.trim();
+      const suppliedTitle = !isIncomingSharePlaceholder(title) ? title : "";
+      const previewTitle = preview != null ? preview.title : "";
+      const cardTitle = previewTitle.length > 0 ? previewTitle
+        : (suppliedTitle.length > 0 ? suppliedTitle : siteNameOfUrl(sharedUrl));
+      data["title"] = cardTitle;
+      const desc = preview != null && preview.desc.length > 0 ? preview.desc : caption;
+      if (desc.length > 0 && desc != cardTitle && !isIncomingSharePlaceholder(desc)) data["text"] = desc;
+      if (preview != null && preview.imageUrl.length > 0) data["coverUrl"] = preview.imageUrl;
+    } else {
+      itemType = session.shareHasMarkdown ? "markdown" : "text";
+      data["text"] = text;
+    }
+    const bodyValue = data["text"];
+    if (bodyValue != null && `${bodyValue}`.length > 100000) throw new Error(t("Mobile.Favorite.invalidBody"));
+    this.checkSession();
+    await saveDirectFavorite(itemType, data);
+    this.saved = true;
+    this.checkSession();
+  }
+
+  private checkSession(): void {
+    if (this.sessionStamp != getImSessionStamp()) throw new Error(t("Mobile.Share.loginRequired"));
+  }
+}

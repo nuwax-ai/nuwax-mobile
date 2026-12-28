@@ -1,3 +1,8 @@
+import { apiRepoPageBySlug } from "@/servers/repo";
+import { apiResData, isApiSuccess } from "@/utils/apiResponse";
+import { ImRepoDocLink } from "@/utils/im/imRepoDocPreview";
+import { resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
+import { openImCardLink } from "@/utils/im/imCardRoute";
 import { ref } from "vue";
 import { ImMsgAtt, ImMsgRow, ImSeg } from "../chat-view-model/message-types";
 import { unescapeHtmlEntities } from "../chat-view-model/message-rich-text";
@@ -8,14 +13,16 @@ import { openImFileOnTap } from "@/utils/imFileAction";
 import { previewImageCompat } from "@/utils/appWebViewImagePreview";
 // #ifdef APP-ANDROID
 import { openNativeImageViewer } from "@/uni_modules/nuwax-image-viewer";
+import { peekLocalChatImage } from "@/utils/im/localMediaCache";
 // #endif
-import { formatFileSize, isFileCardAtt } from "@/utils/imFileCard";
+import { formatFileSize, imFileCardStatusKey, isFileCardAtt } from "@/utils/imFileCard";
 // #ifdef APP
-import { lookupLocalMediaFile, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
+import { getLocalMediaCacheRevision, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
 // #ifdef APP-HARMONY || APP-IOS
-import { getLocalMediaCacheRevision, peekVerifiedLocalChatImage } from "@/utils/im/localMediaCache";
+import { peekVerifiedLocalChatImage } from "@/utils/im/localMediaCache";
 import { IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
 // #endif
+import { favoriteResource } from "@/utils/share/favoriteResource";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { downloadFileInApp, isImFileDownloadedNow } from "@/subpackages/utils/fileTree";
 import { downloadPreviewImageToTemp, savePreviewImageToAlbumInApp } from "@/utils/appWebViewImagePreview";
@@ -108,9 +115,12 @@ export class ChatMediaPreview {
   readonly harmonyPreviewUpgrade = ref<string>("");
   readonly harmonyPreviewIndex = ref<number>(0);
   readonly harmonyPreviewCount = ref<number>(0);
+  readonly harmonyPreviewActionsVisible = ref<boolean>(false);
+  private harmonyPreviewAction: ((index: number) => void) | null = null;
   private harmonyPreviewImages: string[] = [];
   private chatPreviewRequest = 0;
   private harmonyOriginalReady = false;
+  private harmonyPreviewVariant = "";
   private harmonyPreviewPaths = new Map<string, string>();
   private harmonyPreviewPathOrder: string[] = [];
   private harmonyPreviewScope = "";
@@ -147,6 +157,7 @@ export class ChatMediaPreview {
 
   closeHarmonyPreview(): boolean {
     if (!this.harmonyPreviewVisible.value) return false;
+    this.dismissHarmonyPreviewActions();
     this.chatPreviewRequest++;
     this.harmonyPreviewVisible.value = false;
     this.harmonyPreviewBase.value = "";
@@ -157,8 +168,8 @@ export class ChatMediaPreview {
 
   showHarmonyPreviewImage(index: number): void {
     if (!this.harmonyPreviewVisible.value || index < 0 || index >= this.harmonyPreviewImages.length) return;
+    this.dismissHarmonyPreviewActions();
     const request = ++this.chatPreviewRequest;
-    this.harmonyOriginalReady = false;
     const stamp = getImSessionStamp();
     const conversation = this.view.session.convId.value;
     const scope = `${stamp}|${conversation}|${getLocalMediaCacheRevision()}`;
@@ -178,6 +189,8 @@ export class ChatMediaPreview {
     const originalCached = this.harmonyMemoryPath(original) || peekVerifiedLocalChatImage(original, conversation);
     const previewCached = this.harmonyMemoryPath(variant) || peekVerifiedLocalChatImage(variant, conversation);
     const bubbleCached = this.harmonyMemoryPath(thumb) || peekVerifiedLocalChatImage(thumb, conversation);
+    this.harmonyPreviewVariant = previewCached.length > 0 ? variant : "";
+    this.harmonyOriginalReady = originalCached.length > 0;
     this.harmonyPreviewIndex.value = index;
     this.harmonyPreviewUpgrade.value = "";
     this.harmonyPreviewBase.value = originalCached.length > 0 ? originalCached : (previewCached.length > 0 ? previewCached : bubbleCached);
@@ -195,7 +208,10 @@ export class ChatMediaPreview {
           scope == `${stamp}|${conversation}|${getLocalMediaCacheRevision()}`) this.rememberHarmonyPreviewPath(variant, path);
       if (!this.harmonyPreviewIsCurrent(request, stamp, conversation)) return;
       if (path.length > 0) {
-        if (!this.harmonyOriginalReady) this.harmonyPreviewUpgrade.value = path;
+        if (!this.harmonyOriginalReady) {
+          this.harmonyPreviewVariant = variant;
+          this.harmonyPreviewUpgrade.value = path;
+        }
       } else if (this.harmonyPreviewBase.value.length == 0) uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
     }).catch((_error: any | null): void => {
       if (this.harmonyPreviewIsCurrent(request, stamp, conversation) && this.harmonyPreviewBase.value.length == 0) {
@@ -209,9 +225,21 @@ export class ChatMediaPreview {
       this.view.session.isChatCurrent() && this.view.session.convId.value == conversation;
   }
 
+  onHarmonyPreviewDisplayed(path: string): void {
+    const index = this.harmonyPreviewIndex.value;
+    const conversation = this.view.session.convId.value;
+    if (!this.harmonyPreviewVisible.value || !this.view.session.isChatCurrent() ||
+        this.harmonyPreviewScope != `${getImSessionStamp()}|${conversation}|${getLocalMediaCacheRevision()}` ||
+        index < 0 || index >= this.harmonyPreviewImages.length || path.length == 0 ||
+        path != (this.harmonyPreviewUpgrade.value || this.harmonyPreviewBase.value)) return;
+    const original = this.harmonyPreviewImages[index];
+    const request = this.harmonyOriginalReady ? original : this.harmonyPreviewVariant;
+    if (request.length > 0) this.view.media.onChatPreviewDisplayed(original, request, path);
+  }
+
   loadHarmonyPreviewOriginal(): void {
     const index = this.harmonyPreviewIndex.value;
-    if (!this.harmonyPreviewVisible.value || index < 0 || index >= this.harmonyPreviewImages.length) return;
+    if (this.harmonyOriginalReady || !this.harmonyPreviewVisible.value || index < 0 || index >= this.harmonyPreviewImages.length) return;
     const original = this.harmonyPreviewImages[index];
     if (!isAuthProtectedFileUrl(original)) return;
     const stamp = getImSessionStamp();
@@ -231,29 +259,57 @@ export class ChatMediaPreview {
     }).catch((_error: any | null): void => {});
   }
 
-  saveHarmonyPreviewImage(): void {
+  openHarmonyPreviewActions(): void {
     const index = this.harmonyPreviewIndex.value;
-    if (!this.harmonyPreviewVisible.value || index < 0 || index >= this.harmonyPreviewImages.length) return;
+    if (this.harmonyPreviewActionsVisible.value || !this.harmonyPreviewVisible.value || index < 0 || index >= this.harmonyPreviewImages.length) return;
     const original = this.harmonyPreviewImages[index];
     const request = this.chatPreviewRequest;
     const stamp = getImSessionStamp();
     const conversation = this.view.session.convId.value;
+    const runAction = (action: number): void => {
+      if (this.harmonyPreviewIsCurrent(request, stamp, conversation)) this.runHarmonyPreviewAction(original, action);
+    };
+    // #ifdef APP-HARMONY
+    // 菜单与全屏预览在同一页面层，避免框架弹窗切换层级时闪动。
+    this.harmonyPreviewAction = runAction;
+    this.harmonyPreviewActionsVisible.value = true;
+    // #endif
+    // #ifdef APP-IOS
     uni.showActionSheet({
-      itemList: [t("Mobile.ImagePreview.saveImage")],
+      itemList: [t("Mobile.ImagePreview.saveImage"), t("Mobile.Share.favorite")],
       cancelText: t("Mobile.Common.cancel"),
-      success: (result): void => {
-        if (result.tapIndex != 0 || !this.harmonyPreviewIsCurrent(request, stamp, conversation)) return;
-        if (original.indexOf("http://") != 0 && original.indexOf("https://") != 0 && !isAuthProtectedFileUrl(original)) {
-          uni.saveImageToPhotosAlbum({
-            filePath: original,
-            success: (): void => { uni.showToast({ title: t("Mobile.ImagePreview.savedToAlbum"), icon: "success" }); },
-            fail: (): void => { uni.showToast({ title: t("Mobile.ImagePreview.saveToAlbumFailed"), icon: "none" }); },
-          });
-          return;
-        }
-        savePreviewImageToAlbumInApp(original).then((): void => {}, (_error: any | null): void => {});
-      },
+      success: (result): void => { runAction(result.tapIndex); },
     });
+    // #endif
+  }
+
+  dismissHarmonyPreviewActions(): boolean {
+    if (!this.harmonyPreviewActionsVisible.value) return false;
+    this.harmonyPreviewActionsVisible.value = false;
+    this.harmonyPreviewAction = null;
+    return true;
+  }
+
+  selectHarmonyPreviewAction(index: number): void {
+    const action = this.harmonyPreviewAction;
+    if (this.dismissHarmonyPreviewActions() && action != null) action(index);
+  }
+
+  private runHarmonyPreviewAction(original: string, action: number): void {
+    if (action == 1) {
+      void favoriteResource(original, "", "image");
+      return;
+    }
+    if (action != 0) return;
+    if (original.indexOf("http://") != 0 && original.indexOf("https://") != 0 && !isAuthProtectedFileUrl(original)) {
+      uni.saveImageToPhotosAlbum({
+        filePath: original,
+        success: (): void => { uni.showToast({ title: t("Mobile.ImagePreview.savedToAlbum"), icon: "success" }); },
+        fail: (): void => { uni.showToast({ title: t("Mobile.ImagePreview.saveToAlbumFailed"), icon: "none" }); },
+      });
+      return;
+    }
+    savePreviewImageToAlbumInApp(original).then((): void => {}, (_error: any | null): void => {});
   }
   // #endif
 
@@ -289,6 +345,17 @@ export class ChatMediaPreview {
     });
   }
 
+  private androidPreviewRequest = 0;
+
+  private resolveAndroidPreviewFile(url: string, stamp: string, conversation: string): Promise<string> {
+    return resolveLocalMediaFile(url, "image", conversation, (): Promise<string> => {
+      if (stamp != getImSessionStamp() || !this.view.session.isChatCurrent() || this.view.session.convId.value != conversation) return Promise.resolve("");
+      return new Promise<string>((resolve, reject) => {
+        downloadPreviewImageToTemp(url, resolve, (message: string): void => reject(new Error(message)));
+      });
+    });
+  }
+
   /** 原生查看器取图（Android）。
    *  命中 Fresco 主磁盘缓存（缩略图刚由 <image> 加载过同一 URL）的快速路径在原生侧做
    *  （见 nuwax-image-viewer 的 FrescoCacheAdapter），这里只兜底：
@@ -318,12 +385,7 @@ export class ChatMediaPreview {
       this.deliverViewerPath(url, onOk);
       return;
     }
-    resolveLocalMediaFile(url, "image", conversation, (): Promise<string> => {
-      if (stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return Promise.resolve("");
-      return new Promise<string>((resolve, reject) => {
-        downloadPreviewImageToTemp(url, resolve, (message: string): void => reject(new Error(message)));
-      });
-    }).then((path: string): void => {
+    this.resolveAndroidPreviewFile(url, stamp, conversation).then((path: string): void => {
       if (stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation) || path.length == 0) {
         onFail("");
         return;
@@ -343,12 +405,29 @@ export class ChatMediaPreview {
     const purls = this.collectChatPreviewImages();
     const pidx = purls.indexOf(url);
     const urls = pidx >= 0 ? purls : [url];
-    if (url.split("?")[0].toLowerCase().endsWith(".gif")) {
-      previewImageCompat(urls, url);
-      return;
-    }
+    const request = ++this.androidPreviewRequest;
     const stamp = getImSessionStamp();
     const conversation = this.view.session.convId.value;
+    const revision = getLocalMediaCacheRevision();
+    const current = (): boolean => request == this.androidPreviewRequest && stamp == getImSessionStamp() &&
+      revision == getLocalMediaCacheRevision() && this.view.session.isChatCurrent() && this.view.session.convId.value == conversation;
+    // 系统预览无法获知滑动后的页码，只为用户点开的那张图取本地文件。收藏仍取原址。
+    const openSystem = (): void => {
+      if (!isAuthProtectedFileUrl(url)) { previewImageCompat(urls, url); return; }
+      this.resolveAndroidPreviewFile(url, stamp, conversation).then((path: string): void => {
+        if (!current() || !this.view.session.isChatActive()) return;
+        if (path.length == 0) { previewImageCompat(urls, url); return; }
+        const display = urls.slice();
+        display[pidx >= 0 ? pidx : 0] = path;
+        previewImageCompat(display, path, true, urls, (): void => {
+          if (current()) this.view.media.onChatPreviewDisplayed(url, url, path);
+        });
+      }).catch((_error: any | null): void => { if (current() && this.view.session.isChatActive()) previewImageCompat(urls, url); });
+    };
+    if (url.split("?")[0].toLowerCase().endsWith(".gif")) {
+      openSystem();
+      return;
+    }
     const opened = openNativeImageViewer(
       urls,
       pidx >= 0 ? pidx : 0,
@@ -363,10 +442,12 @@ export class ChatMediaPreview {
         // 长按即上报（原生侧已无确认弹窗）：这里弹 uni.showActionSheet——与 uni.previewImage 长按
         // 菜单同款组件（dialogPage 为独立 Activity 窗口，Z 序在原生查看器之上）；确认后再鉴权存相册
         uni.showActionSheet({
-          itemList: [t("Mobile.ImagePreview.saveImage")],
+          itemList: [t("Mobile.ImagePreview.saveImage"), t("Mobile.Share.favorite")],
           cancelText: t("Mobile.Common.cancel"),
           success: (res): void => {
-            if (res.tapIndex == 0) {
+            if (res.tapIndex == 1) {
+              if (stamp == getImSessionStamp()) void favoriteResource(imgUrl, "", "image", true);
+            } else if (res.tapIndex == 0) {
               // toastAboveDialog=true：此时原生查看器 Dialog 仍开着，页面层 toast/loading
               // 会被盖住；反馈走系统级 Toast（position 分支），保存成功出「已保存至相册」
               savePreviewImageToAlbumInApp(imgUrl, true).then((): void => {}, (_e: any | null): void => {});
@@ -374,11 +455,22 @@ export class ChatMediaPreview {
           },
         });
       },
+      (source: string, file: string): void => {
+        if (!current() || !isAuthProtectedFileUrl(source)) return;
+        // 常规取图命中已有的 unifile 文件。原生 Fresco 直接命中时也需纳入账号缓存。
+        const cached = peekLocalChatImage(source, conversation);
+        if (cached.length > 0) {
+          this.view.media.onChatPreviewDisplayed(source, source, cached);
+          return;
+        }
+        resolveLocalMediaFile(source, "image", conversation, (): Promise<string> => Promise.resolve(file))
+          .then((path: string): void => {
+            if (current() && path.length > 0) this.view.media.onChatPreviewDisplayed(source, source, path);
+          }).catch((_error: any | null): void => {});
+      },
     );
     // 原生查看器没起来（基座未打进分块解码 aar，如标准基座调试）：回退系统预览，别让点图没反应
-    if (!opened) {
-      previewImageCompat(urls, url);
-    }
+    if (!opened) openSystem();
   }
 
   /** 打开原生查看器（点击→直接打开，不量落点）。
@@ -574,7 +666,7 @@ export class ChatMediaPreview {
     const sizeText = formatFileSize(att.size);
     // #ifdef APP
     const downloaded = isImFileDownloadedNow(att.fileName, att.url);
-    const status = downloaded ? t("Mobile.Message.fileDownloaded") : t("Mobile.Message.fileNotDownloaded");
+    const status = t(imFileCardStatusKey(att.url, downloaded));
     return sizeText.length > 0 ? `${sizeText} · ${status}` : status;
     // #endif
     // #ifndef APP
@@ -717,60 +809,34 @@ export class ChatMediaPreview {
       应用侧不代填任何登录态（站内页不认 _ticket，拼了也无用）。
       受保护文件链接仍走「打开页面」预览流（webview/浏览器无 Bearer 打不开）。 */
   handleCardLinkTap(msg: ImMsgRow): void {
-    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.view.messageActions.multiSwallow()) {
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.view.messageActions.multiGuard(msg)) return;
+    openImCardLink(msg.cardActionUrl);
+  }
+
+  async handleRepoDocLinkTap(msg: ImMsgRow, link: ImRepoDocLink): Promise<void> {
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.view.messageActions.multiSwallow()) return;
+    if (msg.status == 2 && msg.local) {
+      this.view.messageActions.handleBubbleTap(msg);
       return;
     }
-    let url = msg.cardActionUrl.trim();
-    if (url.length == 0) {
-      return;
-    }
-    const todoMark = "nuwax://todo?id=";
-    if (url.indexOf(todoMark) == 0) {
-      const todoId = url.substring(todoMark.length);
-      let todoDigits = true;
-      if (todoId.length == 0) {
-        todoDigits = false;
-      }
-      for (let i = 0; i < todoId.length; i++) {
-        const ch = todoId.charAt(i);
-        if (ch < "0" || ch > "9") {
-          todoDigits = false;
-          break;
+    const target = link.raw.startsWith("/") ? resolveRepoRequestOrigin() + link.raw : link.raw;
+    if (link.inaccessible) {
+      try {
+        const response = await apiRepoPageBySlug(link.slug, "", true, true);
+        if (!this.view.session.isChatActive()) return;
+        const data = isApiSuccess(response) ? apiResData<any>(response) : null;
+        const obj = data != null && typeof data == "object" ? data as UTSJSONObject : null;
+        const access = obj != null ? obj["myAccess"] : null;
+        const details = access != null && typeof access == "object" ? access as UTSJSONObject : null;
+        if (details != null && details["viewable"] === false) {
+          uni.showToast({ title: t("Mobile.ImDocCard.noAccess"), icon: "none" });
+          return;
         }
+      } catch (_error) {
+        if (!this.view.session.isChatActive()) return;
       }
-      if (todoDigits) {
-        uni.navigateTo({ url: "/pages/todo/todo-detail?id=" + todoId });
-      }
-      return;
     }
-    // 消息体的 actionUrl 可能是站内相对路径（如 /repo/doc/xxx，PC 端渲染时才补域名），
-    // web-view 只能加载完整地址，不补全就是白屏（此前 iPhone 白屏的根因）
-    const base = getApiBaseUrl();
-    if (url.indexOf("/") == 0 && url.indexOf("//") != 0 && base.length > 0) {
-      url = base + url;
-    }
-    if (openNativeSpaceInviteLink(url)) return;
-    // 会议邀请链接：App 内直接进会（设了密码的先填密码），不开 webview
-    if (openNativeMeetingInviteLink(url)) return;
-    // 站内会话详情链接直接跳原生 agent-detail（Android/鸿蒙；与链接段点击同理由）
-    if (openNativeHomeChatLink(url)) {
-      return;
-    }
-    if (isAuthProtectedFileUrl(url)) {
-      openAuthProtectedLinkUrl(url).catch((_e: any | null) => {
-        uni.showToast({ title: t("Mobile.Message.loadFailed"), icon: "none" });
-      });
-      return;
-    }
-    if (!url.startsWith("https://") && !url.startsWith("http://")) {
-      // 非 http(s) 协议（mailto: 等）内嵌页加载不了，交外链逻辑兜底
-      handleExternalLinkInWebview(url, t("Mobile.Message.cardViewDetail"));
-      return;
-    }
-    uni.navigateTo({
-      url:
-        `/subpackages/pages/webview/webview?url=${encodeURIComponent(url)}`,
-    });
+    if (this.view.session.isChatActive()) handleExternalLinkInWebview(target, link.title);
   }
 
   /** 纯链接文本点击：整条即链接，直接打开（微信交互）。rowPressFired 同链接附件：

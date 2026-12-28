@@ -1,0 +1,236 @@
+import { hasLoginSession } from "@/utils/authSession";
+import { apiUserInfo } from "@/servers/account";
+import { apiPersonalAgentList, PA_TYPE_ASSISTANT } from "@/servers/personalAgent";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import { isAssistantOnlyCheck, markAssistantCheckPending, peekLoginCheckPending } from "@/utils/profileSetupGate";
+import { getAuthSessionIdentity } from "@/utils/authSessionIdentity";
+import { readCachedWorkCommercialEdition } from "@/utils/workCommercial";
+import { isTenantFeatureEnabled } from "@/utils/tenantFeatures";
+import { PERSONAL_ASSISTANT_LIST } from "@/constants/home.constants";
+
+/**
+ * 「登录后引导」判定（2026-12-10 产品口径，替换原「弹窗/独立页设置昵称」逻辑）。
+ *
+ * 口径：
+ * - 昵称为空：
+ *   - 已有个人助理（paType=assistant）→ 只展示第一页（设昵称），保存后回首页；
+ *   - 没有个人助理 → 第一页 → 第二页（创建云端助理）。
+ * - 昵称不为空：
+ *   - 已有个人助理 → 直接进首页（不引导）；
+ *   - 没有个人助理 → 直接展示第二页。
+ * - 第一页「跳过」与「下一步」都往下走（有第二页时进第二页，没有则回首页）。
+ *
+ * 只有商业版（/api/tenant/config 的 workCommercialEdition === true）才走创建引导；
+ * 非商业版登录后不引导（主界面判定处会清掉标记）。
+ *
+ * 登录时置位；App 启动时也为保留登录态的会话补查助理。引导未完成时
+ * 标记保留，杀 App 重开后重新查询；判定为无需引导或引导页完成后清除。
+ * 接口失败保留标记，下次重试。
+ */
+
+/** 无需引导（判定成功：已设昵称且已有个人助理）。 */
+export const LOGIN_GUIDE_NONE = 0;
+/** 判定失败（未拿到用户信息 / 接口异常）：调用方保留标记，下次再判。 */
+export const LOGIN_GUIDE_FAILED = -1;
+/** 只有第一页：昵称为空，但已有个人助理。 */
+export const LOGIN_GUIDE_NICKNAME_ONLY = 1;
+/** 第一页 → 第二页：昵称为空且没有个人助理。 */
+export const LOGIN_GUIDE_NICKNAME_AND_ASSISTANT = 2;
+/** 直接第二页：昵称已设置且没有个人助理。 */
+export const LOGIN_GUIDE_ASSISTANT = 3;
+
+/** 资料保存完成事件（「我的」等常驻 tab 监听刷新；沿用旧事件名，避免漏改监听方）。 */
+export const LOGIN_GUIDE_COMPLETED_EVENT = "profile_setup_completed";
+
+/** 引导步骤对应的页面地址（非引导步骤返回空串）。 */
+export function loginGuideUrlForStep(step: number): string {
+  if (step == LOGIN_GUIDE_NICKNAME_ONLY) return "/pages/login-guide/login-guide?step=1&assistant=0";
+  if (step == LOGIN_GUIDE_NICKNAME_AND_ASSISTANT) return "/pages/login-guide/login-guide?step=1&assistant=1";
+  // nick=1：该分支由判定得出昵称已设置，直接进第二页
+  if (step == LOGIN_GUIDE_ASSISTANT) return "/pages/login-guide/login-guide?step=2&assistant=1&nick=1";
+  return "";
+}
+
+/** 尚未得出判定结果。 */
+const LOGIN_GUIDE_UNRESOLVED = -2;
+/** 判定结果缓存（同一次待引导会话内复用，登录成功 toast 期间即可预取好）。 */
+let cachedStep: number = LOGIN_GUIDE_UNRESOLVED;
+/**
+ * 缓存对应的会话：退出登录 / 换号后丢弃旧结果，凭据无感续期不重复判定。
+ */
+let cachedSession: string = "";
+/** 在途判定共享同一个 Promise，避免预取与页面判定重复请求/互相误判失败。 */
+let inFlightPromise: Promise<number> | null = null;
+let inFlightSession: string = "";
+/** 判定代次：reset 后旧请求的结果不再写缓存，避免跨会话串用。 */
+let resolveToken = 0;
+/** 只在当前进程中为每个登录会话补查一次，未完成时由持久标记继续重试。 */
+let checkedStartupSession: string = "";
+
+export function ensureAssistantStartupCheck(): void {
+  if (!hasLoginSession()) return;
+  const session = getAuthSessionIdentity();
+  if (session.length == 0 || session == checkedStartupSession) return;
+  checkedStartupSession = session;
+  markAssistantCheckPending();
+}
+
+function readText(value: any | null): string {
+  return value != null ? `${value}`.trim() : "";
+}
+
+/** 响应 data 中是否存在 paType=assistant 的条目（元素为 UTSJSONObject，键缺失安全回落）。 */
+export function hasAssistantAgent(dataRaw: any | null): boolean {
+  if (dataRaw == null || !Array.isArray(dataRaw)) {
+    return false;
+  }
+  const list = dataRaw as any[];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (item == null) {
+      continue;
+    }
+    const obj = item as UTSJSONObject;
+    if (readText(obj["paType"]) == PA_TYPE_ASSISTANT) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 查当前用户是否已有个人助理；接口失败返回 -1（未知）。 */
+async function queryAssistantState(session: string): Promise<number> {
+  try {
+    const paRes = await apiPersonalAgentList(PA_TYPE_ASSISTANT);
+    if (apiResCode(paRes) != SUCCESS_CODE) {
+      return -1;
+    }
+    if (getAuthSessionIdentity() != session) return -1;
+    const data = apiResData<any>(paRes);
+    // 成功响应也必须包含列表；未知数据不能当成“没有助理”触发创建。
+    if (data == null || !Array.isArray(data)) return -1;
+    uni.setStorageSync(PERSONAL_ASSISTANT_LIST, JSON.stringify(data));
+    return hasAssistantAgent(data) ? 1 : 0;
+  } catch (_e) {
+    return -1;
+  }
+}
+
+/** 真正发请求的判定逻辑（不读写缓存）。 */
+async function runResolve(session: string): Promise<number> {
+  if (!isTenantFeatureEnabled("paEnabled") || peekLoginCheckPending() != true || hasLoginSession() != true) {
+    return LOGIN_GUIDE_NONE;
+  }
+  let userRaw: UTSJSONObject | null = null;
+  try {
+    const userRes = await apiUserInfo();
+    if (apiResCode(userRes) == SUCCESS_CODE) {
+      const data = apiResData<any>(userRes);
+      userRaw = data != null ? (data as UTSJSONObject) : null;
+    }
+  } catch (_e) {
+    // 静默：引导是增强体验，接口异常不该打扰
+  }
+  if (userRaw == null) {
+    return LOGIN_GUIDE_FAILED;
+  }
+  const nickName = readText(userRaw["nickName"]);
+  if (getAuthSessionIdentity() != session) return LOGIN_GUIDE_FAILED;
+  if (!isTenantFeatureEnabled("paEnabled")) return LOGIN_GUIDE_NONE;
+  const assistantState = await queryAssistantState(session);
+  if (assistantState < 0) {
+    // 助理状态未知：不引导也不错判，保留标记下次重试
+    return LOGIN_GUIDE_FAILED;
+  }
+  const hasAssistant = assistantState == 1;
+  if (isAssistantOnlyCheck() && hasAssistant) return LOGIN_GUIDE_NONE;
+  if (nickName.length == 0) {
+    return hasAssistant ? LOGIN_GUIDE_NICKNAME_ONLY : LOGIN_GUIDE_NICKNAME_AND_ASSISTANT;
+  }
+  return hasAssistant ? LOGIN_GUIDE_NONE : LOGIN_GUIDE_ASSISTANT;
+}
+
+function startResolve(): Promise<number> {
+  const session = getAuthSessionIdentity();
+  const existing = inFlightPromise;
+  if (existing != null && inFlightSession == session) {
+    return existing;
+  }
+  resolveToken += 1;
+  const token = resolveToken;
+  inFlightSession = session;
+  const p: Promise<number> = runResolve(session)
+    .then((res: number): number => {
+      if (token == resolveToken) {
+        inFlightPromise = null;
+        inFlightSession = "";
+        if (res != LOGIN_GUIDE_FAILED && getAuthSessionIdentity() == session) {
+          cachedStep = res;
+          cachedSession = session;
+        }
+      }
+      if (!isTenantFeatureEnabled("paEnabled")) return LOGIN_GUIDE_NONE;
+      return getAuthSessionIdentity() == session ? res : LOGIN_GUIDE_FAILED;
+    })
+    .catch((_e: any | null): number => {
+      if (token == resolveToken) {
+        inFlightPromise = null;
+        inFlightSession = "";
+      }
+      return LOGIN_GUIDE_FAILED;
+    });
+  inFlightPromise = p;
+  return p;
+}
+
+/** 重置判定缓存（引导完成 / 登出 / 非商业版判定后调用，避免下次登录复用旧结果）。 */
+export function resetLoginGuideStepCache(): void {
+  resolveToken += 1;
+  cachedStep = LOGIN_GUIDE_UNRESOLVED;
+  cachedSession = "";
+  inFlightPromise = null;
+  inFlightSession = "";
+}
+
+/** 当前登录会话是否与缓存结果匹配。 */
+function cacheMatchesSession(): boolean {
+  return cachedStep != LOGIN_GUIDE_UNRESOLVED && cachedSession == getAuthSessionIdentity();
+}
+
+/**
+ * 提前预取判定结果（登录成功、引导页尚未进入时调用，把接口耗时藏在登录成功提示里）。
+ * 只发请求缓存结果，不消费标记；失败不抛错。明确非商业版不请求。
+ */
+export function prefetchLoginGuideStep(): void {
+  if (!isTenantFeatureEnabled("paEnabled") || readCachedWorkCommercialEdition() == false) return;
+  if (peekLoginCheckPending() != true || hasLoginSession() != true) return;
+  if (cacheMatchesSession() || (inFlightPromise != null && inFlightSession == getAuthSessionIdentity())) return;
+  void startResolve();
+}
+
+/**
+ * 解析本次登录应展示的引导步骤（只读判定，不消费标记）。
+ * 返回 LOGIN_GUIDE_*；失败返回 LOGIN_GUIDE_FAILED，调用方保留标记等下次 onShow 重试。
+ */
+export function resolveLoginGuideStep(): Promise<number> {
+  // 明确非商业版不走引导
+  if (!isTenantFeatureEnabled("paEnabled") || readCachedWorkCommercialEdition() == false) {
+    cachedStep = LOGIN_GUIDE_UNRESOLVED;
+    cachedSession = "";
+    return Promise.resolve(LOGIN_GUIDE_NONE);
+  }
+  if (peekLoginCheckPending() != true || hasLoginSession() != true) {
+    cachedStep = LOGIN_GUIDE_UNRESOLVED;
+    cachedSession = "";
+    return Promise.resolve(LOGIN_GUIDE_NONE);
+  }
+  if (cacheMatchesSession()) {
+    return Promise.resolve(cachedStep);
+  }
+  if (cachedStep != LOGIN_GUIDE_UNRESOLVED) {
+    // 换号 / 退出重登后残留的旧缓存：丢弃重新判定
+    resetLoginGuideStepCache();
+  }
+  return startResolve();
+}

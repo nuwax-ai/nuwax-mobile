@@ -30,6 +30,12 @@ const compiled = new Map<string, { source: string; code: string }>();
 // test:related 按调用点的第一个参数选测，递归加载也用完整路径。
 export function loadUtsClass(path: string, className: string, scope: Record<string, unknown>, platform?: string) {
   if (path === "utils/im/imChatCache.uts") scope = { ...noChatSnapshots, ...scope };
+  if (path.endsWith("/chat-avatar-source.uts") && !scope.getAvatarFailures) {
+    const getAvatarFailures = loadUtsClass("utils/im/avatarFailures.uts", "getAvatarFailures", {
+      getPersistentAuthSessionId: () => "",
+    }, platform);
+    scope = { ...scope, getAvatarFailures };
+  }
   if (path.endsWith("/chat-media.uts")) {
     scope = { ...scope, ChatAvatarSource: loadUtsClass(
       "pages/message/components/chat-view-runtime/chat-avatar-source.uts", "ChatAvatarSource", scope, platform) };

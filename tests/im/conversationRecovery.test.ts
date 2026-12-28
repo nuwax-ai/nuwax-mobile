@@ -16,8 +16,10 @@ const imageWidths = loadUtsClass("utils/im/imageWidthVariant.uts", "({ imageWidt
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avatar across list refreshes on %s", platform => {
   const resolvedIconCache = new Map();
+  const blocked = new Map<string, number>();
   const scope = {
     ...imageWidths, getApiBaseUrl, localMediaResourceKey, resolvedIconCache,
+    avatarFailures: { until: (url: string) => blocked.get(url) ?? 0 }, iconRetryAfter: new Map(),
     ImConvRow: class { avatarDisplay = ""; }, isRemoteSvgUrl: () => false,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     readString: (item, key) => item[key] ?? "", readNumber: (item, key, fallback) => item[key] ?? fallback,
@@ -34,6 +36,10 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avata
   resolvedIconCache.set(peerAvatar, "resolved");
   expect(read({ peerAvatar }, true).avatarDisplay).toBe("resolved");
   expect(read({ peerAvatar: "" }, true).avatarDisplay).toBe("");
+  const invalid = "https://cdn.example/invalid.jpg";
+  blocked.set(invalid, Date.now() + 5000);
+  expect(read({ peerAvatar: invalid }, true)).toMatchObject({ avatarFailed: true, avatarDisplay: "" });
+  expect(read({ peerAvatar: invalid + "?new" }, true).avatarFailed).toBe(false);
 });
 
 it.each(["APP-ANDROID", "APP-IOS"])("binds local avatars before the first conversation list commit on %s", platform => {
@@ -250,6 +256,7 @@ it("allows failed avatars to resolve again on a later visit without touching hea
   const row = (avatarUrl: string, avatarFailed = true) => ({ avatarUrl, avatarFailed, avatarDisplay: "old", convId: avatarUrl });
   const rows = [row("expired"), row("expired"), row("cooling"), row("healthy", false)];
   const scope = {
+    avatarFailures: { until: (url: string) => url === "cooling" ? Date.now() + 60000 : 0 },
     iconRetryAfter: new Map([["expired", Date.now()-1], ["cooling", Date.now()+60000]]),
     failedIconUrls: new Set(["expired", "cooling"]), iconLoadRetryCounts: new Map([["expired", 2]]),
     resolvedIconCache: new Map([["expired", "old"]]), releaseDisplayImageUrl: vi.fn(),
@@ -262,4 +269,54 @@ it("allows failed avatars to resolve again on a later visit without touching hea
   expect(scope.failedIconUrls).toEqual(new Set(["cooling"]));
   expect(scope.releaseDisplayImageUrl).toHaveBeenCalledOnce();
   expect(scope.iconLoadRetryCounts.has("expired")).toBe(false);
+});
+
+it("同址并发解析共享请求，解析一直失败时也能让列表和下次进入直接使用默认头像", async () => {
+  vi.useFakeTimers();
+  try {
+    const raw = "/api/user/avatar/1/missing";
+    const rows = ["a", "b"].map(convId => ({
+      convId, avatarUrl: raw, avatarDisplay: "", avatarLoaded: false, avatarFailed: false,
+    }));
+    let until = 0;
+    const fail = vi.fn(() => until = Date.now() + 600000);
+    const resolve = vi.fn(async () => "");
+    const scope = {
+      messagePageSession: "test", getImSessionStamp: () => "test", messagePageDisposed: false,
+      failedIconUrls: new Set(), renderedIconUrls: new Set(), iconRetryAfter: new Map(), resolvedIconCache: new Map(),
+      iconLoadRetryTimers: new Map(), iconLoadRetryCounts: new Map(), iconRequests: new Map(), MAX_ICON_LOAD_RETRIES: 2,
+      avatarFailures: { until: () => until, fail }, sampleAvatarResolve: vi.fn(), conversations: { value: rows },
+      scheduleConvIconRowRefresh: vi.fn(), resolveConvIconUrl: resolve, iconResolveRetryRunner: vi.fn(),
+      releaseDisplayImageUrl: vi.fn(),
+    };
+    const methods = ["resetRowsForIconRetry", "scheduleRowsResetForIconRetry", "retryIconAfterLoadError", "resolveIconInto"];
+    const body = methods.map(name => extract(name, false, utsForPlatform(source, "APP-ANDROID"))).join("\n");
+    const run = new Function(...Object.keys(scope), transformSync(body, { loader: "ts" }).code +
+      "return resolveIconInto;")(...Object.values(scope));
+    const request = () => rows.forEach(() => run(raw, vi.fn()));
+    for (const delay of [1000, 2000, 10]) {
+      request();
+      await vi.advanceTimersByTimeAsync(delay);
+    }
+    expect(fail).toHaveBeenCalledOnce();
+    expect(rows.every(row => row.avatarFailed)).toBe(true);
+    scope.failedIconUrls.clear();
+    request();
+    expect(resolve).toHaveBeenCalledTimes(3);
+
+    // 清理媒体缓存后，旧解析即使晚到也不能覆盖新请求，两处引用只释放一次。
+    until = 0;
+    const apply = vi.fn();
+    resolve.mockResolvedValueOnce("blob:old").mockResolvedValueOnce("blob:new");
+    const render = () => run(raw, apply, vi.fn());
+    render();
+    render();
+    scope.iconRequests.clear();
+    render();
+    render();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(scope.releaseDisplayImageUrl).toHaveBeenCalledExactlyOnceWith("blob:old");
+    expect(apply.mock.calls).toEqual([["blob:new"], ["blob:new"]]);
+    expect(scope.iconRequests.size).toBe(0);
+  } finally { vi.useRealTimers(); }
 });

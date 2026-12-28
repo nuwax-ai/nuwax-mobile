@@ -57,7 +57,7 @@ it("keeps bundled static avatars local in Harmony chat instead of prefixing the 
   }, "APP-HARMONY");
   const media = new Media({
     session: {
-      convId: ref("c"), myAvatar: ref(""), peerAvatar: ref(""), myAvatarFailed: ref(false),
+      convId: ref("c"), myAvatar: ref(""), peerAvatar: ref(""),
       isChatCurrent: () => true, isChatActive: () => true, isGroupLike: ref(true),
     },
     timeline: {
@@ -1220,4 +1220,16 @@ it("停稳后仅预取上方最近的有效投票，进入窗口后再交还引�
   expect(release).not.toHaveBeenCalled();
   pending.forEach(fn => fn());
   expect(release).toHaveBeenCalledOnce();
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("冷却中的头像不发起解析或回退直连，地址更新可立即加载 %s", platform => {
+  const raw = "/api/user/avatar/1/old";
+  const Avatar = loadUtsClass("pages/message/components/chat-view-runtime/chat-avatar-source.uts", "ChatAvatarSource",
+    mediaScope({ imageWidthVariant, IMAGE_AVATAR_WIDTH, getAvatarFailures: () => ({
+      until: (url: string) => url === raw ? Date.now() + 1000 : 0,
+    }) }), platform);
+  const avatar = new Avatar();
+  expect(avatar.begin(raw)).toBe(false);
+  expect(avatar.display(raw)).toBe("");
+  expect(avatar.begin("/api/user/avatar/1/new")).toBe(true);
 });

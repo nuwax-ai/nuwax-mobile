@@ -826,15 +826,18 @@ export class ChatMedia {
   private videoCoverGeneration = 0;
 
   private restoreVideoCover(row: ImMsgRow): boolean {
+    const sentLocally = row.videoLocalSource.length > 0 || (row.local && row.localPath.length > 0);
     let known = this.videoCovers.get(row.videoUrl);
     // #ifdef APP
     // 持久索引命中也只在字段变化时通知。无条件通知会重建窗口并再次进入封面恢复。
     if (known == null) {
+      // 发送中的预览仍在屏上，先让取帧队列验图。缓存副本在离窗重进时再绑定。
+      if (sentLocally && row.videoCoverUrl.length > 0) return false;
       const convId = this.view.session.convId.value;
       const cached = peekLocalVideoCover(row.videoUrl, convId);
       if (cached.length > 0) {
         known = {
-          path: cached,
+          path: cached, poster: "",
           aspect: peekLocalVideoAspect(row.videoUrl, convId, cached),
           duration: peekLocalVideoDuration(row.videoUrl, convId, cached),
         } as ChatVideoCover;
@@ -843,7 +846,8 @@ export class ChatMedia {
     // #endif
     if (known == null) return false;
     let changed = false;
-    if (known.path.length > 0 && row.videoCoverUrl != known.path) {
+    const keepPreview = sentLocally && row.videoCoverUrl.length > 0 && row.videoCoverUrl == known.poster;
+    if (!keepPreview && known.path.length > 0 && row.videoCoverUrl != known.path) {
       row.videoCoverUrl = known.path;
       changed = true;
     }
@@ -852,7 +856,6 @@ export class ChatMedia {
       changed = true;
     }
     if (known.aspect > 0) {
-      const sentLocally = row.videoLocalSource.length > 0 || (row.local && row.localPath.length > 0);
       if ((!sentLocally || row.videoAspect <= 0) && row.videoAspect != known.aspect) {
         row.videoAspect = known.aspect;
         changed = true;
@@ -899,7 +902,7 @@ export class ChatMedia {
     this.loadingVideoCoverUrl = url;
     const localSource = candidate.videoLocalSource.length > 0 ? candidate.videoLocalSource : (candidate.local ? candidate.localPath : "");
     const localCover = this.videoCovers.get(localSource);
-    const poster = localCover != null ? localCover.path : candidate.videoCoverUrl;
+    const poster = candidate.videoCoverUrl.length > 0 ? candidate.videoCoverUrl : (localCover != null ? localCover.path : "");
     const duration = localCover != null && localCover.duration > 0 ? localCover.duration : candidate.videoDuration;
     const conversation = this.view.session.convId.value;
     const current = (): boolean => generation == this.videoCoverGeneration && this.view.session.isChatCurrent() &&
@@ -1173,6 +1176,7 @@ export class ChatMedia {
       this.avatarPaintedSources.delete(oldest);
     }
     this.avatarPaintedSources.add(source);
+    this.avatars.failures.loaded(this.avatarRawOfRow(row));
     // #ifdef APP-ANDROID
     if (source.indexOf("/nuwax-media/nuwax-cache-v1-") >= 0 && this.avatarResizeQueue.size < 6) {
       const request = imageWidthVariant(this.avatarRawOfRow(row), IMAGE_AVATAR_WIDTH);
@@ -1332,7 +1336,7 @@ export class ChatMedia {
           this.resolveChatAvatarUrl(url);
         }, 400 * (wTries + 1));
       } else {
-        this.avatars.failedUrls.add(url);
+        this.avatars.markFailed(url);
         this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
       }
     }, 3000);
@@ -1383,7 +1387,7 @@ export class ChatMedia {
             // #endif
             // #ifdef APP-HARMONY
             // 一直解析不出来＝这张头像永远不会出：收口默认头像（留白不能永久空着）
-            this.avatars.failedUrls.add(url);
+            this.avatars.markFailed(url);
             this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
             // #endif
           }
@@ -1429,7 +1433,7 @@ export class ChatMedia {
           this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
           // #endif
           // #ifdef APP-HARMONY
-          this.avatars.failedUrls.add(url);
+          this.avatars.markFailed(url);
           this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
           // #endif
         }
@@ -3058,13 +3062,12 @@ export class ChatMedia {
   }
 
   avatarFailedOf(msg: ImMsgRow, _tick: number = 0): boolean {
-    if (this.view.presentation.isMine(msg)) return this.view.session.myAvatarFailed.value;
     const raw = this.avatarRawOfRow(msg);
     if (raw.length > 0) {
       if (this.avatars.displayCache.has(raw)) return false;
-      if (this.avatars.failedUrls.has(raw)) return true;
+      if (this.avatars.blocked(raw)) return true;
     }
-    return msg.avatarFailed;
+    return false;
   }
 
   handleAvatarError(msg: ImMsgRow, source: string): void {
@@ -3130,14 +3133,10 @@ export class ChatMedia {
         }, 260);
         return;
       }
-      this.avatars.failedUrls.add(raw);
     }
     // #endif
-    if (this.view.presentation.isMine(msg)) {
-      this.view.session.myAvatarFailed.value = true;
-    } else {
-      msg.avatarFailed = true;
-    }
+    // 按原地址收口，避免同一人所有消息重复失败；本人换头像也不会继承旧的失败状态。
+    this.avatars.markFailed(this.avatarRawOfRow(msg));
     // App-Android 方法绑定不收集依赖：bump 通知上方 v-if 重算，切到字母渐变兜底
     this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
   }

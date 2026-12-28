@@ -266,6 +266,7 @@
   import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
   import { getApiBaseUrl } from "@/constants/config";
   // #endif
+  import { getAvatarFailures } from "@/utils/im/avatarFailures";
   import { IMAGE_AVATAR_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
   import { setCurrentPageNavigationBarTitle } from "@/utils/system";
   import { checkPartnerAppUpdate } from "@/utils/partnerAppUpdate";
@@ -752,7 +753,7 @@
 
   // ===== 头像 / 图标展示地址解析（受保护 /api/f/ 与远程 SVG 统一经 resolveDisplayImageUrl）=====
   // 页面级正缓存 rawUrl→展示地址：onShow/WS 整表 reload 时同步命中回填，已出过的图不再闪回字母底；
-  // 负缓存按原始 URL 记忆连续失败（有限重试耗尽后由 <image> @error 记入）：
+  // 负缓存按原始 URL 记忆解析和解码的连续失败，列表和聊天页共享。
   // reload 重建行对象后继承 avatarFailed，避免重复请求。失败不代表用户未设置头像。
   // 已渲染缓存按原始 URL 记忆成功（<image> @load 记入）：reload 重建行对象后继承 avatarLoaded——
   // 行 key 不变时 Vue 复用 <image> 元素、正缓存同步回填的 src 无变化，@load 不会补发。
@@ -762,14 +763,11 @@
   const CONVERSATION_AVATAR_EDGE = IMAGE_AVATAR_WIDTH;
   let conversationAvatarGeneration = 0;
   // #endif
+  const avatarFailures = getAvatarFailures();
+  const iconRequests = new Map<string, Promise<string>>();
   const failedIconUrls = new Set<string>();
   const iconRetryAfter = new Map<string, number>();
   const renderedIconUrls = new Set<string>();
-  // 覆盖安装后的首次冷启动可能遇到 token/网络/原生网络栈尚未稳定；
-  // 受保护头像解析失败时延迟重试，避免一次瞬时失败被永久留在本页。
-  let iconResolveRetryTimer = 0;
-  let iconResolveRetryCount = 0;
-  const MAX_ICON_RESOLVE_RETRIES = 3;
   let iconResolveRetryRunner: (() => void) | null = null;
   // <image> 原生加载瞬时失败时，按原始 URL 做少量重试；真正失败后才进入负缓存。
   const iconLoadRetryTimers = new Map<string, number>();
@@ -925,23 +923,6 @@
     iconTableRefreshTimer = setTimeout(() => { runIconTableRefresh(); }, 50);
   }
 
-  function scheduleIconResolveRetry(delayMs: number = 1000): void {
-    if (iconResolveRetryTimer != 0 || iconResolveRetryCount >= MAX_ICON_RESOLVE_RETRIES) {
-      return;
-    }
-    iconResolveRetryCount += 1;
-    iconResolveRetryTimer = setTimeout(() => {
-      iconResolveRetryTimer = 0;
-      if (messagePageDisposed || messagePageSession != getImSessionStamp()) {
-        return;
-      }
-      const runner = iconResolveRetryRunner;
-      if (runner != null) {
-        runner();
-      }
-    }, delayMs);
-  }
-
   /** resolveDisplayImageUrl 回退原地址（resolved==rawUrl）时是否按失败处理（负缓存重试）。
    * App 两端：svg 已直连透传（remoteSvgImage），回退原址是直连结果而非失败——注意
    * /api/f/ 的 svg 会同时命中受保护条件，不排除就会掉进重试环导致 avatarDisplay
@@ -979,6 +960,8 @@
     // #ifdef APP-ANDROID || APP-IOS
     const cached = await resolveCachedDisplayImageUrl(requestUrl, AVATAR_DISPLAY_PX, AVATAR_DISPLAY_PX, "avatar");
     if (cached.length > 0) return cached;
+    // 动态头像刚才已走过下载与完整性检查，失败后交给逐地址退避，不立即再下载一次。
+    if (!isRemoteSvgUrl(rawUrl) && localMediaResourceKey(rawUrl, getApiBaseUrl()).startsWith("/api/user/avatar/")) return "";
     // #endif
     // #ifdef APP-HARMONY
     return await conversationAvatarThumbnails.resolve(rawUrl, async (): Promise<string> => {
@@ -1006,89 +989,6 @@
     // #endif
   }
 
-  /**
-   * 解析并回填单个头像/图标地址（apply 收可直接绑定给 <image> 的地址）。
-   * ★rows 须取自 ref 数组（响应式代理实例），异步写入才会触发渲染刷新（chat.uvue resolveRowMedia 同款）。
-   */
-  function resolveIconInto(
-    rawUrl: string,
-    apply: (resolved: string) => void,
-    onAsyncApplied: (() => void) | null = null,
-  ): void {
-    if (rawUrl.length == 0 || failedIconUrls.has(rawUrl)) {
-      return;
-    }
-    const cached = resolvedIconCache.get(rawUrl);
-    if (cached != null) {
-      apply(cached);
-      return;
-    }
-    sampleAvatarResolve("request", conversations.value.length, resolvedIconCache.size, iconLoadRetryTimers.size);
-    // #ifdef APP-HARMONY
-    const avatarGeneration = conversationAvatarGeneration;
-    // #endif
-    resolveConvIconUrl(rawUrl)
-      .then((resolved: string): void => {
-        // #ifdef APP-HARMONY
-        if (avatarGeneration != conversationAvatarGeneration) return;
-        // #endif
-        if (messagePageDisposed || messagePageSession != getImSessionStamp()) {
-          releaseDisplayImageUrl(resolved);
-          return;
-        }
-        // resolveDisplayImageUrl 在受保护资源失败时会回退原 URL。
-        // 原 URL 没有鉴权，直接绑定只会再次触发 401/error；不要把它当正缓存，
-        // 给冷启动的 token/网络初始化留出有限重试机会。
-        if (resolved.length == 0 || (resolved == rawUrl && iconResolveFallbackIsFailure(rawUrl))) {
-          // 普通受保护位图按 1/2/3 秒快速重试（svg 直连透传不进此分支）。
-          scheduleIconResolveRetry(1000);
-          return;
-        }
-        if (resolved.length > 0) {
-          resolvedIconCache.set(rawUrl, resolved);
-          apply(resolved);
-          // 仅异步路径需要：同步缓存命中与整表赋值同 tick，首帧已带上
-          if (onAsyncApplied != null) {
-            onAsyncApplied();
-          } else {
-            scheduleIconTableRefresh();
-          }
-        }
-      })
-      .catch((_e: any | null): void => {
-        // 解析器通常会把失败回退成原地址；这里保留静默兜底，
-        // 真实加载失败仍由 @error 负责落到字母/默认群图。
-      });
-  }
-
-  /** 会话/群组行批量解析（跳过已回填行，loadMore 追加后整表重调安全）。 */
-  function resolveConvRowsIcons(rows: ImConvRow[]): void {
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (row.avatarUrl.length == 0 || row.avatarDisplay.length > 0) {
-        continue;
-      }
-      resolveIconInto(row.avatarUrl, (resolved: string): void => {
-        row.avatarDisplay = resolved;
-      }, (): void => {
-        scheduleConvIconRowRefresh(row.convId);
-      });
-    }
-  }
-
-  /** 联系人行批量解析（新的伙伴申请 / 已申请 / 正常联系人三个列表共用）。 */
-  function resolveContactRowsIcons(rows: ImContactRow[]): void {
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (row.avatarUrl.length == 0 || row.avatarDisplay.length > 0) {
-        continue;
-      }
-      resolveIconInto(row.avatarUrl, (resolved: string): void => {
-        row.avatarDisplay = resolved;
-      });
-    }
-  }
-
   // 首屏和头像失败重试都走后面的分批空闲队列，避免 Android 冷启动时整页
   // 同时发起 50 条头像解析，把首个上滑手势和图片回调挤在同一帧。
 
@@ -1098,7 +998,7 @@
       if (row.avatarUrl == rawUrl) {
         row.avatarDisplay = "";
         row.avatarLoaded = false;
-        row.avatarFailed = false;
+        row.avatarFailed = failedIconUrls.has(rawUrl);
         scheduleConvIconRowRefresh(row.convId);
       }
     }
@@ -1135,6 +1035,7 @@
     if (rawUrl.length == 0 || messagePageDisposed || messagePageSession != getImSessionStamp()) {
       return;
     }
+    if (failedIconUrls.has(rawUrl)) return;
     const existingTimer = iconLoadRetryTimers.get(rawUrl);
     if (existingTimer != null) {
       return;
@@ -1142,7 +1043,11 @@
     const currentCount = iconLoadRetryCounts.get(rawUrl) ?? 0;
     if (currentCount >= MAX_ICON_LOAD_RETRIES) {
       failedIconUrls.add(rawUrl);
-      iconRetryAfter.set(rawUrl, Date.now() + 60000);
+      const until = avatarFailures.fail(rawUrl);
+      // 远程失败以共享记录为准，本地文件读取失败只在本页冷却。
+      iconRetryAfter.set(rawUrl, until > 0 ? 0 : Date.now() + 60000);
+      renderedIconUrls.delete(rawUrl);
+      scheduleRowsResetForIconRetry(rawUrl);
       return;
     }
     iconLoadRetryCounts.set(rawUrl, currentCount + 1);
@@ -1169,6 +1074,97 @@
     iconLoadRetryTimers.set(rawUrl, timer);
   }
 
+  /**
+   * 解析并回填单个头像/图标地址（apply 收可直接绑定给 <image> 的地址）。
+   * ★rows 须取自 ref 数组（响应式代理实例），异步写入才会触发渲染刷新（chat.uvue resolveRowMedia 同款）。
+   */
+  function resolveIconInto(
+    rawUrl: string,
+    apply: (resolved: string) => void,
+    onAsyncApplied: (() => void) | null = null,
+  ): void {
+    if (rawUrl.length == 0 || failedIconUrls.has(rawUrl) || iconLoadRetryTimers.has(rawUrl)) {
+      return;
+    }
+    const cached = resolvedIconCache.get(rawUrl);
+    if (cached != null) {
+      apply(cached);
+      return;
+    }
+    if (avatarFailures.until(rawUrl) > 0) return;
+    sampleAvatarResolve("request", conversations.value.length, resolvedIconCache.size, iconLoadRetryTimers.size);
+    // #ifdef APP-HARMONY
+    const avatarGeneration = conversationAvatarGeneration;
+    // #endif
+    const inFlight = iconRequests.get(rawUrl);
+    const activeRequest = inFlight ?? resolveConvIconUrl(rawUrl);
+    if (inFlight == null) iconRequests.set(rawUrl, activeRequest);
+    activeRequest
+      .then((resolved: string): void => {
+        // #ifdef APP-HARMONY
+        if (avatarGeneration != conversationAvatarGeneration) return;
+        // #endif
+        if (messagePageDisposed || messagePageSession != getImSessionStamp() || iconRequests.get(rawUrl) != activeRequest) {
+          if (inFlight == null) releaseDisplayImageUrl(resolved);
+          return;
+        }
+        // resolveDisplayImageUrl 在受保护资源失败时会回退原 URL。
+        // 原 URL 没有鉴权，直接绑定只会再次触发 401/error；不要把它当正缓存，
+        // 给冷启动的 token/网络初始化留出有限重试机会。
+        if (resolved.length == 0 || (resolved == rawUrl && iconResolveFallbackIsFailure(rawUrl))) {
+          // 解析失败没有 image 节点，不会再收到 @error。和解码失败共用逐地址重试上限。
+          if (!resolvedIconCache.has(rawUrl)) retryIconAfterLoadError(rawUrl);
+          return;
+        }
+        if (resolved.length > 0) {
+          resolvedIconCache.set(rawUrl, resolved);
+          apply(resolved);
+          // 仅异步路径需要：同步缓存命中与整表赋值同 tick，首帧已带上
+          if (onAsyncApplied != null) {
+            onAsyncApplied();
+          } else {
+            scheduleIconTableRefresh();
+          }
+        }
+      })
+      .catch((_e: any | null): void => {
+        // #ifdef APP-HARMONY
+        if (avatarGeneration != conversationAvatarGeneration) return;
+        // #endif
+        if (iconRequests.get(rawUrl) == activeRequest && !resolvedIconCache.has(rawUrl)) retryIconAfterLoadError(rawUrl);
+      }).finally((): void => {
+        if (iconRequests.get(rawUrl) == activeRequest) iconRequests.delete(rawUrl);
+      });
+  }
+
+  /** 会话/群组行批量解析（跳过已回填行，loadMore 追加后整表重调安全）。 */
+  function resolveConvRowsIcons(rows: ImConvRow[]): void {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.avatarUrl.length == 0 || row.avatarDisplay.length > 0) {
+        continue;
+      }
+      resolveIconInto(row.avatarUrl, (resolved: string): void => {
+        row.avatarDisplay = resolved;
+      }, (): void => {
+        scheduleConvIconRowRefresh(row.convId);
+      });
+    }
+  }
+
+  /** 联系人行批量解析（新的伙伴申请 / 已申请 / 正常联系人三个列表共用）。 */
+  function resolveContactRowsIcons(rows: ImContactRow[]): void {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.avatarUrl.length == 0 || row.avatarDisplay.length > 0) {
+        continue;
+      }
+      resolveIconInto(row.avatarUrl, (resolved: string): void => {
+        row.avatarDisplay = resolved;
+      });
+    }
+  }
+
   function markIconLoaded(rawUrl: string): void {
     if (rawUrl.length == 0) return;
     const timer = iconLoadRetryTimers.get(rawUrl);
@@ -1176,6 +1172,7 @@
       clearTimeout(timer);
       iconLoadRetryTimers.delete(rawUrl);
     }
+    avatarFailures.loaded(rawUrl);
     iconLoadRetryCounts.delete(rawUrl);
     iconRetryAfter.delete(rawUrl);
     failedIconUrls.delete(rawUrl);
@@ -1184,13 +1181,25 @@
   // 临时断网不应让整次登录都只显示默认头像。只在回页后放行冷却结束的会话行，
   // 仍走已有的分批解析队列，不为后台页创建轮询任务。
   function retryCooledConversationAvatars(): void {
-    if (iconRetryAfter.size == 0 || messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+    if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+    if (iconRetryAfter.size == 0 && !avatarFailures.hasEntries()) return;
     const now = Date.now();
     const rows = conversations.value;
     const retry = new Set<string>();
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       const url = row.avatarUrl;
+      if (url.length == 0 || row.avatarLoaded) continue;
+      const blockedUntil = avatarFailures.until(url);
+      if (blockedUntil > 0) {
+        if (!row.avatarFailed) {
+          row.avatarFailed = true;
+          failedIconUrls.add(url);
+          iconRetryAfter.set(url, 0);
+          scheduleConvIconRowRefresh(row.convId);
+        }
+        continue;
+      }
       const after = iconRetryAfter.get(url);
       if (after == null || after > now || !row.avatarFailed) continue;
       retry.add(url);
@@ -1231,13 +1240,19 @@
     }
     // 先复用当前页面已解析的地址，整表刷新时保留已经绘制的图片。
     if (row.avatarUrl.length > 0) {
-      const cachedDisplay = resolvedIconCache.get(row.avatarUrl);
+      const until = avatarFailures.until(row.avatarUrl);
+      if (until > 0 && !renderedIconUrls.has(row.avatarUrl)) {
+        iconRetryAfter.set(row.avatarUrl, 0);
+        failedIconUrls.add(row.avatarUrl);
+      }
+      row.avatarFailed = failedIconUrls.has(row.avatarUrl);
+      const cachedDisplay = row.avatarFailed ? null : resolvedIconCache.get(row.avatarUrl);
       if (cachedDisplay != null) {
         row.avatarDisplay = cachedDisplay;
       }
       // 鸿蒙未命中的头像统一走有并发上限的缩略图队列，避免直连鉴权失败和大图解码。
       // #ifndef APP-HARMONY
-      let bindDirectly = directAvatar && row.avatarDisplay.length == 0 && !isRemoteSvgUrl(row.avatarUrl);
+      let bindDirectly = directAvatar && !row.avatarFailed && row.avatarDisplay.length == 0 && !isRemoteSvgUrl(row.avatarUrl);
       // #ifdef APP-ANDROID || APP-IOS
       // 两端对可持久化的位图先查本地文件，其余受保护地址保留鉴权解析。
       if (isAuthProtectedFileUrl(row.avatarUrl) || localMediaResourceKey(row.avatarUrl, getApiBaseUrl()).length > 0) {
@@ -1263,7 +1278,6 @@
     // 整表 reload 重建行对象：负缓存继承失败态（失败头像不重走加载防反复闪）；
     // 已渲染缓存继承成功态（复用的 <image> 不补发 @load，防字母底重影回归）
     row.avatarLoaded = renderedIconUrls.has(row.avatarUrl);
-    row.avatarFailed = failedIconUrls.has(row.avatarUrl);
     return row;
   }
 
@@ -1550,7 +1564,7 @@
   function resolveCurrentConvRowIcon(convId: string, generation: number): void {
     if (generation != currentConvIconResolveGeneration) return;
     const row = findConvRowById(convId);
-    if (row == null || row.avatarUrl.length == 0 || row.avatarDisplay.length > 0) return;
+    if (row == null || row.avatarFailed || row.avatarUrl.length == 0 || row.avatarDisplay.length > 0) return;
     const rawUrl = row.avatarUrl;
     resolveIconInto(rawUrl, (resolved: string): void => {
       const current = findConvRowById(convId);
@@ -1596,7 +1610,7 @@
     if (currentConvIconResolveRows == rows) return;
     const convIds: string[] = [];
     for (let i = 0; i < rows.length; i++) {
-      if (rows[i].avatarUrl.length > 0 && rows[i].avatarDisplay.length == 0) {
+      if (rows[i].avatarUrl.length > 0 && rows[i].avatarDisplay.length == 0 && !rows[i].avatarFailed) {
         convIds.push(rows[i].convId);
       }
     }
@@ -4041,6 +4055,7 @@
     // #endif
     resolvedIconCache.forEach((url: string) => { releaseDisplayImageUrl(url); });
     resolvedIconCache.clear();
+    iconRequests.clear();
     failedIconUrls.clear();
     iconRetryAfter.clear();
     renderedIconUrls.clear();
@@ -4054,9 +4069,6 @@
     if (convSilentRetryTimer != 0) clearTimeout(convSilentRetryTimer);
     convSilentRetryTimer = 0;
     convSilentRetryUsed = false;
-    if (iconResolveRetryTimer != 0) clearTimeout(iconResolveRetryTimer);
-    iconResolveRetryTimer = 0;
-    iconResolveRetryCount = 0;
     iconLoadRetryTimers.forEach((timer: number) => { clearTimeout(timer); });
     iconLoadRetryTimers.clear();
     iconLoadRetryCounts.clear();
@@ -4237,6 +4249,7 @@
       // #endif
       resolvedIconCache.forEach((url: string): void => { releaseDisplayImageUrl(url); });
       resolvedIconCache.clear();
+      iconRequests.clear();
       failedIconUrls.clear();
       iconRetryAfter.clear();
       iconLoadRetryCounts.clear();
@@ -4245,7 +4258,12 @@
       for (let i = 0; i < rows.length; i++) {
         rows[i].avatarDisplay = "";
         rows[i].avatarLoaded = false;
-        rows[i].avatarFailed = false;
+        const until = avatarFailures.until(rows[i].avatarUrl);
+        rows[i].avatarFailed = until > 0;
+        if (until > 0) {
+          failedIconUrls.add(rows[i].avatarUrl);
+          iconRetryAfter.set(rows[i].avatarUrl, 0);
+        }
       }
       conversations.value = cloneConvRows(rows);
     }

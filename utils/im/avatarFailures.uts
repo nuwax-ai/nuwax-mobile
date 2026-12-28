@@ -1,0 +1,114 @@
+import { getPersistentAuthSessionId } from "@/utils/authSessionIdentity";
+import { getApiBaseUrl } from "@/constants/config";
+import { readStorageString } from "@/utils/readStorageString";
+
+// 仅记有限次重试耗尽的远端头像。保留完整查询串参与区分，但不写入地址或签名。
+const STORE = "IM_AVATAR_FAILURES_V1";
+const COOLDOWN = 10 * 60 * 1000;
+const LIMIT = 128;
+
+function avatarKey(raw: string): string {
+  let a = 1;
+  let b = 7;
+  for (let i = 0; i < raw.length; i++) {
+    a = (a * 65599 + (raw.charCodeAt(i) ?? 0)) % 2147483647;
+    b = (b * 65521 + (raw.charCodeAt(raw.length - i - 1) ?? 0)) % 2147483647;
+  }
+  return `${a}-${b}-${raw.length}`;
+}
+
+function ownerKey(): string {
+  const id = getPersistentAuthSessionId();
+  return id.length > 0 ? avatarKey(getApiBaseUrl() + "|" + id) : "";
+}
+
+export class AvatarFailures {
+  readonly owner: string;
+  private readonly entries = new Map<string, number>();
+  private timer = 0;
+
+  constructor(owner: string) {
+    this.owner = owner;
+    if (owner.length == 0) return;
+    try {
+      const saved = readStorageString(STORE).split("|");
+      if (saved[0] != owner) return;
+      const now = Date.now();
+      for (let i = 1; i < saved.length && i <= LIMIT; i++) {
+        const pair = saved[i].split(":");
+        if (pair.length != 2) continue;
+        const until = parseFloat(pair[1]);
+        if (until > now && until <= now + COOLDOWN) this.entries.set(pair[0], until);
+      }
+    } catch (_e) { /* 本地记录缺失不影响头像加载。 */ }
+  }
+
+  private save(): void {
+    if (this.timer != 0 || this.owner.length == 0) return;
+    this.timer = setTimeout((): void => {
+      this.timer = 0;
+      if (this.owner != ownerKey()) return;
+      const parts: string[] = [this.owner];
+      const now = Date.now();
+      this.entries.forEach((until: number, key: string): void => {
+        if (until > now) parts.push(key + ":" + until);
+      });
+      try {
+        if (parts.length == 1) uni.removeStorageSync(STORE);
+        else uni.setStorageSync(STORE, parts.join("|"));
+      } catch (_e) { /* 存储不可用时仍共享内存记录。 */ }
+    }, 50);
+  }
+
+  hasEntries(): boolean {
+    return this.entries.size > 0;
+  }
+
+  until(raw: string): number {
+    if (raw.length == 0 || this.entries.size == 0) return 0;
+    const key = avatarKey(raw);
+    const until = this.entries.get(key) ?? 0;
+    const now = Date.now();
+    if (until > now && until <= now + COOLDOWN) return until;
+    if (until > 0) this.entries.delete(key);
+    return 0;
+  }
+
+  fail(raw: string): number {
+    if (!raw.startsWith("/api/") && !raw.startsWith("https://") && !raw.startsWith("http://")) return 0;
+    const existing = this.until(raw);
+    if (existing > 0) return existing;
+    if (this.entries.size >= LIMIT) {
+      let first = "";
+      let earliest = Date.now() + COOLDOWN + 1;
+      this.entries.forEach((until: number, key: string): void => {
+        if (until < earliest) { earliest = until; first = key; }
+      });
+      this.entries.delete(first);
+    }
+    const until = Date.now() + COOLDOWN;
+    this.entries.set(avatarKey(raw), until);
+    this.save();
+    return until;
+  }
+
+  loaded(raw: string): void {
+    if (this.entries.size == 0 || raw.length == 0) return;
+    const key = avatarKey(raw);
+    if (!this.entries.has(key)) return;
+    this.entries.delete(key);
+    this.save();
+  }
+}
+
+let shared: AvatarFailures | null = null;
+
+// 每次创建列表或聊天窗口时绑定一次。逐行渲染不读取登录信息。
+export function getAvatarFailures(): AvatarFailures {
+  const owner = ownerKey();
+  const current = shared;
+  if (current != null && current.owner == owner && owner.length > 0) return current;
+  const next = new AvatarFailures(owner);
+  shared = next;
+  return next;
+}

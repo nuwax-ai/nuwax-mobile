@@ -282,10 +282,28 @@ Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `
 1. 选 `release`，例如填写 `1.5.0` 和 `153`。成功后在 `v1.5.0+153` 的 Release 下载 `Harmony.hap`，Actions 另存校验清单和构建记录。新包不会改变当前分发目标。
 2. 选 `select`，填要分发的已有版本号和 Build。允许选择较早提交打出的版本。任务校验 Tag、签名、有效期、当前指定设备 Profile、原生版本、资源版本及 Release 下载内容与归档的 SHA-256。通过后原子替换构建机 `~/nuwax-mobile-ci/harmony/distribution/current.json`，失败保留原选择。日志输出目标版本、来源提交和摘要。选版不构建、不创建 Tag、不改动 Release。
 
-分发记录中的 `archive` 相对 `harmony/`，对应已验签的 HAP。后续 HTTPS 服务需按该记录取包并复核摘要，生成并签署安装清单。当前未生成安装页和二维码，私有 Release 只供下载归档。仅 Profile 已登记的设备适用。覆盖更新请选用相同应用和签名、递增的 Build，切换记录不会让手机降级。
+**启用固定下载页**
+
+首次启用需准备可用的 HTTPS 入口。源站只监听构建机本机的 `127.0.0.1:18753`。例如给 `https://download.example.com/harmony/` 配置受信任证书和以下反向代理。代理在其他机器时，用内网隧道转发至构建机回环端口。请勿将 Gitea、构建机主目录或整个 `distribution/` 暴露出去。
+
+```nginx
+location /harmony/ {
+    proxy_pass http://127.0.0.1:18753/harmony/;
+    proxy_cache off;
+    proxy_set_header Range $http_range;
+    proxy_set_header If-Range $http_if_range;
+}
+```
+
+1. 在私有仓库的「设置 → Actions → 变量」新增 `HARMONY_DOWNLOAD_URL`，填完整基地址，如 `https://download.example.com/harmony/`。仅接受标准 HTTPS 域名，路径可选，支持字母、数字、下划线和连字符。自定义路径也要转到源站的 `/harmony/`。手机和构建机都要能访问该地址。保留 HEAD、Range 和 no-store 响应头，不加登录、重定向或改写响应内容。持链接者能下载 HAP，仅登记设备可安装。
+2. 在默认打包分支重新运行 `harmony / select / auto`，填写已有版本号及 Build。无需重打。流水线从已验签的 HAP 读取应用和 SDK 信息，用同一发布密钥生成并复验清单，生成和回读二维码，切换站点后从源站和 HTTPS 地址回读所有文件、完整 HAP 摘要和分片。探测失败会恢复原站和原选择。
+3. 从成功日志复制 `index.html` 的地址或 `qr.png`。只要基地址不变，后续选版继续使用这两个链接。用户用华为浏览器打开页面并确认安装。换域名后先更新变量、重新选版，再分发新二维码。
+
+没有配置变量时，首次选版仅在 `~/nuwax-mobile-ci/harmony/distribution/current.json` 保存目标。已有在线版本时缺失变量会中止选版，防止记录和网页不一致。公开的 `current.json` 只含版本、Build 和摘要。切换时正在下载旧包的设备可能需要刷新页面重试。覆盖更新需保持包名和签名一致、递增 Build，重新选择旧版本不会让手机降级。
 
 **构建机准备**
 
+- 在鸿蒙构建目录的 `manifest-tool/` 放置华为 `manifest-sign-tool-1.0.0.jar` 和配套 `lib/`。安装 macOS Command Line Tools，确保有 clang、系统 Apache 和 DevEco JBR。切换到 Runner 的登录用户，加载鸿蒙环境后，在可信的打包分支 checkout 运行一次 `bash scripts/packaging/harmony/install-origin.sh`。该命令安装用户级 LaunchAgent，需保持该用户会话在线。源站只读 `distribution/www/`，未发布时返回 404。错误日志在 `distribution/httpd-error.log`，停止命令为 `launchctl bootout "gui/$(id -u)/com.nuwax.harmony-download"`。
 - 在 `environment.sh` 添加 `harmony` 分支。独立目录 `NUWAX_CI_HOME=~/nuwax-mobile-ci/harmony`，设置 `HX_APP_ROOT`、`DEVECO_HOME`、`DEVECO_SDK_HOME`、`OHOS_SDK_HOME`、`JAVA_HOME`、`NUWAX_HARMONY_RTC_LIBRARY` 和小写无冒号的发布证书指纹 `CI_RELEASE_CERT_SHA256`。准备与锁文件一致的 RTC、HBuilderX 编译器及鸿蒙插件、DevEco 的 Hvigor、ohpm、JBR、SDK 和 pnpm。
 - 仅向仓外私有 `signing/` 配置 `local-signing/harmony-app/` 中的 `nuwax-signing-harmony.cer`、`nuwax-signing-harmony.p12`、`nuwax-signing-harmonyInternalTesting.p7b` 和 `material/`，不使用调试或商店 Profile。更新设备清单后需要重新打包，旧 Profile 的归档无法再次选中。
 - `host/` 取自同版本 HBuilderX 生成并完成 ohpm 安装的本项目鸿蒙原生工程。保留依赖相对链接，去掉构建缓存和应用 `www/`。根 `uni_modules/` 仅保留各插件的 `oh-package.json5`、`oh-package-lock.json5` 和 `oh_modules/` 相对依赖链接，根 `build-profile.json5` 转为 JSON 并清空 `app.signingConfigs`。核对原生配置、图标和插件后，在对应干净源码中执行 `PYTHONPATH=scripts/packaging python3 -c 'import harmony_ci as h; print(h.host_inputs())' > "$NUWAX_CI_HOME/host-inputs"`。变更原生输入、插件清单或升级 SDK 时重新生成宿主。任务每次重新导出应用资源和 UTS，临时工程签名，不向仓库写入凭据。

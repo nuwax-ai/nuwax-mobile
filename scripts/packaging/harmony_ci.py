@@ -160,8 +160,7 @@ def select_version(req):
                        commit=record['commit'], sha256=record['sha256'], bytes=record['bytes'],
                        archive=str(hap.relative_to(home)), asset=filename, bundleName=BUNDLE,
                        selectedByRun=os.environ['GITHUB_RUN_NUMBER'], selectedAt=int(time.time()))
-        pointer = work/'current.json'
-        pointer.write_text(json.dumps(current, indent=2) + '\n')
-        pointer.replace(dest/'current.json')
-    print(f'已指定鸿蒙分发版本 {tag}，仅保存选版记录，未发布到 HTTPS。')
+        from harmony_site import publish
+        publish(dest, work, current, hap)
+    print(f'已指定鸿蒙分发版本 {tag}')
     print(json.dumps(current))

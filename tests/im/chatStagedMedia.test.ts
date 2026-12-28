@@ -20,12 +20,16 @@ function media(path: string, kind = "image") {
 function chatHarness() {
   let id = 0;
   const ref = <T>(value: T) => ({ value });
-  const uni = { showToast: vi.fn(), navigateTo: vi.fn(), previewImage: vi.fn() };
+  const uni = {
+    showToast: vi.fn(), navigateTo: vi.fn(), previewImage: vi.fn(),
+    chooseImage: vi.fn(), getImageInfo: vi.fn(),
+  };
+  const normalizeCameraPhoto = vi.fn();
   const messages = ref<Row[]>([]);
   const media = {
     stopChatAudio: vi.fn(), pauseChatVideos: vi.fn(), chatMediaOrigins: new Map(),
     resolveRowMedia() {}, continueSentVideo: vi.fn(), resolveSentAttRemote: vi.fn(), preloadChatVideos() {},
-    localSendPreviewOf: (path: string) => path,
+    localSendPreviewOf: (path: string) => path, resolveSentImageRemote: vi.fn(),
   };
   const session = {
     convId: ref("42"), convType: ref(2), convSpaceId: ref("7"), peerUserIdFromDetail: ref("peer-1"),
@@ -62,7 +66,10 @@ function chatHarness() {
   const shared = { ref, uni, StagedImage: ChatStagedMedia, generateUUID: () => String(++id), t: (key: string) => key };
   const Attachments = loadUtsClass(
     "pages/message/components/chat-view-runtime/chat-attachments.uts", "ChatAttachments",
-    { ...shared, tCount: shared.t, computed: (read: () => unknown) => ({ get value() { return read(); } }) },
+    {
+      ...shared, normalizeCameraPhoto, ensureCameraPermission: async () => ({ granted: true }),
+      tCount: shared.t, computed: (read: () => unknown) => ({ get value() { return read(); } }),
+    },
     "APP-ANDROID",
   );
   const Delivery = loadUtsClass(
@@ -94,8 +101,33 @@ function chatHarness() {
   delivery.queueMediaRow = vi.fn(delivery.queueMediaRow.bind(delivery));
   delivery.localFileReadable = vi.fn(() => true);
   delivery.sendWithRow = vi.fn();
-  return { attachments, delivery, composer: view.composer, messages, uni, media, session, ...api };
+  return { attachments, delivery, composer: view.composer, messages, uni, media, session, normalizeCameraPhoto, ...api };
 }
+
+describe("camera image staging", () => {
+  it("previews and uploads the photo with its orientation applied", async () => {
+    const h = chatHarness();
+    h.attachments.handlePickImage("camera");
+    await Promise.resolve();
+    const options = h.uni.chooseImage.mock.calls[0][0];
+    expect(options).toMatchObject({ sourceType: ["camera"], sizeType: ["original"], count: 1 });
+    options.success({ tempFilePaths: ["/tmp/camera.jpg"] });
+    expect(h.attachments.stagedImages.value).toHaveLength(0);
+
+    const [source, done] = h.normalizeCameraPhoto.mock.calls[0];
+    expect(source).toBe("/tmp/camera.jpg");
+    const corrected = "/tmp/camera-upright.jpg";
+    done(corrected);
+    expect(h.uni.getImageInfo).toHaveBeenCalledWith(expect.objectContaining({ src: corrected }));
+    h.uni.getImageInfo.mock.calls[0][0].success({ width: 600, height: 800 });
+
+    expect(h.delivery.dispatchStagedSend("")).toBe(true);
+    expect(h.messages.value[0]).toMatchObject({ imageUrl: corrected, imageNaturalWidth: 600, imageNaturalHeight: 800 });
+    await h.delivery.mediaSendChain;
+    expect(h.uploadSingleFile).toHaveBeenCalledWith(corrected, expect.any(String), null, "camera-upright.jpg");
+    expect(h.apiImSendMediaMsg).toHaveBeenCalledOnce();
+  });
+});
 
 describe("composer send", () => {
   it("closes the plus panel when sending a selected document link", () => {

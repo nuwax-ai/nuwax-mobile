@@ -377,7 +377,8 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 进群和发送时锚点�
     for (const sending of [false, true]) {
       let offset = 400;
       const body = {
-        isConnected: true, scrollHeight: 1000, get scrollTop() { return offset; },
+        ...(platform === 'APP-HARMONY' ? { isConnected: true } : {}),
+        scrollHeight: 1000, get scrollTop() { return offset; },
         getBoundingClientRect: () => ({ top: 100, height: 600 }),
         scrollTo: (_x: number, y: number) => { offset = Math.min(y, body.scrollHeight - 600); },
       };

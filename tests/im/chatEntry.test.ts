@@ -1746,6 +1746,32 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 首批 40 条视频快速
   expect(t.shouldPullHistoryFromTop()).toBe(true);
 });
 
+it("鸿蒙历史前插保留正文锚点和安全余量，继续上滑时恢复向前一屏", () => {
+  const { timeline: t } = firstPageFixture("APP-HARMONY");
+  t.messages.value = Array.from({ length: 120 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i), msgType: "text", bodyText: "短消息", status: 1,
+  }));
+  t.listSettled.value = true;
+  t.entryUserTouched = true;
+  t.entryFollowLatest = false;
+  t.chatScrolling.value = true;
+  t.loadingOlder.value = true;
+  t.chatScrollDirection = -1;
+  t.putChatAnchorInWindow("msg-80");
+  const anchor = t.chatRowOffsets.at(80);
+  const viewport = t.chatViewport;
+  const initial = t.chatRenderWindow.value;
+  expect(t.isChatRowDetailed("80")).toBe(true);
+  expect(t.chatRowOffsets.coversViewport(initial, anchor, viewport)).toBe(true);
+  expect(anchor - t.chatRowOffsets.at(initial.start)).toBeLessThan(viewport / 2);
+  t.loadingOlder.value = false;
+  t.shouldPullHistoryFromTop();
+  t.chatLastScrollTop = anchor - 100;
+  t.updateChatWindow();
+  expect(t.chatRowOffsets.coversViewport(t.chatRenderWindow.value, anchor - 100, viewport, -1)).toBe(true);
+  expect(t.isChatRowDetailed("80")).toBe(true);
+});
+
 it("鸿蒙长文首屏翻到历史入口时只保留附近正文，折返可重新显示末条", () => {
   const { timeline: t } = firstPageFixture("APP-HARMONY");
   t.messages.value = Array.from({ length: 40 }, (_, i) => Object.assign(new ImMsgRow(), {

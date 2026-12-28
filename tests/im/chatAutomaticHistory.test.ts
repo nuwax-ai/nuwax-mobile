@@ -9,8 +9,8 @@ afterEach(() => { vi.useRealTimers(); });
 function fixture(platform: string, reply: unknown = { code: 503 }, contentId = "") {
   const apiImMessages = vi.fn(async () => reply);
   let deleteVersion = 0;
-  const preserve = vi.fn((_body: string, _row: string, done: (reason: string) => void): (() => void) | null =>
-    () => done("cancel"));
+  const preserve = vi.fn((_body: string, _row: string, done: ((reason: string) => void) | null): (() => void) | null =>
+    () => done?.("cancel"));
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports,
     uni: { ...chatTimelineImports.uni, getElementById: (id: string) => id === contentId ? {} : null },
@@ -117,14 +117,16 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])('%s 靠近顶部提前请求�
   let respond!: (value: unknown) => void;
   apiImMessages.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
   t.listSettled.value = true;
+  t.chatLastScrollTop = 3100;
   t.shouldPullHistoryFromTop();
-  t.handleChatScroll({ detail: { scrollTop: 3000, deltaY: -100 } });
+  const sign = platform === "APP-HARMONY" ? 1 : -1;
+  t.handleChatScroll({ detail: { scrollTop: 3000, deltaY: sign * 100 } });
   expect(apiImMessages.mock.calls).toEqual([["test", 10, 80]]);
-  t.handleChatScroll({ detail: { scrollTop: 400, deltaY: -100 } });
-  t.handleChatScroll({ detail: { scrollTop: 300, deltaY: -100 } });
+  t.handleChatScroll({ detail: { scrollTop: 400, deltaY: sign * 2600 } });
+  t.handleChatScroll({ detail: { scrollTop: 300, deltaY: sign * 100 } });
   expect(apiImMessages.mock.calls).toEqual([["test", 10, 80]]);
   expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
-  t.handleChatScroll({ detail: { scrollTop: 0, deltaY: -300 } });
+  t.handleChatScroll({ detail: { scrollTop: 0, deltaY: sign * 300 } });
   expect(apiImMessages).toHaveBeenCalledTimes(1);
   respond(older);
   await vi.advanceTimersByTimeAsync(0);
@@ -140,8 +142,13 @@ it.each(["停稳前", "停稳后"])("%s收到预取结果都不移动视口，�
   t.view.media = { refreshChatWindowMedia: vi.fn(), harmonyAvaHeldIds: new Set() };
   t.updateChatWindow = vi.fn();
   t.listSettled.value = true;
+  t.chatLastScrollTop = 500;
   t.shouldPullHistoryFromTop();
-  t.handleChatScroll({ detail: { scrollTop: 400, deltaY: -100 } });
+  t.handleChatScroll({ detail: { scrollTop: 600, deltaY: -100 } });
+  t.handleChatScroll({ detail: { scrollTop: 600, deltaY: 0 } });
+  expect(apiImMessages).not.toHaveBeenCalled();
+  t.handleChatScroll({ detail: { scrollTop: 400, deltaY: 200 } });
+  expect(apiImMessages).toHaveBeenCalledOnce();
   if (timing === "停稳前") respond(older);
   await vi.advanceTimersByTimeAsync(100);
   expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
@@ -151,11 +158,38 @@ it.each(["停稳前", "停稳后"])("%s收到预取结果都不移动视口，�
     await vi.advanceTimersByTimeAsync(0);
   }
   expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
-  t.handleChatScroll({ detail: { scrollTop: 0, deltaY: -400 } });
+  t.handleChatScroll({ detail: { scrollTop: 0, deltaY: 400 } });
   await vi.advanceTimersByTimeAsync(0);
   expect(t.messages.value.map(row => row.msgId)).toEqual(["9", "10"]);
   expect(apiImMessages).toHaveBeenCalledTimes(1);
   expect(preserve).toHaveBeenCalledOnce();
+});
+
+it("鸿蒙连续上翻每个游标只请求一次，前插校正和到顶后的手势不多取一页", async () => {
+  const { timeline: t, apiImMessages } = fixture("APP-HARMONY", older);
+  apiImMessages.mockResolvedValueOnce(older).mockResolvedValueOnce({
+    code: 0, data: { hasMore: false, records: [{ msgId: "8", seq: 8, convId: "test" }] },
+  });
+  t.listSettled.value = true;
+  const scroll = (top: number) => t.handleChatScroll({ detail: { scrollTop: top, deltaY: t.chatLastScrollTop - top } });
+  for (const cursor of [10, 9]) {
+    scroll(3200);
+    scroll(3150);
+    expect(apiImMessages).toHaveBeenCalledTimes(10 - cursor);
+    t.shouldPullHistoryFromTop();
+    scroll(3000);
+    scroll(2400);
+    expect(apiImMessages).toHaveBeenLastCalledWith("test", cursor, 80);
+    scroll(0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.messages.value[0].seq).toBe(cursor - 1);
+  }
+  scroll(3200);
+  t.shouldPullHistoryFromTop();
+  scroll(2000);
+  scroll(0);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(apiImMessages.mock.calls).toEqual([["test", 10, 80], ["test", 9, 80]]);
 });
 
 it("预取失败或数据版本变更时触顶重新请求", async () => {

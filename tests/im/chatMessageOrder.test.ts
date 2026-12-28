@@ -96,6 +96,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS", "H5"])(
     }, platform);
     const draft = Object.assign(new ImMsgRow(), {
       msgId: "local-me", clientMsgId: "me", local: true, status: 0, sendTime: 300,
+      msgType: "image", imageUrl: "/local/photo.jpg",
     });
     const rows = [
       Object.assign(new ImMsgRow(), { msgId: "first", seq: 3619, sendTime: 100 }),
@@ -107,7 +108,8 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS", "H5"])(
       setTimeout: vi.fn(() => 1),
     }, platform);
     const timeline = new Timeline({
-      session: { isChatActive: () => true },
+      session: { isChatActive: () => true, isGroupLike: { value: false } },
+      presentation: { isMine: (row: ImMsgRow) => row.local, dividerTimeOf: () => "" },
       media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
       gestures: { cancelChatRowPress: vi.fn() },
     });
@@ -115,10 +117,13 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS", "H5"])(
     const outbox = new Outbox({ value: "group" }, timeline.messages);
     const rendered = () => {
       timeline.putChatAnchorInWindow("chat-bottom");
-      return timeline.chatRows.value.entries.map(entry => entry.message?.msgId);
+      return timeline.chatRows.value.entries;
     };
-    expect(rendered()).toEqual(["first", "old", "local-me"]);
+    const pending = rendered();
+    expect(pending.map(entry => entry.message?.msgId)).toEqual(["first", "old", "local-me"]);
     outbox.replaceByClientMsgId(record.buildConfirmedRow({ msgId: "new", seq: 3620, sendTime: 301 }, draft));
-    expect(rendered()).toEqual(["first", "old", "new"]);
+    const confirmed = rendered();
+    expect(confirmed.map(entry => entry.message?.msgId)).toEqual(["first", "old", "new"]);
+    expect(confirmed.at(-1)?.key).toBe(pending.at(-1)?.key);
   },
 );

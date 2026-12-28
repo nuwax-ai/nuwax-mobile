@@ -39,10 +39,55 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("keeps sent local previews wh
   expect(row.imageUrl).toBe("/local/main.jpg");
   expect(attachment.url).toBe("/local/attachment.jpg");
   expect(media.scheduleChatMediaRefresh).not.toHaveBeenCalled();
+});
 
-  media.resolveSentImageRemote(row, row.imageUrl, "/api/f/main.jpg", Promise.resolve("/cache/main.jpg"));
-  await Promise.resolve();
-  expect(row.imageUrl).toBe("/cache/main.jpg");
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("keeps painted sent images visible until a replacement has decoded on %s", async (platform) => {
+  const ref = <T>(value: T) => ({ value });
+  const harmony = platform === "APP-HARMONY";
+  const localImage = "/local/main.jpg";
+  const localAttachment = "/local/attachment.jpg";
+  const remoteImage = "/api/f/main.jpg";
+  const remoteAttachment = "/api/f/attachment.jpg";
+  const cachedImage = "/cache/main.jpg";
+  const cachedAttachment = "/cache/attachment.jpg";
+  const attachment = Object.assign(new ImMsgAtt(), { url: localAttachment, loaded: true, thumbnailUrl: harmony ? "/thumb/attachment.jpg" : "" });
+  const row = Object.assign(new ImMsgRow(), {
+    local: true, msgId: "sent", imageUrl: localImage, imageLoaded: true,
+    imageThumbnailUrl: harmony ? "/thumb/main.jpg" : "", imageAtts: [attachment],
+  });
+  const Media = loadChatMedia({
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
+  }, platform);
+  const media = new Media({
+    session: { isChatCurrent: () => true, isChatActive: () => true },
+    timeline: {
+      messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), chatRenderWindow: ref({ start: 0, end: 1 }),
+      historyDiagnostics: { listInstance: "test" },
+    },
+  });
+  const refresh = vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+  vi.spyOn(media, "resolveChatImage").mockResolvedValue(cachedAttachment);
+
+  media.resolveSentImageRemote(row, localImage, remoteImage, Promise.resolve(cachedImage));
+  media.resolveSentAttRemote(row, 0, localAttachment, remoteAttachment);
+  await flushPromises();
+
+  expect([row.imageUrl, attachment.url]).toEqual([cachedImage, cachedAttachment]);
+  expect([row.imageLoaded, attachment.loaded]).toEqual([true, true]);
+  if (harmony) {
+    expect([row.imageThumbnailUrl, attachment.thumbnailUrl]).toEqual(["/thumb/main.jpg", "/thumb/attachment.jpg"]);
+    expect(refresh).not.toHaveBeenCalled();
+  } else {
+    expect([row.retainedImageUrl, attachment.retainedImageUrl]).toEqual([localImage, localAttachment]);
+    media.handleImageRenderLoaded(row, null, cachedImage);
+    expect(row.retainedImageUrl).toBe("");
+    media.handleAttImageRenderError(row, attachment, cachedAttachment);
+    expect(attachment.url).toBe(localAttachment);
+    expect(attachment.retainedImageUrl).toBe("");
+    expect(attachment.imageFailed).toBe(false);
+    expect(media.chatMediaOrigins.get(attachment.url)).toBe(remoteAttachment);
+  }
 });
 
 it("keeps bundled static avatars local in Harmony chat instead of prefixing the API origin", () => {

@@ -2214,16 +2214,8 @@ export class ChatMedia {
         if (!this.view.session.isChatCurrent()) return;
         if (resolved.length == 0 || resolved == remoteUrl) return;
         // 期间已被别的链路（WS 合并/刷新）换过地址：勿覆盖
-        if (row.imageUrl != localPreview) return;
-        // #ifdef APP-HARMONY
-        if (row.imageThumbnailUrl.length == 0) {
-          row.mediaPrepared = false;
-          row.imageLoaded = false;
-        }
-        // #endif
-        row.imageUrl = resolved;
-        // 不重置 imageLoaded：本地图已上屏且内容相同，重置会让转圈再闪一遍
-        this.scheduleChatMediaRefresh();
+        if (row.revoked || row.imageUrl != localPreview) return;
+        this.applySentImageSource(row, null, remoteUrl, resolved);
       })
       .catch((_e: any | null) => {});
   }
@@ -2243,20 +2235,47 @@ export class ChatMedia {
       .then((resolved: string) => {
         if (!this.view.session.isChatCurrent()) return;
         if (resolved.length == 0 || resolved == remoteUrl) return;
-        if (index >= row.imageAtts.length) return;
+        if (row.revoked || index >= row.imageAtts.length) return;
         const att = row.imageAtts[index];
         if (att.url != localPreview) return;
-        // #ifdef APP-HARMONY
-        if (att.thumbnailUrl.length == 0) {
-          row.mediaPrepared = false;
-          att.loaded = false;
-        }
-        // #endif
-        att.url = resolved;
-        // 同上：不重置 loaded，避免整条消息重渲时图片区闪一下
-        this.scheduleChatMediaRefresh();
+        this.applySentImageSource(row, att, remoteUrl, resolved);
       })
       .catch((_e: any | null) => {});
+  }
+
+  private applySentImageSource(row: ImMsgRow, attachment: ImMsgAtt | null, original: string, resolved: string): void {
+    const shown = this.chatPictureSource(row, attachment);
+    const failed = attachment == null ? row.imageFailed : attachment.imageFailed;
+    // #ifdef APP-HARMONY
+    // 缩略图与原址独立，已挂载的本地图继续显示。
+    if (attachment == null) row.imageUrl = resolved;
+    else attachment.url = resolved;
+    if (shown.length > 0 && !failed) return;
+    row.mediaPrepared = false;
+    if (attachment == null) {
+      row.imageThumbnailUrl = "";
+      row.imageLoaded = false;
+      row.imageFailed = false;
+    } else {
+      attachment.thumbnailUrl = "";
+      attachment.loaded = false;
+      attachment.imageFailed = false;
+    }
+    this.scheduleChatMediaRefresh();
+    // #endif
+    // #ifndef APP-HARMONY
+    if (shown == resolved) return;
+    // 新图解码期间继续显示已上屏的本地图。
+    if (attachment == null) {
+      if (row.imageLoaded && !failed) row.retainedImageUrl = shown;
+      row.imageFailed = false;
+    } else {
+      if (attachment.loaded && !failed) attachment.retainedImageUrl = shown;
+      attachment.imageFailed = false;
+    }
+    this.bindChatImageSource(row, attachment, original, resolved);
+    this.scheduleChatMediaRefresh(false);
+    // #endif
   }
 
   readonly playingAudioId = ref<string>("");
@@ -2966,6 +2985,13 @@ export class ChatMedia {
     // #endif
     // #ifndef APP-HARMONY
     const source = attachment == null ? row.imageUrl : attachment.url;
+    const retained = attachment == null ? row.retainedImageUrl : attachment.retainedImageUrl;
+    const original = this.chatMediaOrigins.get(source);
+    if (row.local && retained.length > 0 && original != null && this.chatMediaOrigins.get(retained) == original) {
+      this.bindChatImageSource(row, attachment, original, retained);
+      this.setChatPictureResult(row, attachment, false);
+      return;
+    }
     const origin = this.chatImageAkOrigins.get(source);
     if (origin == null || this.chatImageAkRetried.has(source)) {
       // The preparation task still owns the first load of a protected source.

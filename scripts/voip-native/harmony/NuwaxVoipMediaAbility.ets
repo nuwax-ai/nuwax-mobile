@@ -14,7 +14,9 @@ export default class NuwaxVoipMediaAbility extends UIAbility {
         statusBarColor: '#00000000', statusBarContentColor: '#FFFFFF',
         navigationBarColor: '#00000000', navigationBarContentColor: '#FFFFFF'
       })).catch(() => {})
-    }).catch(() => VoipBridge.finish('mediaHostFailed'))
+    }).catch(() => {
+      if (VoipBridge.mediaContext === this.context && VoipBridge.closingMediaContext !== this.context) VoipBridge.finish('mediaHostFailed')
+    })
   }
   onBackground(): void {
     VoipBridge.mediaForeground = false
@@ -23,6 +25,7 @@ export default class NuwaxVoipMediaAbility extends UIAbility {
     this.updateMediaVisibility(false)
   }
   onForeground(): void {
+    if (!VoipBridge.current && !VoipBridge.pendingIncoming) { VoipBridge.closeEndedMedia(); return }
     VoipBridge.mediaForeground = true
     VoipBridge.syncOutgoingRingtone()
     VoipBridge.listeners.forEach(callback => callback())
@@ -35,14 +38,18 @@ export default class NuwaxVoipMediaAbility extends UIAbility {
     else VoipBridge.media(JSON.stringify({ op: 'background', hidden: !foreground }))
   }
   onDestroy(): void {
+    const closing = VoipBridge.closingMediaContext === this.context
+    if (closing) VoipBridge.closingMediaContext = null
     if (VoipBridge.mediaContext !== this.context) return
     const callId = VoipBridge.current?.callId
-    if (callId && VoipBridge.mediaId === callId && VoipBridge.nativeVoiceCallId !== callId) {
-      VoipBridge.action('end')
-    }
     VoipBridge.controller = null; VoipBridge.mediaReady = false; VoipBridge.mediaContext = null
     VoipBridge.mediaVisibilityChanged = undefined
     VoipBridge.mediaForeground = false; VoipBridge.mediaContentLoaded = false
     VoipBridge.syncOutgoingRingtone()
+    if (callId && VoipBridge.mediaId === callId && VoipBridge.nativeVoiceCallId !== callId) {
+      // 主动销毁的旧窗口回调可能晚于新通话建立，不能挂断下一通。
+      if (closing) VoipBridge.showMedia()
+      else VoipBridge.action('end')
+    }
   }
 }

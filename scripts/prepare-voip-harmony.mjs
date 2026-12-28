@@ -133,6 +133,8 @@ if (!callAbility) {
 }
 // The system call UI launches this Ability after answer; it must be externally launchable.
 callAbility.exported = true;
+// 通话结束时同步移除最近任务的通话卡片，保留消息主页的任务。
+callAbility.removeMissionAfterTerminate = true;
 // 通话 Ability 是独立的全屏页。沿用主 Ability 的白色启动窗 + 图标，每次拨号都会先闪一下白屏；
 // 改成通话页底色作启动窗背景，图标换成 1×1 透明图（Harmony schema 要求 startWindowIcon 必填），
 // 这样启动窗只剩与通话页同色的底，进入拨打/接听界面不再白闪。

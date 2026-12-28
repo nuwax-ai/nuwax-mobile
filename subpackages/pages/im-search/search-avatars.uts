@@ -1,0 +1,63 @@
+import { ListAvatarCache, currentListAvatars, iconResolveFallbackIsFailure } from "@/utils/im/listAvatar";
+import { getAvatarFailures } from "@/utils/im/avatarFailures";
+import { releaseDisplayImageUrl } from "@/utils/authProtectedFileUrl";
+
+// 搜索结果按挂载行取图，避免为未展示的会话摘要、群组和其他分类下载头像。
+export class SearchAvatars {
+  private readonly list = currentListAvatars();
+  private readonly local = new ListAvatarCache();
+  readonly failures = getAvatarFailures();
+  private readonly failed = new Set<string>();
+
+  blocked(raw: string): boolean {
+    return this.failed.has(raw) || this.failures.until(raw) > 0;
+  }
+
+  cached(raw: string): string {
+    if (raw.length == 0 || !this.local.isCurrent() || this.blocked(raw)) return "";
+    const list = this.list;
+    if (list != null) {
+      const hit = list.resolved.get(raw);
+      if (hit != null) return hit;
+    }
+    return this.local.resolved.get(raw) ?? "";
+  }
+
+  // 先复用列表在途请求。借用的地址及其生命周期仍归列表所有。
+  resolve(raw: string): Promise<string> {
+    if (raw.length == 0 || !this.local.isCurrent() || this.blocked(raw)) return Promise.resolve("");
+    const list = this.list;
+    const shared = list != null ? list.requests.get(raw) : null;
+    const pending = this.local.requests.get(raw);
+    if (pending != null) return pending;
+    const task = shared ?? this.local.resolve(raw, 48);
+    const result = task.then((path: string): string => {
+      if (!this.local.isCurrent() || (shared != null && list != null && !list.isCurrent())) {
+        if (shared == null) releaseDisplayImageUrl(path);
+        return "";
+      }
+      if (path.length == 0 || (path == raw && iconResolveFallbackIsFailure(raw))) {
+        this.failed.add(raw);
+        return "";
+      }
+      if (shared == null) this.local.resolved.set(raw, path);
+      return path;
+    }).catch((_error: any | null): string => {
+      this.failed.add(raw);
+      return "";
+    }).finally((): void => {
+      this.local.requests.delete(raw);
+    });
+    this.local.requests.set(raw, result);
+    return result;
+  }
+
+  imageFailed(raw: string): void {
+    // 单行失败不污染消息列表有限重试后才写入的跨页冷却记录。
+    this.failed.add(raw);
+  }
+
+  dispose(): void {
+    this.local.dispose();
+  }
+}

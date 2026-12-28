@@ -52,6 +52,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avata
   const blocked = new Map<string, number>();
   const scope = {
     ...imageWidths, getApiBaseUrl, localMediaResourceKey, resolvedIconCache,
+    conversationAvatarUrl: loadUtsClass("utils/im/listAvatar.uts", "conversationAvatarUrl", {}, platform),
     avatarFailures: { until: (url: string) => blocked.get(url) ?? 0 }, iconRetryAfter: new Map(),
     ImConvRow: class { avatarDisplay = ""; }, isRemoteSvgUrl: () => false,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),

@@ -2216,3 +2216,19 @@ it('这些进页不走原生贴底：网络首屏、未读或跳转定位、用�
   skip('APP-HARMONY', () => {});
   vi.useRealTimers();
 });
+
+it('iOS 只在已贴底且未被用户接管的列表保护迟到的视频尺寸', () => {
+  const timeline = entryLayout('APP-IOS', () => 800, {});
+  timeline.entryFromCache.value = true;
+  timeline.scrollAnchor.value = 'chat-bottom';
+  timeline.listSettled.value = true;
+  expect(timeline.canPinVideoBottom()).toBe(true);
+  timeline.entryUserTouched = true;
+  expect(timeline.canPinVideoBottom()).toBe(false);
+  timeline.entryUserTouched = false;
+  timeline.unreadLocating = true;
+  expect(timeline.canPinVideoBottom()).toBe(false);
+  timeline.unreadLocating = false;
+  timeline.scrollAnchor.value = 'msg-4';
+  expect(timeline.canPinVideoBottom()).toBe(false);
+});

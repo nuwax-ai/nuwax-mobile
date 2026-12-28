@@ -68,6 +68,29 @@ it.each(["APP-ANDROID", "APP-HARMONY"])("%s 系统返回先收起展开输入框
   expect(closePullEntryDialog).toHaveBeenCalledExactlyOnceWith("system-back");
 });
 
+it.each(["APP-ANDROID", "APP-HARMONY"])("%s 系统返回先收起输入坞表情面板", platform => {
+  const { composer, scope } = setup(platform);
+  composer.expanded.value = false;
+  composer.panelMode.value = "emoji";
+  const Session = loadUtsClass("pages/message/components/chat-view-runtime/chat-session.uts", "ChatSession", {
+    ...scope,
+    getImSessionStamp: () => "account",
+    exitChatVideoFullscreenOnBack: () => false,
+  }, platform);
+  const closePullEntryDialog = vi.fn(() => false);
+  const session = new Session({ composer, gestures: { closePullEntryDialog } });
+
+  expect(session.onPageBackPress({ from: "navigateBack" })).toBe(false);
+  expect(composer.panelMode.value).toBe("emoji");
+  closePullEntryDialog.mockClear();
+  expect(session.onPageBackPress({ from: "backbutton" })).toBe(true);
+  expect(composer.panelMode.value).toBe("");
+  expect(composer.inputText.value).toBe("未发送的草稿");
+  expect(closePullEntryDialog).not.toHaveBeenCalled();
+  expect(session.onPageBackPress({ from: "backbutton" })).toBe(false);
+  expect(closePullEntryDialog).toHaveBeenCalledExactlyOnceWith("system-back");
+});
+
 it("Android 返回手势被输入法消费时，在确认键盘归零后收起面板", () => {
   vi.useFakeTimers();
   try {
@@ -140,7 +163,7 @@ it("iOS 由会话组件处理展开期间的左缘右滑，收起后恢复页面
     const start = (x: number, y: number) => gestures.handlePageTouchStart({ touches: [finger(x, y)] });
     const end = (x: number, y: number) => gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(x, y)] });
 
-    gestures.syncExpandedInputSwipeBack(true);
+    gestures.syncComposerSwipeBack(true);
     expect(style.disableSwipeBack).toBe(true);
     start(120, 200);
     end(220, 205);
@@ -159,8 +182,42 @@ it("iOS 由会话组件处理展开期间的左缘右滑，收起后恢复页面
     keyboard.scheduleIosKbApply(60);
     vi.advanceTimersByTime(600);
     expect(keyboard.liftPx.value).toBe(0);
-    gestures.syncExpandedInputSwipeBack(false);
+    gestures.syncComposerSwipeBack(false);
     expect(style.disableSwipeBack).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("iOS 消息区左缘返回在手势完成时收起表情面板", () => {
+  vi.useFakeTimers();
+  try {
+    const { composer, keyboard, scope } = setup("APP-IOS");
+    composer.expanded.value = false;
+    composer.panelMode.value = "emoji";
+    const style = { disableSwipeBack: false };
+    const page = {
+      getPageStyle: () => style,
+      setPageStyle: (next: Partial<typeof style>) => Object.assign(style, next),
+    };
+    const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {
+      ...scope,
+      getCurrentPages: () => [page],
+      startChatVideoBackSwipe: vi.fn(),
+      finishChatVideoBackSwipe: vi.fn(),
+      resetChatSwipeClickGuard: vi.fn(),
+      markChatSwipeClickSwallowed: vi.fn(),
+    }, "APP-IOS");
+    const gestures = new Gestures({ timeline: { shouldPullHistoryFromTop: () => false }, composer, keyboard });
+    const finger = (screenX: number) => ({ identifier: 1, screenX, screenY: 200 });
+    gestures.syncComposerSwipeBack(true);
+
+    gestures.handleBodyTouchStart({ touches: [finger(5)] });
+    expect(composer.panelMode.value).toBe("emoji");
+    expect(style.disableSwipeBack).toBe(true);
+    gestures.handleBodyTouchEnd({ touches: [], changedTouches: [finger(105)] });
+    expect(composer.panelMode.value).toBe("");
+    expect(composer.inputText.value).toBe("未发送的草稿");
   } finally {
     vi.useRealTimers();
   }

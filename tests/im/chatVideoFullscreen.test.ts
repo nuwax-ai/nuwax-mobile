@@ -42,7 +42,7 @@ function harness(platform = "android", disabled = false) {
     getImSessionStamp: () => "test-account",
   }, platformFlag);
   const session = new Session({
-    composer: { expanded: { value: false } },
+    composer: { expanded: { value: false }, closeEmojiPanel: () => false },
     gestures: { closePullEntryDialog: () => false },
   });
   const handleBack = session.onPageBackPress.bind(session);

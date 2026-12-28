@@ -25,7 +25,7 @@ function fixture(platform: string, enabled = true) {
     ref: (value: unknown) => ({ value }), watch: () => {},
     onMounted: (cb: () => void) => { mounted = cb; },
     onUnmounted: (cb: () => void) => { unmount = cb; },
-    convRowHeight: 68, sampleWindow: vi.fn(),
+    convRowHeight: 68, avatarFirst: { value: 40 }, avatarRows: { value: 11 }, sampleWindow: vi.fn(),
     conversationWindow: (count: number, top: number) => fixedImRowWindow(count, 68, 810, top),
   };
   const code = utsForPlatform(source, platform);

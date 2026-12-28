@@ -67,6 +67,8 @@ describe("IM row windows", () => {
       const top = window.start * rowHeight;
       const bottom = window.end * rowHeight;
       assert(top <= offset, `top=${top}, offset=${offset}`);
+      assert(top <= Math.max(0, offset - 0.7 * viewport));
+      assert(bottom >= Math.min(count * rowHeight, offset + 1.7 * viewport));
       assert(bottom >= offset + viewport, `bottom=${bottom}, offset=${offset}`);
       // 挂载窗口（可见行 + 步进 + 两侧缓冲）始终不超过 3 个视口的高度。
       const height = bottom - top;
@@ -80,7 +82,7 @@ describe("IM row windows", () => {
     const ids = Array.from({ length: 100 }, (_, index) => String(index));
     const slots = new ImRowSlots();
     const viewport = 800, rowHeight = 68, total = ids.length * rowHeight;
-    const initial = fixedImRowWindow(ids.length, rowHeight, viewport, 0);
+    const initial = fixedImRowWindow(ids.length, rowHeight, viewport, 0, true);
     const capacity = initial.end - initial.start;
     const offsets = Array.from({ length: 90 }, (_, i) => Math.min(i * rowHeight + 17, total - viewport));
     for (const offset of [0, ...offsets, ...offsets.reverse(), 0]) {
@@ -155,6 +157,8 @@ describe("IM row windows", () => {
         const moving = rows.range(y, view, false, sign);
         const rest = rows.range(y, view, true, sign);
         expect(rows.coversViewport(moving, y + sign * view, view)).toBe(true);
+        const ahead = sign < 0 ? y - rows.at(moving.start) : rows.at(moving.end) - y - view;
+        expect(ahead).toBeGreaterThanOrEqual(view * 1.5);
         expect(rows.at(moving.end) - rows.at(moving.start)).toBeLessThanOrEqual(3.5 * view + 640);
         expect(rest.end - rest.start).toBeLessThan(moving.end - moving.start);
       }

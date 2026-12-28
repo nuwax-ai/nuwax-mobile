@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { ConversationSnapshot, refreshedConversationOffset, sumConversationBadgeUnread } from "@/pages/message/components/conversation-list-refresh.uts";
+import { CONV_AVATAR_MARGIN } from "@/utils/im/rowWindow.uts";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex.uts";
 import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
 import { describe, expect, it, vi } from "vitest";
@@ -89,7 +90,7 @@ it.each(["APP-ANDROID", "APP-IOS"])("binds local avatars before the first conver
   };
   const scope = {
     ...imageWidths, getApiBaseUrl, localMediaResourceKey, conversations, resolvedIconCache: new Map(),
-    uni: { getWindowInfo: () => ({ windowHeight: 900 }) }, IM_DIRECTORY_ROW_HEIGHT: 67,
+    visibleConvRows: 14, CONV_AVATAR_MARGIN,
     messagePageDisposed: false, messagePageSession: "s", getImSessionStamp: () => "s", getMyUserIdSync: () => "alice",
     convLoaded: { value: false }, nextCursor: {}, convHasMore: {}, convRevision: 1, iconLoadRetryTimers: new Map(),
     readImConvCache: () => ({ records: rows, nextCursor: "" }), readConvRow: row => row,
@@ -119,7 +120,7 @@ it.each(["APP-ANDROID", "APP-IOS"])("restores visible avatars before the downloa
   const pending = new Map<string, (path: string) => void>();
   const lookupLocalMediaFile = (url: string) => new Promise<string>(resolve => pending.set(url, resolve));
   const scope = {
-    conversations, firstVisibleConvIndex: 20, messagePageVisible: { value: true },
+    conversations, visibleConvRows: 8, CONV_AVATAR_MARGIN, messagePageVisible: { value: true },
     getApiBaseUrl, localMediaResourceKey, lookupLocalMediaFile, isRemoteSvgUrl: () => false,
     ...imageWidths,
     getLocalMediaCacheRevision: () => revision, getImSessionStamp: () => "session",
@@ -128,7 +129,7 @@ it.each(["APP-ANDROID", "APP-IOS"])("restores visible avatars before the downloa
     sampleAvatarRefresh: vi.fn(), cloneConvRow: row => ({ ...row }), resolveIconInto: vi.fn(),
   };
   const nativePage = utsForPlatform(source, platform);
-  const functions = ["waitConvPageCommitPoll", "findConvRowById", "scheduleCurrentConvRowsIcons", "resolveCurrentConvRowIcon",
+  const functions = ["cancelConvAvatarWindow", "queueConvAvatarWindow", "handleWindowRestored", "waitConvPageCommitPoll", "findConvRowById", "scheduleCurrentConvRowsIcons", "resolveCurrentConvRowIcon",
     "scheduleDirtyConvIconRows", "copyConvRows", "runConvIconRowRefresh"].map(name => extract(name, false, nativePage));
   for (const name of ["waitForConvPageCommitIdle", "resolveCurrentConvRowsIcons", "restoreCachedConvIcons"]) {
     functions.push(extract(name, true, nativePage));
@@ -137,9 +138,9 @@ it.each(["APP-ANDROID", "APP-IOS"])("restores visible avatars before the downloa
   const code = transformSync(constants.concat(functions).join("\n"), { loader: "ts" }).code;
   const schedule = new Function(...Object.keys(scope), `
     const pageTouchActive = false, lastScrollEventAt = 0, convRevision = 1;
-    let currentConvIconResolveGeneration = 0, currentConvIconResolveRows = null, convIconRowRefreshTimer = 0;
+    let firstVisibleConvIndex = 20, currentConvIconResolveGeneration = 0, convAvatarWindowTimer = 0, convIconRowRefreshTimer = 0;
     ${code}
-    return scheduleCurrentConvRowsIcons;
+    return Object.assign(scheduleCurrentConvRowsIcons, { move: handleWindowRestored });
   `)(...Object.values(scope));
   vi.useFakeTimers();
   try {
@@ -162,6 +163,20 @@ it.each(["APP-ANDROID", "APP-IOS"])("restores visible avatars before the downloa
     await vi.advanceTimersByTimeAsync(40);
     expect(scope.resolvedIconCache.size).toBe(1);
     expect(scope.resolveIconInto).toHaveBeenCalled();
+    scope.resolveIconInto.mockClear();
+    pending.clear();
+    schedule.move(30);
+    schedule.move(3);
+    schedule.move(10);
+    await vi.advanceTimersByTimeAsync(1200);
+    const expected = [10,11,12,13,14,15,16,17,9,18,8,19,7,20].filter(i => i != 20).map(i => rows[i].avatarUrl);
+    expect(scope.resolveIconInto.mock.calls.map(call => call[0])).toEqual(expected);
+    expect([...pending.keys()].sort()).toEqual(expected.slice().sort());
+    scope.resolveIconInto.mockClear();
+    schedule.move(0);
+    scope.messagePageVisible.value = false;
+    await vi.advanceTimersByTimeAsync(800);
+    expect(scope.resolveIconInto).not.toHaveBeenCalled();
   } finally {
     vi.clearAllTimers();
     vi.useRealTimers();
@@ -273,16 +288,19 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
   expect(nextCursor.value).toBe("");
 
   const code = transformSync(extract("restoreConversationWindow", false, pane), { loader: "ts" }).code;
-  const updateWindow = vi.fn();
-  const restore = new Function("updateRowWindow", "refreshedConversationOffset", `
+  const avatarFirst = { value: 0 };
+  const emit = vi.fn();
+  const updateWindow = vi.fn((offset: number) => { avatarFirst.value = Math.floor(offset / 68); });
+  const restore = new Function("updateRowWindow", "refreshedConversationOffset", "emit", "avatarFirst", `
     const convRowHeight = 68, requestedScrollTop = {value: 0}, renderedScrollAnchor = {value: ""};
     let paneScrollTop = ${offset};
     ${code}
     return (rows, old) => { restoreConversationWindow(rows, old); return requestedScrollTop.value; };
-  `)(updateWindow, refreshedConversationOffset);
+  `)(updateWindow, refreshedConversationOffset, emit, avatarFirst);
   const applied = restore(conversations.value, old);
   expect(conversations.value[Math.floor(applied / 68)].convId).toBe(old[firstIndex].convId);
   expect(applied % 68).toBe(19);
+  expect(emit).toHaveBeenCalledWith("window-restored", Math.floor(applied / 68));
   expect(updateWindow).toHaveBeenLastCalledWith(applied);
   const withoutAnchor = remote.filter(row => row.convId !== old[firstIndex].convId);
   const nextApplied = restore(withoutAnchor, remote);
@@ -357,4 +375,52 @@ it("同址并发解析共享请求，解析一直失败时也能让列表和下�
     expect(apply.mock.calls).toEqual([["blob:new"], ["blob:new"]]);
     expect(scope.iconRequests.size).toBe(0);
   } finally { vi.useRealTimers(); }
+});
+
+it("连续滚动到最后一屏时只允许追加页提前提交，旧请求和全表重排仍受限", async () => {
+  const code = transformSync(extract("waitForConvPageCommitIdle", true), { loader: "ts" }).code;
+  const poll = vi.fn();
+  const wait = new Function("waitConvPageCommitPoll", `
+    const messagePageDisposed = false, messagePageVisible = { value: true }, isAppInBackground = () => false;
+    const messagePageSession = "s", getImSessionStamp = () => "s", convRevision = 1;
+    const conversations = { value: Array(500) }, visibleConvRows = 10, lastScrollEventAt = Date.now();
+    let pageTouchActive = true, firstVisibleConvIndex = 470;
+    ${code}
+    return { run: waitForConvPageCommitIdle, move: () => { firstVisibleConvIndex = 480; }, hide: () => { messagePageVisible.value = false; } };
+  `)(poll);
+  poll.mockImplementationOnce(wait.move).mockImplementationOnce(wait.hide);
+  expect(await wait.run(0, 180, -1, true)).toBe(false);
+  expect(await wait.run(1, 180, -1, true)).toBe(true);
+  expect(poll).toHaveBeenCalledTimes(1);
+  expect(await wait.run(1, 500)).toBe(false);
+  expect(poll).toHaveBeenCalledTimes(2);
+});
+
+it("鸿蒙慢网时仅占两个头像槽，反向滑动后丢弃旧窗口的待发请求", async () => {
+  const page = utsForPlatform(source, "APP-HARMONY");
+  const requests = new Map<string, boolean>();
+  const sent: string[] = [];
+  const code = transformSync(extract("resolveCurrentConvRowsIcons", true, page), { loader: "ts" }).code;
+  const run = new Function("iconRequests", "sent", `
+    const CONV_PAGE_ICON_BATCH_SIZE = 4, CONV_PAGE_ICON_BATCH_GAP_MS = 80, CONV_PAGE_BATCH_RESUME_IDLE_MS = 180;
+    const waitConvPageCommitPoll = ms => new Promise(resolve => setTimeout(resolve, ms));
+    let generation = 0;
+    const waitForConvPageCommitIdle = async (revision, ms, version) => version === generation;
+    const resolveCurrentConvRowIcon = id => { sent.push(id); iconRequests.set(id, true); };
+    ${code}
+    return ids => resolveCurrentConvRowsIcons(ids, 1, ++generation);
+  `)(requests, sent);
+  vi.useFakeTimers();
+  try {
+    const old = run(["99", "100", "101", "102"]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(sent).toEqual(["99", "100"]);
+    const current = run(["15", "16"]);
+    requests.clear();
+    await vi.advanceTimersByTimeAsync(150);
+    await Promise.all([old, current]);
+    expect(sent).toEqual(["99", "100", "15", "16"]);
+  } finally {
+    vi.useRealTimers();
+  }
 });

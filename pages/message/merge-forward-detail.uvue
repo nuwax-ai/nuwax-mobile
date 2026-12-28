@@ -22,9 +22,9 @@
       <view v-for="(it, i) in items" :key="i" class="mfd-row">
         <view class="mfd-row__avatar" :style="{ backgroundImage: avatarGradient(it.senderName) }">
           <!-- 真实头像（快照 senderAvatar；旧快照无此字段 → 渐变字母底兜底）。
-               鸿蒙受保护原址不挂节点，解析出本地 temp 后 v-if 新建才出图（avatarMountOk） -->
+               可缓存头像等本地地址准备好再挂载 -->
           <image
-            v-if="avatarMountOk(it.senderAvatar) && avatarFailedOf(it) != true"
+            v-if="avatarSrcOf(it).length > 0"
             class="mfd-row__avatar-img"
             :src="avatarSrcOf(it)"
             mode="aspectFill"
@@ -161,6 +161,7 @@
 </template>
 
 <script setup lang="uts">
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { defaultAvatarInitial, defaultAvatarToneFill } from "@/utils/im/defaultAvatar.uts";
   import { objectI18nParams } from "@/utils/i18nParams";
 
@@ -466,57 +467,24 @@
   /** 头像加载失败过的地址：不再挂 <image>，退回字母底（避免反复 @error）。 */
   const mergeAvatarFailed = new Set<string>();
 
-  /** 头像地址解析：与缩略图共用 resolveMergeImage 的缓存/在途去重管线（受保护 /api/f/ 同需换址）。 */
+  // 头像与消息图片可能来自同一文件，按头像规格独立取址，不能覆盖原图的预览地址。
+  const mergeAvatarDisplays = new Map<string, string>();
   function applyMergeAvatar(raw: string): void {
-    if (raw.length == 0 || mergeForeignLocalUrls.has(raw) || mergeImgResolved.has(raw)) {
-      return;
-    }
-    resolveMergeImage(raw, true)
-      .then((resolved: string): void => {
-        if (pageDisposed) {
-          return;
-        }
-        if (resolved.length > 0 && resolved != raw) {
-          scheduleMediaTableRefresh();
-        }
-      })
-      .catch((_e: any | null): void => {
-        // 解析失败：保留原址由 <image> 兜底（@error 后回落字母）
-      });
+    if (raw.length == 0 || mergeForeignLocalUrls.has(raw) || mergeAvatarDisplays.has(raw)) return;
+    const first = imAvatarDisplayUrl(raw, 72);
+    mergeAvatarDisplays.set(raw, first);
+    if (first.length > 0 && first != raw) return;
+    resolveImAvatarDisplay(raw, 72).then((resolved: string): void => {
+      if (pageDisposed || resolved.length == 0 || resolved == raw || resolved == first) return;
+      mergeAvatarDisplays.set(raw, resolved);
+      scheduleMediaTableRefresh();
+    });
   }
 
-  /** 模板取头像展示地址：已解析用解析值，否则原址（鸿蒙受保护原址由 avatarMountOk 挡挂载）。 */
   function avatarSrcOf(it: ImMergeItem): string {
     const raw = it.senderAvatar;
-    if (raw.length == 0) {
-      return "";
-    }
-    const cached = mergeImgResolved.get(raw);
-    return cached != null ? cached : raw;
-  }
-
-  function avatarFailedOf(it: ImMergeItem): boolean {
-    return mergeAvatarFailed.has(it.senderAvatar);
-  }
-
-  /** 头像 <image> 挂载闸门：
-   *  - 快照原值是发送端本机路径 → 跨端取不到，不挂；
-   *  - 鸿蒙（#ifdef 内）：受保护 /api/f/ 原址带不上 Bearer 必失败，且已挂节点换新 src
-   *    不重绘（[[harmony-avatar-load-refresh-loop]]）→ 解析出本地 temp 前只画字母底，
-   *    回填后由 v-if 新建节点才出图（与 mergeImgMountOk 同款）。 */
-  function avatarMountOk(raw: string): boolean {
-    if (raw.length == 0 || mergeForeignLocalUrls.has(raw)) {
-      return false;
-    }
-    // #ifdef APP-HARMONY
-    if (!isAuthProtectedFileUrl(raw)) return true;
-    // 解析结果存放在展示缓存中，快照原址保持不变。
-    const resolved = mergeImgResolved.get(raw);
-    return resolved != null && resolved.length > 0 && resolved != raw;
-    // #endif
-    // #ifndef APP-HARMONY
-    return true;
-    // #endif
+    if (raw.length == 0 || mergeForeignLocalUrls.has(raw) || mergeAvatarFailed.has(raw)) return "";
+    return mergeAvatarDisplays.get(raw) ?? imAvatarDisplayUrl(raw, 72);
   }
 
   /** 头像渲染失败：登记后整表重建，退回渐变字母底。 */

@@ -42,8 +42,8 @@ it("keeps the visible message at its reading position when older history is inse
 
 it("installs the iOS anchor after the response and before committing the older page", async () => {
   const source = readFileSync("subpackages/pages/chat-conversation-component/layers/AgentDetailService.uts", "utf8");
-  const start = source.indexOf("  async handleLoadMoreMessages(");
-  const end = source.indexOf("\n  }", start);
+  const start = source.indexOf("  private historyPrefetch:");
+  const end = source.indexOf("\n  }", source.indexOf("  async handleLoadMoreMessages("));
   const code = transformSync(`class Service { ${source.slice(start, end + 4)} }; return Service;`, { loader: "ts" }).code;
   let finish!: (response: unknown) => void;
   const api = vi.fn(() => new Promise(resolve => { finish = resolve; }));
@@ -62,12 +62,18 @@ it("installs the iOS anchor after the response and before committing the older p
     expect(service.data.messageList.value).toEqual([previous]);
     expect(readingPosition).toBe(40);
   });
+  service.prefetchOlderMessages();
+  service.prefetchOlderMessages();
+  expect(api).toHaveBeenCalledOnce();
+  expect(service.data.messageList.value).toEqual([previous]);
+  expect(service.data.isLoadingMoreMessages.value).toBe(false);
   const pending = service.handleLoadMoreMessages(anchor);
   expect(anchor).not.toHaveBeenCalled();
   readingPosition = 40; // The user moved while the request was in flight.
   finish({ code: "0000", data: [{ id: "older", index: 9, text: "older" }] });
   await pending;
   expect(anchor).toHaveBeenCalledOnce();
+  expect(api).toHaveBeenCalledOnce();
   expect(service.data.messageList.value.map((row: any) => row.id)).toEqual(["older", "current"]);
 
   service.data.hasMoreMessages.value = true;
@@ -75,4 +81,12 @@ it("installs the iOS anchor after the response and before committing the older p
   finish({ code: "0000", data: [{ id: "earliest", index: 8, text: "earliest" }] });
   await retry;
   expect(service.data.messageList.value.map((row: any) => row.id)).toEqual(["earliest", "older", "current"]);
+  service.data.hasMoreMessages.value = true;
+  service.prefetchOlderMessages();
+  const stale = service.handleLoadMoreMessages(anchor);
+  service.data.conversationId.value = 2;
+  finish({ code: "0000", data: [{ id: "stale", index: 7 }] });
+  await stale;
+  expect(anchor).toHaveBeenCalledOnce();
+  expect(service.data.messageList.value[0].id).toBe("earliest");
 });

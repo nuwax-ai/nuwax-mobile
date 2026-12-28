@@ -8,7 +8,7 @@ function setup(platform: string) {
   const base = "https://app.test";
   const imageWidthVariant = loadUtsClass("utils/im/imageWidthVariant.uts", "imageWidthVariant", { getApiBaseUrl: () => base }, platform);
   const resolveDisplayImageUrl = vi.fn(async (_url: string) => "/cache/avatar.png");
-  const api = loadUtsClass("utils/imAvatarDisplay.uts", "({ imAvatarDisplayUrl, resolveImAvatarDisplay })", {
+  const api = loadUtsClass("utils/imAvatarDisplay.uts", "({ imAvatarDisplayUrl, initialImAvatarSource, resolveImAvatarDisplay })", {
     resolveDisplayImageUrl, imageWidthVariant, IMAGE_AVATAR_WIDTH: 192, localMediaResourceKey,
     getApiBaseUrl: () => base, getLocalMediaCacheRevision: () => revision,
     getImSessionStamp: () => stamp,
@@ -82,4 +82,69 @@ it.each(["APP-ANDROID", "APP-HARMONY"])("keeps SVG rendering dimensions separate
   await s.api.resolveImAvatarDisplay("/api/f/s3/icon.svg", 96);
   expect(s.resolveDisplayImageUrl).toHaveBeenCalledTimes(2);
   expect(s.resolveDisplayImageUrl.mock.calls[0][0]).toBe("/api/f/s3/icon.svg");
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 可缓存头像首帧不直连，异步失败也不重复请求", async platform => {
+  const s = setup(platform);
+  const url = "/api/user/avatar/1/v1";
+  expect(s.api.imAvatarDisplayUrl(url, 72)).toBe("");
+  expect(s.api.initialImAvatarSource("/api/f/s3/x.jpg?ak=old", 72)).toBe("");
+  expect(s.api.imAvatarDisplayUrl("https://cdn.test/x.jpg", 72)).toBe("https://cdn.test/x.jpg");
+  expect(await s.api.resolveImAvatarDisplay(url, 72)).toBe("/cache/avatar.png");
+  expect(s.api.initialImAvatarSource(url, 88)).toBe("/cache/avatar.png");
+  s.clearCache();
+  s.resolveDisplayImageUrl.mockResolvedValueOnce(url);
+  expect(await s.api.resolveImAvatarDisplay(url, 88)).toBe("");
+  expect(await s.api.resolveImAvatarDisplay(url, 72)).toBe("");
+  expect(s.resolveDisplayImageUrl).toHaveBeenCalledTimes(2);
+});
+
+it("超出 256 项时仍保留同一账号正在解析的头像", async () => {
+  const s = setup("APP-IOS");
+  const loads = Array.from({length: 270}, (_, i) => s.api.resolveImAvatarDisplay("/api/user/avatar/" + i, 88));
+  loads.push(s.api.resolveImAvatarDisplay("/api/user/avatar/1", 72));
+  expect(new Set(await Promise.all(loads))).toEqual(new Set(["/cache/avatar.png"]));
+  expect(s.resolveDisplayImageUrl).toHaveBeenCalledTimes(270);
+});
+
+it("外站同名路径不附加本站凭证，临时失败后下次进页可重试", async () => {
+  const s = setup("APP-ANDROID");
+  const external = "https://app.test.cdn.test/api/f/s3/a.png";
+  expect(await s.api.resolveImAvatarDisplay(external, 72)).toBe(external);
+  expect(s.resolveDisplayImageUrl).not.toHaveBeenCalled();
+  const raw = "/api/user/avatar/2/v2";
+  vi.useFakeTimers();
+  try {
+    s.resolveDisplayImageUrl.mockRejectedValueOnce(new Error("offline"));
+    expect(await s.api.resolveImAvatarDisplay(raw, 72)).toBe("");
+    expect(await s.api.resolveImAvatarDisplay(raw, 72)).toBe("");
+    vi.advanceTimersByTime(11000);
+    expect(await s.api.resolveImAvatarDisplay(raw, 72)).toBe("/cache/avatar.png");
+    expect(s.resolveDisplayImageUrl).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("行复用或组件退出后忽略旧头像回填", async () => {
+  const s = setup("APP-IOS");
+  let change!: (raw: string) => void, dispose!: () => void;
+  let raw = "/api/user/avatar/old";
+  const useAvatar = loadUtsClass("hooks/useImAvatarSource.uts", "useImAvatarSource", {
+    ...s.api, IMAGE_AVATAR_WIDTH: 192, ref: value => ({ value }),
+    watch: (source, callback) => { change = callback; change(source()); },
+    onUnmounted: callback => { dispose = callback; },
+  }, "APP-IOS");
+  let finish!: (value: string) => void;
+  s.resolveDisplayImageUrl.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const display = useAvatar(() => raw, 72);
+  expect(display.value).toBe("");
+  change(raw = "/static/new.jpg");
+  finish("/cache/old.jpg");
+  await s.api.resolveImAvatarDisplay("/api/user/avatar/old", 72);
+  expect(display.value).toBe("/static/new.jpg");
+  change(raw = "/api/user/avatar/other");
+  dispose();
+  await s.api.resolveImAvatarDisplay(raw, 72);
+  expect(display.value).toBe("");
 });

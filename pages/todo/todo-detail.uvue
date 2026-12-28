@@ -505,8 +505,7 @@
   import { downloadFileInApp } from "@/subpackages/utils/fileTree.uts";
   // #endif
   import { isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl.uts";
-  import { isBundledStaticPath, resolveBundledStaticUrl } from "@/utils/remoteSvgImage";
-  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+  import { initialImAvatarSource, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   // #ifndef APP
   import { openRemoteFileUrl } from "@/utils/authProtectedFileUrl.uts";
   // #endif
@@ -695,7 +694,7 @@
   const submitRemarks = ref<TodoSubmitRemark[]>([]);
   /** 提交人头像加载失败的 userId：回落到名称首字。 */
   const submitPeople = ref<number>(0);
-  /** 原始地址 → 本次进入下载的临时文件路径（每次进入重新下载，路径唯一）。 */
+  /** 提交人头像的原始地址与展示地址分开保存。 */
   const submitAvatarDisplays = new Map<string, string>();
   /** 在途去重：同一原始地址只发起一次下载。 */
   const submitAvatarPending = new Set<string>();
@@ -1049,68 +1048,31 @@
     return ready.value && groupConvId.value.length > 0;
   });
 
-  /**
-   * 提交行头像展示地址：本次进入下载的临时文件路径；下载完成前透传原始地址。
-   * 鸿蒙 runtime 对已加载过的远程 URL 不再派发 <image> 可见化回调（只走 @load
-   * 分支，节点停在 Hidden）——首次进入正常、再次进入灰框的根因。每次进入都
-   * 重新下载成唯一临时路径，runtime 视为全新图片，行为与首次进入等价。
-   */
   function submitAvatarDisplay(raw: string): string {
-    if (raw.length == 0) {
-      return "";
-    }
-    const hit = submitAvatarDisplays.get(raw);
-    if (hit != null) {
-      return hit;
-    }
-    return raw;
-  }
-
-  /** 任意远程头像下载：落临时文件，路径每次下载都唯一（runtime 视为全新图片）。 */
-  function downloadAvatarToTempFile(url: string): Promise<string> {
-    return new Promise<string>((resolvePromise, rejectPromise) => {
-      uni.downloadFile({
-        url: url,
-        success: (res) => {
-          if (res.statusCode == 200 && res.tempFilePath.length > 0) {
-            resolvePromise(res.tempFilePath);
-          } else {
-            const reason = "download statusCode " + `${res.statusCode}`;
-            rejectPromise(new Error(reason));
-          }
-        },
-        fail: (err) => {
-          rejectPromise(new Error(err != null && err.errMsg != null ? `${err.errMsg}` : "download fail"));
-        },
-      });
-    });
+    return submitAvatarDisplays.get(raw) ?? initialImAvatarSource(raw, ASSIGNEE_AVATAR_SIZE);
   }
 
   async function resolveOneSubmitAvatar(raw: string): Promise<void> {
-    try {
-      const tempPath = await downloadAvatarToTempFile(raw);
-      if (tempPath.length > 0 && tempPath != raw) {
-        submitAvatarDisplays.set(raw, tempPath);
-        submitAvatarTick.value++;
-      }
-    } catch (_e) {
-      // 下载失败保持原地址绑定
+    const display = await resolveImAvatarDisplay(raw, ASSIGNEE_AVATAR_SIZE);
+    if (display.length > 0 && display != raw) {
+      submitAvatarDisplays.set(raw, display);
+      submitAvatarTick.value++;
     }
   }
 
-  /** 为参与人原始头像批量换链；在途去重，完成写缓存并 bump tick 让 computed 重算。 */
+  function queueSubmitAvatar(raw: string): void {
+    if (raw.length == 0 || submitAvatarDisplays.has(raw) || submitAvatarPending.has(raw)) return;
+    submitAvatarPending.add(raw);
+    void resolveOneSubmitAvatar(raw).then((): void => {
+      submitAvatarPending.delete(raw);
+    });
+  }
+
+  // 创建人等提交者可能不在参与人中，三处来源按原址去重。
   function resolveSubmitAvatars(): void {
-    const current = people.value;
-    for (let i = 0; i < current.length; i++) {
-      const raw = current[i].avatar;
-      if (raw.length == 0 || submitAvatarDisplays.has(raw) || submitAvatarPending.has(raw)) {
-        continue;
-      }
-      submitAvatarPending.add(raw);
-      void resolveOneSubmitAvatar(raw).then((): void => {
-        submitAvatarPending.delete(raw);
-      });
-    }
+    for (let i = 0; i < people.value.length; i++) queueSubmitAvatar(people.value[i].avatar);
+    for (let i = 0; i < submitFiles.value.length; i++) queueSubmitAvatar(submitFiles.value[i].avatar);
+    for (let i = 0; i < submitRemarks.value.length; i++) queueSubmitAvatar(submitRemarks.value[i].avatar);
   }
 
   /** 提交区摘要：文件数与提交人数。 */
@@ -1388,21 +1350,7 @@
 
   /** 首绑地址：与分享弹窗「转发给」同口径。鸿蒙受保护地址先空着，等换链后再绑真图。 */
   function assigneeAvatarInitialDisplay(raw: string): string {
-    if (raw.length == 0) {
-      return "";
-    }
-    let display = imAvatarDisplayUrl(raw, ASSIGNEE_AVATAR_SIZE);
-    let directBind = raw.length > 0;
-    // #ifdef APP-HARMONY
-    // 与伙伴页一致：鸿蒙不把受保护地址直接绑给 image，等换成可展示地址后再显示。
-    if (isAuthProtectedFileUrl(raw)) {
-      directBind = false;
-    }
-    // #endif
-    if (directBind) {
-      display = isBundledStaticPath(raw) ? resolveBundledStaticUrl(raw) : resolveAuthProtectedFileFetchUrl(raw);
-    }
-    return display;
+    return initialImAvatarSource(raw, ASSIGNEE_AVATAR_SIZE);
   }
 
   /** 责任人芯片当前可绑的展示地址。模板通过 assigneePreview / assigneeChips 订阅 tick。 */
@@ -2912,9 +2860,9 @@
     people.value = nextPeople;
     // 参与人头像为 AK 签名远程地址：换链成本地文件后绑定（鸿蒙二次进入远程缓存
     // 会丢 <image> 可见化回调，本地文件稳定）；完成写缓存并回填
-    resolveSubmitAvatars();
     submitFiles.value = nextFiles;
     submitRemarks.value = nextRemarks;
+    resolveSubmitAvatars();
     submitPeople.value = submittedNames.length;
     isCreator.value = myId.length > 0 && creatorId == myId;
     isParticipant.value = mineJoined;

@@ -51,7 +51,7 @@
       </view>
       <template v-else>
         <view :style="rowWindow.beforeStyle" />
-        <view v-for="conv in visibleConversations" :key="conversationSlotKey(conv.convId)">
+        <view v-for="(conv, index) in visibleConversations" :key="conversationSlotKey(conv.convId)">
           <view
             :id="`row-${conv.convId}`"
             class="chat-item"
@@ -70,7 +70,7 @@
             <view class="chat-item__row">
               <conv-row-item
                 :conv="conv"
-                :avatar-active="pageActive"
+                :avatar-active="pageActive && avatarInWindow(rowWindow.start + index)"
                 @avatar-loaded="emitAvatarLoaded(conv)"
                 @avatar-error="emitAvatarError(conv)"
               />
@@ -97,7 +97,7 @@
   import { MESSAGE_SHELL_OWNER } from "@/utils/diagnostics/messageNavigation";
   import { ConversationViewport, measureConversationViewport, recordConversationViewport } from "./conversation-viewport";
   // #endif
-  import { fixedImRowWindow, IM_DIRECTORY_ROW_HEIGHT, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
+  import { CONV_AVATAR_MARGIN, fixedImRowWindow, IM_DIRECTORY_ROW_HEIGHT, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
   // #ifdef APP-HARMONY
   import { chatForegroundPressure } from "@/utils/im/chatFlushPressure";
   // #endif
@@ -119,6 +119,7 @@
     retry: [];
     scroll: [firstVisibleIndex: number];
     "scroll-lower": [];
+    "viewport-rows": [count: number];
     "window-restored": [firstVisibleIndex: number];
     "pull-gesture-start": [];
     "pull-gesture-move": [distance: number];
@@ -193,13 +194,19 @@
   // #ifndef APP-HARMONY
   const ROW_MENU_LOCK_SCROLL = true;
   // #endif
-  /** 距列表底部约一屏前触发下一页预取；回包是否上屏由父页面的滚动空闲提交控制。 */
-  const CONV_PREFETCH_THRESHOLD_PX = 800;
   let paneScrollTop = 0;
   // 头像和内边距沿用目录行高，额外计入底部 1px 分割线。
   const convRowHeight = IM_DIRECTORY_ROW_HEIGHT + 1;
   const convRowStyle = "height: " + convRowHeight + "px; box-sizing: border-box;";
   const viewportHeight = uni.getWindowInfo().windowHeight;
+  // 一页 50 行，最远提前半页预取，避免大屏持续触发翻页。
+  const CONV_PREFETCH_THRESHOLD_PX = Math.min(25 * convRowHeight, Math.max(800, Math.ceil(viewportHeight * 1.75)));
+  const avatarFirst = ref<number>(0);
+  const avatarRows = ref<number>(Math.ceil(viewportHeight / convRowHeight) + 1);
+  function avatarInWindow(index: number): boolean {
+    return index >= avatarFirst.value - CONV_AVATAR_MARGIN &&
+      index < avatarFirst.value + avatarRows.value + CONV_AVATAR_MARGIN;
+  }
   // 只在原有滚动、刷新和定位时读取压力状态，后台收到内存告警不额外触发渲染。
   function conversationWindow(count: number, offset: number): ImRowWindow {
     let compact = false;
@@ -225,6 +232,7 @@
 
   function updateRowWindow(offset: number): void {
     const count = props.conversations.length;
+    avatarFirst.value = Math.floor(offset / convRowHeight);
     const next = conversationWindow(count, offset);
     const previous = rowWindow.value;
     if (next.start == previous.start && next.end == previous.end && next.afterStyle == previous.afterStyle) return;
@@ -241,6 +249,7 @@
     if (target == oldOffset) return;
     renderedScrollAnchor.value = "";
     paneScrollTop = target;
+    emit("window-restored", avatarFirst.value);
     if (requestedScrollTop.value != target) {
       requestedScrollTop.value = target;
     } else {
@@ -257,6 +266,7 @@
     if (index < 0) return;
     paneScrollTop = index * convRowHeight;
     updateRowWindow(paneScrollTop);
+    emit("window-restored", avatarFirst.value);
     nextTick((): void => {
       if (props.scrollAnchor == anchor) renderedScrollAnchor.value = anchor;
     });
@@ -316,6 +326,14 @@
     const sample = measureConversationViewport(paneElement.value, paneBody.value, props.conversations.length,
       range.start, range.end, paneScrollTop, convRowHeight);
     recordConversationViewport(stage, shellOwner, props.instanceId, paneElement.value, sample);
+    // 复用稳定布局的测量值，滚动事件不读原生布局。额外一行覆盖首尾残行。
+    if (sample.state == "ok" && sample.height > 0) {
+      const count = Math.ceil(sample.height / convRowHeight) + 1;
+      if (avatarRows.value != count) {
+        avatarRows.value = count;
+        emit("viewport-rows", count);
+      }
+    }
     if (sample.state == "ok" || sample.state == "empty" || stage == "after_restore") return;
     if (previous == null) {
       // 转场首帧、定位锚点和列表重排可能短暂错位，只在稳定后修正。

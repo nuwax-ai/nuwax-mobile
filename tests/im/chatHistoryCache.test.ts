@@ -20,6 +20,7 @@ function fixture(interleaved = false) {
   if (interleaved) [original[200].sendTime, original[219].sendTime] = [219, 200];
   const messages = { value: original.slice().sort((a, b) => a.sendTime - b.sendTime) };
   const chatScrolling = { value: false };
+  const chatRenderProtected = { value: false };
   const session = { isChatActive: () => true, convId: { value: "conversation" } };
   const fetchPage = vi.fn(async (_convId: string, before: number, limit: number) => ({
     records: original.filter(row => row.seq < before).slice(-limit).map(row => ({ ...row, convId: "conversation" })),
@@ -28,7 +29,7 @@ function fixture(interleaved = false) {
   const cache = new Cache({
     session,
     timeline: {
-      messages, chatScrolling, applyHistoryRowBodies: (changes: Map<number, ImMsgRow>) => {
+      messages, chatScrolling, chatRenderProtected, applyHistoryRowBodies: (changes: Map<number, ImMsgRow>) => {
         changes.forEach((row, index) => { messages.value[index] = row; });
       }, chatRowIndices: new Map(messages.value.map((row, i) => [row.msgId, i])),
       isChatVideoPinned: () => false,
@@ -44,7 +45,7 @@ function fixture(interleaved = false) {
     await vi.runAllTimersAsync();
     expect(cache.measurements()).toContain("resident_rows=" + messages.value.filter(row => row.historyReservedHeight <= 0).length + " ");
   };
-  return { cache, move, fetchPage, original, messages, session, chatScrolling };
+  return { cache, move, fetchPage, original, messages, session, chatScrolling, chatRenderProtected };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -71,7 +72,8 @@ it("bounds resident history and restores the same messages through three 500-row
 });
 
 it("restores a time-ordered page whose highest sequence is not the last row", async () => {
-  const { move, fetchPage, messages, original, chatScrolling } = fixture(true);
+  const { move, fetchPage, messages, original, chatScrolling, chatRenderProtected } = fixture(true);
+  chatRenderProtected.value = true;
   await move(488);
   fetchPage.mockClear();
   chatScrolling.value = true;
@@ -81,16 +83,20 @@ it("restores a time-ordered page whose highest sequence is not the last row", as
   expect(messages.value[219].bodyText).toBe(original[200].bodyText);
 });
 
-it("restores the moving window first and waits for scroll idle before prefetching adjacent pages", async () => {
+it("滚动中先恢复当前窗口和滑动方向的相邻页，停稳再补另一侧", async () => {
   const { cache, move, fetchPage, messages, chatScrolling } = fixture();
   await move(488);
   fetchPage.mockClear();
   chatScrolling.value = true;
   await move(200);
   expect(messages.value[200].bodyText).toBe("body 200");
-  expect(messages.value[180].historyReservedHeight).toBeGreaterThan(0);
+  expect(messages.value[180].bodyText).toBe("body 180");
   expect(messages.value[220].historyReservedHeight).toBeGreaterThan(0);
-  expect(fetchPage).toHaveBeenCalledTimes(1);
+  expect(fetchPage).toHaveBeenCalledTimes(2);
+  await move(209);
+  expect(messages.value[240].historyReservedHeight).toBeGreaterThan(0);
+  await move(220);
+  expect(messages.value[240].bodyText).toBe("body 240");
 
   chatScrolling.value = false;
   cache.update(new ImRowWindow(200, 212, 0, 0));

@@ -1303,3 +1303,32 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("单聊预取和群成员首�
   expect(load).not.toHaveBeenCalled();
   if (platform === "APP-HARMONY") expect(media.chatThumbnailCacheSize()).toBe(2);
 });
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 停稳后交替预取两侧图片，跳过本地命中并遵守内存保护", async platform => {
+  const ref = <T>(value: T) => ({ value });
+  const Media = loadChatMedia({
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
+    peekLocalChatImage: (url: string) => url.includes("/8.jpg") ? "/cached" : "",
+  }, platform);
+  const rows = Array.from({ length: 36 }, (_, i) => Object.assign(new ImMsgRow(), { imageUrl: "/api/f/s3/" + i + ".jpg" }));
+  const timeline = {
+    historyDiagnostics: { listInstance: "test" }, chatScrolling: ref(false), chatRenderProtected: ref(true),
+    messages: ref(rows), chatRenderWindow: ref({ start: 10, end: 15 }),
+  };
+  const media = new Media({ session: { isChatActive: () => true, convId: ref("c") }, timeline });
+  const fetch = vi.spyOn(media, "resolveChatImage").mockResolvedValue("");
+  media.prefetchChatPictures();
+  expect(fetch).not.toHaveBeenCalled();
+  timeline.chatRenderProtected.value = false;
+  media.prefetchChatPictures();
+  media.prefetchChatPictures();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await flushPromises();
+  const urls = fetch.mock.calls.map(call => call[0]);
+  expect(urls.slice(0, 3)).toEqual([9, 15, 16].map(i => "/api/f/s3/" + i + ".jpg?w=448"));
+  expect(urls).not.toContain("/api/f/s3/8.jpg?w=448");
+  expect(urls).toHaveLength(11); // 两侧共 12 行，1 行已缓存
+  expect(urls).not.toContain("/api/f/s3/21.jpg?w=448");
+  expect(new Set(urls).size).toBe(urls.length);
+});

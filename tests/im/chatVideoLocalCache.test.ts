@@ -63,7 +63,7 @@ function setup(platform: string, complete = false, overrides: Record<string, unk
       scheduleChatUiTimeout: timer, cancelChatUiTimeout: vi.fn() },
     gestures: { rowPressFired: false, pageTapSwallowed: () => false },
     messageActions: { multiGuard: () => false },
-    timeline: { historyDiagnostics: { listInstance: "test" }, chatScrolling: ref(false), chatRenderWindow: ref({ start: 0, end: 1 }) },
+    timeline: { historyDiagnostics: { listInstance: "test" }, chatScrolling: ref(false), chatRenderProtected: ref(false), chatRenderWindow: ref({ start: 0, end: 1 }) },
   });
   media.stopChatAudio = vi.fn();
   media.scheduleChatMediaRefresh = vi.fn();
@@ -250,7 +250,7 @@ it("discards a cover completed after chat release", async () => {
     deleteVideoCover: remove, releaseDisplayImageUrl: vi.fn(), isAuthProtectedFileUrl: () => true,
   }, "APP-ANDROID");
   const media = new Media({ session: { convId: ref("g"), isChatCurrent: () => true, isChatActive: () => true },
-    timeline: { messages: ref([row]), chatRenderWindow: ref({ start: 0, end: 1 }), chatScrolling: ref(false),
+    timeline: { messages: ref([row]), chatRenderWindow: ref({ start: 0, end: 1 }), chatScrolling: ref(false), chatRenderProtected: ref(false),
       historyDiagnostics: { listInstance: "test" } } });
   media.scheduleChatMediaRefresh = vi.fn();
   media.refreshVideoCovers();

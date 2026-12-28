@@ -42,6 +42,7 @@
           @retry="handleConvRetry"
           @scroll="handleListScroll"
           @window-restored="handleWindowRestored"
+          @viewport-rows="handleViewportRows"
           @scroll-lower="handleConvScrollLower"
           @pull-gesture-start="handlePullGestureStart"
           @pull-gesture-move="handlePullGestureMove"
@@ -249,8 +250,8 @@
   import { warmReceivedVideoCover } from "./components/chat-view-runtime/received-video";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
   // #endif
+  import { IM_DIRECTORY_ROW_HEIGHT, CONV_AVATAR_MARGIN } from "@/utils/im/rowWindow";
   // #ifdef APP-ANDROID || APP-IOS
-  import { IM_DIRECTORY_ROW_HEIGHT } from "@/utils/im/rowWindow";
   import { lookupLocalMediaFile, readLocalAvatarPaths } from "@/utils/im/localMediaCache";
   import { ensureMediaCacheIdentity } from "@/utils/im/mediaCacheIdentity";
   // #endif
@@ -315,7 +316,7 @@
   /** 会话列表页大小（服务端 clamp 到 [1,100]；首拉与上滑翻页共用）。
    *  性能排查阶段先取 50，避免单次挂载 100 行放大合并/渲染/头像解码峰值。 */
   const CONV_PAGE_SIZE = 50;
-  /** 分页回包后先等滚动真正停稳；持续手势间偶发 400ms 空窗，500ms 可避免误判空闲。 */
+  /** 全量刷新后先等滚动真正停稳；持续手势间偶发 400ms 空窗，500ms 可避免误判空闲。 */
   const CONV_PAGE_COMMIT_SCROLL_IDLE_MS = 500;
   /** 头像分批解析期间若遇到新滚动，至少再等此时长才恢复。 */
   const CONV_PAGE_BATCH_RESUME_IDLE_MS = 180;
@@ -499,25 +500,9 @@
   const sampleAvatarRefresh = createImWorkSampler("/pages/message/message", "avatar_refresh", listDiagnostics.listInstance);
   const sampleAvatarResolve = createImWorkSampler("/pages/message/message", "avatar_resolve", listDiagnostics.listInstance);
 
+  let currentConvIconResolveGeneration = 0;
   let firstVisibleConvIndex = 0;
-  // 恢复虚拟窗口时同步头像范围，不触发滚动手势、收菜单或性能采样。
-  function handleWindowRestored(firstVisibleIndex: number): void {
-    firstVisibleConvIndex = firstVisibleIndex;
-  }
-  function handleListScroll(firstVisibleIndex: number): void {
-    firstVisibleConvIndex = firstVisibleIndex;
-    lastScrollEventAt = Date.now();
-    if (messagePageVisible.value) listDiagnostics.scroll(lastScrollEventAt);
-    // 滚动事件 = 手势已被原生滚动接管：立即清触摸判定态（否则抬手会被误判为
-    // 点击闪灰）。Android 上子视图 touchmove 在 touchslop(≈8px) 拦截后断流，
-    // 位移清除路径走不到（iOS move 持续分发故无此问题），滚动事件是兜底。
-    clearRowTouch();
-    // 滚动即收起长按操作浮层；横滑切 tab 期间 direction 已锁 none 不产生滚动事件，
-    // 不会与切 tab 手势竞争
-    if (rowMenuVisible.value) {
-      rowMenuVisible.value = false;
-    }
-  }
+  let visibleConvRows = Math.ceil(uni.getWindowInfo().windowHeight / (IM_DIRECTORY_ROW_HEIGHT + 1)) + 1;
 
   /** 行触摸开始：记起点与待判定行（按住不点亮，点亮推迟到抬手判定为点击时）。
    *  三星可靠点按：先清防重窗再记本轮起点（防上一轮 500ms 窗吞掉快速连点的下一击）；
@@ -1082,21 +1067,6 @@
       });
   }
 
-  /** 会话/群组行批量解析（跳过已回填行，loadMore 追加后整表重调安全）。 */
-  function resolveConvRowsIcons(rows: ImConvRow[]): void {
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (row.avatarUrl.length == 0 || row.avatarDisplay.length > 0) {
-        continue;
-      }
-      resolveIconInto(row.avatarUrl, (resolved: string): void => {
-        row.avatarDisplay = resolved;
-      }, (): void => {
-        scheduleConvIconRowRefresh(row.convId);
-      });
-    }
-  }
-
   /** 联系人行批量解析（新的伙伴申请 / 已申请 / 正常联系人三个列表共用）。 */
   function resolveContactRowsIcons(rows: ImContactRow[]): void {
     for (let i = 0; i < rows.length; i++) {
@@ -1350,12 +1320,14 @@
   }
 
   /**
-   * 网络回包已完成，但滚动/惯性滚动期间只暂存响应，不做解析、合并和响应式提交。
+   * 通常等待滚动停稳。仅在追加且剩余不足一屏时提前提交，避免持续快滑撞到页尾。
    * revision/session/page visibility 任一失效即丢弃本页，由现有全量刷新链路重新取真值。
    */
   async function waitForConvPageCommitIdle(
     revision: number,
     idleMs: number = CONV_PAGE_COMMIT_SCROLL_IDLE_MS,
+    avatarGeneration: number = -1,
+    appendPage: boolean = false,
   ): Promise<boolean> {
     while (true) {
       if (
@@ -1363,10 +1335,12 @@
         !messagePageVisible.value ||
         isAppInBackground() ||
         messagePageSession != getImSessionStamp() ||
-        revision != convRevision
+        revision != convRevision ||
+        (avatarGeneration >= 0 && avatarGeneration != currentConvIconResolveGeneration)
       ) {
         return false;
       }
+      if (appendPage && firstVisibleConvIndex + visibleConvRows * 2 >= conversations.value.length) return true;
       const now = Date.now();
       const scrollIdleFor = lastScrollEventAt > 0
         ? now - lastScrollEventAt
@@ -1378,41 +1352,7 @@
     }
   }
 
-  /** 新增行全部挂载后再小批启动头像解析；同步缓存命中也走 dirty-row 刷新，避免占位不退。 */
-  async function resolveConvPageRowsIcons(
-    rows: ImConvRow[],
-    revision: number,
-    firstBatchIdleMs: number = CONV_PAGE_BATCH_RESUME_IDLE_MS,
-  ): Promise<void> {
-    let offset = 0;
-    let firstBatch = true;
-    while (offset < rows.length) {
-      await waitConvPageCommitPoll(CONV_PAGE_ICON_BATCH_GAP_MS);
-      const canResolve = await waitForConvPageCommitIdle(
-        revision,
-        firstBatch ? firstBatchIdleMs : CONV_PAGE_BATCH_RESUME_IDLE_MS,
-      );
-      if (!canResolve) return;
-
-      const end = Math.min(offset + CONV_PAGE_ICON_BATCH_SIZE, rows.length);
-      const batch: ImConvRow[] = [];
-      for (let i = offset; i < end; i++) {
-        batch.push(rows[i]);
-      }
-      resolveConvRowsIcons(batch);
-      // resolveIconInto 的正缓存命中是同步路径，不会触发 onAsyncApplied；分页行已经
-      // 上屏，必须主动换行身份才能让 conv-row-item 从占位切到真实图片。
-      for (let i = 0; i < batch.length; i++) {
-        if (batch[i].avatarDisplay.length == 0) continue;
-        scheduleConvIconRowRefresh(batch[i].convId);
-      }
-      offset = end;
-      firstBatch = false;
-    }
-  }
-
-  let currentConvIconResolveRows: ImConvRow[] | null = null;
-  let currentConvIconResolveGeneration = 0;
+  let convAvatarWindowTimer = 0;
 
   // UTS/Kotlin 不支持此处引用后文才声明的函数，头像队列与 WS 更新路径共用该查找。
   function findConvRowById(convId: string): ImConvRow | null {
@@ -1430,8 +1370,7 @@
   function bindFirstScreenAvatars(rows: ImConvRow[]): void {
     const requests: string[] = [];
     const targets: ImConvRow[] = [];
-    const visible = Math.ceil(uni.getWindowInfo().windowHeight / (IM_DIRECTORY_ROW_HEIGHT + 1));
-    const end = Math.min(rows.length, Math.max(visible, CONV_ICON_REFRESH_MAX_DIRTY_ROWS * 2));
+    const end = Math.min(rows.length, visibleConvRows + CONV_AVATAR_MARGIN);
     for (let i = 0; i < end; i++) {
       const row = rows[i];
       const url = row.avatarUrl;
@@ -1456,15 +1395,15 @@
   }
 
   /** 安卓和 iOS 在列表提交后优先查落盘头像，沿用账号、文件可用性和串图检查。
-   *  只查两批可见行，未命中仍由原队列下载，不让慢网挡住本地头像。 */
+   *  只查当前头像窗口，未命中仍由原队列下载，不让慢网挡住本地头像。 */
   async function restoreCachedConvIcons(revision: number, generation: number): Promise<void> {
     await waitConvPageCommitPoll(0);
     if (generation != currentConvIconResolveGeneration) return;
-    const ready = await waitForConvPageCommitIdle(revision);
+    const ready = await waitForConvPageCommitIdle(revision, CONV_PAGE_BATCH_RESUME_IDLE_MS, generation);
     if (!ready || generation != currentConvIconResolveGeneration) return;
     const rows = conversations.value;
-    const start = Math.max(0, firstVisibleConvIndex);
-    const end = Math.min(rows.length, start + CONV_ICON_REFRESH_MAX_DIRTY_ROWS * 2);
+    const start = Math.max(0, firstVisibleConvIndex - CONV_AVATAR_MARGIN);
+    const end = Math.min(rows.length, firstVisibleConvIndex + visibleConvRows + CONV_AVATAR_MARGIN);
     const mediaRevision = getLocalMediaCacheRevision();
     for (let i = start; i < end; i++) {
       const row = rows[i];
@@ -1527,45 +1466,90 @@
     generation: number,
   ): Promise<void> {
     let offset = 0;
-    let firstBatch = true;
-    try {
-      while (offset < convIds.length) {
-        await waitConvPageCommitPoll(CONV_PAGE_ICON_BATCH_GAP_MS);
-        if (generation != currentConvIconResolveGeneration) return;
-        const canResolve = await waitForConvPageCommitIdle(
-          revision,
-          firstBatch ? CONV_PAGE_COMMIT_SCROLL_IDLE_MS : CONV_PAGE_BATCH_RESUME_IDLE_MS,
-        );
-        if (!canResolve || generation != currentConvIconResolveGeneration) return;
-
-        const end = Math.min(offset + CONV_PAGE_ICON_BATCH_SIZE, convIds.length);
-        for (let i = offset; i < end; i++) {
-          resolveCurrentConvRowIcon(convIds[i], generation);
-        }
-        offset = end;
-        firstBatch = false;
-      }
-    } finally {
-      if (generation == currentConvIconResolveGeneration) currentConvIconResolveRows = null;
+    while (offset < convIds.length) {
+      await waitConvPageCommitPoll(CONV_PAGE_ICON_BATCH_GAP_MS);
+      if (!(await waitForConvPageCommitIdle(revision, CONV_PAGE_BATCH_RESUME_IDLE_MS, generation))) return;
+      let slots = CONV_PAGE_ICON_BATCH_SIZE;
+      // #ifdef APP-HARMONY
+      // 鸿蒙缩图只有两个工作槽，未开始的请求留在可取消的窗口队列中。
+      slots = Math.min(slots, 2 - iconRequests.size);
+      if (slots <= 0) continue;
+      // #endif
+      const end = Math.min(offset + slots, convIds.length);
+      for (let i = offset; i < end; i++) resolveCurrentConvRowIcon(convIds[i], generation);
+      offset = end;
     }
   }
 
-  /** 当前整张会话表的头像解析：仅在有未回填头像时启动；新整表任务会取消旧任务。 */
+  function cancelConvAvatarWindow(): void {
+    currentConvIconResolveGeneration++;
+    if (convAvatarWindowTimer != 0) clearTimeout(convAvatarWindowTimer);
+    convAvatarWindowTimer = 0;
+  }
+
+  /** 首屏、分页、回页和重排共用当前窗口。先可见行，再交替补上下两侧。 */
   function scheduleCurrentConvRowsIcons(rows: ImConvRow[], revision: number): void {
-    if (currentConvIconResolveRows == rows) return;
+    if (messagePageDisposed || !messagePageVisible.value || isAppInBackground() || revision != convRevision) return;
+    cancelConvAvatarWindow();
+    const first = firstVisibleConvIndex;
+    const end = first + visibleConvRows;
     const convIds: string[] = [];
-    for (let i = 0; i < rows.length; i++) {
-      if (rows[i].avatarUrl.length > 0 && rows[i].avatarDisplay.length == 0 && !rows[i].avatarFailed) {
-        convIds.push(rows[i].convId);
-      }
+    const collect = (index: number): void => {
+      if (index < 0 || index >= rows.length) return;
+      const row = rows[index];
+      if (row.avatarUrl.length > 0 && row.avatarDisplay.length == 0 && !row.avatarFailed) convIds.push(row.convId);
+    };
+    for (let i = first; i < Math.min(end, rows.length); i++) collect(i);
+    for (let i = 0; i < CONV_AVATAR_MARGIN; i++) {
+      collect(first - i - 1);
+      collect(end + i);
     }
     if (convIds.length == 0) return;
-    currentConvIconResolveRows = rows;
-    currentConvIconResolveGeneration += 1;
     // #ifdef APP-ANDROID || APP-IOS
     restoreCachedConvIcons(revision, currentConvIconResolveGeneration);
     // #endif
     resolveCurrentConvRowsIcons(convIds, revision, currentConvIconResolveGeneration);
+  }
+
+  // 快滑只保留一个唤醒定时器，旧批次立即失效，停下时只查询最终位置。
+  function queueConvAvatarWindow(): void {
+    currentConvIconResolveGeneration++;
+    if (convAvatarWindowTimer != 0 || !messagePageVisible.value || messagePageDisposed) return;
+    convAvatarWindowTimer = setTimeout((): void => {
+      convAvatarWindowTimer = 0;
+      if (Date.now() - lastScrollEventAt < CONV_PAGE_ICON_BATCH_GAP_MS) {
+        queueConvAvatarWindow();
+        return;
+      }
+      scheduleCurrentConvRowsIcons(conversations.value, convRevision);
+    }, CONV_PAGE_ICON_BATCH_GAP_MS);
+  }
+
+  function handleViewportRows(count: number): void {
+    if (count == visibleConvRows) return;
+    visibleConvRows = count;
+    queueConvAvatarWindow();
+  }
+
+  // 恢复虚拟窗口时同步头像范围，不触发滚动手势、收菜单或性能采样。
+  function handleWindowRestored(firstVisibleIndex: number): void {
+    if (firstVisibleConvIndex == firstVisibleIndex) return;
+    firstVisibleConvIndex = firstVisibleIndex;
+    queueConvAvatarWindow();
+  }
+  function handleListScroll(firstVisibleIndex: number): void {
+    handleWindowRestored(firstVisibleIndex);
+    lastScrollEventAt = Date.now();
+    if (messagePageVisible.value) listDiagnostics.scroll(lastScrollEventAt);
+    // 滚动事件 = 手势已被原生滚动接管：立即清触摸判定态（否则抬手会被误判为
+    // 点击闪灰）。Android 上子视图 touchmove 在 touchslop(≈8px) 拦截后断流，
+    // 位移清除路径走不到（iOS move 持续分发故无此问题），滚动事件是兜底。
+    clearRowTouch();
+    // 滚动即收起长按操作浮层；横滑切 tab 期间 direction 已锁 none 不产生滚动事件，
+    // 不会与切 tab 手势竞争
+    if (rowMenuVisible.value) {
+      rowMenuVisible.value = false;
+    }
   }
 
   iconResolveRetryRunner = (): void => {
@@ -1844,7 +1828,8 @@
         return;
       }
       // 回包只暂存在本 async 栈中：不解析行、不推进 live cursor、不修改 conversations。
-      const canCommit = await waitForConvPageCommitIdle(revision);
+      // 追加页不重排已有会话，短暂停顿即可提交。全表刷新仍等长空闲。
+      const canCommit = await waitForConvPageCommitIdle(revision, CONV_PAGE_BATCH_RESUME_IDLE_MS, -1, true);
       if (!canCommit) {
         if (revision != convRevision) scheduleConvRefresh();
         return;
@@ -1897,7 +1882,7 @@
 
       if (pendingRows.length > 0) {
         await waitConvPageCommitNextTick();
-        resolveConvPageRowsIcons(pendingRows, revision);
+        scheduleCurrentConvRowsIcons(conversations.value, revision);
       }
     } catch (_error) {
       // 翻页失败静默保留当前列表，下次触底可继续重试。
@@ -4049,6 +4034,7 @@
   const onPersonalAgentUpdated = (payload: any): void => { handlePersonalAgentUpdated(payload); };
 
   function clearMessageUiResources(): void {
+    cancelConvAvatarWindow();
     // #ifdef APP-HARMONY
     conversationAvatarGeneration += 1;
     // #endif
@@ -4128,6 +4114,7 @@
       if (!convLoaded.value) return;
       conversations.value = reorderConvRows(mergeDraftConversationRows(cloneConvRows(conversations.value)));
       assignConvFallbacks(conversations.value);
+      scheduleCurrentConvRowsIcons(conversations.value, convRevision);
       // 同步快照：回页 onShow 不必再为同一批变更重复整表重建
       draftsVersionAtHide = chatDraftsVersion();
     }, 220);
@@ -4195,6 +4182,7 @@
   });
 
   onHide(() => {
+    cancelConvAvatarWindow();
     conversationNavigation.cancel();
     listDiagnostics.stopScroll();
     // 浮层开着时切走（进后台等）：收起浮层；「+」气泡同理静默收起
@@ -4240,8 +4228,7 @@
     const currentMediaRevision = getLocalMediaCacheRevision();
     if (localMediaRevision != currentMediaRevision) {
       localMediaRevision = currentMediaRevision;
-      currentConvIconResolveGeneration += 1;
-      currentConvIconResolveRows = null;
+      cancelConvAvatarWindow();
       // #ifdef APP-HARMONY
       conversationAvatarGeneration += 1;
       // #endif
@@ -4287,6 +4274,7 @@
     if (!hasShownOnce) {
       hasShownOnce = true;
       listDisplayKey = conversationDisplayKey();
+      scheduleCurrentConvRowsIcons(conversations.value, convRevision);
       // 后台检查更新：不 await，失败也不影响列表加载。只在伙伴页查一次。
       checkPartnerAppUpdate();
       return;

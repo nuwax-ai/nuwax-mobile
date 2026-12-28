@@ -172,7 +172,7 @@ export class ChatMedia {
   private readonly chatImageRetryVersions = new Map<string, number>();
   private chatImageGeneration = 0;
 
-  /** 窗口外上方相邻区预取半径（行）：图片缓存预落与视频封面预生成共用，
+  /** 窗口上下两侧共享预取行数：图片缓存预落与视频封面预生成共用，
    *  微信式「提前取」——行滚进窗口时缓存/封面已就绪。 */
   private readonly CHAT_WINDOW_PREFETCH_ROWS = 12;
 
@@ -879,19 +879,32 @@ export class ChatMedia {
     return changed;
   }
 
+  private adjacentMediaIndex(range: ImRowWindow, length: number, step: number): number {
+    // 一侧到达列表边缘，剩余名额留给另一侧，总数不随方向增加。
+    const after = Math.max(0, length - range.end);
+    const pairs = Math.min(range.start, after);
+    if (step >= pairs * 2) {
+      const offset = step - pairs;
+      return range.start > after ? range.start - 1 - offset : range.end + offset;
+    }
+    const distance = Math.floor(step / 2);
+    return step % 2 == 0 ? range.start - 1 - distance : range.end + distance;
+  }
+
   private refreshVideoCovers(): void {
     if (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value) return;
     const range = this.view.timeline.chatRenderWindow.value;
     const rows = this.view.timeline.messages.value;
     let candidate: ImMsgRow | null = null;
-    // 窗口上缘外再探 CHAT_WINDOW_PREFETCH_ROWS 行：视频封面预生成（微信对视频的
-    // 「提前」= 封面/首帧，本体仍点播流式不预拉）；窗口外行只排候选不回填行字段，
-    // 封面落 videoCovers 缓存，行滚进窗口时 restoreVideoCover 直接命中。
-    const prefetchFrom = Math.max(0, range.start - this.CHAT_WINDOW_PREFETCH_ROWS);
-    for (let i = Math.min(range.end, rows.length) - 1; i >= prefetchFrom; i--) {
+    // 先处理窗口内，随后交替查看上下相邻行，只生成封面，不下载视频主体。
+    const visible = range.end - range.start;
+    const extra = this.view.timeline.chatRenderProtected.value ? 0 : this.CHAT_WINDOW_PREFETCH_ROWS;
+    for (let n = 0; n < visible + extra; n++) {
+      const i = n < visible ? range.end - 1 - n : this.adjacentMediaIndex(range, rows.length, n - visible);
+      if (i < 0 || i >= rows.length) continue;
       const row = rows[i];
       if (row.videoUrl.length == 0 || row.revoked) continue;
-      if (i >= range.start) {
+      if (n < visible) {
         if (this.restoreVideoCover(row)) {
           this.scheduleChatMediaRefresh();
         } else if (candidate == null && !this.videoCoverAttempts.has(row.videoUrl) &&
@@ -2089,8 +2102,9 @@ export class ChatMedia {
     const workerLimit = this.view.timeline.chatRenderProtected.value ? 1 : this.CHAT_IMAGE_WORKERS;
     let voteId = "";
     if (!this.view.timeline.chatRenderProtected.value) {
-      const from = Math.max(0, range.start - this.CHAT_WINDOW_PREFETCH_ROWS);
-      for (let i = Math.min(rows.length, range.start) - 1; i >= from; i--) {
+      for (let n = 0; n < this.CHAT_WINDOW_PREFETCH_ROWS; n++) {
+        const i = this.adjacentMediaIndex(range, rows.length, n);
+        if (i < 0 || i >= rows.length) continue;
         const row = rows[i];
         const card = row.dataCard;
         if (card != null && card.kind == "vote" && !row.revoked && row.historyReservedHeight <= 0) {
@@ -2115,7 +2129,7 @@ export class ChatMedia {
 
   /**
    * 只把受保护的图片变体放进本地文件缓存。滑动时只取当前窗口，停止后串行预取
-   * 上方相邻行。共用单个在途请求，使用 resolveChatImage 的会话和版本校验。
+   * 上下相邻行。共用单个在途请求，使用 resolveChatImage 的会话和版本校验。
    */
   private prefetchChatPictures(moving: boolean = false): void {
     // #ifdef APP
@@ -2124,13 +2138,13 @@ export class ChatMedia {
     if (timeline.chatScrolling.value != moving || timeline.chatRenderProtected.value) return;
     const range = timeline.chatRenderWindow.value;
     const rows = timeline.messages.value;
-    const from = moving ? range.start : Math.max(0, range.start - this.CHAT_WINDOW_PREFETCH_ROWS);
-    const end = moving ? range.end : range.start;
+    const count = moving ? range.end - range.start : this.CHAT_WINDOW_PREFETCH_ROWS;
     let pending = "";
     let pendingEdge = 0;
     let targetIndex = -1;
-    for (let i = end - 1; i >= from && pending.length == 0; i--) {
-      if (i >= rows.length) continue;
+    for (let n = 0; n < count && pending.length == 0; n++) {
+      const i = moving ? range.end - 1 - n : this.adjacentMediaIndex(range, rows.length, n);
+      if (i < 0 || i >= rows.length) continue;
       const row = rows[i];
       if (row.revoked || row.local || row.historyReservedHeight > 0) continue;
       targetIndex = i;

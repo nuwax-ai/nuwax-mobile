@@ -159,7 +159,7 @@
   import AddMenuDrawer from "./components/add-menu-drawer.uvue";
   import RowMenuPop from "./components/row-menu-pop.uvue";
   import ImHeaderTabs from "./components/im-header-tabs.uvue";
-  import { ConversationSnapshot } from "./components/conversation-list-refresh";
+  import { ConversationSnapshot, sumConversationBadgeUnread } from "./components/conversation-list-refresh";
   import ConvListPane from "./components/conv-list-pane.uvue";
   // #ifdef APP-ANDROID
   import IncomingCallSetupHint from "@/features/voip/components/incoming-call-setup-hint.uvue";
@@ -220,7 +220,7 @@
   import { readCachedDefaultAgentName, readCachedTenantConfig, readDefaultIMAgentId, resolveDefaultIMAgentId, resolveDefaultIMAgentName, cacheDefaultAgentName } from "@/utils/tenantAgentConfig";
   import type { RequestResponse } from "@/types/interfaces/request";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
-  import { refreshImUnreadBadge, scheduleTabImUnreadBadge } from "@/utils/imUnreadBadge";
+  import { imUnreadTotalForComparison, refreshImUnreadBadge, scheduleTabImUnreadBadge } from "@/utils/imUnreadBadge";
   import { consumeConvReadMark, IM_CONV_READ_LOCAL, unreadAfterConvRead, unreadAfterLocalView } from "@/utils/im/imConvReadLocal";
   import { PERSONAL_AGENT_UPDATED_EVENT } from "@/utils/im/personalAgentEvents";
   // 伙伴页列表缓存（SWR）：进页先水合缓存秒出，网络回包整表替换后回写
@@ -690,6 +690,8 @@
   const convLoaded = ref<boolean>(false);
   const convFailed = ref<boolean>(false);
   const convHasMore = ref<boolean>(false);
+  const convLoadedBadgeUnread = ref<number>(-1);
+  let unreadRecheckUsed = false;
   /** 分页全流程互斥锁：请求、等待滚动空闲及分批提交期间始终保持 true。 */
   const convLoadingMore = ref<boolean>(false);
   /** 展示分页页脚；Android 开始分批插入前会提前隐藏，避免页脚被每批新增行反复
@@ -1278,6 +1280,7 @@
     row.lastMsgDigest = readString(obj, "lastMsgDigest");
     row.topFlag = readBool(obj, "topFlag");
     row.dnd = readBool(obj, "dnd");
+    row.badgeUnreadCount = row.dnd ? 0 : readNumber(obj, "unreadCount", -1);
     // 整表 reload 重建行对象：负缓存继承失败态（失败头像不重走加载防反复闪）；
     // 已渲染缓存继承成功态（复用的 <image> 不补发 @load，防字母底重影回归）
     row.avatarLoaded = renderedIconUrls.has(row.avatarUrl);
@@ -1750,23 +1753,24 @@
     }, 1500);
   }
 
-  async function refreshLoadedConversationPages(first: RequestResponse<any>, revision: number): Promise<ConversationSnapshot | null> {
+  async function refreshLoadedConversationPages(first: RequestResponse<any>, revision: number, silent: boolean = false): Promise<ConversationSnapshot | null> {
     const snapshot = new ConversationSnapshot();
     let page = first;
     while (true) {
       if (messagePageDisposed || messagePageSession != getImSessionStamp()) return null;
       if (revision != convRevision) { scheduleConvRefresh(); return null; }
+      if (silent && (!messagePageVisible.value || isAppInBackground())) return null;
       const data = apiResData<UTSJSONObject>(page) as UTSJSONObject | null;
       if (apiResCode(page) != SUCCESS_CODE || data == null || data["records"] == null ||
           !snapshot.append(parseConvRecords(page, false), readConvNextCursor(page))) {
         throw new Error(t("Mobile.Message.loadFailed"));
       }
       if (!snapshot.needsPage(conversationPageDepth, conversations.value, firstVisibleConvIndex)) return snapshot;
-      page = await apiImConversations(snapshot.cursor, CONV_PAGE_SIZE);
+      page = await apiImConversations(snapshot.cursor, CONV_PAGE_SIZE, silent);
     }
   }
 
-  async function loadConversations(): Promise<void> {
+  async function loadConversations(silent: boolean = false): Promise<void> {
     if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
     if (convLoading.value || convLoadingMore.value) {
       convRefreshOwed = true;
@@ -1795,10 +1799,10 @@
       // 「无条件发请求」口径一致；拦了反而会把 Cookie 登录用户踢成登录循环。
     }
     convLoading.value = true;
-    convFailed.value = false;
+    if (!silent) convFailed.value = false;
     try {
       const dataStartedAt = listDiagnostics.startData();
-      const res = await apiImConversations("", CONV_PAGE_SIZE);
+      const res = await apiImConversations("", CONV_PAGE_SIZE, silent);
       const dataReceivedAt = listDiagnostics.startData();
       if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
       if (revision != convRevision) {
@@ -1806,17 +1810,18 @@
         return;
       }
       if (apiResCode(res) != SUCCESS_CODE) {
+        if (silent) return;
         convFailed.value = true;
         scheduleConvLoadRetry();
         scheduleConvSilentRetry();
         return;
       }
       sampleConversationRefresh("commit", conversations.value.length, resolvedIconCache.size, dirtyConvIconRowIds.size);
-      const snapshot = await refreshLoadedConversationPages(res, revision);
+      const snapshot = await refreshLoadedConversationPages(res, revision, silent);
       if (snapshot == null || messagePageDisposed || messagePageSession != getImSessionStamp()) return;
       if (revision != convRevision) { scheduleConvRefresh(); return; }
-      if (firstVisibleConvIndex > 0 && !(await waitForConvPageCommitIdle(revision))) {
-        scheduleConvRefresh();
+      if ((silent || firstVisibleConvIndex > 0) && !(await waitForConvPageCommitIdle(revision))) {
+        if (!silent || revision != convRevision) scheduleConvRefresh();
         return;
       }
       if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
@@ -1830,7 +1835,9 @@
       nextCursor.value = snapshot.cursor;
       assignConvFallbacks(conversations.value);
       convHasMore.value = nextCursor.value.length > 0;
+      convLoadedBadgeUnread.value = snapshot.hasDuplicateRows ? -1 : sumConversationBadgeUnread(snapshot.rows);
       convLoaded.value = true;
+      convFailed.value = false;
       scheduleCurrentConvRowsIcons(conversations.value, revision);
       convLoadRetryCount = 0;
       // 静默补拉预算随任一次成功刷新复位（新失败周期重新可用）
@@ -1839,6 +1846,7 @@
       saveImConvCache(res);
       listDiagnostics.timedDataReady("network", conversations.value.length, dataStartedAt, dataReceivedAt, conversations.value.length);
     } catch (_error) {
+      if (silent) return;
       convLoading.value = false;
       convFailed.value = true;
       scheduleConvLoadRetry();
@@ -1848,6 +1856,25 @@
       if (convRefreshOwed) scheduleConvRefresh();
     }
   }
+
+  // 对账只使用完整的服务端会话列表，排除缓存、草稿和本地已查看水位。
+  function conversationUnreadComparison(): number {
+    if (messagePageDisposed || !messagePageVisible.value || isAppInBackground() ||
+        messagePageSession != getImSessionStamp() || convLoading.value || convLoadingMore.value ||
+        convFailed.value || convHasMore.value || convLoadedBadgeUnread.value < 0 ||
+        imUnreadTotalForComparison.value < 0) return -1;
+    return convLoadedBadgeUnread.value == imUnreadTotalForComparison.value ? 0 : 1;
+  }
+
+  function recheckConversationUnread(comparison: number): void {
+    if (comparison == 0) unreadRecheckUsed = false;
+    if (comparison != 1 || unreadRecheckUsed || convRefreshOwed) return;
+    unreadRecheckUsed = true;
+    refreshImUnreadBadge(true);
+    loadConversations(true);
+  }
+
+  watch(conversationUnreadComparison, recheckConversationUnread);
 
   convRefreshRunner = (): void => { loadConversations(); };
   convLoadRetryRunner = (): void => { loadConversations(); };
@@ -1926,6 +1953,8 @@
       conversationPageDepth++;
       nextCursor.value = prefetchedNextCursor == requestedCursor ? "" : prefetchedNextCursor;
       convHasMore.value = nextCursor.value.length > 0;
+      convLoadedBadgeUnread.value = prefetchedNextCursor == requestedCursor || pendingRows.length != rows.length
+        ? -1 : sumConversationBadgeUnread(rows, convLoadedBadgeUnread.value);
 
       if (pendingRows.length > 0) {
         await waitConvPageCommitNextTick();
@@ -4094,6 +4123,8 @@
     conversationNavigation.cancel();
     convRevision += 1;
     conversationPageDepth = 1;
+    convLoadedBadgeUnread.value = -1;
+    unreadRecheckUsed = false;
     firstVisibleConvIndex = 0;
     conversations.value = [];
     clearMessageUiResources();

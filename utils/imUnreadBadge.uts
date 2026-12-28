@@ -29,6 +29,9 @@ function imUnreadLog(msg: string): void {
 /** 消息会话未读数（服务端 total 扣除智联录待处理申请），供 TabBar 与聊天页返回角标渲染。 */
 export const imUnreadCount: Ref<number> = ref<number>(0);
 
+/** 最近一次请求可用于对账的会话未读。在途、失败或降级时为 -1。 */
+export const imUnreadTotalForComparison: Ref<number> = ref<number>(-1);
+
 /** 底部 tabBar 0 号槽（消息）只显示会话未读，不包含智联录的待处理联系人申请。 */
 export const imTabBadgeCount = computed((): number => imUnreadCount.value);
 
@@ -180,7 +183,7 @@ function clearBadgeSchedule(): void {
   badgeScheduleDeadline = 0;
 }
 
-export async function refreshImUnreadBadge(): Promise<void> {
+export async function refreshImUnreadBadge(silent: boolean = false): Promise<void> {
   // 立即拉取覆盖尚未发出的排队刷新，避免紧接着再打一次。
   clearBadgeSchedule();
   if (isAppInBackground()) return;
@@ -196,19 +199,21 @@ export async function refreshImUnreadBadge(): Promise<void> {
   // 不能证伪（HttpOnly/path/改名），放行请求由 4010 链路兜底踢登录（同消息页闸门口径）
   if (!hasLoginSession()) {
     // #ifndef H5 || WEB
+    imUnreadTotalForComparison.value = -1;
     applyUnreadCount(0, 0, 0);
     return;
     // #endif
   }
 
   badgeLoading = true;
+  imUnreadTotalForComparison.value = -1;
   try {
-    const response = await apiImUnreadTotal();
+    const response = await apiImUnreadTotal(silent);
     if (stamp != getImSessionStamp() || revision != badgeRevision) return;
     if (apiResCode(response) != SUCCESS_CODE) {
       imUnreadLog(`unread-total 接口非成功码: ${apiResCode(response)}`);
       // 静默失败补拉一次（自引用回调同 scheduleShowRefresh 先例）
-      if (badgeRetryTimer == null && !badgeRetryUsed && !isAppInBackground()) {
+      if (!silent && badgeRetryTimer == null && !badgeRetryUsed && !isAppInBackground()) {
         badgeRetryUsed = true;
         badgeRetryTimer = setTimeout((): void => {
           badgeRetryTimer = null;
@@ -234,11 +239,15 @@ export async function refreshImUnreadBadge(): Promise<void> {
     const messageCount = Math.max(0, serverTotal - contactUnread);
     imUnreadLog(`unread-total total=${total} contactRequestCount=${contactRequestCount} messageCount=${messageCount} degraded=${degraded}`);
     applyUnreadCount(messageCount, serverTotal, contactUnread);
+    if (badgeScheduleTimer == null && !badgeRefreshOwed && !degraded && totalRaw != null &&
+        !isNaN(total) && total >= contactUnread && (contactRequestRaw == null || !isNaN(contactRequestCount))) {
+      imUnreadTotalForComparison.value = messageCount;
+    }
     // 任一次成功刷新复位补拉预算（新失败周期重新可用；degraded 也是权威结果）
     badgeRetryUsed = false;
   } catch (_error) {
     // 未读数刷新失败时保留上一次徽标；补拉一次兜瞬态失败（同非成功码分支）
-    if (badgeRetryTimer == null && !badgeRetryUsed && !isAppInBackground()) {
+    if (!silent && badgeRetryTimer == null && !badgeRetryUsed && !isAppInBackground()) {
       badgeRetryUsed = true;
       badgeRetryTimer = setTimeout((): void => {
         badgeRetryTimer = null;
@@ -261,6 +270,7 @@ export async function refreshImUnreadBadge(): Promise<void> {
  */
 export function scheduleImUnreadBadge(): void {
   if (isAppInBackground()) return;
+  imUnreadTotalForComparison.value = -1;
   const now = Date.now();
   if (badgeScheduleDeadline == 0) {
     badgeScheduleDeadline = now + BADGE_SCHEDULE_MAX_MS;
@@ -296,6 +306,7 @@ export function clearImUnreadBadge(): void {
   const retryTimer = badgeRetryTimer;
   if (retryTimer != null) clearTimeout(retryTimer);
   badgeRetryTimer = null;
+  imUnreadTotalForComparison.value = -1;
   applyUnreadCount(0, 0, 0);
 }
 

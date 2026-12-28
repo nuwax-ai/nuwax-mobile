@@ -335,14 +335,21 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('follows asynchronous message
   expect(timeline.scheduleChatWindowMeasure).toHaveBeenCalledTimes(7);
 });
 
-it('resumes following resized content after the user explicitly returns to the latest message', () => {
-  const timeline = entryLayout('APP-ANDROID', () => 780);
-  timeline.view.gestures = { pageTapSwallowed: () => false };
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 回到最新后收起浮钮并恢复跟随，拦截的点击不改变历史位置', platform => {
+  const timeline = entryLayout(platform, () => 780);
+  timeline.view.gestures = { pageTapSwallowed: () => true };
   timeline.listSettled.value = true;
   timeline.entryFollowLatest = false;
   timeline.scrollToBottom = vi.fn();
   timeline.scheduleChatWindowMeasure = vi.fn();
+  timeline.showJumpLatest.value = true;
   timeline.handleJumpLatest();
+  expect(timeline.showJumpLatest.value).toBe(true);
+  expect(timeline.entryFollowLatest).toBe(false);
+  expect(timeline.scrollToBottom).not.toHaveBeenCalled();
+  timeline.view.gestures.pageTapSwallowed = () => false;
+  timeline.handleJumpLatest();
+  expect(timeline.showJumpLatest.value).toBe(false);
   expect(timeline.entryFollowLatest).toBe(true);
   expect(timeline.scrollToBottom).toHaveBeenCalledOnce();
   timeline.scrollAnchor.value = 'chat-bottom';

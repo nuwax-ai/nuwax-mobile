@@ -70,6 +70,30 @@ describe("抽屉横滑与点按分流", () => {
   });
 });
 
+describe("列表横滑切页判定", () => {
+  it("纵向滚动到列表底部不切换相邻 Tab", () => {
+    const tracker = new HorizontalTabSwipeTracker();
+    tracker.begin({ touches: [{ clientX: 200, clientY: 600 }] });
+    // 上滑到列表底部后抬手：纵向位移大，横向仅有少量手指偏移
+    expect(tracker.finish({ changedTouches: [{ clientX: 212, clientY: 180 }] })).toBe(0);
+    tracker.begin({ touches: [{ clientX: 200, clientY: 600 }] });
+    expect(tracker.finish({ changedTouches: [{ clientX: 180, clientY: 220 }] })).toBe(0);
+  });
+  it("明显横向位移在抬手时切到相邻 Tab", () => {
+    const tracker = new HorizontalTabSwipeTracker();
+    tracker.begin({ touches: [{ clientX: 500, clientY: 400 }] });
+    expect(tracker.finish({ changedTouches: [{ clientX: 420, clientY: 404 }] })).toBe(1);
+    tracker.begin({ touches: [{ clientX: 100, clientY: 400 }] });
+    expect(tracker.finish({ changedTouches: [{ clientX: 180, clientY: 404 }] })).toBe(-1);
+  });
+  it("触摸取消后不执行切页", () => {
+    const tracker = new HorizontalTabSwipeTracker();
+    tracker.begin({ touches: [{ clientX: 500, clientY: 400 }] });
+    tracker.cancel();
+    expect(tracker.finish({ changedTouches: [{ clientX: 100, clientY: 400 }] })).toBe(0);
+  });
+});
+
 describe("原生滚动所有权", () => {
   it("分页仅在 IDLE 读取最终原生页码", async () => {
     const source = readFileSync("utils/androidNativePager.uts", "utf8");

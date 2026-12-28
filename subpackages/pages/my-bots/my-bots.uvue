@@ -83,7 +83,7 @@
       @select="handleCreateMode"
     />
 
-    <uni-modal-popup ref="formPopupRef" position="bottom" height="92%" :show-header="false" :body-scroll="false" round :z-index="900" @update-visible="handleFormVisibility">
+    <uni-modal-popup ref="formPopupRef" position="bottom" height="92%" :show-header="false" :body-scroll="false" round :z-index="900" :lazy-mount="true" :unmount-on-close="true" @update-visible="handleFormVisibility" @afterenter="handleFormPopupAfterEnter">
       <view class="bot-form">
         <view class="bot-form__header">
           <text class="bot-form__title">{{ editingId > 0 ? t("Mobile.Bot.editTitle") : t("Mobile.Bot.createTitle") }}</text>
@@ -97,7 +97,8 @@
           <view class="bot-form__name-field">
             <input v-model="formName" class="bot-form__input" :placeholder="t('Mobile.Bot.namePlaceholder')" maxlength="64" />
             <view class="bot-form__avatar-wrap" @click="openAvatarPicker">
-              <image class="bot-form__avatar" :src="avatarSource" mode="aspectFill" />
+              <!-- 鸿蒙弹层配方：图片节点延迟到弹层入场结束后再创建（隐藏容器/入场帧内创建不绘制） -->
+              <image v-if="renderFormAvatar && avatarSource.length > 0" class="bot-form__avatar" :src="avatarSource" mode="aspectFill" @error="handleFormAvatarError" />
               <view class="bot-form__avatar-badge">
                 <svg-icon name="icon-Edit" size="12" unit="px" color="#1457f0" />
               </view>
@@ -251,9 +252,16 @@
   const editingId = ref<number>(0);
   const busy = ref<boolean>(false);
   const avatarPickerVisible = ref<boolean>(false);
+  const BOT_AVATAR_STATIC_PREFIX = "/static/images/bot-avatars/";
+  const DEFAULT_BOT_AVATAR_PATH = `${BOT_AVATAR_STATIC_PREFIX}nuwa-default.jpg`;
   const avatarFile = ref<string>("nuwa-default.jpg");
   const avatarUrl = ref<string>("");
-  const avatarSource = ref<string>("/static/images/bot-avatars/nuwa-default.jpg");
+  const avatarSource = ref<string>(DEFAULT_BOT_AVATAR_PATH);
+  /** 表单头像解析序号：连续换头像/重开表单时丢弃过期的异步解析回包。 */
+  let formAvatarSeq = 0;
+  /** 表单头像节点门控：鸿蒙等弹层入场结束后再创建 <image>（同 avatar-picker-sheet）。 */
+  const renderFormAvatar = ref<boolean>(true);
+  let formAvatarGateTimer = 0;
   /** 本次表单是否重新选过头像；编辑未换头像时不传 icon，保留服务端原头像。 */
   const avatarDirty = ref<boolean>(false);
   const modelPickerVisible = ref<boolean>(false);
@@ -506,13 +514,94 @@
     if (target != null) (target as ComponentPublicInstance).$callMethod(method);
   }
 
+  /** 鸿蒙：头像 <image> 换 src 时卸载重挂一次（已存在节点换 src 不重绘）。 */
+  function refreshFormAvatarNode(): void {
+    // #ifdef APP-HARMONY
+    if (renderFormAvatar.value != true) return;
+    renderFormAvatar.value = false;
+    setTimeout((): void => {
+      if (pageDisposed) return;
+      renderFormAvatar.value = true;
+    }, 50);
+    // #endif
+  }
+
+  /**
+   * 表单头像展示地址解析（与列表行同一套）：
+   * 后端 icon 常是 /api/f/ 受保护地址，鸿蒙 ArkUI <image> 直连不带 Cookie 会失败显示空白，
+   * 需经 resolveImAvatarDisplay 换 Bearer 临时文件后再上屏；包内静态头像直接使用。
+   */
+  function applyFormAvatar(raw: string): void {
+    const seq = ++formAvatarSeq;
+    const target = raw.length > 0 ? raw : DEFAULT_BOT_AVATAR_PATH;
+    if (target.indexOf("/static/") == 0) {
+      avatarSource.value = imAvatarDisplayUrl(target, 112);
+      refreshFormAvatarNode();
+      return;
+    }
+    // 解析完成前不挂 src（避免旧地址在途的 @error 误伤新头像，同 avatar-uploader 做法）
+    avatarSource.value = "";
+    resolveImAvatarDisplay(target, 112)
+      .then((resolved: string): void => {
+        if (pageDisposed || seq != formAvatarSeq) return;
+        avatarSource.value = resolved.length > 0 ? resolved : DEFAULT_BOT_AVATAR_PATH;
+        refreshFormAvatarNode();
+      })
+      .catch((_e: any | null): void => {
+        if (pageDisposed || seq != formAvatarSeq) return;
+        avatarSource.value = DEFAULT_BOT_AVATAR_PATH;
+        refreshFormAvatarNode();
+      });
+  }
+
+  function handleFormAvatarError(): void {
+    const current = avatarSource.value;
+    if (current.length == 0 || current == DEFAULT_BOT_AVATAR_PATH) return;
+    // 解析后仍加载失败时才回落默认头像，避免误伤刚换上的新头像
+    formAvatarSeq++;
+    avatarSource.value = DEFAULT_BOT_AVATAR_PATH;
+  }
+
+  /** 鸿蒙：弹层入场结束后再放行头像 <image> 创建与绘制。 */
+  function handleFormPopupAfterEnter(): void {
+    // #ifdef APP-HARMONY
+    if (formAvatarGateTimer != 0) {
+      clearTimeout(formAvatarGateTimer);
+      formAvatarGateTimer = 0;
+    }
+    // #endif
+    if (renderFormAvatar.value != true) {
+      renderFormAvatar.value = true;
+    }
+  }
+
+  /** 打开表单前重置头像节点门控（鸿蒙等 afterenter 再建图）。 */
+  function prepareFormAvatarGate(): void {
+    // #ifdef APP-HARMONY
+    renderFormAvatar.value = false;
+    if (formAvatarGateTimer != 0) {
+      clearTimeout(formAvatarGateTimer);
+      formAvatarGateTimer = 0;
+    }
+    // afterenter 偶发不派发时的兜底：到点仍锁着就放行（同 apply-detail-sheet）
+    formAvatarGateTimer = setTimeout((): void => {
+      formAvatarGateTimer = 0;
+      if (pageDisposed) return;
+      if (renderFormAvatar.value != true) {
+        renderFormAvatar.value = true;
+      }
+    }, 900);
+    // #endif
+  }
+
   function resetForm(): void {
+    formAvatarSeq++;
     editingId.value = 0;
     formName.value = "";
     formPrompt.value = "";
     avatarFile.value = "nuwa-default.jpg";
     avatarUrl.value = "";
-    avatarSource.value = "/static/images/bot-avatars/nuwa-default.jpg";
+    avatarSource.value = DEFAULT_BOT_AVATAR_PATH;
     avatarDirty.value = false;
     modelId.value = 0;
     modelName.value = "";
@@ -541,12 +630,14 @@
 
   function openCreate(): void {
     resetForm();
+    prepareFormAvatarGate();
     callPopup(formPopupRef.value, "open");
     loadPlugins();
   }
 
   function editBot(row: PaAgentRow): void {
     resetForm();
+    prepareFormAvatarGate();
     editingId.value = row.id;
     formName.value = row.name;
     formPrompt.value = row.prompt;
@@ -555,7 +646,7 @@
     sandboxId.value = row.sandboxId;
     avatarUrl.value = row.icon;
     avatarFile.value = "";
-    avatarSource.value = row.icon;
+    applyFormAvatar(row.icon);
     selectedToolIds.value = row.tools.map((item) => item.id);
     selectedSkills.value = row.skills;
     callPopup(formPopupRef.value, "open");
@@ -640,11 +731,11 @@
     if (readText(payload["kind"]) == "upload") {
       avatarUrl.value = readText(payload["url"]);
       avatarFile.value = "";
-      avatarSource.value = avatarUrl.value;
+      applyFormAvatar(avatarUrl.value);
     } else {
       avatarFile.value = readText(payload["file"]);
       avatarUrl.value = "";
-      avatarSource.value = `/static/images/bot-avatars/${avatarFile.value}`;
+      applyFormAvatar(`${BOT_AVATAR_STATIC_PREFIX}${avatarFile.value}`);
     }
   }
 
@@ -804,6 +895,10 @@
   /** 页面销毁：异步回包不再写响应式（Android 原生事件栈外写也会报警）。 */
   onUnload(() => {
     pageDisposed = true;
+    if (formAvatarGateTimer != 0) {
+      clearTimeout(formAvatarGateTimer);
+      formAvatarGateTimer = 0;
+    }
   });
 </script>
 

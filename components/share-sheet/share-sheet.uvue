@@ -195,6 +195,8 @@
   const shareUrl = ref<string>("");
   const sharePageUrl = ref<string>("");
   const host = ref<string>("");
+  /** 用户真正发送/复制/打开时才生成公开分享链接；同一次面板内复用结果。 */
+  let shareResolver: (() => Promise<string>) | null = null;
   let bindingId = 0;
 
   const hostText = computed((): string => {
@@ -421,10 +423,31 @@
     uni.showToast({ title: t("Mobile.Common.comingSoon"), icon: "none" });
   }
 
-  function copyLink(): void {
-    const data = shareUrl.value.length > 0 ? shareUrl.value : shareBody.value;
+  /** 分享地址按需解析：有异步解析器时先取公开链接并缓存，失败返回空串。 */
+  async function resolveShareUrlNow(): Promise<string> {
+    const resolver = shareResolver;
+    if (resolver == null) {
+      return shareUrl.value.length > 0 ? shareUrl.value : shareBody.value;
+    }
+    try {
+      const resolved = await resolver();
+      if (resolved.length == 0) return "";
+      shareResolver = null;
+      shareUrl.value = resolved;
+      shareBody.value = resolved;
+      return resolved;
+    } catch (_error) {
+      return "";
+    }
+  }
+
+  async function copyLink(): Promise<void> {
+    const data = await resolveShareUrlNow();
     if (data.length == 0) {
-      uni.showToast({ title: t("Mobile.Share.noLink"), icon: "none" });
+      uni.showToast({
+        title: shareResolver != null ? t("Mobile.Share.shareFailed") : t("Mobile.Share.noLink"),
+        icon: "none",
+      });
       return;
     }
     uni.setClipboardData({
@@ -440,11 +463,14 @@
   }
 
   async function openInBrowser(): Promise<void> {
-    if (shareUrl.value.length == 0) {
-      uni.showToast({ title: t("Mobile.Share.noLink"), icon: "none" });
+    const url = await resolveShareUrlNow();
+    if (url.length == 0) {
+      uni.showToast({
+        title: shareResolver != null ? t("Mobile.Share.shareFailed") : t("Mobile.Share.noLink"),
+        icon: "none",
+      });
       return;
     }
-    const url = shareUrl.value;
     dismissShareSheet();
     // #ifdef H5 || WEB
     try {
@@ -466,9 +492,25 @@
     if (runShareRefresh() != true) placeholder();
   }
 
+  /** 「转发给朋友」：按需解析公开分享链接后再进入选会话页，不改动转发页自身逻辑。 */
+  async function forwardToNuwax(): Promise<void> {
+    if (sending.value == true) return;
+    sending.value = true;
+    const text = await resolveShareUrlNow();
+    sending.value = false;
+    if (text.length == 0) {
+      uni.showToast({
+        title: shareResolver != null ? t("Mobile.Share.shareFailed") : t("Mobile.Share.noLink"),
+        icon: "none",
+      });
+      return;
+    }
+    runShareToNuwax(text);
+  }
+
   function onAction(key: string): void {
     if (key == "forwardFriend") {
-      runShareToNuwax();
+      void forwardToNuwax();
       return;
     }
     if (key == "openOther") {
@@ -476,7 +518,7 @@
       return;
     }
     if (key == "copyLink") {
-      copyLink();
+      void copyLink();
       return;
     }
     if (key == "openBrowser") {
@@ -528,12 +570,18 @@
   async function sendToConv(convId: string): Promise<void> {
     if (sending.value == true) return;
     sending.value = true;
-    grantShareRepoDocs(convId, shareBody.value);
-    if (sharePageUrl.value.length > 0 && sharePageUrl.value != shareBody.value) {
+    const text = await resolveShareUrlNow();
+    if (text.length == 0) {
+      sending.value = false;
+      uni.showToast({ title: t("Mobile.Share.shareFailed"), icon: "none" });
+      return;
+    }
+    grantShareRepoDocs(convId, text);
+    if (sharePageUrl.value.length > 0 && sharePageUrl.value != text) {
       grantShareRepoDocs(convId, sharePageUrl.value);
     }
     try {
-      const res = await apiImSendTextMsg(convId, shareBody.value, generateUUID());
+      const res = await apiImSendTextMsg(convId, text, generateUUID());
       if (apiResCode(res) != SUCCESS_CODE) {
         const message = apiResMessage(res);
         uni.showToast({
@@ -555,11 +603,11 @@
 
   function onRecent(item: ShareRecent): void {
     if (item.pick == true || item.convId.length == 0) {
-      runShareToNuwax();
+      void forwardToNuwax();
       return;
     }
     if (hasLoginSession() != true) {
-      runShareToNuwax();
+      void forwardToNuwax();
       return;
     }
     if (sending.value == true) return;
@@ -641,12 +689,14 @@
     if (isShareSheetOpen() != true) {
       visible.value = false;
       sending.value = false;
+      shareResolver = null;
       callPopup("close");
       return;
     }
     const sheet = peekShareSheet();
     if (sheet == null) {
       visible.value = false;
+      shareResolver = null;
       callPopup("close");
       return;
     }
@@ -654,6 +704,7 @@
     shareUrl.value = sheet.url;
     sharePageUrl.value = sheet.pageUrl;
     host.value = sheet.host;
+    shareResolver = sheet.resolveShareUrl;
     buildActions(sheet.onFavorite != null);
     buildRecents();
     const bottom = getSafeAreaBottom();

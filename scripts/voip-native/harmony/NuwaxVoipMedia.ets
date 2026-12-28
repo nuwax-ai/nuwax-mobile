@@ -96,7 +96,6 @@ struct NuwaxVoipMedia {
     this.pip.setForeground(foreground)
   }
   private timer = -1
-  private closeTimer = -1
   private visible = false
   private displayedCallId = ''
   private requestedAudioRoute: string = ''
@@ -178,7 +177,6 @@ struct NuwaxVoipMedia {
     this.requestedAudioRoute = ''
     if (this.timer >= 0) clearInterval(this.timer)
     this.timer = -1
-    this.cancelClose()
     this.proximity.update(false)
   }
 
@@ -192,17 +190,11 @@ struct NuwaxVoipMedia {
     VoipBridge.listeners = VoipBridge.listeners.filter(callback => callback !== this.listener)
   }
 
-  private cancelClose(): void {
-    if (this.closeTimer >= 0) clearTimeout(this.closeTimer)
-    this.closeTimer = -1
-  }
-
   private refreshCall(): void {
     const call = VoipBridge.current
     this.pip.setEnabled(call?.state === 'active' && call.mediaType === 'video' && VoipBridge.connected &&
       (VoipBridge.camera || VoipBridge.remoteVideo))
     if (call) {
-      this.cancelClose()
       if (this.displayedCallId !== call.callId) this.requestedAudioRoute = ''
       this.displayedCallId = call.callId
       const outgoing = call.callerId === VoipBridge.configuration?.userId
@@ -214,11 +206,6 @@ struct NuwaxVoipMedia {
         this.loadAvatar(reference, call.callId)
       }
       this.showAudioRouteFeedback()
-    } else if (this.visible && this.displayedCallId && this.closeTimer < 0) {
-      this.closeTimer = setTimeout(() => {
-        this.closeTimer = -1
-        if (this.visible && !VoipBridge.current) this.minimize()
-      }, 3000)
     }
     this.updateProximity()
     this.revision++
@@ -352,8 +339,7 @@ struct NuwaxVoipMedia {
   }
 
   private minimize(): void {
-    this.cancelClose()
-    if (!VoipBridge.current) this.displayedCallId = ''
+    if (!VoipBridge.current) { VoipBridge.closeEndedMedia(); return }
     VoipBridge.emit('minimize')
     this.proximity.update(false)
     const context = VoipBridge.mediaContext
@@ -447,7 +433,7 @@ struct NuwaxVoipMedia {
         NuwaxCallControl({
           icon: 'close', label: this.label('close') || this.label('minimize'), large: true,
           withShadow: this.lastVideo,
-          onPress: () => this.minimize()
+          onPress: () => VoipBridge.closeEndedMedia()
         })
       } else {
         if (this.lastVideo) {

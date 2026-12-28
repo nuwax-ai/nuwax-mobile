@@ -50,6 +50,7 @@ import io.livekit.android.events.collect
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.Room
 import io.livekit.android.room.track.CameraPosition
+import io.livekit.android.room.track.DataPublishReliability
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoTrack
 import io.livekit.android.room.track.LocalVideoTrack
@@ -1692,7 +1693,11 @@ object VoipBridge {
                 project("connecting", if (call.optString("mediaType") == "video") media else "audio")
             }
             "ready" -> if (connected && peerReady) project("active")
-            "end", "cancel", "reject", "busy" -> finish(if (action == "busy") "busy" else VoipCallPolicy.endReason(call.optString("state"), call.optString("calleeId") == config.optString("userId")))
+            "end", "cancel", "reject", "busy" -> {
+                val state = call.optString("state")
+                val reason = if (action == "busy") "busy" else VoipCallPolicy.endReason(state, call.optString("calleeId") == config.optString("userId"))
+                finish(reason, hangup = VoipCallPolicy.hangupData(action, state, call.optString("callId")))
+            }
         }
     }
     private fun notifyBusinessEnd(call: JSONObject, reason: String, captured: JSONObject? = null) {
@@ -2110,6 +2115,11 @@ object VoipBridge {
                             is RoomEvent.TrackMuted, is RoomEvent.TrackUnmuted -> refreshViews()
                             is RoomEvent.ParticipantConnected -> { observeRemotePresence(next, id, run); refreshViews(); announceMediaReady() }
                             is RoomEvent.DataReceived -> {
+                                if (event.topic == VoipCallPolicy.HANGUP_TOPIC && business() && current?.optString("callId") == id &&
+                                    VoipCallPolicy.isPeerHangup(event.topic, event.data, id, isCallPeer(event.participant?.identity?.value))) {
+                                    finish("remoteEnded", notifyRemote = false)
+                                    return@collect
+                                }
                                 if (event.participant != null && event.topic == "nuwax.voip.media-ready.v1" && event.data.size <= 256) {
                                     val payload = runCatching { JSONObject(String(event.data, Charsets.UTF_8)) }.getOrNull()
                                     if (payload?.optInt("v") == 1 && payload.optString("type") == "ready" && payload.optString("callId") == id &&
@@ -2452,7 +2462,7 @@ object VoipBridge {
             }
         }
     }
-    private fun releaseMedia() {
+    private fun releaseMedia(hangup: ByteArray?) {
         cancelCameraHandoff()
         remoteLeftJob?.cancel(); remoteLeftJob = null; everHadRemote = false
         remoteVideoLossJob?.cancel(); remoteVideoLossJob = null
@@ -2465,9 +2475,21 @@ object VoipBridge {
             host.removeView(renderer)
             renderer.release()
         }
-        renderers.clear(); bindings.clear(); old?.release(); connected = false; peerReady = false; reconnecting = false
+        renderers.clear(); bindings.clear(); connected = false; peerReady = false
+        if (old == null) return
+        if (hangup == null) { old.release(); return }
+        // 只在旧房间发送，独立于即将取消的 mediaJob。发送失败时仍由对端的离房保护兜底。
+        scope.launch {
+            try {
+                withTimeoutOrNull(200) {
+                    old.localParticipant.publishData(hangup, DataPublishReliability.RELIABLE, VoipCallPolicy.HANGUP_TOPIC)
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { trace("hangup data unavailable") }
+            finally { old.release() }
+        }
     }
-    private fun finish(reason: String = "", notifyRemote: Boolean = true) {
+    private fun finish(reason: String = "", notifyRemote: Boolean = true, hangup: ByteArray? = null) {
         val id = current?.optString("callId") ?: ""
         if (id.isNotEmpty()) {
             if (!terminal.add(id)) return
@@ -2499,7 +2521,7 @@ object VoipBridge {
         clearIncomingUiWait()
         clearIncomingAvatar()
         clearOutgoingAvatar()
-        releaseMedia(); mediaJob?.cancel(); mediaJob = null; mediaId = ""
+        releaseMedia(hangup); mediaJob?.cancel(); mediaJob = null; mediaId = ""
         val c = control; control = null
         currentEndpointType.value = null; availableCallEndpoints.value = emptyList()
         val job = telecomJob; telecomJob = null

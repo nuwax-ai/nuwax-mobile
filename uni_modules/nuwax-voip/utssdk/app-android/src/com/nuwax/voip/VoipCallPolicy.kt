@@ -19,6 +19,14 @@ internal object VoipCallPolicy {
 
     const val PREPARE_TIMEOUT_MS = 30000L
     const val REMOTE_LEFT_GRACE_MS = 3000L
+    // 仅显式挂断使用此主题。载荷是当前通话 ID 的 UTF-8 字节，不从载荷信任发送者身份。
+    const val HANGUP_TOPIC = "nuwax.voip.hangup.v1"
+    fun hangupData(action: String, state: String, callId: String): ByteArray? =
+        if (action == "end" && state == "active" && callId.isNotEmpty()) callId.toByteArray(Charsets.UTF_8) else null
+
+    fun isPeerHangup(topic: String?, data: ByteArray, callId: String, fromPeer: Boolean): Boolean =
+        fromPeer && topic == HANGUP_TOPIC && callId.isNotEmpty() && data.contentEquals(callId.toByteArray(Charsets.UTF_8))
+
     fun ringDeadline(sendTime: Long, acknowledgedAt: Long): Long =
         (if (sendTime > 0) minOf(sendTime, acknowledgedAt) else acknowledgedAt) + 60000L
     fun isAuthenticationFailure(status: Int) = status == 401 || status == 403

@@ -111,6 +111,7 @@ interface OutgoingRingtone {
 export class VoipBridge {
   static context: common.UIAbilityContext | null = null
   static mediaContext: common.UIAbilityContext | null = null
+  static closingMediaContext: common.UIAbilityContext | null = null
   static mediaForeground = false
   static mediaContentLoaded = false
   private static pendingSystemAnswer: PendingSystemAnswer | null = null
@@ -886,6 +887,16 @@ export class VoipBridge {
     const peerId = call.callerId === VoipBridge.configuration?.userId ? call.calleeId : call.callerId
     VoipBridge.media(JSON.stringify({ op: 'connect', protocol: call.protocol, callId: call.callId, peerId, serverUrl: credentials.serverUrl, participantToken: credentials.participantToken, mediaType: call.mediaType, microphoneEnabled: VoipBridge.microphone, cameraEnabled: VoipBridge.camera }))
     if (!VoipBridge.mediaForeground) VoipBridge.showMedia()
+  }
+  // 只结束通话窗口。进行中和重连中的通话都持有 current，系统来电核验期间还可能只有 pendingIncoming。
+  static closeEndedMedia(): void {
+    const context = VoipBridge.mediaContext
+    if (!context || VoipBridge.current || VoipBridge.pendingIncoming || VoipBridge.closingMediaContext === context) return
+    VoipBridge.closingMediaContext = context
+    context.terminateSelf().catch(() => {
+      if (VoipBridge.closingMediaContext === context) VoipBridge.closingMediaContext = null
+      VoipBridge.diagnostic('presentation', 'failed')
+    })
   }
   static showMedia(): void {
     const call = VoipBridge.current, context = VoipBridge.context
@@ -1792,6 +1803,13 @@ export class VoipBridge {
     VoipBridge.cameraSwitching = false; VoipBridge.remoteVideo = false; VoipBridge.audioRoutePending = false
     VoipBridge.mediaIssues.clear()
     VoipBridge.listeners.forEach(callback => callback())
+    const context = VoipBridge.mediaContext
+    if (!context) return
+    // 前台短暂展示结束原因。窗口已收起时也要销毁，且不能拉起消息主页。
+    if (!VoipBridge.mediaForeground) { VoipBridge.closeEndedMedia(); return }
+    setTimeout(() => {
+      if (VoipBridge.mediaContext === context) VoipBridge.closeEndedMedia()
+    }, 300)
   }
   static rememberCallId(ids: Set<string>, id: string): void {
     ids.add(id)

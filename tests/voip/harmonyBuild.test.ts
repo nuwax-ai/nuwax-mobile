@@ -152,7 +152,7 @@ describe('Harmony generated VoIP host', () => {
     expect(abilities[0].skills).toContainEqual({ actions: [listener] });
     expect(abilities[0].backgroundModes).toEqual(['audioPlayback', 'audioRecording', 'voip']);
     expect(abilities[1]).toMatchObject({
-      name: 'NuwaxVoipMediaAbility', backgroundModes: ['voip'], orientation: 'portrait', exported: true,
+      name: 'NuwaxVoipMediaAbility', removeMissionAfterTerminate: true, backgroundModes: ['voip'], orientation: 'portrait', exported: true,
     });
     const signing = '{"app":{"signingConfigs":[]}}';
     write('unpackage/app-harmony/build-profile.json5', signing);
@@ -216,7 +216,7 @@ export default class EntryAbility extends UniEntryAbility {
     expect(source).toContain("from '@uni_modules/nuwax-share-target'");
     expect(source.match(/NuwaxShareBridge\.capture\(this\.context, want\)/g)).toHaveLength(2);
     expect(abilities[1]).toMatchObject({
-      name: 'NuwaxVoipMediaAbility', orientation: 'portrait', backgroundModes: ['voip'], exported: true,
+      name: 'NuwaxVoipMediaAbility', removeMissionAfterTerminate: true, orientation: 'portrait', backgroundModes: ['voip'], exported: true,
     });
     expect(requestPermissions.map((permission: { name: string }) => permission.name)).toContain('ohos.permission.MICROPHONE');
     expect(requestPermissions.map((permission: { name: string }) => permission.name)).toContain('ohos.permission.RUNNING_LOCK');

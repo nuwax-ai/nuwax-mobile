@@ -17,7 +17,22 @@ object VoipCallPolicyTest {
         endingOrAnsweringReleasesTheIncomingNotificationSlot()
         ringTimeStartsAfterInvitationAcknowledgement(); activeHangupDoesNotSendLegacyCancel()
         reconnectMustNotLookLikeRemoteHangup(); authFailuresAreSeparateFromNotificationFailures()
-        println("19 Kotlin call policy cases passed")
+        onlyExplicitHangupTerminatesTheMatchingPeerCall()
+        println("20 Kotlin call policy cases passed")
+    }
+    private fun onlyExplicitHangupTerminatesTheMatchingPeerCall() {
+        val topic = "nuwax.voip.hangup.v1"
+        val data = checkNotNull(VoipCallPolicy.hangupData("end", "active", "call-1"))
+        check(data.contentEquals("call-1".toByteArray()))
+        check(VoipCallPolicy.isPeerHangup(topic, data, "call-1", true))
+        check(!VoipCallPolicy.isPeerHangup(topic, data, "call-2", true))
+        check(!VoipCallPolicy.isPeerHangup(topic, data, "call-1", false))
+        check(!VoipCallPolicy.isPeerHangup("nuwax.voip.media-ready.v1", data, "call-1", true))
+        check(!VoipCallPolicy.isPeerHangup(topic, byteArrayOf(), "", true))
+        for (action in listOf("reject", "cancel", "busy", "ready")) {
+            check(VoipCallPolicy.hangupData(action, "active", "call-1") == null)
+        }
+        check(VoipCallPolicy.hangupData("end", "ringing", "call-1") == null)
     }
     private fun ringTimeStartsAfterInvitationAcknowledgement() {
         check(VoipCallPolicy.ringDeadline(120000, 120500) == 180000L)

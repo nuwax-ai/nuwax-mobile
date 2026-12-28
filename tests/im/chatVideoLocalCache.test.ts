@@ -314,6 +314,102 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("delivers one %s tap when the
   expect(s.play).toHaveBeenCalledOnce();
 });
 
+it.each(["解析中", "挂载中"])("Android %s同一视频行换实例后仍能一次点击全屏起播", async stage => {
+  const s = setup("APP-ANDROID");
+  if (stage === "解析中") s.row.videoPlayUrl = "";
+  s.media.handleVideoMsgTap(s.row);
+  const next = Object.assign(new ImMsgRow(), { msgId: s.row.msgId, videoUrl: s.row.videoUrl });
+  s.media.view.timeline.messages.value = [next];
+  s.media.view.timeline.chatRowBindingOf = (row: unknown) => row === next ? 2 : 0;
+  s.media.releaseChatWindowRow(s.row);
+  await flushPromises();
+  expect(s.overlayControl.isChatVideoFullscreen()).toBe(true);
+  expect(s.play).toHaveBeenCalledOnce();
+  s.media.handleVideoPlaying(next.msgId);
+  expect(s.media.videoStartId.value).toBe("");
+  expect(s.keepAwake).toHaveBeenCalledOnce();
+  expect(s.overlayControl.exitChatVideoFullscreenOnBack()).toBe(true);
+  expect(next.videoPlayUrl).toBe("");
+});
+
+it("Android 解析期间视频真正离窗，旧点击不能打开全屏", async () => {
+  const s = setup("APP-ANDROID");
+  s.row.videoPlayUrl = "";
+  s.media.handleVideoMsgTap(s.row);
+  s.media.view.timeline.chatRowBindingOf = () => 0;
+  s.media.releaseChatWindowRow(s.row);
+  await flushPromises();
+  expect(s.play).not.toHaveBeenCalled();
+  expect(s.overlayControl.isChatVideoFullscreen()).toBe(false);
+});
+
+it("Android 解析中改点另一条视频，先前的地址返回不抢全屏", async () => {
+  const s = setup("APP-ANDROID");
+  s.row.videoPlayUrl = "";
+  const other = Object.assign(new ImMsgRow(), { msgId: "other", videoUrl: "/api/f/s3/other.mp4", videoPlayUrl: "/other.mp4" });
+  s.media.view.timeline.messages.value.push(other);
+  s.media.handleVideoMsgTap(s.row);
+  s.media.handleVideoMsgTap(other);
+  await flushPromises();
+  expect(s.play).toHaveBeenCalledOnce();
+  expect(s.media.overlayVideoId.value).toBe("other");
+  expect(s.media.overlayVideoSrc.value).toBe("/other.mp4");
+  s.media.handleVideoPlaying("other");
+  expect(s.overlayControl.exitChatVideoFullscreenOnBack()).toBe(true);
+  s.media.handleVideoMsgTap(s.row);
+  await flushPromises();
+  expect(s.media.overlayVideoId.value).toBe("v");
+  expect(s.play).toHaveBeenCalledTimes(2);
+});
+
+it("Android 分段地址失效时切直链，每次手动点播最多自动重试一次", async () => {
+  const s = setup("APP-ANDROID");
+  s.row.videoPlayUrl = "";
+  for (let i = 1; i <= 2; i++) {
+    s.media.handleVideoMsgTap(s.row);
+    await flushPromises();
+    expect(s.media.overlayVideoSrc.value).toContain("/play/");
+    s.media.handleVideoError(s.row.msgId);
+    await flushPromises();
+    expect(s.media.overlayVideoSrc.value).toContain("?ak=stream");
+    expect(s.play).toHaveBeenCalledTimes(i * 2);
+    s.media.handleVideoError(s.row.msgId);
+    await flushPromises();
+    expect(s.overlayControl.isChatVideoFullscreen()).toBe(false);
+    expect(s.showToast).toHaveBeenCalledTimes(i);
+  }
+});
+
+it("Android 首次解析为空后可重新点播，不复用失败结果", async () => {
+  const s = setup("APP-ANDROID");
+  s.row.videoPlayUrl = "";
+  s.address.mockResolvedValueOnce("");
+  s.sign.mockResolvedValueOnce("");
+  s.media.handleVideoMsgTap(s.row);
+  await flushPromises();
+  expect(s.showToast).toHaveBeenCalledOnce();
+  s.media.handleVideoMsgTap(s.row);
+  await flushPromises();
+  expect(s.play).toHaveBeenCalledOnce();
+  expect(s.overlayControl.isChatVideoFullscreen()).toBe(true);
+});
+
+it("Android 首次补播还没有原生节点，挂载后起播，退出后不再重试", async () => {
+  const s = setup("APP-ANDROID");
+  s.element.mockReturnValueOnce(null).mockReturnValueOnce(null);
+  s.media.handleVideoMsgTap(s.row);
+  await flushPromises();
+  const mounts = () => s.timer.mock.calls.filter(([, delay]) => delay < 1000);
+  mounts()[0][0]();
+  expect(s.play).not.toHaveBeenCalled();
+  expect(mounts()).toHaveLength(2);
+  mounts()[1][0]();
+  expect(s.play).toHaveBeenCalledOnce();
+  s.overlayControl.exitChatVideoFullscreenOnBack();
+  mounts()[1][0]();
+  expect(s.play).toHaveBeenCalledOnce();
+});
+
 it("recovers a silent iOS range player once and ignores the timeout after play", async () => {
   const s = setup("APP-IOS");
   s.row.videoPlayUrl = "";
@@ -553,8 +649,7 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
       await flushPromises();
       expect(s.play).toHaveBeenCalledTimes(2);
       expect(s.showToast).not.toHaveBeenCalled();
-      expect(s.address).toHaveBeenCalledTimes(platform === "APP-IOS" ? 1 : 2);
-      if (platform === "APP-IOS") expect(s.row.videoPlayUrl).toContain("?ak=stream");
+      expect(s.row.videoPlayUrl).toContain(platform === "APP-HARMONY" ? "/play/" : "?ak=stream");
       s.media.handleVideoPlaying(s.row.msgId);
       expect(s.media.videoStartId.value).toBe("");
     } finally { log.mockRestore(); }
@@ -653,5 +748,11 @@ it.each([false, true])("uses a continuous Android stream for high bitrate unless
   expect(s.play).toHaveBeenCalledOnce();
   expect(s.row.videoPlayUrl).toContain(complete ? "/play/" : "?ak=stream");
   expect(s.sign).toHaveBeenCalledTimes(complete ? 0 : 1);
+  if (!complete) {
+    s.media.handleVideoError(s.row.msgId);
+    await flushPromises();
+    expect(s.media.overlayVideoSrc.value).toContain("/play/");
+    expect(s.play).toHaveBeenCalledTimes(2);
+  }
   expect(s.downloadFile).not.toHaveBeenCalled();
 });

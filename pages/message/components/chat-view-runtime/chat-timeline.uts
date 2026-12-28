@@ -1619,17 +1619,24 @@ export class ChatTimeline {
     }, 20);
   }
 
+  // #ifdef APP-ANDROID || APP-HARMONY
+  private canCorrectEntryBottom(): boolean {
+    let initial = this.isInitialChatWindow();
+    // #ifdef APP-ANDROID
+    // 缓存首屏补入新消息后可能超过一页，仍在跟随末条。
+    if (this.entryFromCache.value) initial = true;
+    // #endif
+    return this.entryFollowLatest && !this.entryUserTouched && this.scrollAnchor.value == "chat-bottom" &&
+      this.view.session.isChatActive() && !this.unreadViewportRead && !this.unreadLocating &&
+      !this.jumpLocating && this.pendingJumpId.length == 0 && !this.historyLock.value &&
+      this.historyGaps.readBoundary.value == 0 && initial;
+  }
+  // #endif
+
   // #ifdef APP-HARMONY
   private entryOffsetUsed = false;
   private settledOffsetUsed = false;
   private entryLayoutTimer = 0;
-
-  private canCorrectEntryBottom(): boolean {
-    return this.entryFollowLatest && !this.entryUserTouched && this.scrollAnchor.value == "chat-bottom" &&
-      this.view.session.isChatActive() && !this.unreadViewportRead && !this.unreadLocating &&
-      !this.jumpLocating && this.pendingJumpId.length == 0 && !this.historyLock.value &&
-      this.historyGaps.readBoundary.value == 0 && this.isInitialChatWindow();
-  }
 
   // 预载和当前会话可能有同名锚点。揭幕和首次非零布局先后不定，等两者都到达后，
   // 只从当前列表的原生父容器核对一次，避免把顶部的虚拟占位当作已贴底。
@@ -1690,7 +1697,29 @@ export class ChatTimeline {
       anchor.top + anchor.height <= viewport.top + viewport.height + 1;
   }
 
-  /** scroll-into-view 写入后原生滚动仍可能滞后一帧。首屏及快捷任务卡片重排时等两次
+  /** 锚点重写后仍被旧滚动范围截断时，用实测内容高度补滚。只处理正在跟随的末尾。 */
+  private correctClippedBottom(body: UniElement, height: number): void {
+    if (!this.entryFollowLatest || !this.view.session.isChatActive() || this.unreadLocating ||
+        this.jumpLocating || this.pendingJumpId.length > 0 || this.historyLock.value ||
+        this.historyGaps.readBoundary.value > 0) return;
+    // #ifdef APP-HARMONY
+    if (!body.isConnected) return;
+    // #endif
+    const extent = body.scrollHeight;
+    if (!(extent - height - body.scrollTop > 1)) return;
+    this.chatWindowAnchorUntil = Date.now() + 550;
+    const target = Math.ceil(extent);
+    // #ifdef APP-HARMONY
+    if (!this.listSettled.value) {
+      body.scrollTo(0, target);
+      return;
+    }
+    // #endif
+    // 重复的内容高度也要驱动一次更新，由原生列表钳制到当前可滚动的最大位置。
+    this.resumeScrollTop.value = this.resumeScrollTop.value == target ? target + 1 : target;
+  }
+
+  /** scroll-into-view 写入后原生滚动仍可能滞后一帧。首屏及发送后重排时等两次
    *  采样确认末端已在视口内，短会话同样成立。节点不可测时限次放行。 */
   private confirmChatBottom(version: number, attempt: number, wasVisible: boolean): void {
     this.settleTimer = setTimeout(() => {
@@ -1722,28 +1751,24 @@ export class ChatTimeline {
             return;
           }
           // #endif
-          // 消息行重排可能使原定位失效，最多补定位一次。
+          // 首屏和发送后都可能在原生滚动范围更新之前就写完锚点。
+          let correctOffset = attempt == 4 || attempt == 6;
           // #ifdef APP-HARMONY
           // 锚点可能先于末行布局完成。仅在当前列表内核对末行，避免全页遍历。
           if (visible && verifyEntry && nodes != null) {
             const layout = this.entryBottomLayout();
             visible = layout != null && layout.length > 0;
           }
-          // 声明式锚点和 scroll-top 都可能早于原生内容高度就绪。首屏此时只剩
-          // 等高占位。仅在实测仍可滚时直接补滚，下一拍再核对，绝不用于阅读定位。
-          if (!visible && verifyEntry && (attempt == 4 || attempt == 7) && body.isConnected) {
-            const extent = body.scrollHeight;
-            if (extent - viewport.height - body.scrollTop > 1) {
-              this.chatWindowAnchorUntil = Date.now() + 550;
-              body.scrollTo(0, Math.ceil(extent));
-            }
-          }
+          if (!this.listSettled.value) correctOffset = verifyEntry && (attempt == 4 || attempt == 7);
           if (!visible && attempt == 2 && !this.listSettled.value &&
               this.correctMissedEntryBottom(anchor.top + anchor.height - viewport.top - viewport.height)) {
             this.confirmChatBottom(version, attempt + 1, false);
             return;
           }
           // #endif
+          if (correctOffset && !visible && anchor.top >= viewport.top) {
+            this.correctClippedBottom(body, viewport.height);
+          }
           if (!visible && attempt == 2) {
             this.scrollAnchor.value = "";
             nextTick(() => {
@@ -1867,7 +1892,8 @@ export class ChatTimeline {
     // 主动回到最新或发送消息时，不能让在途历史请求在新位置安装旧锚点。
     if (this.loadingOlder.value) this.historyVisibilityRevision++;
     this.releasePrependAnchor();
-    this.scrollToAnchorWithSettle("chat-bottom", followLatest);
+    // 发送本地行时已恢复跟随。和静默同步一样，实测末端并在用户接管后停止重试。
+    this.scrollToAnchorWithSettle("chat-bottom", followLatest || (this.listSettled.value && this.entryFollowLatest));
   }
 
   /** 消息内容异步改变高度时，仅继续尚未被用户接管的底部定位。 */
@@ -1878,6 +1904,17 @@ export class ChatTimeline {
     if (!this.entryFollowLatest || !this.view.session.isChatActive() ||
         this.unreadLocating || this.jumpLocating || this.pendingJumpId.length > 0 || this.historyLock.value) return;
     if (this.scrollAnchor.value != "chat-bottom" && this.settlingAnchor != "chat-bottom") return;
+    // #ifdef APP-ANDROID
+    // 封面取帧可能晚于首屏守卫。列表先报告新高度，底锚点仍可能是旧坐标；
+    // 在下一次绘制前按真实位置补差，保留底部间距，不清空重写锚点。
+    if (this.listSettled.value && this.settlingAnchor.length == 0 && this.canCorrectEntryBottom()) {
+      if (this.cancelEntryBottomPin == null) {
+        this.cancelEntryBottomPin = pinChatBottomBeforeDraw("im-chat-body", "chat-bottom",
+          (): boolean => this.canCorrectEntryBottom(), (): void => { this.cancelEntryBottomPin = null; }, true);
+      }
+      if (this.cancelEntryBottomPin != null) return;
+    }
+    // #endif
     // #ifdef APP
     // 首屏探测和跟随重试已会检查底部。尺寸观察器只补偿把末端推到屏外的变化。
     if (this.settlingAnchor == "chat-bottom" || this.chatBottomVisible()) return;

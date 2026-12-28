@@ -637,6 +637,30 @@ describe("useReleaseDetachedDom on Harmony", () => {
 
   const nextTask = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
 
+  it("文档引用失效后释放队列仍能结算，重新挂回的节点保留", async () => {
+    const page = pageDocument();
+    const row = chatRow();
+    row.page = page.page;
+    const disposed: string[] = [];
+    const [head, body] = row.children;
+    disposable([head, body], disposed);
+    detach(row);
+    const api = loadUtsClass("utils/harmonyDomRelease.uts",
+      "({ enqueueNativeRelease, whenDetachedDomReleasesSettled })", {
+        WeakRef: class { deref() { return undefined; } },
+      }, "APP-HARMONY");
+    const settled = vi.fn();
+    api.enqueueNativeRelease(row, "anchor", [head, body]);
+    api.whenDetachedDomReleasesSettled(settled);
+    expect(page.renders).toHaveLength(0);
+    expect(disposed).toEqual([]);
+    expect(settled).not.toHaveBeenCalled();
+    body.isConnected = true;
+    await nextTask();
+    expect(disposed).toEqual(["avatar"]);
+    expect(settled).toHaveBeenCalledTimes(1);
+  });
+
   it("预载聊天换代后清理整页其它节点，已排队的消息行不重复释放，仍连接的节点不动", () => {
     const page = pageDocument();
     const disposed: string[] = [];

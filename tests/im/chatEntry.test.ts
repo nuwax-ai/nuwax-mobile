@@ -371,6 +371,60 @@ it('sending a message resumes following later layout changes until the user take
   expect(timeline.scrollToBottom).toHaveBeenCalledOnce();
 });
 
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 进群和发送时锚点被旧滚动范围截断，按新高度补齐末条', async platform => {
+  vi.useFakeTimers();
+  try {
+    for (const sending of [false, true]) {
+      let offset = 400;
+      const body = {
+        ...(platform === 'APP-HARMONY' ? { isConnected: true } : {}),
+        scrollHeight: 1000, get scrollTop() { return offset; },
+        getBoundingClientRect: () => ({ top: 100, height: 600 }),
+        scrollTo: (_x: number, y: number) => { offset = Math.min(y, body.scrollHeight - 600); },
+      };
+      const end = { getBoundingClientRect: () => ({ top: 100 + body.scrollHeight - offset - 10, height: 10 }) };
+      const timeline = entryLayout(platform, () => null, {}, undefined, {
+        uni: { ...chatTimelineImports.uni, getElementById: (id: string) =>
+          id === 'im-chat-body' ? body : id === 'chat-bottom' ? end : null },
+      });
+      timeline.listSettled.value = sending;
+      timeline.entryUserTouched = sending;
+      timeline.scheduleChatWindowMeasure = vi.fn();
+      Object.defineProperty(timeline.resumeScrollTop, 'value', {
+        get: () => offset, set: (y: number) => body.scrollTo(0, y),
+      });
+      timeline.scrollToBottom();
+      // 锚点写入后原生列表才取得富文本视频的高度，重复写同一锚点没有滚动。
+      await vi.advanceTimersByTimeAsync(60);
+      body.scrollHeight += 280;
+      timeline.handleChatContentResize();
+      await vi.advanceTimersByTimeAsync(450);
+      expect(timeline.listSettled.value).toBe(true);
+      expect(offset, sending ? '发送' : '进群').toBe(680);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('发送后用户上翻，待执行的锚点重试不能拉回末尾', async () => {
+  vi.useFakeTimers();
+  try {
+    const timeline = entryLayout('APP-ANDROID', () => 900);
+    timeline.listSettled.value = true;
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(50);
+    timeline.entryFollowLatest = false;
+    const writes = vi.fn();
+    Object.defineProperty(timeline.scrollAnchor, 'value', { get: () => 'chat-bottom', set: writes });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(writes).not.toHaveBeenCalled();
+    expect(timeline.resumeScrollTop.value).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it.each([false, true])('small unread entry follows the bottom only if user did not touch: %s', async touched => {
   const timeline = entryLayout('APP-ANDROID', () => 698);
   timeline.view.session.isChatCurrent = () => true;
@@ -1945,12 +1999,61 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 首次布局还没滚到�
   expect(timeline.listSettled.value).toBe(true);
 });
 
+it('安卓封面迟到时在绘制前保留底部间距，用户接管后不再跟随', () => {
+  vi.useFakeTimers();
+  const original = (Number.prototype as any).toInt;
+  try {
+    (Number.prototype as any).toInt = function (this: number) { return Math.trunc(this); };
+    let scrollY = 900;
+    let top = 683;
+    let draw: any = null;
+    const observer = {
+      isAlive: () => true, addOnPreDrawListener: (listener: any) => { draw = listener; },
+      removeOnPreDrawListener: () => { draw = null; },
+    };
+    const view = {
+      getViewTreeObserver: () => observer, getScrollY: () => scrollY, invalidate: vi.fn(),
+      scrollTo: (_x: number, y: number) => { scrollY = y; },
+    };
+    const body = { getAndroidView: () => view, getBoundingClientRect: () => ({ top: 100, height: 600 }) };
+    const end = { getBoundingClientRect: () => ({ top: top - (scrollY - 900) / 3, height: 2 }) };
+    const uni = { getWindowInfo: () => ({ pixelRatio: 3 }), getElementById: (id: string) =>
+      id === 'im-chat-body' ? body : id === 'chat-bottom' ? end : null };
+    const pinChatBottomBeforeDraw = loadUtsClass('utils/im/imPrependAnchor.uts', 'pinChatBottomBeforeDraw', { uni }, 'APP-ANDROID');
+    const timeline = entryLayout('APP-ANDROID', () => null, {}, undefined, { uni, pinChatBottomBeforeDraw });
+    timeline.view.gestures = { pullEntryDialog: false };
+    timeline.listSettled.value = true;
+    timeline.scrollAnchor.value = 'chat-bottom';
+    timeline.scheduleChatWindowMeasure = vi.fn();
+    // 4 秒后首张竖屏封面替换占位，列表尺寸通知时底锚点仍是上一帧的坐标。
+    vi.advanceTimersByTime(4000);
+    timeline.handleChatContentResize();
+    top += 170;
+    expect(draw?.onPreDraw()).toBe(false);
+    expect(scrollY).toBe(1410);
+    expect(end.getBoundingClientRect().top).toBe(683);
+    vi.advanceTimersByTime(700);
+    expect(draw).toBeNull();
+    timeline.handleChatContentResize();
+    timeline.entryUserTouched = true;
+    timeline.entryFollowLatest = false;
+    top += 170;
+    expect(draw.onPreDraw()).toBe(true);
+    expect(scrollY).toBe(1410);
+    expect(draw).toBeNull();
+  } finally {
+    if (original == null) delete (Number.prototype as any).toInt;
+    else (Number.prototype as any).toInt = original;
+    vi.useRealTimers();
+  }
+});
+
 it('安卓缓存贴底进入：原生贴底成功就同步揭幕，守卫生效期间的重排不另起滚动', () => {
   vi.useFakeTimers();
   try {
     let top = 800;
     const cancel = vi.fn();
-    const pin = vi.fn(() => cancel);
+    const pin = vi.fn().mockReturnValue(cancel);
     const timeline = entryLayout('APP-ANDROID', () => top, {}, undefined, { pinChatBottomBeforeDraw: pin });
     timeline.view.gestures = { pullEntryDialog: false };
     timeline.entryFromCache.value = true;
@@ -1974,8 +2077,8 @@ it('安卓缓存贴底进入：原生贴底成功就同步揭幕，守卫生效�
     expect(pin.mock.calls[0][2]()).toBe(true);
     pin.mock.calls[0][3]();
     expect(rescroll).not.toHaveBeenCalled();
-    // 守卫自己撤了：内容再把末屏顶出视口时，回到原来的补滚。
-    pin.mock.calls[0][3]();
+    // 守卫到期且无法重新挂载时，保留原来的补滚。
+    pin.mockReturnValueOnce(null);
     timeline.handleChatContentResize();
     expect(rescroll).toHaveBeenCalledOnce();
     expect(rescroll).toHaveBeenCalledWith(true);

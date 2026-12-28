@@ -539,7 +539,7 @@ export class ChatMedia {
   private chatVideoPreloadBusy = false;
   private chatVideoPreviewPrepared = false;
 
-  /** 播放报错已自动重解析过的 msgId（每页会话至多一次：ak 过期自愈够用，坏文件不无限循环）。 */
+  /** 已自动重试的消息。Android 每次手动点播允许一次换源，其余端沿用每页一次。 */
   private readonly videoRetryIds = new Set<string>();
 
   /** App 只挂载当前点播的播放器，Web 与小程序保留行内播放器。 */
@@ -591,14 +591,21 @@ export class ChatMedia {
   private mountPlayTimer = 0;
 
   // nextTick 只保证页面提交，原生播放器的绑定可能稍晚。
-  private armMountedPlay(row: ImMsgRow, src: string): void {
+  private armMountedPlay(row: ImMsgRow, src: string, attempt: number = 1): void {
     const id = row.msgId;
     this.mountPlayTimer = this.view.session.scheduleChatUiTimeout((): void => {
       this.mountPlayTimer = 0;
-      if (this.videoStartId.value == id && row.videoPlayUrl == src && row.videoStarting &&
-          this.view.session.isChatActive() && !isVoipAudioOccupied()) {
-        this.getChatVideoElement(id)?.play();
+      if (this.overlayVideoId.value != id || this.videoStartId.value != id || row.videoPlayUrl != src ||
+          !row.videoStarting || !this.view.session.isChatActive() || isVoipAudioOccupied()) return;
+      const player = this.getChatVideoElement(id);
+      // #ifdef APP-ANDROID
+      // 首次补播时原生节点仍未挂载，且可能没有 waiting 事件。只在节点缺失时再等两拍。
+      if (player == null && attempt < 3) {
+        this.armMountedPlay(row, src, attempt + 1);
+        return;
       }
+      // #endif
+      player?.play();
     }, 350);
   }
 
@@ -802,7 +809,7 @@ export class ChatMedia {
       if (resolved.startsWith("blob:")) {
         this.chatVideoUrls.add(resolved);
       }
-      this.chatVideoResolved.set(url, resolved);
+      if (resolved.length > 0) this.chatVideoResolved.set(url, resolved);
       return resolved;
     } finally {
       if (this.chatVideoRequests.get(url) == task) this.chatVideoRequests.delete(url);
@@ -980,6 +987,7 @@ export class ChatMedia {
     allowAk: boolean = true,
     automaticBinding: number = 0,
     localSource: string = "",
+    preferDirectStream: boolean = false,
   ): Promise<void> {
     const epoch = this.chatWindowMediaEpoch;
     const timeline = this.view.timeline;
@@ -987,7 +995,7 @@ export class ChatMedia {
     const version = ++this.videoPreparationVersion;
     this.preparingVideoRows.set(msgId, version);
     try {
-      let preferStream = false;
+      let preferStream = preferDirectStream;
       // #ifdef APP-ANDROID
       const target = this.videoRow(msgId);
       if (allowAk && localSource.length == 0 && target != null && target.videoUrl == url &&
@@ -1562,7 +1570,26 @@ export class ChatMedia {
       attachment.loaded = false;
       // #endif
     }
+    // #ifdef APP-ANDROID
+    // 同步替换行实例也会释放旧行。只在窗口里仍是同一条视频时保留点播，
+    // 已挂载的全屏节点还需要新行接收 play/error 回调。
+    if (row.msgId.length > 0 && (this.videoStartId.value == row.msgId || this.overlayVideoId.value == row.msgId)) {
+      const current = this.videoRow(row.msgId);
+      if (current != null && current !== row && !current.revoked && current.videoUrl == row.videoUrl &&
+          this.view.timeline.chatRowBindingOf(current) > 0) {
+        if (this.overlayVideoId.value == row.msgId) {
+          current.videoPlayUrl = this.overlayVideoSrc.value;
+          current.videoStarting = this.videoStartId.value == row.msgId;
+          if (current.videoLocalSource.length == 0) current.videoLocalSource = row.videoLocalSource;
+        }
+      } else if (this.overlayVideoId.value != row.msgId) {
+        this.cancelPendingVideoStart(row.msgId);
+      }
+    }
+    // #endif
+    // #ifndef APP-ANDROID
     if (this.videoStartId.value == row.msgId) this.videoStartId.value = "";
+    // #endif
     // #ifdef APP
     row.videoCoverUrl = "";
     // #endif
@@ -2418,6 +2445,11 @@ export class ChatMedia {
     let unsupported = false;
     let retry = isAuthProtectedFileUrl(row.videoUrl);
     // #ifdef APP
+    let failedRange = false;
+    // #ifdef APP-ANDROID
+    // 同一资源再次注册会得到相同的分段地址，失败后优先换成受保护文件的签名直链。
+    failedRange = row.videoPlayUrl.startsWith("http://127.0.0.1:");
+    // #endif
     if (!this.view.session.isChatCurrent()) return;
     if (this.videoStartId.value == msgId) this.cancelVideoStartTimer();
     if (row.videoLocalSource.length > 0 && row.videoPlayUrl == row.videoLocalSource) {
@@ -2461,7 +2493,7 @@ export class ChatMedia {
       nextTick((): void => {
         if (this.view.session.isChatActive() && this.videoStartId.value == msgId && this.videoRetryIds.has(msgId) &&
             row.videoPlayUrl.length == 0 && row.videoUrl == url && !isVoipAudioOccupied()) {
-          this.preloadChatVideoRow(msgId, url, false);
+          this.preloadChatVideoRow(msgId, url, false, 0, "", failedRange);
         }
       });
       // #endif
@@ -2511,6 +2543,9 @@ export class ChatMedia {
     this.stopChatAudio();
     msg.videoCoverLoading = false;
     // #ifdef APP
+    // #ifdef APP-ANDROID
+    this.videoRetryIds.delete(msg.msgId);
+    // #endif
     this.traceVideo("tap_pending");
     this.videoStartId.value = msg.msgId;
     if (msg.videoPlayUrl.length > 0) msg.videoStarting = true;

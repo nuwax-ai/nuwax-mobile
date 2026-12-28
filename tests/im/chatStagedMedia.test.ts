@@ -49,6 +49,7 @@ function chatHarness() {
     media, attachments: null as any,
   };
   const api = {
+    rememberReceivedChatRecord: vi.fn(),
     uploadSingleFile: vi.fn(async (path: string, _id: string, _progress: unknown, name: string) => ({
       success: true, uploadPath: path.startsWith("content://") ? "/cache/upload.mp4" : path,
       file: { url: `/api/f/${encodeURIComponent(path)}`, name, type: "application/octet-stream", size: 123 },
@@ -73,7 +74,7 @@ function chatHarness() {
       prepareVideoPreview: async (_poster: string, width: number, height: number) => ({ width, height, jpeg: "/9j/AAABBBCC/9k=" }),
       SUCCESS_CODE: "0", apiResCode: (res: { code: string }) => res.code,
       apiResData: () => null, apiResMessage: () => "",
-      buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, msgId: "confirmed", videoCoverUrl: "", videoAspect: 0, outgoingMedia: [], status: 1 }),
+      buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, msgId: "confirmed", seq: 21, senderId: "self", videoCoverUrl: "", videoAspect: 0, outgoingMedia: [], status: 1 }),
       ChatOutbox: class {
         journalOutgoingRow() {}
         beginMediaSend() { return true; }
@@ -169,6 +170,10 @@ describe("media send lifecycle", () => {
       expect(JSON.parse(h.apiImSendRichTextMsg.mock.calls[0][2])[0]).toMatchObject({ width: 1920, height: 1080, videoPreview: "/9j/AAABBBCC/9k=" });
     } else {
       expect(h.apiImSendMediaMsg.mock.calls[0].slice(10)).toEqual([1920, 1080, "/9j/AAABBBCC/9k="]);
+      const record = h.rememberReceivedChatRecord.mock.calls[0][0];
+      expect(record).toMatchObject({ convId: "42", msgId: "confirmed", seq: 21, senderId: "self",
+        body: { url: confirmed.videoUrl, width: 1920, height: 1080, videoPreview: "/9j/AAABBBCC/9k=" } });
+      expect(JSON.stringify(record)).not.toMatch(/\/tmp\/thumb|\/cache\/upload|content:\/\//);
     }
     expect(sent).not.toContain(video.poster);
     expect(sent).not.toContain(confirmed.videoLocalSource);

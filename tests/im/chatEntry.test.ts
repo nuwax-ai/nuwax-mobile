@@ -371,6 +371,59 @@ it('sending a message resumes following later layout changes until the user take
   expect(timeline.scrollToBottom).toHaveBeenCalledOnce();
 });
 
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 进群和发送时锚点被旧滚动范围截断，按新高度补齐末条', async platform => {
+  vi.useFakeTimers();
+  try {
+    for (const sending of [false, true]) {
+      let offset = 400;
+      const body = {
+        isConnected: true, scrollHeight: 1000, get scrollTop() { return offset; },
+        getBoundingClientRect: () => ({ top: 100, height: 600 }),
+        scrollTo: (_x: number, y: number) => { offset = Math.min(y, body.scrollHeight - 600); },
+      };
+      const end = { getBoundingClientRect: () => ({ top: 100 + body.scrollHeight - offset - 10, height: 10 }) };
+      const timeline = entryLayout(platform, () => null, {}, undefined, {
+        uni: { ...chatTimelineImports.uni, getElementById: (id: string) =>
+          id === 'im-chat-body' ? body : id === 'chat-bottom' ? end : null },
+      });
+      timeline.listSettled.value = sending;
+      timeline.entryUserTouched = sending;
+      timeline.scheduleChatWindowMeasure = vi.fn();
+      Object.defineProperty(timeline.resumeScrollTop, 'value', {
+        get: () => offset, set: (y: number) => body.scrollTo(0, y),
+      });
+      timeline.scrollToBottom();
+      // 锚点写入后原生列表才取得富文本视频的高度，重复写同一锚点没有滚动。
+      await vi.advanceTimersByTimeAsync(60);
+      body.scrollHeight += 280;
+      timeline.handleChatContentResize();
+      await vi.advanceTimersByTimeAsync(450);
+      expect(timeline.listSettled.value).toBe(true);
+      expect(offset, sending ? '发送' : '进群').toBe(680);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('发送后用户上翻，待执行的锚点重试不能拉回末尾', async () => {
+  vi.useFakeTimers();
+  try {
+    const timeline = entryLayout('APP-ANDROID', () => 900);
+    timeline.listSettled.value = true;
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(50);
+    timeline.entryFollowLatest = false;
+    const writes = vi.fn();
+    Object.defineProperty(timeline.scrollAnchor, 'value', { get: () => 'chat-bottom', set: writes });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(writes).not.toHaveBeenCalled();
+    expect(timeline.resumeScrollTop.value).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it.each([false, true])('small unread entry follows the bottom only if user did not touch: %s', async touched => {
   const timeline = entryLayout('APP-ANDROID', () => 698);
   timeline.view.session.isChatCurrent = () => true;

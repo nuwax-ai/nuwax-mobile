@@ -1999,12 +1999,61 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 首次布局还没滚到�
   expect(timeline.listSettled.value).toBe(true);
 });
 
+it('安卓封面迟到时在绘制前保留底部间距，用户接管后不再跟随', () => {
+  vi.useFakeTimers();
+  const original = (Number.prototype as any).toInt;
+  try {
+    (Number.prototype as any).toInt = function (this: number) { return Math.trunc(this); };
+    let scrollY = 900;
+    let top = 683;
+    let draw: any = null;
+    const observer = {
+      isAlive: () => true, addOnPreDrawListener: (listener: any) => { draw = listener; },
+      removeOnPreDrawListener: () => { draw = null; },
+    };
+    const view = {
+      getViewTreeObserver: () => observer, getScrollY: () => scrollY, invalidate: vi.fn(),
+      scrollTo: (_x: number, y: number) => { scrollY = y; },
+    };
+    const body = { getAndroidView: () => view, getBoundingClientRect: () => ({ top: 100, height: 600 }) };
+    const end = { getBoundingClientRect: () => ({ top: top - (scrollY - 900) / 3, height: 2 }) };
+    const uni = { getWindowInfo: () => ({ pixelRatio: 3 }), getElementById: (id: string) =>
+      id === 'im-chat-body' ? body : id === 'chat-bottom' ? end : null };
+    const pinChatBottomBeforeDraw = loadUtsClass('utils/im/imPrependAnchor.uts', 'pinChatBottomBeforeDraw', { uni }, 'APP-ANDROID');
+    const timeline = entryLayout('APP-ANDROID', () => null, {}, undefined, { uni, pinChatBottomBeforeDraw });
+    timeline.view.gestures = { pullEntryDialog: false };
+    timeline.listSettled.value = true;
+    timeline.scrollAnchor.value = 'chat-bottom';
+    timeline.scheduleChatWindowMeasure = vi.fn();
+    // 4 秒后首张竖屏封面替换占位，列表尺寸通知时底锚点仍是上一帧的坐标。
+    vi.advanceTimersByTime(4000);
+    timeline.handleChatContentResize();
+    top += 170;
+    expect(draw?.onPreDraw()).toBe(false);
+    expect(scrollY).toBe(1410);
+    expect(end.getBoundingClientRect().top).toBe(683);
+    vi.advanceTimersByTime(700);
+    expect(draw).toBeNull();
+    timeline.handleChatContentResize();
+    timeline.entryUserTouched = true;
+    timeline.entryFollowLatest = false;
+    top += 170;
+    expect(draw.onPreDraw()).toBe(true);
+    expect(scrollY).toBe(1410);
+    expect(draw).toBeNull();
+  } finally {
+    if (original == null) delete (Number.prototype as any).toInt;
+    else (Number.prototype as any).toInt = original;
+    vi.useRealTimers();
+  }
+});
+
 it('安卓缓存贴底进入：原生贴底成功就同步揭幕，守卫生效期间的重排不另起滚动', () => {
   vi.useFakeTimers();
   try {
     let top = 800;
     const cancel = vi.fn();
-    const pin = vi.fn(() => cancel);
+    const pin = vi.fn().mockReturnValue(cancel);
     const timeline = entryLayout('APP-ANDROID', () => top, {}, undefined, { pinChatBottomBeforeDraw: pin });
     timeline.view.gestures = { pullEntryDialog: false };
     timeline.entryFromCache.value = true;
@@ -2028,8 +2077,8 @@ it('安卓缓存贴底进入：原生贴底成功就同步揭幕，守卫生效�
     expect(pin.mock.calls[0][2]()).toBe(true);
     pin.mock.calls[0][3]();
     expect(rescroll).not.toHaveBeenCalled();
-    // 守卫自己撤了：内容再把末屏顶出视口时，回到原来的补滚。
-    pin.mock.calls[0][3]();
+    // 守卫到期且无法重新挂载时，保留原来的补滚。
+    pin.mockReturnValueOnce(null);
     timeline.handleChatContentResize();
     expect(rescroll).toHaveBeenCalledOnce();
     expect(rescroll).toHaveBeenCalledWith(true);

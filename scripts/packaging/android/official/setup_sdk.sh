@@ -9,12 +9,7 @@ source "$SCRIPT_DIR/../../../local-base-env.sh"
 
 SDK_BUILD="${ANDROID_SDK_BUILD:-}"
 if [[ -z "$SDK_BUILD" ]]; then
-  case "$NUWAX_HX_VERSION" in
-    5.15) SDK_BUILD="14915" ;;
-    5.23) SDK_BUILD="14987" ;;
-    5.24) SDK_BUILD="15006" ;;
-    5.34) SDK_BUILD="15179" ;;
-  esac
+  SDK_BUILD="$(node -p 'require(process.argv[1]).androidSdkBuilds[process.argv[2]] || ""' "$WT_ROOT/custom-base.lock.json" "$NUWAX_HX_VERSION")"
 fi
 [[ -n "$SDK_BUILD" || -n "${UNIAPPX_ANDROID_SDK_ROOT:-}" ]] || {
   echo "✗ 未知 HBuilderX ${NUWAX_HX_VERSION} 对应的 Android SDK 构建号。" >&2

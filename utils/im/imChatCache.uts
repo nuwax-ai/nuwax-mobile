@@ -28,6 +28,58 @@ class CachedEntryPage {
 }
 const chatRecordsCache = new Map<string, CachedEntryPage>();
 
+// 列表的未读数可以先于历史页更新。只留最近的下行消息和已确认视频，进入时才读快照，
+// 不在推送回调里读盘、预拉历史或推进已读和重连水位。
+const receivedTail: UTSJSONObject[] = [];
+// 此上限按序号差计算，与分隔线按未读条数计算的门槛独立。缺口还可能包括自己发送的消息。
+const MAX_TAIL_GAP = 3;
+
+export function rememberReceivedChatRecord(record: UTSJSONObject): void {
+  ensureCacheSession();
+  const seq = record["seq"];
+  if (typeof seq != "number" || !(seq > 0) || record["convId"] == null || record["msgId"] == null ||
+      record["senderId"] == null || record["msgType"] == null || record["body"] == null ||
+      record["sendTime"] == null || `${record["msgStatus"]}` == "2" ||
+      (record["replyToMsgId"] != null && `${record["replyToMsgId"]}`.length > 0 && record["replyTo"] == null)) return;
+  if (receivedTail.length >= 12) receivedTail.shift();
+  receivedTail.push(record);
+}
+
+function forgetReceivedChatRecords(convId: string): void {
+  for (let i = receivedTail.length - 1; i >= 0; i--) {
+    if (`${receivedTail[i]["convId"]}` == convId) receivedTail.splice(i, 1);
+  }
+}
+
+/** 按点击时的末条序号补全少量未读。缺序、重复 ID、非当前会话或不完整时保留原页，
+ *  继续等权威同步。临时拼接结果不能作为跳号依据，也不覆盖磁盘快照。 */
+function withReceivedTail(convId: string, page: UTSJSONObject[], end: number): UTSJSONObject[] {
+  if (end <= 0 || receivedTail.length == 0 || page.length == 0) return page;
+  const last = page[page.length - 1];
+  if (last == null || `${last["convId"]}` != convId) return page;
+  const raw = last["seq"];
+  if (typeof raw != "number") return page;
+  const start = raw as number;
+  if (!(start > 0 && end > start && end - start <= MAX_TAIL_GAP)) return page;
+  const merged = page.slice();
+  const missing = end - start;
+  for (let i = 1; i <= missing; i++) {
+    const seq = start + i;
+    const next = receivedTail.find((item: UTSJSONObject): boolean => {
+      const value = item["seq"];
+      return `${item["convId"]}` == convId && typeof value == "number" && Math.abs((value as number) - seq) == 0;
+    });
+    if (next == null || `${next["msgId"]}`.length == 0 ||
+        merged.some((item: UTSJSONObject): boolean => `${item["msgId"]}` == `${next["msgId"]}`)) return page;
+    merged.push(next);
+  }
+  if (merged.length > CHAT_ENTRY_PAGE_SIZE) {
+    chatHasMoreCache.set(convId, true);
+    return merged.slice(merged.length - CHAT_ENTRY_PAGE_SIZE);
+  }
+  return merged;
+}
+
 /** 仅限刚取回的同一批服务端数据，不给磁盘回填、旧账号或失效页面提供跳号依据。 */
 export function isRecentServerChatPage(convId: string, records: UTSJSONObject[]): boolean {
   ensureCacheSession();
@@ -90,6 +142,7 @@ export class ChatScrollMemo {
 let cacheSession = "";
 export function clearImChatCache(): void {
   chatRecordsCache.clear();
+  receivedTail.splice(0, receivedTail.length);
   chatDeleteVersions.clear();
   pendingReads.splice(0, pendingReads.length);
   chatHasMoreCache.clear();
@@ -115,6 +168,7 @@ export function removeCachedChatRecord(convId: string, msgId: string): void {
 export function invalidateCachedChatRecords(convId: string): void {
   ensureCacheSession();
   if (convId.length == 0) return;
+  forgetReceivedChatRecords(convId);
   chatDeleteVersions.set(convId, chatDeleteVersion(convId) + 1);
   dropChatSnapshot("page", convId);
   // 丢弃旧页并在下次进入时重拉，避免编辑、撤回或删除后显示旧快照。
@@ -141,14 +195,14 @@ export function cachedChatRecordsFromDisk(): boolean {
 }
 
 /** 取缓存的 records 原文；无缓存或空返回 null（调用方走正常网络路径）。 */
-export function getCachedChatRecords(convId: string): UTSJSONObject[] | null {
+export function getCachedChatRecords(convId: string, unreadEnd: number = 0): UTSJSONObject[] | null {
   ensureCacheSession();
   entryReadFromDisk = false;
   if (convId.length == 0) {
     return null;
   }
   const cached = chatRecordsCache.get(convId);
-  if (cached != null && cached.records.length > 0) return cached.records;
+  if (cached != null && cached.records.length > 0) return withReceivedTail(convId, cached.records, unreadEnd);
   const page = readChatSnapshot("page", convId);
   if (page == null || !Array.isArray(page["records"])) return null;
   const records = page["records"] as UTSJSONObject[];
@@ -160,7 +214,7 @@ export function getCachedChatRecords(convId: string): UTSJSONObject[] | null {
   const more = page["hasMore"];
   rememberPage(convId, records, typeof more == "boolean" ? more as boolean : null);
   entryReadFromDisk = true;
-  return records;
+  return withReceivedTail(convId, records, unreadEnd);
 }
 
 /** 写/刷新缓存并挪到 LRU 队尾；超量淘汰队头。 */
@@ -168,6 +222,7 @@ export function setCachedChatRecords(convId: string, records: UTSJSONObject[], h
   ensureCacheSession();
   if (convId.length == 0) return;
   if (records.length == 0) {
+    forgetReceivedChatRecords(convId);
     dropChatSnapshot("page", convId);
     chatRecordsCache.delete(convId);
     chatHasMoreCache.delete(convId);
@@ -209,6 +264,9 @@ export function patchCachedChatReaction(convId: string, msgId: string, reactions
     return;
   }
   const snapshot = reactions ?? ([] as any[]);
+  receivedTail.forEach((row: UTSJSONObject): void => {
+    if (`${row["convId"]}` == convId && `${row["msgId"]}` == msgId) row["reactions"] = snapshot;
+  });
   pendingReads.forEach((changes: ChatReadChanges): void => { changes.reactions.set(`${convId}:${msgId}`, snapshot); });
   const cached = getCachedChatRecords(convId);
   if (cached == null) return;

@@ -41,6 +41,7 @@ OUT_DIR="${CUSTOM_BASE_OUT:-$WT_ROOT/out/ios-custom-base}"
 PROJ="$UNIAPPX_SDK_ROOT/UniAppXDemo/UniAppXDemo.xcodeproj"
 BUNDLE="${IOS_BUNDLE_ID:-$NUWAX_BUNDLE_ID}"
 
+python3 "$WT_ROOT/scripts/packaging/check_sdk.py" --resources "$APP_RESOURCES_DIR" --ios-sdk "$UNIAPPX_SDK_ROOT"
 mkdir -p "$DD" "$OUT_DIR" "$IOS_ESP_OUT"
 
 need_sim_slice() {
@@ -113,6 +114,7 @@ if [[ -f "$EXE" ]] && [[ -f "$EXTAPI_BIN" ]]; then
 fi
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
+python3 "$WT_ROOT/scripts/packaging/check_sdk.py" "$APP"
 DEST_APP="$OUT_DIR/UniAppX-simulator-$STAMP.app"
 rm -rf "$DEST_APP"
 cp -R "$APP" "$DEST_APP"

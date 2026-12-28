@@ -12,8 +12,8 @@ with tempfile.TemporaryDirectory() as temp:
  path = Path(temp) / 'app/src/main/AndroidManifest.xml'
  path.parent.mkdir(parents=True)
  path.write_text('<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools"><application /></manifest>')
- ns['configure_location_permissions']()
- ns['configure_location_permissions']()
+ ns['configure_app_manifest']()
+ ns['configure_app_manifest']()
  root = ET.parse(path).getroot()
  android = '{http://schemas.android.com/apk/res/android}'
  tools = '{http://schemas.android.com/tools}'

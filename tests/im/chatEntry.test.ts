@@ -4,7 +4,7 @@ import { loadUtsClass } from './runtimeHarness';
 import { chatTimelineImports } from './chatTimelineHarness';
 import { applyChatRichText } from '../../pages/message/components/chat-view-model/message-rich-text.uts';
 
-function fixture(cached: unknown[] | null, cachedHasMore: boolean | null = null, scope: Record<string, unknown> = {}) {
+function fixture(cached: unknown[] | null, cachedHasMore: boolean | null = null, scope: Record<string, unknown> = {}, platform = 'APP-ANDROID') {
   const bottom = vi.fn();
   const history = vi.fn(async () => {});
   let finish: () => void = () => {};
@@ -16,7 +16,7 @@ function fixture(cached: unknown[] | null, cachedHasMore: boolean | null = null,
     createListDiagnosticPerformance: () => ({ startData: () => 0, timedDataReady: vi.fn() }),
     setChatNewMsgTipCount: vi.fn(),
     ...scope,
-  }, 'APP-ANDROID');
+  }, platform);
   const timeline = new Timeline({
     session: { convId: { value: 'a' }, myUserId: { value: 'self' }, members: { value: [] }, isChatCurrent: () => true, chatUiTimerCount: () => 0 },
     delivery: { chatOutbox: { restoreFailedRows: vi.fn() } },
@@ -2231,4 +2231,136 @@ it('iOS 只在已贴底且未被用户接管的列表保护迟到的视频尺寸
   timeline.unreadLocating = false;
   timeline.scrollAnchor.value = 'msg-4';
   expect(timeline.canPinVideoBottom()).toBe(false);
+});
+
+function pushedPage() {
+  let session = "session";
+  const c = loadUtsClass("utils/im/imChatCache.uts",
+    "({getCachedChatRecords, setCachedChatRecords, rememberReceivedChatRecord, getCachedChatHasMore, isRecentServerChatPage, invalidateCachedChatRecords, patchCachedChatReaction})",
+    { getImSessionStamp: () => session });
+  const dispatch = loadUtsClass("utils/im/imWsEventBridge.uts", "dispatchImEnvelope", {
+    IM_OP: { MSG_RECV: 3002, MSG_REVOKE: 3004 }, eventBus: { emit: vi.fn() },
+    imFormatId: (v: unknown) => String(v ?? ""), ...c,
+  });
+  const msg = (seq: number) => ({ convId: 'a', msgId: String(seq), seq, senderId: 'other',
+    sendTime: 1000 + seq, msgType: 'video', body: { width: 90, height: 160 } });
+  const push = (seq: number, extra = {}) => dispatch({ op: 3002, body: { ...msg(seq), ...extra } });
+  return { c, msg, push, switchAccount: () => { session = 'next'; } };
+}
+
+it.each([
+  ['APP-ANDROID', 1, 1], ['APP-ANDROID', 3, 2], ['APP-ANDROID', 3, 3],
+  ['APP-IOS', 3, 2], ['APP-HARMONY', 3, 2],
+] as const)('%s 有 %i 条未读且快照缺 %i 条时补齐贴底，报读仍等同步', async (platform, unread, missing) => {
+  const { c, msg, push } = pushedPage();
+  c.setCachedChatRecords('a', [msg(9), msg(10)], false);
+  for (let i = missing; i > 0; i--) push(10 + i);
+  const f = fixture(null, null, c, platform);
+  const t = f.timeline;
+  t.entryUnreadSnapshot = unread;
+  t.entryLastMsgSeq = 10 + missing;
+  t.unreadViewportRead = true;
+  t.mergeSyncedMessages = (records: any[]) => {
+    t.messages.value = records.map(r => Object.assign(new ImMsgRow(), r));
+  };
+  const pending = f.initHistory();
+  expect(t.messages.value.map(r => r.seq)).toEqual([9, 10, 11, 12, 13].slice(0, 2 + missing));
+  expect(f.bottom).toHaveBeenCalledOnce();
+  expect(t.view.realtime.reportReadIfNeeded).not.toHaveBeenCalled();
+  expect(t.unreadDividerMsgId.value).toBe('');
+  f.finish();
+  await pending;
+  expect(t.view.realtime.reportReadIfNeeded).toHaveBeenCalledWith(10 + missing);
+  expect(f.bottom).toHaveBeenCalledOnce();
+});
+
+it('推送只补全对应会话的完整尾部，缺序、重复、撤回及更换登录态均不能提前展示', () => {
+  const { c, msg, push, switchAccount } = pushedPage();
+  c.setCachedChatRecords('a', [msg(10)], false);
+  const original = c.getCachedChatRecords('a');
+  push(11, { convId: 'b' });
+  push(12);
+  expect(c.getCachedChatRecords('a', 12)).toBe(original);
+  push(11, { body: null });
+  expect(c.getCachedChatRecords('a', 11)).toBe(original);
+  push(11, { msgId: '10' });
+  expect(c.getCachedChatRecords('a', 11)).toBe(original);
+  c.invalidateCachedChatRecords('a');
+  c.setCachedChatRecords('a', [msg(10)], false);
+  push(11);
+  expect(c.getCachedChatRecords('a', 12)).toHaveLength(1);
+  switchAccount();
+  c.setCachedChatRecords('a', [msg(10)], false);
+  expect(c.getCachedChatRecords('a', 11)).toHaveLength(1);
+});
+
+it('补齐后仍限制为一页，不覆盖原始快照，也不把推送拼接页当作服务端跳号的依据', () => {
+  const { c, msg, push } = pushedPage();
+  c.setCachedChatRecords('a', Array.from({length: 40}, (_, i) => msg(i + 1)), false);
+  push(41);
+  c.patchCachedChatReaction('a', '41', ['ok']);
+  const extended = c.getCachedChatRecords('a', 41);
+  expect(extended).toHaveLength(40);
+  expect(extended[0].seq).toBe(2);
+  expect(extended[39].reactions).toEqual(['ok']);
+  expect(c.getCachedChatHasMore('a')).toBe(true);
+  expect(c.isRecentServerChatPage('a', extended)).toBe(false);
+  expect(c.getCachedChatRecords('a')[39].seq).toBe(40);
+});
+
+it('登录态内的磁盘快照等到进入时再读取，补齐不预拉、不把推送写入磁盘', () => {
+  const page = [{ convId: 'a', msgId: '10', seq: 10 }];
+  const read = vi.fn(() => ({ records: page, hasMore: false }));
+  const save = vi.fn();
+  const c = loadUtsClass("utils/im/imChatCache.uts",
+    "({getCachedChatRecords, rememberReceivedChatRecord, cachedChatRecordsFromDisk})",
+    { getImSessionStamp: () => 'active', readChatSnapshot: read, saveChatSnapshot: save });
+  c.rememberReceivedChatRecord({ convId: 'a', msgId: '11', seq: 11, senderId: 'other', sendTime: 1011,
+    msgType: 'video', body: { width: 90, height: 160 } });
+  expect(read).not.toHaveBeenCalled();
+  expect(c.getCachedChatRecords('a', 11).map(row => row.seq)).toEqual([10, 11]);
+  expect(c.cachedChatRecordsFromDisk()).toBe(true);
+  expect(page).toHaveLength(1);
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('4 条未读仍按分隔线定位，不用推送替代未补齐的历史页', async () => {
+  const { c, push, msg } = pushedPage();
+  c.setCachedChatRecords('a', [msg(8), msg(9), msg(10), msg(11)], false);
+  push(12);
+  const f = fixture(null, null, c);
+  const t = f.timeline;
+  t.entryUnreadSnapshot = 4;
+  t.entryLastMsgSeq = 12;
+  t.unreadViewportRead = true;
+  t.locateFirstUnread = vi.fn();
+  t.mergeSyncedMessages = (records: any[]) => {
+    t.messages.value = records.map(r => Object.assign(new ImMsgRow(), r));
+  };
+  const pending = f.initHistory();
+  expect(t.messages.value.at(-1).seq).toBe(11);
+  expect(t.locateFirstUnread).not.toHaveBeenCalled();
+  expect(f.bottom).not.toHaveBeenCalled();
+  f.finish();
+  await pending;
+  expect(t.unreadViewportRead).toBe(true);
+});
+
+it('缓存落后两条时可同时补齐已确认的自发视频和收到的回复，缺四条时仍等同步', () => {
+  const { c, msg, push } = pushedPage();
+  c.setCachedChatRecords('a', [msg(10)], false);
+  push(11, { senderId: 'self' });
+  push(12, { msgType: 'text', body: { text: 'ok' } });
+  expect(c.getCachedChatRecords('a', 12).map(row => row.seq)).toEqual([10, 11, 12]);
+  push(13);
+  push(14);
+  expect(c.getCachedChatRecords('a', 14)).toEqual([msg(10)]);
+});
+
+it('未展开的引用和撤回通知不会把已删除内容补回旧快照', () => {
+  const { c, msg, push } = pushedPage();
+  c.setCachedChatRecords('a', [msg(10)], false);
+  push(11, { replyToMsgId: '9' });
+  push(11, { msgStatus: 2 });
+  expect(c.getCachedChatRecords('a', 11)).toEqual([msg(10)]);
 });

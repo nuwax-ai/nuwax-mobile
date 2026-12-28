@@ -70,6 +70,7 @@ function chatHarness() {
     {
       ...shared, ...api, ImMsgRow: Row, ImMsgAtt, classifyKind, extOf, urlExtOf, stagedMediaName, stagedMediaMime,
       imMessageBizType, videoAspectRatio,
+      prepareVideoPreview: async (_poster: string, width: number, height: number) => ({ width, height, jpeg: "/9j/AAABBBCC/9k=" }),
       SUCCESS_CODE: "0", apiResCode: (res: { code: string }) => res.code,
       apiResData: () => null, apiResMessage: () => "",
       buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, msgId: "confirmed", videoCoverUrl: "", videoAspect: 0, outgoingMedia: [], status: 1 }),
@@ -164,6 +165,11 @@ describe("media send lifecycle", () => {
     expect(confirmed.videoPlayUrl).toBe("");
     expect(h.media.continueSentVideo).toHaveBeenCalledWith("local-1", confirmed);
     const sent = JSON.stringify([h.apiImSendMediaMsg.mock.calls, h.apiImSendRichTextMsg.mock.calls]);
+    if (caption) {
+      expect(JSON.parse(h.apiImSendRichTextMsg.mock.calls[0][2])[0]).toMatchObject({ width: 1920, height: 1080, videoPreview: "/9j/AAABBBCC/9k=" });
+    } else {
+      expect(h.apiImSendMediaMsg.mock.calls[0].slice(10)).toEqual([1920, 1080, "/9j/AAABBBCC/9k="]);
+    }
     expect(sent).not.toContain(video.poster);
     expect(sent).not.toContain(confirmed.videoLocalSource);
   });
@@ -294,4 +300,17 @@ describe("media drafts", () => {
     expect(d.chatDraftHasContent("c")).toBe(true);
     expect(d.getChatDraftImages("c")).toEqual([]);
   });
+});
+
+it("sends measured video dimensions with the small preview, keeping other message types unchanged", async () => {
+  const send = loadUtsClass("servers/im.uts", "apiImSendMediaMsg", {
+    uni: { getStorageSync: () => "test-device" }, getStableDeviceBaseId: () => "test-device",
+    request: ({ data }: { data: string }) => JSON.parse(data).body,
+  }, "APP-ANDROID");
+  const jpeg = "/9j/AAABBBCC/9k=";
+  const body = (kind: string, value: string) =>
+    send("123", kind, "/asset", 'a"b', 3200, kind + "/mp4", "local", "", -1, "", 540, 960, value);
+  expect(await body("video", jpeg)).toMatchObject({ fileName: 'a"b', width: 540, height: 960, videoPreview: jpeg });
+  expect(await body("video", jpeg.repeat(513))).not.toHaveProperty("videoPreview");
+  expect(await body("image", jpeg)).not.toHaveProperty("videoPreview");
 });

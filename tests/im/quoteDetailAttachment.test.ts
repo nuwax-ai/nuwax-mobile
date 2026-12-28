@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { expect, it } from "vitest";
 import { isFileCardAtt } from "@/utils/imFileCard";
+import { stripImAtTags } from "@/utils/im/imAtTag.uts";
 
 const page = readFileSync("pages/message/quote-detail.uvue", "utf8");
 
@@ -28,6 +29,7 @@ function loadParser() {
     fileAtts: { value: [] as any[] },
     linkAtts: { value: [] as any[] },
     unescapeMarkdownEscapes: (s: string): string => s,
+    stripImAtTags,
     isFileCardAtt,
   };
   const parseBody = new Function(...Object.keys(state), `${code}\nreturn parseBody;`)(

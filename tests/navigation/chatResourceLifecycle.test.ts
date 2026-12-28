@@ -54,6 +54,8 @@ function chatPage() {
     ref: () => current,
     nextTick: (callback: () => void) => ticks.push(callback),
     clearAiContentHint() {},
+    resetDockCallHint() {},
+    applyDockCallHintFromOptions() {},
     ensureCloudAssistantCache: () => Promise.resolve(),
     applyAiContentHintFromRoute() {},
     registerVoteChatPage: () => () => {},
@@ -440,6 +442,7 @@ it("鸿蒙后台与离屏节点释放完成后只保留最新目标", () => {
     nextTick: (callback: () => void) => callback(),
     initPreparedChat: initialize, unloadPreparedChat: unload, update,
     recordDiagnosticMeasurements() {}, samplePullChatPrepare() {}, samplePullChatReuse() {},
+    applyDockCallHintFromOptions() {},
   });
   const url = "/pages/message/chat?convId=42&pullType=1&agentId=10&peerId=20&pullEntry=1";
   api.preparePullChat(url);
@@ -520,6 +523,7 @@ it.each(["APP-ANDROID", "APP-IOS"])("%s reuses the prepared chat when the messag
     unloadPreparedChat: unload,
     recordDiagnosticMeasurements() {},
     samplePullChatPrepare() {},
+    applyDockCallHintFromOptions() {},
     samplePullChatReuse() {},
   });
   expect(initialize.mock.calls).toEqual([[1, 0], [2, 0], [3, 0]]);
@@ -587,6 +591,7 @@ it.each([
       whenDetachedDomReleasesSettled: (task: () => void) => task(),
       nextTick: (fn: () => void) => ticks.push(fn),
       makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare: mount, recordDiagnosticMeasurements() {},
+      applyDockCallHintFromOptions() {},
       samplePullChatReuse() {},
       pullPreviewUrl: previewUrl, pullPreviewEl: { value: null }, pullShellEl: currentShell,
       pullPreviewRows: previewRows, pullChatPreview: (convId: string) => [convId],

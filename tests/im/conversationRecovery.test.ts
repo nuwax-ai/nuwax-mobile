@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
-import { ConversationSnapshot, refreshedConversationOffset } from "@/pages/message/components/conversation-list-refresh.uts";
+import { ConversationSnapshot, refreshedConversationOffset, sumConversationBadgeUnread } from "@/pages/message/components/conversation-list-refresh.uts";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex.uts";
 import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
 import { describe, expect, it, vi } from "vitest";
@@ -10,6 +10,39 @@ function extract(name: string, async = false, file = source) {
   const start = file.indexOf(`  ${async ? "async " : ""}function ${name}(`);
   return file.slice(start, file.indexOf("\n  }", start) + 4);
 }
+
+it("rechecks only a complete comparable unread mismatch once until the counts agree", () => {
+  const refreshImUnreadBadge = vi.fn();
+  const loadConversations = vi.fn();
+  const code = transformSync(extract("conversationUnreadComparison") + extract("recheckConversationUnread"), { loader: "ts" }).code;
+  const compare = new Function("refreshImUnreadBadge", "loadConversations", `
+    const messagePageDisposed = false, messagePageSession = "account", convRefreshOwed = false;
+    const getImSessionStamp = () => "account", isAppInBackground = () => false;
+    const convLoading = {}, convLoadingMore = {}, convFailed = {};
+    const messagePageVisible = {}, convHasMore = {}, convLoadedBadgeUnread = {}, imUnreadTotalForComparison = {};
+    let unreadRecheckUsed = false;
+    ${code}
+    return (visible, hasMore, list, badge) => {
+      messagePageVisible.value = visible;
+      convHasMore.value = hasMore;
+      convLoadedBadgeUnread.value = list;
+      imUnreadTotalForComparison.value = badge;
+      recheckConversationUnread(conversationUnreadComparison());
+    };
+  `)(refreshImUnreadBadge, loadConversations);
+  compare(false, false, 0, 1);
+  compare(true, true, 0, 1);
+  compare(true, false, -1, 1);
+  compare(true, false, 0, -1);
+  expect(loadConversations).not.toHaveBeenCalled();
+  compare(true, false, 0, 1);
+  compare(true, false, 0, 2);
+  expect(loadConversations.mock.calls).toEqual([[true]]);
+  expect(refreshImUnreadBadge.mock.calls).toEqual([[true]]);
+  compare(true, false, 0, 0);
+  compare(true, false, 0, 1);
+  expect(loadConversations).toHaveBeenCalledTimes(2);
+});
 
 const getApiBaseUrl = () => "https://app.test";
 const imageWidths = loadUtsClass("utils/im/imageWidthVariant.uts", "({ imageWidthVariant, IMAGE_AVATAR_WIDTH })", { getApiBaseUrl });
@@ -210,7 +243,8 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
     return { rows: remote.slice(from, from + size), next: from + size < remote.length ? String(from + size) : "" };
   });
   const scope = {
-    ConversationSnapshot, conversations, nextCursor, apiImConversations: api, apiResCode: () => "ok",
+    ConversationSnapshot, sumConversationBadgeUnread, conversations, nextCursor, apiImConversations: api, apiResCode: () => "ok",
+    messagePageVisible: { value: true }, isAppInBackground: () => false,
     apiResData: page => ({records: page.rows}), readConvNextCursor: page => page.next, parseConvRecords: page => page.rows,
     hasLoginSession: () => true, getImSessionStamp: () => "session", waitForConvPageCommitIdle: () => true,
     reorderConvRows: rows => rows, mergeDraftConversationRows: rows => rows,
@@ -221,11 +255,14 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
   const setup = `
     const messagePageSession = "session", messagePageDisposed = false, convRevision = 1, SUCCESS_CODE = "ok", CONV_PAGE_SIZE = 50;
     const convLoading = {}, convLoadingMore = {}, convLoaded = {}, convFailed = {}, convHasMore = {};
-    const resolvedIconCache = new Map(), dirtyConvIconRowIds = new Set();
+    const resolvedIconCache = new Map(), dirtyConvIconRowIds = new Set(), convLoadedBadgeUnread = {};
     let firstVisibleConvIndex = ${firstIndex}, conversationPageDepth = 3, convRefreshOwed = false, convSilentRetryUsed = false, convLoadRetryCount = 0;
   `;
   const load = new Function(...Object.keys(scope), setup + transformSync(extract("refreshLoadedConversationPages", true) + extract("loadConversations", true), { loader: "ts" }).code + "return loadConversations;")(...Object.values(scope));
-  await load();
+  await load(true);
+  expect(scope.scheduleConvLoadRetry).not.toHaveBeenCalled();
+  expect(scope.scheduleConvSilentRetry).not.toHaveBeenCalled();
+  expect(api.mock.calls).toEqual([["", 50, true], ["50", 50, true]]);
   expect(conversations.value).toBe(old);
   expect(nextCursor.value).toBe("old continuation");
   failSecond = false;

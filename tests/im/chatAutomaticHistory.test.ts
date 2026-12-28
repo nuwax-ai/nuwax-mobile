@@ -361,23 +361,31 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 主动返回最新以后�
   expect(t.historyLock.value).toBe(false);
 });
 
-it("鸿蒙前插随新窗口先补位，正文实测后修正；再次触摸取消剩余补偿", () => {
+it.each([false, true])("鸿蒙前插先补位，正文实测后修正，再次触摸取消剩余补偿（列表已绑定 %s）", bound => {
   const boxes = new Map([
     ["im-chat-body", { top: 100, height: 640 }],
     ["content-msg-10", { top: 176, height: 120 }],
     ["chat-window-origin", { top: 142, height: 0 }],
   ]);
   const timers: (() => void)[] = [];
+  const element = (id: string) => ({
+    isConnected: true, getAttribute: () => id, getBoundingClientRect: () => boxes.get(id),
+  });
+  const lookup = vi.fn((id: string) => boxes.has(id) ? element(id) : null);
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
     preserveImPrependAnchor: () => null,
-    uni: { ...chatTimelineImports.uni, getElementById: (id: string) =>
-      boxes.has(id) ? { getBoundingClientRect: () => boxes.get(id) } : null },
+    uni: { ...chatTimelineImports.uni, getElementById: lookup },
   }, "APP-HARMONY");
   const t = new Timeline({
     session: { isChatActive: () => true, scheduleChatUiTimeout: (fn: () => void) => timers.push(fn) },
     presentation: { dividerTimeOf: () => "" },
   });
+  if (bound) {
+    const row = { ...element("msg-10"), children: [element("content-msg-10")] };
+    const body = { ...element("im-chat-body"), children: [element("chat-window-origin")] };
+    t.chatListElement = { isConnected: true, parentElement: body, children: [{ children: [row] }] };
+  }
   t.chatRowsOrigin = 42;
   t.listSettled.value = true;
   const after = t.engagePrependAnchor("msg-10");
@@ -395,4 +403,5 @@ it("鸿蒙前插随新窗口先补位，正文实测后修正；再次触摸取�
   boxes.get("content-msg-10")!.top += 400;
   timers[1]();
   expect(t.resumeScrollTop.value).toBe(1096);
+  if (bound) expect(lookup).not.toHaveBeenCalled();
 });

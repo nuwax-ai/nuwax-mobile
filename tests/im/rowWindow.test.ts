@@ -165,6 +165,26 @@ describe("IM row windows", () => {
     }
   });
 
+  it("连续滑动分批补行，大幅跳动和折返仍覆盖向前一屏", () => {
+    const rows = new ImRowOffsets();
+    rows.replace(Array.from({ length: 500 }, () => 80));
+    const viewport = 800;
+    const previous = rows.range(8000, viewport, false, -1);
+    const older = rows.range(7560, viewport, false, -1, previous);
+    expect(previous.start - older.start).toBe(1);
+    expect(rows.coversViewport(older, 7560, viewport, -1)).toBe(true);
+    let window = older;
+    let last = 7560;
+    for (const y of [7200, 6100, 7500, 8200, 28000, 28800, 28700, 39000, 0]) {
+      const sign = Math.sign(y - last);
+      window = rows.range(y, viewport, false, sign, window);
+      expect(rows.coversViewport(window, y, viewport, sign)).toBe(true);
+      expect(rows.at(window.start)).toBeLessThanOrEqual(Math.max(0, y - (sign < 0 ? viewport : viewport / 2)));
+      expect(rows.at(window.end)).toBeGreaterThanOrEqual(Math.min(rows.at(500), y + (sign > 0 ? 2 : 1.5) * viewport));
+      last = y;
+    }
+  });
+
   it("retains a mounted window only while it still covers the viewport and scroll margin", () => {
     const rows = new ImRowOffsets();
     rows.replace(Array.from({ length: 100 }, () => 100));

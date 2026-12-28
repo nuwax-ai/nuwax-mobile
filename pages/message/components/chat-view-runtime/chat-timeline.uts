@@ -466,7 +466,7 @@ export class ChatTimeline {
 
   // 消息、锚点、页面显示回调的先后顺序因平台而异。只消费已经落位的缓存首屏，
   // 未测到末行时保留原来的定位重试。
-  private tryRevealCachedBottom(): boolean {
+  tryRevealCachedBottom(): boolean {
     if (this.entryLaidOutAt == 0 || this.messages.value.length == 0 ||
         this.cancelEntryBottomPin != null || !this.canPinEntryBottom()) return false;
     const layout = this.entryBottomLayout();
@@ -661,7 +661,7 @@ export class ChatTimeline {
     return photos + textHeight + divider + (row.videoUrl.length > 0 ? 150 : 0);
   }
 
-  private mediaDenseEntry = false;
+  private heavyChatEntry = false;
 
   /** 列表换序或换数据后重建。原生高度测量只更新已有行的几何数据。 */
   private syncChatWindowRows(): void {
@@ -684,8 +684,13 @@ export class ChatTimeline {
       heights.push(measured != null ? measured : this.estimateChatRowHeight(row, i));
     }
     // 只在建索引时计数。文字为主的首屏保留已挂载行，避免来回快划反复创建视图。
-    this.mediaDenseEntry = entry && count > 20 && mediaRows * 3 >= count;
     this.chatRowOffsets.replace(heights);
+    let heavyEntry = mediaRows * 3 >= count;
+    // #ifdef APP-HARMONY
+    // 多屏长文也会让整页 40 行一直驻留，到首次前插时再集中卸载。
+    heavyEntry = heavyEntry || this.chatRowOffsets.at(count) > this.chatViewport * 6;
+    // #endif
+    this.heavyChatEntry = entry && count > 20 && heavyEntry;
   }
 
   // #ifdef APP-HARMONY
@@ -694,7 +699,7 @@ export class ChatTimeline {
 
   /** 鸿蒙 getElementById 每次递归扫描页面。只读列表的直接槽位和行根，
    * 按实际 DOM id 对齐，不能假设复用槽位的次序与数据相同。索引仅本次测量使用。 */
-  private readChatWindowNodes(includeRows: boolean = true): Map<string, UniElement> | null {
+  private readChatWindowNodes(includeRows: boolean = true, anchor: string = ""): Map<string, UniElement> | null {
     // #ifdef APP-HARMONY
     const root = this.chatListElement;
     if (root == null || !root.isConnected) return null;
@@ -716,7 +721,17 @@ export class ChatTimeline {
       for (let j = 0; j < children.length; j++) {
         const row = children[j];
         const id = row.getAttribute("id");
-        if (row.isConnected && id != null && id.startsWith("msg-")) nodes.set(id, row);
+        if (!row.isConnected || id == null || !id.startsWith("msg-")) continue;
+        nodes.set(id, row);
+        if (id == anchor) {
+          const contentId = "content-" + anchor;
+          const parts = row.children;
+          for (let k = 0; k < parts.length; k++) {
+            const part = parts[k];
+            if (part.isConnected && part.getAttribute("id") == contentId) nodes.set(contentId, part);
+          }
+          return nodes;
+        }
       }
     }
     return nodes;
@@ -903,7 +918,7 @@ export class ChatTimeline {
     // #ifdef APP
     // 40 条混合消息可能跨十几屏。用户接管后使用历史页相同的有界窗口，
     // 避免一次快划逐渐挂满整页卡片。小会话、未读和显式定位保留原有规则。
-    if (firstPage && this.mediaDenseEntry && this.listSettled.value && this.entryUserTouched &&
+    if (firstPage && this.heavyChatEntry && this.listSettled.value && this.entryUserTouched &&
         !anchoring && !this.historyLock.value && !this.unreadViewportRead && !this.unreadLocating &&
         !this.jumpLocating && this.pendingJumpId.length == 0) firstPage = false;
     // #endif
@@ -950,7 +965,12 @@ export class ChatTimeline {
       start = Math.min(previous.start, this.chatRowOffsets.range(offset, this.chatViewport, compact, direction).start);
     }
     // #endif
-    let next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction)
+    let movingWindow: ImRowWindow | null = null;
+    // #ifdef APP-HARMONY
+    // 前插或定位时索引可能已经变化，只在同一批消息的连续滚动中限制新挂载量。
+    if (!rebuilt && !anchoring && !this.historyLock.value) movingWindow = previous;
+    // #endif
+    let next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction, movingWindow)
       : new ImRowWindow(start, count, this.chatRowOffsets.at(start), 0);
     // #ifdef APP
     // 短暂停顿也保留相邻图片，避免下一次手势开始时重新解码。跳转、数据变化和内存保护优先。
@@ -1039,6 +1059,11 @@ export class ChatTimeline {
 
     // Index a same-length replacement as well as in-place history prepends and pending sends.
     watch((): ImMsgRow[] => this.messages.value, (): void => {
+      // #ifdef APP-HARMONY
+      // 前插时已在 putChatAnchorInWindow 同步更新窗口和占位，不能在同一拍再走一次媒体与布局。
+      if (this.chatWindowAnchor.startsWith("msg-") && this.chatWindowAnchorUntil > Date.now() &&
+          this.messages.value === this.indexedChatRows && this.messages.value.length == this.indexedChatRowCount) return;
+      // #endif
       // 缓存首屏已同步建好尾部窗口。跳过同一次赋值排队的重建，后续替换仍按引用识别。
       if (this.deferredAnchor == "chat-bottom" && this.settlingAnchor == "chat-bottom" &&
           this.messages.value === this.indexedChatRows && this.messages.value.length == this.indexedChatRowCount) return;
@@ -2500,9 +2525,9 @@ export class ChatTimeline {
   // #ifdef APP-HARMONY
   // 鸿蒙不能通过元素 scrollTop 同步写位置。前插与 scroll-top 同批提交，避免
   // 新的顶部占位先显示一整屏，再由 scroll-into-view 把正文顶到行首。
-  private captureHarmonyPrepend(anchorId: string, targetId: string): (() => void) | null {
-    const body = uni.getElementById("im-chat-body");
-    const target = uni.getElementById(targetId);
+  private captureHarmonyPrepend(anchorId: string, targetId: string, nodes: Map<string, UniElement> | null): (() => void) | null {
+    const body = nodes != null ? nodes.get("im-chat-body") : uni.getElementById("im-chat-body");
+    const target = nodes != null ? nodes.get(targetId) : uni.getElementById(targetId);
     if (body == null || target == null) return null;
     const viewport = body.getBoundingClientRect();
     const row = target.getBoundingClientRect();
@@ -2512,8 +2537,11 @@ export class ChatTimeline {
     const correct = (): void => {
       if (revision != this.resumeRevision || !this.view.session.isChatActive() ||
           this.jumpLocating || this.unreadLocating || this.pendingJumpId.length > 0) return;
-      const node = uni.getElementById(targetId);
-      const origin = uni.getElementById("chat-window-origin");
+      // 换窗可能复用了行槽。按新树重新取正文，不让其它预载会话的同名节点参与校正。
+      const current = this.readChatWindowNodes(true, anchorId);
+      if (nodes != null && (current == null || current.get("im-chat-body") !== body)) return;
+      const node = current != null ? current.get(targetId) : uni.getElementById(targetId);
+      const origin = current != null ? current.get("chat-window-origin") : uni.getElementById("chat-window-origin");
       if (node == null || origin == null) return;
       const rect = node.getBoundingClientRect();
       if (rect.height <= 0 || Math.abs(rect.top - body.getBoundingClientRect().top - top) < 2) return;
@@ -2547,11 +2575,13 @@ export class ChatTimeline {
       // 前插后首条消息可能不再需要时间分隔条。保持正文（含头像）而非分隔条的坐标。
       // 窗口索引和 scroll-into-view 仍使用原消息行 ID，兼容未挂载正文的占位行。
       const contentId = "content-" + anchorId;
-      const targetId = uni.getElementById(contentId) != null ? contentId : anchorId;
+      const nodes = this.readChatWindowNodes(true, anchorId);
+      const content = nodes != null ? nodes.get(contentId) : uni.getElementById(contentId);
+      const targetId = content != null ? contentId : anchorId;
       this.cancelPrependAnchor = preserveImPrependAnchor("im-chat-body", targetId, anchorDone);
       // #ifdef APP-HARMONY
       if (this.cancelPrependAnchor == null) {
-        const restore = this.captureHarmonyPrepend(anchorId, targetId);
+        const restore = this.captureHarmonyPrepend(anchorId, targetId, nodes);
         if (restore != null) return restore;
       }
       // #endif

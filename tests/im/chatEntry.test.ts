@@ -1746,6 +1746,30 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 首批 40 条视频快速
   expect(t.shouldPullHistoryFromTop()).toBe(true);
 });
 
+it("鸿蒙长文首屏翻到历史入口时只保留附近正文，折返可重新显示末条", () => {
+  const { timeline: t } = firstPageFixture("APP-HARMONY");
+  t.messages.value = Array.from({ length: 40 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i + 1), msgType: "text", bodyText: "长消息".repeat(100), status: 1,
+  }));
+  t.putChatAnchorInWindow("chat-bottom");
+  t.listSettled.value = true;
+  t.entryUserTouched = true;
+  t.entryFollowLatest = false;
+  t.shouldPullHistoryFromTop();
+  t.chatScrolling.value = true;
+  t.chatScrollDirection = -1;
+  t.chatLastScrollTop = 0;
+  t.updateChatWindow();
+  expect(t.isChatRowDetailed("1")).toBe(true);
+  expect(t.isChatRowDetailed("40")).toBe(false);
+  expect(t.shouldPullHistoryFromTop()).toBe(true);
+  t.chatScrollDirection = 1;
+  t.chatLastScrollTop = t.chatRowOffsets.at(40) - 800;
+  t.updateChatWindow();
+  expect(t.isChatRowDetailed("40")).toBe(true);
+  expect(t.isChatRowDetailed("1")).toBe(false);
+});
+
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 文字为主的首批消息来回滚动不重复挂载末行", platform => {
   const { timeline: t, restore } = firstPageFixture(platform);
   t.messages.value = Array.from({ length: 40 }, (_, i) => Object.assign(new ImMsgRow(), {
@@ -2120,6 +2144,34 @@ it('安卓缓存列表在首次原生布局时补贴底，成功后不再等待�
     expect(cancel).not.toHaveBeenCalled();
     timeline.releaseEntryBottomPin();
     expect(cancel).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['正常', '触摸', '跳转', '退后台'])('安卓缓存首屏下一帧只复核仍在跟随底部的会话（%s）', scenario => {
+  vi.useFakeTimers();
+  try {
+    let active = true;
+    let ready = false;
+    const pin = vi.fn(() => ready ? () => {} : null);
+    const t = entryLayout('APP-ANDROID', () => ready ? 698 : 800, {
+      isChatActive: () => active, canLayoutBeforeFirstShow: () => false,
+    }, () => ({ top: 600, height: 98 }), { pinChatBottomBeforeDraw: pin });
+    t.view.gestures = { pullEntryDialog: false };
+    t.entryFromCache.value = true;
+    t.scrollToBottom();
+    t.noteChatListLaidOut();
+    expect(t.listSettled.value).toBe(false);
+    ready = true;
+    active = scenario !== '退后台';
+    t.entryUserTouched = scenario === '触摸';
+    if (scenario === '跳转') t.pendingJumpId = '42';
+    expect(t.tryRevealCachedBottom()).toBe(scenario === '正常');
+    expect(t.listSettled.value).toBe(scenario === '正常');
+    expect(t.tryRevealCachedBottom()).toBe(false);
+    t.cancelSettle();
+    t.releaseEntryBottomPin();
   } finally {
     vi.useRealTimers();
   }

@@ -18,10 +18,12 @@
         </view>
         <input
           v-if="isTenantEmailAuth"
+          id="login-email"
+          name="email"
           :key="'login-email-' + inputResizeKey"
           class="phone-input"
           :style="inputBgStyle"
-          type="text"
+          :type="emailInputType"
           :placeholder="t('Mobile.Auth.inputEmail')"
           placeholder-class="login-input-placeholder"
           placeholder-style="color: #999999; font-size: 15px; font-weight: 400;"
@@ -34,15 +36,18 @@
         />
         <input
           v-else
+          id="login-phone"
+          name="tel"
           :key="'login-phone-' + inputResizeKey"
           class="phone-input"
           :style="inputBgStyle"
-          type="number"
-          maxlength="11"
+          :type="phoneInputType"
+          maxlength="32"
           :placeholder="t('Mobile.Auth.inputPhone')"
           placeholder-class="login-input-placeholder"
           placeholder-style="color: #999999; font-size: 15px; font-weight: 400;"
-          v-model="phoneNumber"
+          :value="phoneNumber"
+          @input="handlePhoneInput"
           :disabled="isSubmitting"
           cursor-color="#111111"
           :adjust-position="inputAutoAdjust"
@@ -60,7 +65,9 @@
 
       <view v-if="isCaptchaVerify && codeSent" class="verify-code-row">
         <input
-          :key="'login-code-' + inputResizeKey"
+          :id="codeFieldId"
+          name="one-time-code"
+          :key="codeFieldId + '-' + inputResizeKey"
           class="verify-code-input"
           type="number"
           maxlength="6"
@@ -216,10 +223,8 @@
 </template>
 
 <script setup lang="uts">
-  import { ref, computed, nextTick, onMounted, onUnmounted, watch, getCurrentInstance } from "vue";
-  // #ifdef APP-IOS || APP-ANDROID
-  import { configureLoginAutofill } from "@/uni_modules/nuwax-login-autofill";
-  // #endif
+  import { ref, computed, onMounted, onUnmounted, watch, getCurrentInstance } from "vue";
+  import { useLoginAutofill } from "../../login-autofill";
   // #ifdef APP
   import { isAppInBackground } from "@/utils/appLifecycle";
   import { onResize } from "@dcloudio/uni-app";
@@ -290,6 +295,14 @@
   let inputAutoAdjust = true;
   // #ifdef APP
   inputAutoAdjust = false;
+  // #endif
+
+  // 微信小程序不支持 tel / email 键盘类型。
+  let phoneInputType = "tel";
+  let emailInputType = "email";
+  // #ifdef MP-WEIXIN
+  phoneInputType = "number";
+  emailInputType = "text";
   // #endif
 
   // 定义组件 props（可选 + 不使用 withDefaults，避免 uvue 覆盖类型不匹配）
@@ -472,31 +485,6 @@
   const agreeTerms = ref<boolean>(false);
   const showPassword = ref<boolean>(false);
   const isCaptchaVerify = ref<boolean>(true);
-  // #ifdef APP-IOS || APP-ANDROID
-  // 切到账密或折叠屏重建时，等两个原生框同时就绪再标注。自动填充过程中不重复设置。
-  let autofillReady = false;
-  function prepareLoginAutofill(): void {
-    if (loginFormDisposed || isCaptchaVerify.value || autofillReady) return;
-    try {
-      autofillReady = configureLoginAutofill("login-account", "login-password");
-    } catch (_error) {
-      // 旧基座缺少原生能力时仍允许手动输入和系统默认识别。
-      autofillReady = false;
-    }
-  }
-  watch((): number => isCaptchaVerify.value ? -1 : inputResizeKey.value, (key: number): void => {
-    autofillReady = false;
-    if (key >= 0) nextTick(prepareLoginAutofill);
-  });
-  // #endif
-  const handleInputFocus = () => {
-    // #ifdef APP-IOS || APP-ANDROID
-    // 部分原生视图晚于 nextTick 挂载，首次聚焦时补一次。
-    prepareLoginAutofill();
-    // #endif
-    emit("input-focus", true);
-  };
-  const handleInputBlur = () => { emit("input-focus", false); };
   const codeSent = ref<boolean>(false);
   let sentTarget = "";
   const loginButtonDisabled = computed((): boolean => isSubmitting.value || ((!isCaptchaVerify.value || !codeSent.value) && configUnavailable.value));
@@ -579,7 +567,8 @@
   const currentLoginType = ref<string>("phone");
   const isTenantEmailAuth = computed((): boolean => {
     const config = tenantConfigInfoVal.value;
-    if (config == null) return false;
+    // 回前台配置请求失败时，已发出的邮箱码仍对应原邮箱。发码入口继续受 configUnavailable 限制。
+    if (config == null) return codeSent.value && sentTarget.includes("@");
     const raw = config["authType"];
     if (raw != null) return `${raw}` == "3";
     // Android 下 UTSJSONObject 作为 prop 透传时，方括号读取偶尔拿不到动态字段。
@@ -591,6 +580,17 @@
     const parsedRaw = parsed["authType"];
     return parsedRaw != null && `${parsedRaw}` == "3";
   });
+  const codeFieldId = computed((): string => isTenantEmailAuth.value ? "login-email-code" : "login-sms-code");
+  const prepareLoginAutofill = useLoginAutofill((): string => {
+    if (!isCaptchaVerify.value) return "login-account";
+    if (codeSent.value) return codeFieldId.value;
+    return isTenantEmailAuth.value ? "login-email" : "login-phone";
+  }, (): number => inputResizeKey.value);
+  const handleInputFocus = () => {
+    prepareLoginAutofill();
+    emit("input-focus", true);
+  };
+  const handleInputBlur = () => { emit("input-focus", false); };
   const isAccountLogin = computed((): boolean => currentLoginType.value == "password");
   const loginButtonText = computed((): string => {
     return isAccountLogin.value
@@ -598,11 +598,18 @@
       : (codeSent.value ? t("Mobile.Auth.login") : t("Mobile.Auth.redesignSendCode"));
   });
   const verificationTarget = computed((): string => {
-    return isTenantEmailAuth.value ? emailNumber.value : phoneNumber.value;
+    return isTenantEmailAuth.value ? emailNumber.value.trim() : phoneNumber.value;
   });
   const canReturnToCode = computed((): boolean =>
     codeCountdown.value > 0 && sentTarget == verificationTarget.value
   );
+
+  // 配置切换了收件方式或原生框迟到的输入改变了目标，旧码不能跟到新的收件人。
+  watch((): string => verificationTarget.value, (target: string): void => {
+    if (!codeSent.value || target == sentTarget) return;
+    codeSent.value = false;
+    verifyCode.value = "";
+  });
 
   const verificationDisplay = computed((): string => {
     const target = verificationTarget.value.trim();
@@ -683,6 +690,19 @@
     if (!allCharsAreDigits(phone)) return true;
     return false;
   };
+
+  // 系统通讯录可能整串写入区号、空格和连字符。仅归一化完整的中国大陆手机号，
+  // 其他号码交给原校验拒绝，不能截出一个不同的收件人。
+  function handlePhoneInput(event: UniInputEvent): string {
+    const raw = event.detail.value;
+    const compact = raw.replace(/[\s()-]/g, "");
+    let localPhone = compact;
+    if (compact.startsWith("+86")) localPhone = compact.substring(3);
+    else if (compact.startsWith("0086")) localPhone = compact.substring(4);
+    else if (compact.length == 13 && compact.startsWith("86")) localPhone = compact.substring(2);
+    phoneNumber.value = isInvalidPhoneFormat(localPhone) ? raw : localPhone;
+    return phoneNumber.value;
+  }
 
   const canSendCode = computed((): boolean => {
     if (configUnavailable.value || isSubmitting.value || codeCountdown.value > 0 || !imageCaptchaReady.value) return false;
@@ -888,42 +908,18 @@
       // #endif
       const code = `${resObj["code"]}`;
       const message = resObj["message"] != null ? `${resObj["message"]}` : "";
-      if (isTenantEmailAuth.value) {
-        // 邮箱验证码
-        if (code == SUCCESS_CODE) {
-          uni.showToast({
-            title: t("Mobile.Auth.codeSentSuccess"),
-            icon: "none",
-          });
-          sentTarget = verificationTarget.value;
-          startCodeCountdown();
-          codeSent.value = true;
-        } else if (code == AGENT_NOT_EXIST) {
-          uni.showToast({
-            title: message,
-            icon: "none",
-            duration: 5000,
-          });
-          startCodeCountdown();
-        } else {
-          uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
-        }
+      if (code == SUCCESS_CODE) {
+        uni.showToast({ title: t("Mobile.Auth.codeSentSuccess"), icon: "none" });
+        sentTarget = requestedTarget;
+        // 仅成功重发才作废上一轮输入。失败时仍可用上一次收到的验证码。
+        verifyCode.value = "";
+        startCodeCountdown();
+        codeSent.value = true;
+      } else if (isTenantEmailAuth.value && code == AGENT_NOT_EXIST) {
+        uni.showToast({ title: message, icon: "none", duration: 5000 });
+        startCodeCountdown();
       } else {
-        // 手机验证码
-        if (code == SUCCESS_CODE) {
-          uni.showToast({
-            title: t("Mobile.Auth.codeSentSuccess"),
-            icon: "none",
-          });
-          sentTarget = verificationTarget.value;
-          startCodeCountdown();
-          codeSent.value = true;
-        } else {
-          uni.showToast({
-            title: message,
-            icon: "none",
-          });
-        }
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
       }
       // #ifdef H5 || WEB
       return captchaAccepted;
@@ -1237,6 +1233,8 @@
   };
 
   const submitPhoneCodeLogin = () => {
+    // 同一轮更新中 watcher 可能尚未执行。
+    if (!codeSent.value || sentTarget != verificationTarget.value) return;
     if (!validateLoginParams()) return;
     const code = verifyCode.value.trim();
     if (code.length != 6 || !allCharsAreDigits(code)) {
@@ -1248,7 +1246,7 @@
     }
     emit(
       "code-login",
-      verificationTarget.value,
+      sentTarget,
       code,
     );
   };

@@ -15,13 +15,15 @@ function script(page: string, expose: string) {
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '');
   return transformSync(source + '\n;({' + expose + '})', { loader: 'ts' }).code;
 }
-const content = script(readFileSync('subpackages/pages/login/login-content.uvue', 'utf8'), 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,cancelDomainValidation,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
+const autofillScript = transformSync(readFileSync('subpackages/pages/login/login-autofill.uts', 'utf8')
+  .replace(/^import .+;$/gm, '').replace('export function', 'function') + '\nuseLoginAutofill;', { loader: 'ts' }).code;
+const content = script(readFileSync('subpackages/pages/login/login-content.uvue', 'utf8'), 'loginFormRevision,loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,cancelDomainValidation,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
 const form = script(readFileSync('subpackages/pages/login/components/login-form/login-form.uvue', 'utf8'),
-  'handleInputFocus,handleLoginWindowResize,editionSwitchText,handleLoginEditionSwitch,showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
+  'handlePhoneInput,emailNumber,handleInputFocus,handleLoginWindowResize,editionSwitchText,handleLoginEditionSwitch,showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
 const enabled = { openCaptcha: 1, captchaPrefix: 'a+b', captchaSceneId: 'scene', authType: 1 };
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
-function mount(autofill = (_accountId: string, _passwordId: string) => true) {
+function mount(autofill = (_id: string) => true) {
   const configureLoginAutofill = vi.fn(autofill);
   const ensureLangList = vi.fn();
   const apiTenantConfig = vi.fn();
@@ -43,8 +45,9 @@ function mount(autofill = (_accountId: string, _passwordId: string) => true) {
   const appForegroundRevision = { value: 0 };
   const isAppInBackground = vi.fn(() => false);
   let baseUrl = 'https://example.test';
-  function watch(read: () => unknown, changed: (next: unknown) => void) {
+  function watch(read: () => unknown, changed: (next: unknown) => void, options?: { immediate?: boolean }) {
     let previous = read();
+    if (options?.immediate) changed(previous);
     updates.push(() => {
       const next = read();
       if (next === previous) return;
@@ -71,9 +74,10 @@ function mount(autofill = (_accountId: string, _passwordId: string) => true) {
     clearAccessToken, saveAccessToken, redirectTo, trackDiagnostic: noop, AUTH_TRACE_SITE_SWITCHED: 'site-switch',
     emptyI18nParams: noop, useI18n: () => ({ t: (key: string) => key, ensureLangList }), recordDiagnosticLoginShown: noop,
   };
-  const page = runInNewContext(content, env);
+  const useLoginAutofill = runInNewContext(autofillScript, env);
+  const page = runInNewContext(content, { ...env, useLoginAutofill });
   const child = runInNewContext(form, {
-    ...env, onMounted: noop,
+    ...env, useLoginAutofill, onMounted: noop,
     defineProps: () => ({
       get isEnterpriseDomain() { return page.domainConfigured.value; },
       get switchingEdition() { return page.domainValidating.value; },
@@ -214,19 +218,29 @@ function nativeFields(platform: 'ios' | 'android') {
   class Field {
     textContentType = '';
     setAutofillHints(role: string) { this.textContentType = role; }
+    setImportantForAutofill(role: string) { this.textContentType = role; }
   }
   const account = new Field();
   const password = new Field();
   const fields = new Map([['login-account', account], ['login-password', password]]);
+  for (const name of ['phone', 'email', 'domain', 'sms-code', 'email-code', 'new-password', 'confirm-password']) {
+    fields.set('login-' + name, new Field());
+  }
   const getElementById = (id: string) => ({
     getIOSView: () => fields.get(id), getAndroidView: () => fields.get(id),
   });
   const configure = runInNewContext(code, {
-    uni: { getElementById }, UITextField: Field, UITextContentType: { username: 'username', password: 'password' },
+    uni: { getElementById }, UITextField: Field, UITextContentType: {
+      username: 'username', password: 'password', telephoneNumber: 'telephoneNumber',
+      emailAddress: 'emailAddress', URL: 'URL', oneTimeCode: 'oneTimeCode', newPassword: 'newPassword',
+    },
     uniGetElementById: getElementById, Build: { VERSION: { SDK_INT: 26 } },
-    View: { AUTOFILL_HINT_USERNAME: 'username', AUTOFILL_HINT_PASSWORD: 'password' },
+    View: {
+      AUTOFILL_HINT_USERNAME: 'username', AUTOFILL_HINT_PASSWORD: 'password',
+      AUTOFILL_HINT_EMAIL_ADDRESS: 'emailAddress', IMPORTANT_FOR_AUTOFILL_NO: 'no',
+    },
   });
-  return { configure, account, password, fields };
+  return { configure, account, password, fields, role: (name: string) => fields.get('login-' + name)?.textContentType };
 }
 
 describe('从手机验证码切换到账号密码', () => {
@@ -238,7 +252,7 @@ describe('从手机验证码切换到账号密码', () => {
     f.start();
     await settle();
     f.flush();
-    expect(f.configureLoginAutofill).not.toHaveBeenCalled();
+    expect(f.configureLoginAutofill).not.toHaveBeenCalledWith('login-account');
     f.child.toggleLoginType();
     f.flush();
     await settle();
@@ -250,7 +264,7 @@ describe('从手机验证码切换到账号密码', () => {
     f.child.password.value = 'example';
     await settle();
     f.flush();
-    expect(f.configureLoginAutofill).toHaveBeenCalledOnce();
+    expect(f.configureLoginAutofill.mock.calls.filter(([id]) => id === 'login-account')).toHaveLength(1);
     expect(f.child.loginButtonReady.value).toBe(true);
     expect(f.apiLogin).not.toHaveBeenCalled();
     f.child.submitCurrentLogin();
@@ -263,6 +277,8 @@ describe('从手机验证码切换到账号密码', () => {
     const native = nativeFields('android');
     native.fields.delete('login-password');
     const f = mount(native.configure);
+    await settle();
+    f.configureLoginAutofill.mockClear();
     f.child.toggleLoginType();
     f.flush();
     await settle();
@@ -297,7 +313,104 @@ describe('从手机验证码切换到账号密码', () => {
     f.flush();
     f.unmount();
     await settle();
-    expect(f.configureLoginAutofill).not.toHaveBeenCalled();
+    expect(f.configureLoginAutofill).not.toHaveBeenCalledWith('login-account');
+  });
+});
+
+describe('登录输入框随步骤切换', () => {
+  it.each(['ios', 'android'] as const)('%s 首屏、域名、邮箱、验证码和新密码使用各自用途', async platform => {
+    const native = nativeFields(platform);
+    const f = mount(native.configure);
+    await settle();
+    expect(native.role('phone')).toBe(platform === 'ios' ? 'telephoneNumber' : 'phoneNational');
+    f.page.handleEnterpriseLogin();
+    f.flush();
+    await settle();
+    expect(native.role('domain')).toBe(platform === 'ios' ? 'URL' : 'no');
+    const revision = f.page.loginFormRevision.value;
+    f.page.domainInput.value = 'https://company.example';
+    f.apiTenantConfigWithUrl.mockResolvedValueOnce(ok({ openCaptcha: 0, authType: 3 }));
+    await f.page.handleValidateDomain();
+    f.flush();
+    await settle();
+    expect(f.page.loginFormRevision.value).toBeGreaterThan(revision);
+    expect(native.role('email')).toBe('emailAddress');
+    f.child.emailNumber.value = ' user@example.test ';
+    f.apiSendCode.mockResolvedValueOnce(ok({}));
+    f.child.submitCurrentLogin();
+    await settle();
+    f.flush();
+    await settle();
+    expect(native.role('email-code')).toBe(platform === 'ios' ? 'oneTimeCode' : 'emailOTPCode');
+    expect(f.apiSendCode.mock.calls[0][0].email).toBe('user@example.test');
+    f.child.verifyCode.value = '012345';
+    f.child.submitCurrentLogin();
+    expect(f.emitted).toContainEqual(['code-login', 'user@example.test', '012345']);
+    expect(native.configure('login-new-password')).toBe(true);
+    expect(native.role('new-password')).toBe('newPassword');
+    expect(native.role('confirm-password')).toBe('newPassword');
+    f.unmount();
+  });
+
+  it.each(['ios', 'android'] as const)('%s 号码整串填入、重发和返回手机号', async platform => {
+    const native = nativeFields(platform);
+    const f = mount(native.configure);
+    f.page.applyTenantConfig({ openCaptcha: 0 });
+    f.flush();
+    await settle();
+    const input = (value: string) => f.child.handlePhoneInput({ detail: { value } });
+    for (const invalid of ['+1 13000000000', '130000000001', '13000x000000', '1300000000']) {
+      input(invalid);
+      expect(f.child.canSendCode.value).toBe(false);
+    }
+    for (const valid of ['13000000000', '0086 130-0000-0000', '+86 (130) 0000 0000']) {
+      expect(input(valid)).toBe('13000000000');
+    }
+    f.apiSendCode.mockResolvedValueOnce(ok({})).mockResolvedValueOnce({ code: '500' }).mockResolvedValueOnce(ok({}));
+    f.child.submitCurrentLogin();
+    await settle();
+    f.flush();
+    await settle();
+    expect(native.role('sms-code')).toBe(platform === 'ios' ? 'oneTimeCode' : 'smsOTPCode');
+    expect(f.apiSendCode.mock.calls[0][0].phone).toBe('13000000000');
+    f.child.verifyCode.value = '012345';
+    f.child.codeCountdown.value = 0;
+    f.child.handleGetCode();
+    await settle();
+    expect(f.child.verifyCode.value).toBe('012345');
+    f.child.handleGetCode();
+    await settle();
+    expect(f.child.verifyCode.value).toBe('');
+    expect(f.child.loginButtonReady.value).toBe(false);
+    f.child.changeVerificationTarget();
+    f.flush();
+    await settle();
+    expect(f.configureLoginAutofill).toHaveBeenLastCalledWith('login-phone');
+    f.unmount();
+  });
+
+  it('刷新配置后收件方式发生变化，不能把邮箱验证码提交到之前的手机号', async () => {
+    const f = mount();
+    f.page.applyTenantConfig({ openCaptcha: 0, authType: 3 });
+    f.flush();
+    f.child.emailNumber.value = 'user@example.test';
+    f.apiSendCode.mockResolvedValueOnce(ok({}));
+    f.child.submitCurrentLogin();
+    await settle();
+    f.flush();
+    f.child.verifyCode.value = '012345';
+    f.page.loginPolicy.value = '';
+    f.flush();
+    expect(f.child.codeSent.value).toBe(true);
+    expect(f.child.verifyCode.value).toBe('012345');
+    expect(f.child.canSendCode.value).toBe(false);
+    f.page.applyTenantConfig({ openCaptcha: 0, authType: 1 });
+    f.child.submitCurrentLogin();
+    expect(f.emitted.some(([name]) => name === 'code-login')).toBe(false);
+    f.flush();
+    expect(f.child.codeSent.value).toBe(false);
+    expect(f.child.verifyCode.value).toBe('');
+    f.unmount();
   });
 });
 

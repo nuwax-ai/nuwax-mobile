@@ -90,6 +90,8 @@
 <script setup lang="uts">
   // #ifdef APP-IOS
   import { IosScrollGesture } from "@/utils/diagnostics/iosScrollGesture";
+  import { bindIosConversationScroll } from "@/uni_modules/nuwax-ios-gestures";
+  import { iosConversationWindow } from "@/utils/im/rowWindow";
   // #endif
   import { computed, getCurrentInstance, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
   // #ifdef APP
@@ -212,21 +214,73 @@
     return index >= avatarFirst.value - before &&
       index < avatarFirst.value + avatarRows.value + CONV_AVATAR_MARGIN;
   }
-  // 只在原有滚动、刷新和定位时读取压力状态，后台收到内存告警不额外触发渲染。
-  function conversationWindow(count: number, offset: number, _scrolling: boolean = false): ImRowWindow {
-    let compact = false;
-    let extraRows = 0;
-    let step = 4;
-    // #ifdef APP-IOS
-    // 静止和滚动都预留一屏折返余量，避免首划及重启后快滑冲穿缓冲；头像仍受独立可见范围限制。
-    extraRows = Math.ceil(viewportHeight / convRowHeight);
-    step = 6;
+  // #ifdef APP
+  let paneMounted = false;
+  let avatarIdleTimer = 0;
+  let lastMotionAt = 0;
+
+  function cancelAvatarIdle(): void {
+    if (avatarIdleTimer != 0) clearTimeout(avatarIdleTimer);
+    avatarIdleTimer = 0;
+    lastMotionAt = 0;
+  }
+
+  function resumeAvatars(): void {
+    avatarIdleTimer = 0;
+    if (!paneMounted || !props.pageActive || isAppInBackground()) return;
+    const remaining = 90 - (Date.now() - lastMotionAt);
+    if (remaining > 0 && remaining <= 90) {
+      avatarIdleTimer = setTimeout((): void => { resumeAvatars(); }, remaining);
+      return;
+    }
+    const first = Math.floor(paneScrollTop / convRowHeight);
+    avatarFirst.value = first - first % 4;
+  }
+
+  // 快滑时保留上一次的头像范围。已有图层随行复用，仅推迟经过行的新图片。
+  // 共用一个定时器，减速时直接恢复，末次事件仍是大跳时也能补齐。
+  function deferMovingAvatars(distance: number): boolean {
+    const now = Date.now();
+    const elapsed = Math.max(8, now - lastMotionAt);
+    lastMotionAt = now;
+    let threshold = avatarIdleTimer == 0 ? 2.5 : 1.25;
+    // #ifdef APP-HARMONY
+    // 常速下保持头像与行窗口同一次提交，只在跨屏甩动时暂缓。
+    threshold = avatarIdleTimer == 0 ? 5 : 3;
     // #endif
+    if (distance >= 3 * convRowHeight || distance * 1000 > threshold * avatarRows.value * convRowHeight * elapsed) {
+      if (avatarIdleTimer == 0) avatarIdleTimer = setTimeout((): void => { resumeAvatars(); }, 90);
+      return true;
+    }
+    if (avatarIdleTimer != 0 && distance == 0) return true;
+    if (avatarIdleTimer != 0) {
+      clearTimeout(avatarIdleTimer);
+      avatarIdleTimer = 0;
+    }
+    return false;
+  }
+  // #endif
+  // 只在原有滚动、刷新和定位时读取压力状态，后台收到内存告警不额外触发渲染。
+  function conversationWindow(count: number, offset: number, previous: ImRowWindow | null = null): ImRowWindow {
+    // #ifdef APP-IOS
+    return iosConversationWindow(count, convRowHeight, viewportHeight, offset, previous);
+    // #endif
+    // #ifndef APP-IOS
+    let compact = false;
     // #ifdef APP-HARMONY
     compact = chatForegroundPressure.value;
-    // 与头像的 4 行更新对齐，避免滚动期间额外重建一遍会话窗口。
+    // 仅复用已铺满的窗口。首尾仍每四行补一次，避免首划集中新建八行。
+    // 内存承压时立即走原有缩窗逻辑。
+    if (!compact && previous != null && previous.start > 0 && previous.end < count) {
+      const rows = Math.ceil(viewportHeight / convRowHeight);
+      const guard = Math.ceil(rows / 2);
+      const first = Math.floor(offset / convRowHeight);
+      if (previous.start <= Math.max(0, first - guard) &&
+          previous.end >= Math.min(count, first + rows + guard)) return previous;
+    }
     // #endif
-    return fixedImRowWindow(count, convRowHeight, viewportHeight, offset, compact, extraRows, step);
+    return fixedImRowWindow(count, convRowHeight, viewportHeight, offset, compact);
+    // #endif
   }
   const rowWindow = ref<ImRowWindow>(conversationWindow(props.conversations.length, 0));
   const visibleConversations = computed<ImConvRow[]>((): ImConvRow[] =>
@@ -246,13 +300,19 @@
   function updateRowWindow(offset: number, scrolling: boolean = false): void {
     const count = props.conversations.length;
     let first = Math.floor(offset / convRowHeight);
+    let defer = false;
     // 仅合并滚动时的头像挂载变化。手势、下载队列、跳转和恢复都用真实位置。
     // #ifdef APP
-    if (scrolling) first -= first % 4;
+    if (scrolling) {
+      first -= first % 4;
+      defer = deferMovingAvatars(Math.abs(offset - paneScrollTop));
+    } else {
+      cancelAvatarIdle();
+    }
     // #endif
-    if (avatarFirst.value != first) avatarFirst.value = first;
-    const next = conversationWindow(count, offset, scrolling);
+    if (!defer && avatarFirst.value != first) avatarFirst.value = first;
     const previous = rowWindow.value;
+    const next = conversationWindow(count, offset, scrolling ? previous : null);
     if (next.start == previous.start && next.end == previous.end && next.afterStyle == previous.afterStyle) return;
     rowWindow.value = next;
     sampleWindow("update", count, next.end - next.start, 0);
@@ -329,7 +389,6 @@
   const paneElement = ref<UniElement | null>(null);
   const paneBody = ref<UniElement | null>(null);
   const shellOwner = inject<number>(MESSAGE_SHELL_OWNER, 0);
-  let paneMounted = false;
   let viewportTimer = 0;
 
   function cancelViewportCheck(): void {
@@ -382,21 +441,33 @@
 
   onMounted((): void => {
     paneMounted = true;
+    // #ifdef APP-IOS
+    bindIosConversationScroll(conversationScrollId);
+    // #endif
     recordConversationViewport("mount", shellOwner, props.instanceId, null, null);
     queueViewportCheck("initial");
   });
   watch((): boolean => props.pageActive, (active: boolean): void => {
     if (!paneMounted) return;
+    cancelAvatarIdle();
+    if (active) avatarFirst.value = Math.floor(paneScrollTop / convRowHeight);
     recordConversationViewport(active ? "show" : "hide", shellOwner, props.instanceId, null, null);
     queueViewportCheck("resume");
   });
-  watch((): number => appForegroundRevision.value, (): void => { queueViewportCheck("foreground"); });
-  watch((): number => appBackgroundRevision.value, (): void => { cancelViewportCheck(); });
+  watch((): number => appForegroundRevision.value, (): void => {
+    if (props.pageActive) avatarFirst.value = Math.floor(paneScrollTop / convRowHeight);
+    queueViewportCheck("foreground");
+  });
+  watch((): number => appBackgroundRevision.value, (): void => {
+    cancelAvatarIdle();
+    cancelViewportCheck();
+  });
   watch((): boolean => props.conversations.length > 0, (hasRows: boolean): void => {
     if (hasRows && viewportTimer == 0) queueViewportCheck("data");
   });
   onUnmounted((): void => {
     paneMounted = false;
+    cancelAvatarIdle();
     cancelViewportCheck();
     recordConversationViewport("dispose", shellOwner, props.instanceId, null, null);
   });
@@ -584,8 +655,9 @@
     scrollGesture.scroll();
     // #endif
     const e = eventValue as UniScrollEvent;
-    paneScrollTop = Math.max(0, e.detail.scrollTop);
-    updateRowWindow(paneScrollTop, true);
+    const offset = Math.max(0, e.detail.scrollTop);
+    updateRowWindow(offset, true);
+    paneScrollTop = offset;
     emit("scroll", Math.floor(paneScrollTop / convRowHeight));
   }
 

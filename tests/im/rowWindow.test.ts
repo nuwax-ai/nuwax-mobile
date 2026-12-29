@@ -1,3 +1,4 @@
+import { loadUtsClass } from "./runtimeHarness";
 import assert from "node:assert/strict";
 import { describe, expect, it } from "vitest";
 import { buildContactDirectory, ContactPaneWindow, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT } from "@/pages/message/components/contact-directory-window.uts";
@@ -147,19 +148,25 @@ describe("IM row windows", () => {
     }
   });
 
-  it("keeps iOS step=6 and one-screen extra buffer bounded and clears extra rows under pressure", () => {
-    const count = 500, row = 68, viewport = 800, total = count * row;
-    const extra = Math.ceil(viewport / row);
-    for (const first of [0, 20, 199, 210, 173, 495]) {
-      const offset = Math.min(first * row, total - viewport);
-      const w = fixedImRowWindow(count, row, viewport, offset, false, extra, 6);
-      expect(w.start * row).toBeLessThanOrEqual(Math.max(0, offset - Math.floor(1.5 * viewport)));
-      expect(w.end * row).toBeGreaterThanOrEqual(Math.min(total, offset + Math.floor(2.5 * viewport)));
-      expect(w.end - w.start).toBeLessThanOrEqual(60);
-      expect(spacerHeight(w.beforeStyle) + (w.end - w.start) * row + spacerHeight(w.afterStyle)).toBe(total);
-      expect(fixedImRowWindow(count, row, viewport, offset, true, extra, 6))
-        .toEqual(fixedImRowWindow(count, row, viewport, offset, true, 0, 6));
+  it("iPhone 小幅折返复用整窗，长距离跳转双侧有余量，触边不反复卸载行槽", () => {
+    const iosConversationWindow = loadUtsClass("utils/im/rowWindow.uts", "iosConversationWindow", {}, "APP-IOS");
+    const row = 68, viewport = 800, count = 500;
+    const initial = iosConversationWindow(count, row, viewport, 200 * row, null);
+    let w = initial;
+    for (const first of [204, 195, 206, 200]) {
+      w = iosConversationWindow(count, row, viewport, first * row, w);
+      expect(w).toBe(initial);
     }
+    for (const first of [0, 20, 199, 210, 173, 495, 0]) {
+      const offset = Math.min(first * row, count * row - viewport);
+      w = iosConversationWindow(count, row, viewport, offset, w);
+      expect(w.start * row).toBeLessThanOrEqual(Math.max(0, offset - viewport));
+      expect(w.end * row).toBeGreaterThanOrEqual(Math.min(count * row, offset + 2 * viewport));
+      expect(w.end - w.start).toBe(initial.end - initial.start);
+      expect(w.end - w.start).toBeLessThanOrEqual(60);
+      expect(spacerHeight(w.beforeStyle) + (w.end - w.start) * row + spacerHeight(w.afterStyle)).toBe(count * row);
+    }
+    expect(iosConversationWindow(3, row, viewport, 901, w)).toMatchObject({ start: 0, end: 3 });
   });
 
   it("keeps both sides of fast chat scrolls ready for a one-screen reversal", () => {

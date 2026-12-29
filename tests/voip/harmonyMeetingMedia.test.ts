@@ -141,7 +141,7 @@ describe('Harmony LiveKit room', () => {
   });
 
   it('receives the current holder screen independently of the remote camera and plays remote audio', async () => {
-    const { room, render, post } = connection();
+    const { media, room, render, post } = connection();
     await waitForOperations();
     const camera = { source: Track.Source.Camera };
     const screen = { source: Track.Source.ScreenShare };
@@ -155,6 +155,10 @@ describe('Harmony LiveKit room', () => {
     room.metadata = JSON.stringify({ shareHolder: participant.identity });
     room.emit(RoomEvent.TrackSubscribed);
     expect(render).toHaveBeenLastCalledWith([{ participant, track: camera }], { participant, track: screen }, [voice], undefined, false);
+    expect(post).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'state', shared: false }));
+    render.mockReturnValueOnce(true);
+    media.refresh();
+    expect(post).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'state', shared: true }));
     room.emit(RoomEvent.DataReceived,
       new TextEncoder().encode(JSON.stringify({ text: '弹幕', name: '假名', identity: 'fake' })),
       participant, undefined, 'danmaku');
@@ -164,6 +168,7 @@ describe('Harmony LiveKit room', () => {
     room.metadata = '{}';
     room.emit(RoomEvent.RoomMetadataChanged);
     expect(render).toHaveBeenLastCalledWith([{ participant, track: camera }], undefined, [voice], undefined, false);
+    expect(post).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'state', shared: false }));
   });
 
   it('waits for both ownership and publication permission before capture, then stops on takeover', async () => {

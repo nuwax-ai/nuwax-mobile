@@ -15,24 +15,33 @@ const templatedFixtureTitle = '标题标题标题标题标题标… 发来一条
 const locator = { type: 'voip', convId: '245475557381246976', msgId: '9223372036854775807' };
 const senderAvatar = '/api/user/avatar/10001/profile-hash';
 /**
- * 小米通知类别 + 模板是新增的厂商参数，只走 Android 通知；历史断言只关心
- * 角标/通话渠道是否被误加，所以比对前剥掉 XM，专门的小米用例单独覆盖。
+ * 小米通知类别 + 模板与荣耀消息分类都是新增的 Android 厂商参数；历史断言只关心
+ * 角标/通话渠道是否被误加，所以比对前剥掉 XM / HO，专门的厂商用例单独覆盖。
  */
 function stripXiaomi(options: unknown) {
   if (!options || typeof options !== 'object') return options;
   const copy = JSON.parse(JSON.stringify(options));
   if (copy.android && typeof copy.android === 'object') {
     delete copy.android.XM;
+    delete copy.android.HO;
     if (!Object.keys(copy.android).length) delete copy.android;
   }
   if (copy.harmony && typeof copy.harmony === 'object' && !Object.keys(copy.harmony).length) delete copy.harmony;
   return Object.keys(copy).length ? copy : undefined;
 }
 
-/** 回显里的 xiaomiChannel 是本次新增；与历史备份对账时剥掉。 */
+/** 回显里的 xiaomiChannel / honorImportance / 荣耀角标是本次新增；与历史备份对账时剥掉。 */
 function stripXiaomiEcho(result: any) {
   const copy = JSON.parse(JSON.stringify(result));
-  if (copy?.data?.applied) delete copy.data.applied.xiaomiChannel;
+  if (copy?.data?.applied) {
+    delete copy.data.applied.xiaomiChannel;
+    delete copy.data.applied.honorImportance;
+    const androidBadge = copy.data.applied.vendorBadge?.android;
+    if (androidBadge && typeof androidBadge === 'object') {
+      delete androidBadge.HO;
+      if (!Object.keys(androidBadge).length) delete copy.data.applied.vendorBadge.android;
+    }
+  }
   return copy;
 }
 
@@ -418,6 +427,42 @@ describe('Xiaomi notification channel and template', () => {
         '/extra.channel_id': '167958',
         '/extra.template_id': 'P29266',
         '/extra.template_param': JSON.stringify({ caller: '张三' }),
+      });
+    }
+  });
+});
+
+describe('Honor notification importance', () => {
+  const honor = (args: any) => args.options.android.HO;
+
+  it('marks IM messages and call/meeting notices as service-and-communication', async () => {
+    for (const body of [
+      { push_clientid: 'cid-ho', title: '张三', content: '在吗', type: 'im', payload: { convId: '1', convType: 1, msgId: '2' } },
+      { push_clientid: 'cid-ho', title: '张三', content: '邀请你通话', type: 'voip',
+        payload: { ...locator, scene: 'call', convType: 1, callId: 'c1', calleeId: '10002', mediaType: 'audio', expiresAt: Date.now() + 30_000 } },
+      { push_clientid: 'cid-ho', title: '张三', content: '会议邀请：周会', type: 'voip',
+        payload: { ...locator, scene: 'meeting', convType: 2, inviteId: 'mi-1', roomName: '123456789', title: '周会',
+          mediaType: 'audio', senderName: '张三', silent: true, groupCall: true } },
+      { push_clientid: 'cid-ho', title: '张三', content: '在吗', payload: { convId: '1', convType: 1 }, badge: 3 },
+    ]) {
+      for (const entry of [productionEntry, latestEntry]) {
+        const { call, send } = load(entry);
+        expect((await call(body)).errCode).toBe(0);
+        expect(honor(send.mock.calls[0][0])['/android/notification/importance']).toBe('NORMAL');
+        expect(send.mock.calls[0][0].options.android.XM).toBeDefined();
+      }
+    }
+  });
+
+  it('sets the Honor launcher badge to the absolute unread count and merges with importance', async () => {
+    for (const entry of [productionEntry, latestEntry]) {
+      const { call, send } = load(entry);
+      await call({ push_clientid: 'cid-ho', title: '张三', content: '在吗', type: 'im',
+        payload: { convId: '1', convType: 1, msgId: '2' }, badge: 5 });
+      expect(honor(send.mock.calls[0][0])).toEqual({
+        '/android/notification/importance': 'NORMAL',
+        '/android/notification/badge/badgeClass': 'io.dcloud.uniapp.UniAppActivity',
+        '/android/notification/badge/setNum': 5,
       });
     }
   });

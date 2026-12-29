@@ -113,7 +113,7 @@ it("trims a trailing middle dot after a bare URL", () => {
   ]);
 });
 
-it("builds full rich lines so the view-all sheet can open links", () => {
+it("builds full rich lines so the full message page can open links", () => {
   const lines = buildFullRichLines("看[这里](https://example.com/a) 或 https://www.baidu.com", []);
 
   const links = lines.reduce<string[]>((all, line) => all.concat(line.segs.filter(seg => seg.link).map(seg => seg.url)), []);

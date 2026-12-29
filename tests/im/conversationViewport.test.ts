@@ -10,7 +10,8 @@ afterEach(() => vi.useRealTimers());
 function fixture(platform: string, enabled = true) {
   vi.useFakeTimers();
   const emit = vi.fn(), record = vi.fn();
-  let mounted = () => {}, unmount = () => {};
+  let mounted = () => {}, unmount = () => {}, hide = () => {};
+  const scrollTo = vi.fn();
   const props = { instanceId: "1798208373503-525", pageActive: true, scrollAnchor: "", conversations: Array(100) };
   const scope = {
     uni: { getWindowInfo: () => ({ windowHeight: 810, windowWidth: 390 }) },
@@ -25,6 +26,8 @@ function fixture(platform: string, enabled = true) {
     ref: (value: unknown) => ({ value }), watch: () => {},
     onMounted: (cb: () => void) => { mounted = cb; },
     onUnmounted: (cb: () => void) => { unmount = cb; },
+    onTabPageHide: (cb: () => void) => { hide = cb; },
+    stopImListMomentum: platform === "APP-HARMONY" ? loadUtsClass("pages/message/components/im-list-momentum.uts", "stopImListMomentum", {}, platform) : vi.fn(),
     scrollGesture: { scroll: vi.fn() }, CONV_AVATAR_MARGIN, convRowHeight: 68, avatarFirst: { value: 40 }, avatarRows: { value: 11 }, sampleWindow: vi.fn(),
     fixedImRowWindow, viewportHeight: 810, chatForegroundPressure: { value: false },
     isLocalAvatarPath: loadUtsClass("utils/im/useAvatarFallback.uts", "isLocalAvatarPath", {}, platform), conversationScrollId: "test-conversation",
@@ -45,6 +48,7 @@ function fixture(platform: string, enabled = true) {
   `)(...Object.values(context));
   let offset = 0, height = 660;
   const pane = {
+    scrollTo,
     getBoundingClientRect: () => ({ width: 390, height, top: 90, bottom: 90 + height, left: 0, right: 390 }),
     get scrollHeight() { return props.conversations.length * 68; },
     get scrollTop() {
@@ -60,8 +64,15 @@ function fixture(platform: string, enabled = true) {
   model.paneElement.value = pane;
   model.paneBody.value = platform === "APP-IOS" ? null : { getBoundingClientRect: () => ({ top: 90 - offset, height: props.conversations.length * 68 }) };
   mounted();
-  return { emit, record, model, props, unmount, pressure: context.chatForegroundPressure, move: (n: number) => { offset = n; }, resize: (n: number) => { height = n; } };
+  return { emit, record, model, props, unmount, hide, scrollTo, pressure: context.chatForegroundPressure, move: (n: number) => { offset = n; }, resize: (n: number) => { height = n; } };
 }
+
+it("鸿蒙切出消息 Tab 时停在最后一次原生滚动的位置", () => {
+  const f = fixture("APP-HARMONY");
+  f.model.handlePaneScroll({ detail: { scrollTop: 2735 } });
+  f.hide();
+  expect(f.scrollTo).toHaveBeenCalledExactlyOnceWith(0, 2735);
+});
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 仅在连续两次确认渲染窗口落在屏外时切回实际可见行", platform => {
   const f = fixture(platform);

@@ -1282,13 +1282,14 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("冷却中的头像不发起�
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("单聊预取和群成员首帧先用本人已缓存的头像，不等待异步回填 %s", platform => {
   const ref = <T>(value: T) => ({ value });
-  const urls = ["/api/f/s3/flower.jpg", "/api/user/avatar/2/rabbit"];
+  const urls = ["/api/f/s3/flower.svg", "/api/user/avatar/2/rabbit"];
   const paths = new Map([[urls[0] + "?w=192", "/cache/flower"], [urls[1], "/cache/rabbit"]]);
   const peek = vi.fn((url: string) => paths.get(url) ?? "");
   const load = vi.fn(async () => "/remote");
   const scope = {
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     ChatThumbnailCache, createImWorkSampler: () => () => {}, peekLocalChatAvatar: peek, resolveDisplayImageUrl: load,
+    isRemoteSvgUrl: (url: string) => url.includes(".svg"),
   };
   const Media = loadChatMedia(scope, platform);
   const session = { convId: ref("room"), isChatCurrent: () => true, isChatActive: () => true,

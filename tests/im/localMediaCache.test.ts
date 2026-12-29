@@ -162,6 +162,43 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   return { dir, indexPath, files, storage, fs, open, settings, identity, refreshIdentity };
 }
 
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("同源各格式头像首次落盘，重启后列表和群聊共享文件 %s", async platform => {
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+  let cache = h.open();
+  const download = vi.fn(async (url: string) => {
+    const ext = url.split("?")[0].match(/\.([a-z]+)$/)?.[1] ?? "bin";
+    const source = platform === "APP-ANDROID" ? "/tmp/nuwax-thumb-icon." + ext : "/tmp/source";
+    h.files.set(source, 291);
+    return source;
+  });
+  const scope = {
+    localMediaResourceKey, getApiBaseUrl: () => h.identity.origin,
+    isAuthProtectedFileUrl: (raw: string) => raw.startsWith(h.identity.origin + "/api/f/"),
+    fetchAuthProtectedFileDisplayUrl: (raw: string, kind: string, conv: string) =>
+      cache.resolveLocalMediaFile(raw, kind, conv, () => download(raw)),
+  };
+  const resolve = loadUtsClass("utils/remoteSvgImage.uts", "resolveDisplayImageUrl", scope, platform);
+  const icons = ["svg", "png", "jpg", "jpeg", "webp", "gif"].map(ext => "/api/f/s3/icon/avatar." + ext + "?w=192");
+  const urls = [...icons, "/api/user/avatar/7/version"].map(path => h.identity.origin + path);
+  const paths = await Promise.all(urls.map(url => resolve(url, 80, 80, "avatar")));
+  expect(new Set(paths).size).toBe(urls.length);
+  expect(paths[0]).toMatch(/\.svg$/);
+  cache = h.open();
+  const signed = urls.map(url => url + (url.includes("?") ? "&" : "?") + "ak=next");
+  const list = cache.readLocalAvatarPaths(signed, "alice");
+  for (const [index, url] of signed.entries()) {
+    expect(list.get(url)).toBe(paths[index]);
+    expect(cache.peekLocalChatAvatar(url, "group")).toBe(paths[index]);
+    expect(await resolve(url, 38, 38, "avatar", "group")).toBe(paths[index]);
+  }
+  if (platform !== "APP-HARMONY") {
+    const external = "https://cdn.test/icon.svg";
+    expect(await resolve(external, 80, 80, "avatar")).toBe(external);
+    expect(await resolve(urls[0], 80, 80, "image")).toBe(urls[0]);
+  }
+  expect(download).toHaveBeenCalledTimes(urls.length);
+});
+
 async function chatPictureFixture(platform: string) {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
   const api = h.open();

@@ -80,7 +80,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avata
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("binds disk hits below the fold before cached and network pages appear on %s", platform => {
   const url = "/api/f/s3/pic.jpg";
   const cached = "/data/nuwax-media/nuwax-cache-v1-1-1.jpg";
-  const rows = [...Array(20).fill(""), url, "", "/api/user/avatar/2/new", "/api/f/s3/icon.svg"].map(avatarUrl => ({
+  const svg = "/api/f/s3/icon.svg";
+  const rows = [...Array(20).fill(""), url, "", "/api/user/avatar/2/new", svg, "https://other.test/icon.svg"].map(avatarUrl => ({
     avatarUrl, avatarDisplay: "", avatarFailed: avatarUrl.length > 0,
   }));
   const commits: string[][] = [];
@@ -95,7 +96,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("binds disk hits below the fo
     convLoaded: { value: false }, nextCursor: {}, convHasMore: {}, convRevision: 1, iconLoadRetryTimers: new Map(),
     readImConvCache: () => ({ records: rows, nextCursor: "" }), readConvRow: row => ({ ...row }), apiResData: res => res,
     isRemoteSvgUrl: url => url.endsWith(".svg"), CONV_ICON_REFRESH_MAX_DIRTY_ROWS: 6,
-    readLocalAvatarPaths: vi.fn(() => new Map([[url + "?w=192", cached]])),
+    readLocalAvatarPaths: vi.fn(() => new Map([[url + "?w=192", cached], [svg + "?w=192", cached + ".svg"]])),
     mergeDraftConversationRows: items => items, reorderConvRows: items => items, assignConvFallbacks: vi.fn(),
     scheduleCurrentConvRowsIcons: vi.fn(), listDiagnostics: { startData: () => 0, timedDataReady: vi.fn() },
   };
@@ -103,11 +104,12 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("binds disk hits below the fo
   const code = transformSync(extract("bindCachedPageAvatars", false, page) +
     extract("hydrateConversationsFromCache", false, page) + extract("parseConvRecords", false, page), { loader: "ts" }).code;
   const parse = new Function(...Object.keys(scope), code + "hydrateConversationsFromCache();return parseConvRecords;")(...Object.values(scope));
-  expect(scope.readLocalAvatarPaths).toHaveBeenCalledWith([url + "?w=192", rows[22].avatarUrl], "alice");
-  expect(commits[0].slice(20)).toEqual([cached, "", "", ""]);
+  expect(scope.readLocalAvatarPaths).toHaveBeenCalledWith([url + "?w=192", rows[22].avatarUrl, svg + "?w=192"], "alice");
+  expect(commits[0].slice(20)).toEqual([cached, "", "", cached + ".svg", ""]);
   const pageRows = parse({ records: rows }, false);
   expect(pageRows[20]).toMatchObject({ avatarDisplay: cached, avatarFailed: false });
   expect(pageRows[22]).toMatchObject({ avatarDisplay: "", avatarFailed: true });
+  expect(pageRows[23]).toMatchObject({ avatarDisplay: cached + ".svg", avatarFailed: false });
   scope.iconLoadRetryCounts.set(url, 2);
   expect(parse({ records: rows }, false)[20]).toMatchObject({ avatarDisplay: "", avatarFailed: true });
   expect(scope.resolvedIconCache.get(url)).toBe(cached);

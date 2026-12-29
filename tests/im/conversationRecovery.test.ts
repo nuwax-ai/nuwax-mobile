@@ -424,3 +424,33 @@ it("鸿蒙慢网时仅占两个头像槽，反向滑动后丢弃旧窗口的待�
     vi.useRealTimers();
   }
 });
+
+it("会话翻页只为新行计算默认头像，纯重复页不替换列表但仍推进游标", async () => {
+  const previous = Array.from({ length: 1000 }, (_, i) => ({ convId: String(i) }));
+  const added = { convId: "1000", avatarDisplay: "old", avatarLoaded: true };
+  const conversations = { value: previous }, nextCursor = { value: "p1" };
+  const assignConvFallbacks = vi.fn();
+  const scope = {
+    conversations, nextCursor, assignConvFallbacks, convHasMore: { value: true }, convLoadedBadgeUnread: {},
+    convLoading: {}, convLoadingMore: {}, convLoadingMoreIndicator: {}, messagePageVisible: { value: true },
+    isAppInBackground: () => false, getImSessionStamp: () => "s", messagePageSession: "s", messagePageDisposed: false,
+    convRevision: 0, convRefreshOwed: false, CONV_PAGE_SIZE: 50, CONV_PAGE_BATCH_RESUME_IDLE_MS: 0,
+    apiImConversations: async (cursor: string) => cursor, apiResCode: () => 0, SUCCESS_CODE: 0,
+    waitForConvPageCommitIdle: async () => true, waitConvPageCommitNextTick: async () => {},
+    parseConvRecords: () => [previous[999], added, { convId: "1000" }],
+    readConvNextCursor: (cursor: string) => cursor === "p1" ? "p2" : "",
+    scheduleCurrentConvRowsIcons: vi.fn(),
+  };
+  const code = transformSync(extract("copyConvRows") + extract("loadMoreConversations", true), { loader: "ts" }).code;
+  const load = new Function(...Object.keys(scope), `let conversationPageDepth = 0; ${code}; return loadMoreConversations;`)(...Object.values(scope));
+  await load();
+  const first = conversations.value;
+  expect(first).toHaveLength(1001);
+  expect(first[999]).toBe(previous[999]);
+  expect(first[1000]).toMatchObject({ convId: "1000", avatarDisplay: "", avatarLoaded: false });
+  expect(nextCursor.value).toBe("p2");
+  await load();
+  expect(conversations.value).toBe(first);
+  expect(assignConvFallbacks).toHaveBeenCalledExactlyOnceWith([added]);
+  expect(scope.convHasMore.value).toBe(false);
+});

@@ -920,6 +920,19 @@ function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0, prese
   return { timeline, rows, restore };
 }
 
+it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('%s 仅为有效待办和日程预留卡片高度，撤回后恢复文字高度', platform => {
+  const { timeline } = firstPageFixture(platform);
+  for (const msgType of ['todo', 'schedule']) {
+    const row = Object.assign(new ImMsgRow(), { msgType, dataCard: { dataId: '123' } });
+    expect(timeline.estimateChatRowHeight(row, 0)).toBe(platform === 'APP-IOS' ? 70 : 148 + 18 + 23 + 34);
+    row.revoked = true;
+    expect(timeline.estimateChatRowHeight(row, 0)).toBe(70);
+    row.revoked = false;
+    row.dataCard.dataId = '';
+    expect(timeline.estimateChatRowHeight(row, 0)).toBe(70);
+  }
+});
+
 it('鸿蒙按当前列表的消息 ID 测高，跳过占位和离屏节点，换绑后重新取高且不扫描整页', () => {
   const globalLookup = vi.fn(() => null);
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {

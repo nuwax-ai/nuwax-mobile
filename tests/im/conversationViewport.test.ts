@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { afterEach, expect, it, vi } from "vitest";
-import { fixedImRowWindow } from "@/utils/im/rowWindow.uts";
+import { CONV_AVATAR_MARGIN, fixedImRowWindow } from "@/utils/im/rowWindow.uts";
 import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
 
 const source = readFileSync("pages/message/components/conv-list-pane.uvue", "utf8");
@@ -25,18 +25,20 @@ function fixture(platform: string, enabled = true) {
     ref: (value: unknown) => ({ value }), watch: () => {},
     onMounted: (cb: () => void) => { mounted = cb; },
     onUnmounted: (cb: () => void) => { unmount = cb; },
-    convRowHeight: 68, avatarFirst: { value: 40 }, avatarRows: { value: 11 }, sampleWindow: vi.fn(),
+    scrollGesture: { scroll: vi.fn() }, CONV_AVATAR_MARGIN, convRowHeight: 68, avatarFirst: { value: 40 }, avatarRows: { value: 11 }, sampleWindow: vi.fn(),
     conversationWindow: (count: number, top: number) => fixedImRowWindow(count, 68, 810, top),
   };
   const code = utsForPlatform(source, platform);
+  const active = code.slice(code.indexOf("  function avatarInWindow("), code.indexOf("  function conversationWindow("));
   const update = code.slice(code.indexOf("  function updateRowWindow("), code.indexOf("  const requestedScrollTop"));
   const monitor = code.slice(code.indexOf("  const fillViewport ="), code.indexOf("  function dampPullDistance("));
-  const script = transformSync(update + monitor.split("  // Android scroll-view")[0], { loader: "ts" }).code;
+  const scroll = code.slice(code.indexOf("  function handlePaneScroll("), code.indexOf("  function handlePaneTouchStart("));
+  const script = transformSync(scroll + active + update + monitor.split("  // Android scroll-view")[0], { loader: "ts" }).code;
   const model = new Function(...Object.keys(context), `
     let paneScrollTop = 2720;
     const rowWindow = ref(conversationWindow(50, paneScrollTop));
     ${script}
-    return {paneElement, paneBody, rowWindow, fillViewport, queueViewportCheck};
+    return {avatarFirst, avatarInWindow, handlePaneScroll, updateRowWindow, paneElement, paneBody, rowWindow, fillViewport, queueViewportCheck};
   `)(...Object.values(context));
   let offset = 0, height = 660;
   const pane = {
@@ -127,4 +129,21 @@ it("主壳交接只记录栈形态和实例序号，页面参数不入日志", (
   }, "APP-IOS");
   log("show", 4);
   expect(record).toHaveBeenCalledExactlyOnceWith("message_navigation", "", "stage=show owner=4 foreground=56 depth=3 shells=2 top=shell");
+});
+
+it.each(["APP-ANDROID", "APP-HARMONY", "APP-IOS"])("%s 正反向快滑不漏可见头像，跳转仍恢复到准确行", platform => {
+  const { model, props, unmount, emit } = fixture(platform);
+  props.conversations = Array(1000);
+  const anchors = new Set<number>();
+  for (const first of [...Array.from({ length: 100 }, (_, i) => i), 980, 501, 500, 37, 0]) {
+    model.handlePaneScroll({ detail: { scrollTop: first * 68 + 32 } });
+    expect(emit).toHaveBeenLastCalledWith("scroll", first);
+    if (first < 100) anchors.add(model.avatarFirst.value);
+    expect(model.avatarInWindow(first) && model.avatarInWindow(first + 10)).toBe(true);
+    expect(model.avatarInWindow(first - 4) || model.avatarInWindow(first + 14)).toBe(false);
+  }
+  expect(anchors.size).toBe(platform === "APP-IOS" ? 100 : 50);
+  model.updateRowWindow(37 * 68);
+  expect(model.avatarFirst.value).toBe(37);
+  unmount();
 });

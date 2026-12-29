@@ -150,7 +150,7 @@
   import { createConversationNavigation } from "@/utils/im/conversationNavigation";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { hasLoginSession } from "@/utils/authSession";
-  import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
+  import { createListDiagnosticPerformance, trackDiagnostic } from "@/utils/diagnostics/index";
   import { syncNativeTabBarState } from "@/utils/commonBusiness";
   import {
     LOGIN_PAGE_PATH,
@@ -221,7 +221,7 @@
   import { readCachedDefaultAgentName, readCachedTenantConfig, readDefaultIMAgentId, resolveDefaultIMAgentId, resolveDefaultIMAgentName, cacheDefaultAgentName } from "@/utils/tenantAgentConfig";
   import type { RequestResponse } from "@/types/interfaces/request";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
-  import { imUnreadTotalForComparison, refreshImUnreadBadge, scheduleTabImUnreadBadge } from "@/utils/imUnreadBadge";
+  import { imTabBadgeCount, imUnreadTotalForComparison, refreshImUnreadBadge, scheduleTabImUnreadBadge } from "@/utils/imUnreadBadge";
   import { consumeConvReadMark, IM_CONV_READ_LOCAL, unreadAfterConvRead, unreadAfterLocalView } from "@/utils/im/imConvReadLocal";
   import { PERSONAL_AGENT_UPDATED_EVENT } from "@/utils/im/personalAgentEvents";
   // 伙伴页列表缓存（SWR）：进页先水合缓存秒出，网络回包整表替换后回写
@@ -1723,6 +1723,8 @@
     }
     convLoading.value = true;
     if (!silent) convFailed.value = false;
+    const startedAt = Date.now();
+    let refreshResult = "discarded";
     try {
       const dataStartedAt = listDiagnostics.startData();
       const res = await apiImConversations("", CONV_PAGE_SIZE, silent);
@@ -1733,6 +1735,7 @@
         return;
       }
       if (apiResCode(res) != SUCCESS_CODE) {
+        refreshResult = "rejected";
         if (silent) return;
         convFailed.value = true;
         scheduleConvLoadRetry();
@@ -1768,7 +1771,9 @@
       // 列表缓存回写（首页 records 原文 + nextCursor；同串跳写，翻页不写）
       saveImConvCache(res);
       listDiagnostics.timedDataReady("network", conversations.value.length, dataStartedAt, dataReceivedAt, conversations.value.length);
+      refreshResult = "ok";
     } catch (_error) {
+      refreshResult = "refresh_failed";
       if (silent) return;
       convLoading.value = false;
       convFailed.value = true;
@@ -1776,6 +1781,11 @@
       scheduleConvSilentRetry();
     } finally {
       convLoading.value = false;
+      if (!messagePageDisposed && messagePageSession == getImSessionStamp()) {
+        trackDiagnostic("im.unread.list_refresh", { durationMs: Date.now() - startedAt,
+          fields: `result=${refreshResult} recheck=${silent ? 1 : 0} pages=${conversationPageDepth}` +
+            ` raw_unread=${convLoadedBadgeUnread.value} has_more=${convHasMore.value ? 1 : 0}` });
+      }
       if (convRefreshOwed) scheduleConvRefresh();
     }
   }
@@ -1798,6 +1808,25 @@
   }
 
   watch(conversationUnreadComparison, recheckConversationUnread);
+
+  // 仅在诊断开启且页面可见时统计，汇总值未变化时不重复记日志。
+  function conversationUnreadDiagnosticFields(): string {
+    if (!canRecordLocalDiagnosticLogs() || !messagePageVisible.value || isAppInBackground() ||
+        messagePageDisposed || messagePageSession != getImSessionStamp()) return "";
+    const rows = conversations.value;
+    let shown = 0;
+    for (let i = 0; i < rows.length; i++) {
+      if (!rows[i].dnd) shown += rows[i].unreadCount;
+    }
+    const badge = imTabBadgeCount.value;
+    return `badge=${badge} raw_unread=${convLoadedBadgeUnread.value} shown_unread=${shown}` +
+      ` has_more=${convHasMore.value ? 1 : 0} comparable=${imUnreadTotalForComparison.value >= 0 ? 1 : 0}` +
+      ` list_ready=${convLoaded.value && !convFailed.value ? 1 : 0} mismatch=${badge != shown ? 1 : 0}`;
+  }
+
+  watch(conversationUnreadDiagnosticFields, (fields: string): void => {
+    if (fields.length > 0) trackDiagnostic("im.unread.list_display", { fields });
+  });
 
   convRefreshRunner = (): void => { loadConversations(); };
   convLoadRetryRunner = (): void => { loadConversations(); };

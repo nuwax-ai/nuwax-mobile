@@ -210,6 +210,7 @@ function fixture() {
     let messagePageDisposed = false, convRevision = 0, convRefreshOwed = false;
     const messagePageSession = 'a', CONV_PAGE_SIZE = 50, SUCCESS_CODE = 'ok';
     const convLoading = {value: false}, convLoadingMore = {value: false};
+    const trackDiagnostic = () => {}, conversationPageDepth = 1, convLoadedBadgeUnread = {value: -1};
     const convLoaded = {value: true}, convFailed = {value: false}, convHasMore = {value: false}, nextCursor = {value: ''};
     const seenMessageIds = new Set(), seenMessageOrder = [];
     ${code}
@@ -265,17 +266,21 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
     hasLoginSession: () => true, getImSessionStamp: () => "session", waitForConvPageCommitIdle: () => true,
     reorderConvRows: rows => rows, mergeDraftConversationRows: rows => rows,
     scheduleConvLoadRetry: vi.fn(), scheduleConvSilentRetry: vi.fn(), saveImConvCache: vi.fn(),
+    trackDiagnostic: vi.fn(),
     sampleConversationRefresh: vi.fn(), listDiagnostics: { startData: () => 0, timedDataReady: vi.fn() },
     scheduleCurrentConvRowsIcons: vi.fn(), assignConvFallbacks: vi.fn(),
   };
   const setup = `
     const messagePageSession = "session", messagePageDisposed = false, convRevision = 1, SUCCESS_CODE = "ok", CONV_PAGE_SIZE = 50;
     const convLoading = {}, convLoadingMore = {}, convLoaded = {}, convFailed = {}, convHasMore = {};
-    const resolvedIconCache = new Map(), dirtyConvIconRowIds = new Set(), convLoadedBadgeUnread = {};
+    const resolvedIconCache = new Map(), dirtyConvIconRowIds = new Set(), convLoadedBadgeUnread = {value: -1};
     let firstVisibleConvIndex = ${firstIndex}, conversationPageDepth = 3, convRefreshOwed = false, convSilentRetryUsed = false, convLoadRetryCount = 0;
   `;
   const load = new Function(...Object.keys(scope), setup + transformSync(extract("refreshLoadedConversationPages", true) + extract("loadConversations", true), { loader: "ts" }).code + "return loadConversations;")(...Object.values(scope));
   await load(true);
+  expect(scope.trackDiagnostic).toHaveBeenCalledWith("im.unread.list_refresh", expect.objectContaining({
+    fields: "result=refresh_failed recheck=1 pages=3 raw_unread=-1 has_more=0",
+  }));
   expect(scope.scheduleConvLoadRetry).not.toHaveBeenCalled();
   expect(scope.scheduleConvSilentRetry).not.toHaveBeenCalled();
   expect(api.mock.calls).toEqual([["", 50, true], ["50", 50, true]]);

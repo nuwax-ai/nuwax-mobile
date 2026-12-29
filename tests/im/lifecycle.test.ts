@@ -12,6 +12,8 @@ function readFixture() {
     SUCCESS_CODE: "ok",
     apiImReadReport: report,
     apiResCode: (result: { code: string }) => result.code,
+    apiResData: (result: { data?: unknown }) => result.data ?? null,
+    trackDiagnostic: vi.fn(),
     confirmedConvReadSeq: (result: { seq?: number }, requested: number) => result.seq ?? requested,
     noteConvReadFromReadReport: vi.fn(),
     noteConvViewedLocally: vi.fn(),

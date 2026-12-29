@@ -57,6 +57,19 @@ async function refreshContacts(load: () => Promise<void>): Promise<void> {
 2026-12-03T19:40:12.123+08:00 custom.contacts.sync.result status=200 route=pages/union-record/union-record duration_ms=240
 ```
 
+## 消息未读角标排查
+
+按复现时间搜索导出日志中的 `custom.im.unread.`，对照下列事件。字段仅包含汇总数字和固定状态。
+
+| 事件 | 排查字段 |
+| --- | --- |
+| `im.unread.total` | 总数请求结果、服务端总数 `total`、联系人申请数 `contacts`、消息角标 `badge`、降级标记 `degraded` 和能否参与对账 `comparable`。 |
+| `im.unread.list_refresh` | 会话刷新结果、已加载页数、原始非免打扰未读合计 `raw_unread`（未知为 `-1`）及是否还有下一页。两个刷新事件的 `recheck=1` 表示由未读对账触发。 |
+| `im.unread.list_display` | 消息页可见时的角标、原始未读和已加载的非免打扰会话展示未读 `shown_unread`。`mismatch=1` 表示展示值不同，结合 `has_more` 和 `list_ready` 判断列表是否完整。 |
+| `im.unread.read_report` | 已读上报结果、发起时机（会话打开期间或离开时）、限流和降级标记。 |
+
+若出现 `badge=1 raw_unread=1 shown_unread=0`，向前找已读上报事件，查看上报是否确认、失败或限流。若列表完整且 `badge` 与 `raw_unread` 不同，检查两次刷新是否有 `recheck=1`，以及补拉结果。日志不含账号、会话 ID、消息内容或已读序号。
+
 ## 复用页面性能采集
 
 消息、智联录和底部导航已经接入。其他列表可以从同一模块创建采集器，传入该页面的实际路由。
@@ -130,6 +143,16 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 2. 按 `list_instance` 对齐 `list_initial_data`、`conversation_avatars` 和 `conversation_viewport`。可见约 350ms 后采样，异常时隔 250ms 复核。三端 `w/h/y/visible/body_h` 依次为视口宽、高、顶边、与窗口纵向相交的高度、整表内容高度，单位为逻辑像素。`tracked` 是业务层位置，`offset` 根据视口与内容顶边算出，`scroll` 读取元素 scrollTop，鸿蒙用 -1 表示不读取。
 3. `state=zero/offscreen/no_body` 指向布局。连续两次父区域可见高度 `parent_visible` 稳定、列表有数据且宽度正常但高度为零时，只切换一次 flex 布局，复核结果看 `after_fill`。`disagree` 表示两个实测位置不一致。`gap` 表示渲染范围 [start, end) 与视口完全错开，两次稳定确认后只更新窗口，再看 `after_restore` 是否回到 `ok`。隐藏、退后台、卸载会取消延时检查。即使关闭诊断，窗口纠正仍有效。
 4. Android 额外对照 `before_attach`、`attached/attached_retry/attach_failed` 和稳定后的测量。`lp_h` 是列表布局参数，负值可能为自动尺寸。`native_h/parent_w/parent_h/clip_w/clip_h/native_y` 以物理像素记录列表高度、直接父层尺寸、原生可见矩形和滚动位置。挂载瞬间尺寸可能为零，重点看稍后是否仍有 `native=parent_zero/zero/clipped/hidden/detached`。逻辑窗口 `state=ok` 仍可能被原生层裁剪，矩形正常也不能排除遮挡或绘制异常。
+
+## 普通 IM 离线推送注册排查
+
+复现前开启本地诊断。导出后按时间对照下列事件和 IM 设备注册、云函数投递结果。
+
+- `custom.im.push.cid.resolve` 记录 SDK 取号结果。状态 0 表示取到 CID，1 表示返回空值，2 表示失败回调，3 表示调用异常。`cached`、`changed`、`force` 分别表示已有缓存、CID 变化、强制重报。
+- `custom.im.push.cid.report` 记录注册耗时和结果。`attempt=1` 是首次注册，`attempt=2` 是延迟补报。状态 0 表示 IM 接口确认成功，1 表示业务响应失败，2 表示请求异常。`background` 表示请求发起时 App 是否在后台。
+- `custom.im.push.cid.retry` 的 `stage=scheduled` 表示已安排一次补报，`stage=skipped` 表示执行前会话、域名或 CID 已变化，或已有更新的上报。系统冻结或终止进程时，补报定时器可能无法执行。
+
+这些事件只记录状态、耗时和标志位。核对具体投递目标时，从有权限的 IM 和云函数日志按同一条消息的时间关联。
 
 ## 消息与全屏通话排查
 

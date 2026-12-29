@@ -2,6 +2,38 @@ import XCTest
 @testable import VoipPush
 
 final class ClientStateTests: XCTestCase {
+    func testRingbackOnlyWhileThisDeviceIsWaitingForThePeer() {
+        var call: [String: Any] = ["state": "ringing", "callerId": "alice", "callerDeviceId": "a1", "expiresAt": 100.0]
+        func allowed(user: String = "alice", device: String = "a1", now: Double = 50,
+                     peerReady: Bool = false, pending: Bool = false) -> Bool {
+            NuwaxVoipClientPolicy.canPlayRingback(call: call, userID: user, deviceID: device, now: now,
+                                                  peerReady: peerReady, routePending: pending)
+        }
+        XCTAssertTrue(allowed())
+        XCTAssertFalse(allowed(user: "bob"))
+        XCTAssertFalse(allowed(device: "a2"))
+        XCTAssertFalse(allowed(now: 100))
+        XCTAssertFalse(allowed(peerReady: true))
+        XCTAssertFalse(allowed(pending: true))
+        for state in ["connecting", "active", "ended"] {
+            call["state"] = state
+            XCTAssertFalse(allowed(), state)
+        }
+    }
+
+    func testAudioRepairRespectsSelectedRouteAndHeadsetChanges() {
+        func restore(_ choice: String?, external: Bool = false, inputs: [String] = []) -> String? {
+            NuwaxVoipClientPolicy.routeAfterAudioRepair(chosen: choice, externalOutput: external, availableInputs: inputs)
+        }
+        XCTAssertNil(restore(nil))
+        XCTAssertEqual(restore("speaker"), "speaker")
+        XCTAssertEqual(restore("earpiece"), "earpiece")
+        XCTAssertNil(restore("speaker", external: true))
+        XCTAssertEqual(restore("bt1", inputs: ["bt1"]), "bt1")
+        XCTAssertNil(restore("bt1", inputs: ["bt2"]))
+        XCTAssertNil(restore("bt1", external: true, inputs: ["bt1", "bt2"]))
+    }
+
     func testCloudHostCanSelectUniPushWithoutACustomProviderKey() {
         let getui = ["appid": "fixture-app", "appKey": "fixture-key", "appSecret": "fixture-secret"]
         XCTAssertEqual(NuwaxVoipClientPolicy.pushProvider(info: ["getui": getui]), "unipush")

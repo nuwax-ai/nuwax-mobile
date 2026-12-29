@@ -61,7 +61,9 @@ import LiveKitClient
     private var cameraPublicationTask: Task<Void, Error>?
     private let videoPictureInPicture = NuwaxVoipVideoPictureInPicture()
     private var ownsCallAudio = false
-    private var audioRouteChosen = false
+    private var chosenAudioRoute: String?
+    private var audioRouteChosen: Bool { chosenAudioRoute != nil }
+    private var ringbackPlayer: AVAudioPlayer?
     private var defaultAudioRoutePending = false
     private var visibleCallPageID: String?
     private var legacyRouteRevocation: Task<Bool, Never>?
@@ -176,7 +178,7 @@ import LiveKitClient
         if operation == "reset" { reset(); return }
         guard command["scope"] as? String == configuration["scope"] as? String else { return }
         let commandId = command["callId"] as? String ?? ""
-        if ["action", "microphone", "camera", "speaker", "audioRoute", "switchCamera"].contains(operation), commandId != snapshot?["callId"] as? String { return }
+        if ["action", "microphone", "camera", "speaker", "audioRoute", "switchCamera", "ringback"].contains(operation), commandId != snapshot?["callId"] as? String { return }
         switch operation {
         case "reset": reset()
         case "refreshAccessToken":
@@ -227,6 +229,8 @@ import LiveKitClient
                 await self.setMicrophone(enabled)
             }
         case "camera": Task { guard self.snapshot?["callId"] as? String == commandId else { return }; await self.setCamera(command["enabled"] as? Bool ?? false) }
+        case "ringback":
+            if command["enabled"] as? Bool == true { startRingback() } else { stopRingback() }
         case "audioRoute":
             selectAudioRoute(command["route"] as? String ?? "")
         case "speaker":
@@ -710,12 +714,17 @@ import LiveKitClient
         guard let rank = ranks.firstIndex(of: state), (value["version"] as? Int ?? 0) > 0 else { return }
         if let previous = snapshot, previous["callId"] as? String == id, let oldRank = ranks.firstIndex(of: previous["state"] as? String ?? ""), rank < oldRank { return }
         let caller = value["callerId"] as? String == user && value["callerDeviceId"] as? String == configuration["deviceId"] as? String
+        let previousState = snapshot?["state"] as? String
         if snapshot?["callId"] as? String != id {
             microphone = true; camera = value["mediaType"] as? String == "video"
             mediaIssues.removeAll()
-            audioInterrupted = false; audioRouteChosen = false; defaultAudioRoutePending = false
+            audioInterrupted = false; chosenAudioRoute = nil; defaultAudioRoutePending = false
         }
         snapshot = value; observeHistory(value); emitSnapshot(value)
+        if state != "ringing" { stopRingback() }
+        if caller && state != previousState && (state == "connecting" || state == "active") {
+            checkOutgoingAudioSession()
+        }
         updateProximity()
         if state == "ended" { finish(); return }
         expiryTask?.cancel(); expiryTask = nil
@@ -868,6 +877,7 @@ import LiveKitClient
     }
     private func markPeerReady() {
         guard !peerReady else { return }
+        stopRingback()
         peerReady = true; emit("peerMediaReady"); maybeReady()
     }
     fileprivate func observeRemotePresence(_ target: Room) {
@@ -1047,6 +1057,7 @@ import LiveKitClient
     }
 
     fileprivate func finish(_ reason: String = "", notifyRemote: Bool = true, hangup: Data? = nil) {
+        stopRingback()
         trace("call ending reason=\(reason.isEmpty ? "remoteState" : reason)")
         if notifyRemote && !reason.isEmpty && reason != "answeredElsewhere" && reason != "sessionChanged" { closeServerCall(reason) }
         if let id = snapshot?["callId"] as? String {
@@ -1118,6 +1129,60 @@ import LiveKitClient
     private func configureCallAudioSession() throws {
         try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
     }
+    // InnerAudioContext.play() changes the shared AVAudioSession. Play the bundled
+    // ringtone in the session already owned by LiveKit without changing category or route.
+    private func startRingback() {
+        guard ringbackPlayer == nil, ownsCallAudio, connected, audioActive, !audioInterrupted,
+              UIApplication.shared.applicationState != .background, let call = snapshot,
+              let user = configuration["userId"] as? String, let device = configuration["deviceId"] as? String,
+              NuwaxVoipClientPolicy.canPlayRingback(call: call, userID: user, deviceID: device,
+                  now: Date().timeIntervalSince1970 * 1000, peerReady: peerReady, routePending: defaultAudioRoutePending)
+        else { return }
+        let url = Bundle.main.url(forResource: "nuwax_voip_ring", withExtension: "caf")
+            ?? Bundle(for: NuwaxVoipBridge.self).url(forResource: "nuwax_voip_ring", withExtension: "caf")
+        guard let url, let player = try? AVAudioPlayer(contentsOf: url) else {
+            diagnostic("call_audio", "ringback_failed")
+            return
+        }
+        player.numberOfLoops = -1
+        guard player.play() else { diagnostic("call_audio", "ringback_failed"); return }
+        ringbackPlayer = player
+        diagnostic("call_audio", "ringback_started")
+    }
+    private func stopRingback() {
+        guard let player = ringbackPlayer else { return }
+        ringbackPlayer = nil
+        player.stop()
+        diagnostic("call_audio", "ringback_stopped")
+    }
+    private func checkOutgoingAudioSession() {
+        guard ownsCallAudio, connected, audioActive, !audioInterrupted else { return }
+        let session = AVAudioSession.sharedInstance()
+        guard session.category != .playAndRecord || session.mode != .voiceChat else {
+            diagnostic("call_audio", "voice_chat")
+            return
+        }
+        diagnostic("call_audio", "session_changed")
+        do {
+            try configureCallAudioSession()
+            try session.setActive(true)
+            updateAudioEngine(reportState: false)
+            let external = session.currentRoute.outputs.contains {
+                $0.portType != .builtInReceiver && $0.portType != .builtInSpeaker
+            }
+            if let route = NuwaxVoipClientPolicy.routeAfterAudioRepair(chosen: chosenAudioRoute,
+                externalOutput: external, availableInputs: session.availableInputs?.map { $0.uid } ?? []) {
+                selectAudioRoute(route)
+            } else {
+                applyDefaultAudioRoute(preferSpeaker: snapshot?["mediaType"] as? String == "video")
+                emitAudioRoutes()
+            }
+            diagnostic("call_audio", "session_restored")
+        } catch {
+            diagnostic("call_audio", "session_failed")
+            emit("error", ["code": "CALL_AUDIO_ROUTE_UNAVAILABLE"])
+        }
+    }
     private func becameActive() {
         revokeLegacyPushRoute()
         guard snapshot != nil else { return }
@@ -1126,6 +1191,7 @@ import LiveKitClient
         refreshCallAfterVisibilityChange()
     }
     private func enteredBackground() {
+        stopRingback()
         if let call = snapshot, call["state"] as? String == "ringing",
            call["calleeId"] as? String == configuration["userId"] as? String {
             notifyRingingCall(call)
@@ -1152,6 +1218,7 @@ import LiveKitClient
         guard ownsCallAudio, snapshot != nil else { return }
         trace("call audio interruption began=\(began) resume=\(resume) reason=\(reason.map(String.init) ?? "unknown")")
         if began {
+            stopRingback()
             audioInterrupted = true
         } else if resume {
             do {
@@ -1182,8 +1249,12 @@ import LiveKitClient
             terminal: id.isEmpty || terminal.contains(id), active: audioActive, paused: false, interrupted: audioInterrupted)
         let availability = AudioEngineAvailability(isInputAvailable: enabled && mediaIssues["localMicIssue"] == nil,
                                                   isOutputAvailable: enabled)
-        do { try AudioManager.shared.setEngineAvailability(availability) }
+        do {
+            try AudioManager.shared.setEngineAvailability(availability)
+            diagnostic("call_audio", enabled ? "engine_enabled" : "engine_disabled")
+        }
         catch {
+            diagnostic("call_audio", "engine_failed")
             trace("call audio engine transition failed enabled=\(enabled) code=\((error as NSError).code)")
             emit("error", ["code": "CALL_AUDIO_ROUTE_UNAVAILABLE"])
         }
@@ -1206,17 +1277,18 @@ import LiveKitClient
         } catch { trace("default audio route unavailable") }
     }
     private func selectAudioRoute(_ route: String) {
-        audioRouteChosen = true
         let session = AVAudioSession.sharedInstance()
         do {
             if route == "speaker" || route == "earpiece" {
                 AudioManager.shared.isSpeakerOutputPreferred = route == "speaker"
                 try session.setPreferredInput(session.availableInputs?.first { $0.portType == .builtInMic })
                 try session.overrideOutputAudioPort(route == "speaker" ? .speaker : .none)
+                chosenAudioRoute = route
             } else {
                 guard let input = session.availableInputs?.first(where: { $0.uid == route || (route == "bluetooth" && $0.portType == .bluetoothHFP) }) else { throw VoipError.invalid }
                 AudioManager.shared.isSpeakerOutputPreferred = false
                 try session.overrideOutputAudioPort(.none); try session.setPreferredInput(input)
+                chosenAudioRoute = input.uid
             }
             emitAudioRoutes()
         } catch { emit("error", ["code": "CALL_AUDIO_ROUTE_UNAVAILABLE"]); emitAudioRoutes() }
@@ -1253,6 +1325,8 @@ import LiveKitClient
         for input in session.availableInputs ?? [] where input.portType != .builtInMic {
             routes.append(["id": input.uid, "kind": input.portType == .bluetoothHFP ? "bluetooth" : "headset", "name": input.portName])
         }
+        diagnostic("call_audio", speaker ? "route_speaker" : receiver ? "route_earpiece" :
+            route.outputs.isEmpty ? "route_empty" : "route_external")
         emit("speaker", ["enabled": speaker]); emit("audioRoutes", ["routes": routes, "selected": selected])
     }
     private func observeHistory(_ value: [String: Any]) {
@@ -1336,7 +1410,11 @@ extension NuwaxVoipBridge: RoomDelegate {
     }
     public nonisolated func room(_ room: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
         DispatchQueue.main.async { guard self.room === room else { return }; self.refreshViews()
-            if publication.track is AudioTrack && (!self.business || self.isCallPeer(participant.identity?.stringValue)) { self.markPeerReady() } }
+            if publication.track is AudioTrack && (!self.business || self.isCallPeer(participant.identity?.stringValue)) {
+                self.diagnostic("call_audio", "track_subscribed")
+                self.markPeerReady()
+            }
+        }
     }
     public nonisolated func room(_ room: Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
         DispatchQueue.main.async { if self.room === room { self.refreshViews() } }

@@ -377,6 +377,38 @@ function mount() {
   let thumbSnapshot = '';
   let mainCamera = '';
   let sharedVisible = false;
+  let balancedGridRows = 0;
+  let lastGridSizeTrace = '';
+  let lastLayoutTrace = '';
+  const traceStart = performance.now();
+  const traceStage = (message) => {
+    console.info(`[MeetingStageTrace] elapsed=${Math.round(performance.now() - traceStart)}ms ${message}`);
+  };
+
+  function sizeBalancedGrid() {
+    const width = balancedGridRows > 0 ? grid.clientWidth : 0;
+    // The native view is 1px wide while hidden. Recompute from the actual width when it is shown.
+    const rowHeight = width > 30 ? Math.floor((width - 30) / 2) : 0;
+    const verticalPadding = presentation.paged === true ? 58 : 20;
+    grid.style.flex = rowHeight > 0 ? '0 0 auto' : '';
+    grid.style.height = rowHeight > 0 ? `${balancedGridRows * rowHeight + (balancedGridRows - 1) * 10 + verticalPadding}px` : '';
+    grid.style.margin = rowHeight > 0 ? 'auto 0' : '';
+    const trace = `grid_size width=${width} rows=${balancedGridRows} rowHeight=${rowHeight} height=${grid.style.height || 'auto'}`;
+    if (trace !== lastGridSizeTrace) {
+      lastGridSizeTrace = trace;
+      traceStage(trace);
+    }
+  }
+
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      traceStage(`stage_size width=${Math.round(width)} height=${Math.round(height)}`);
+      sizeBalancedGrid();
+    }).observe(stage);
+  } else {
+    window.addEventListener('resize', sizeBalancedGrid);
+  }
 
   function createCaption() {
     const caption = document.createElement('figcaption');
@@ -484,6 +516,19 @@ function mount() {
               mediaRoom.stageTap(participant.identity, false, track.source === Track.Source.ScreenShare);
             }
           });
+        }
+        if (track.source === Track.Source.ScreenShare) {
+          traceStage('share_attached');
+          media.addEventListener('loadeddata', () => {
+            if (!tracks.has(track)) return;
+            traceStage(`share_loaded_data width=${media.videoWidth} height=${media.videoHeight}`);
+          }, { once: true });
+          if (typeof media.requestVideoFrameCallback === 'function') {
+            media.requestVideoFrameCallback((_now, frame) => {
+              if (!tracks.has(track)) return;
+              traceStage(`share_first_frame width=${frame.width} height=${frame.height}`);
+            });
+          }
         }
         track.attach(media);
         container.append(element);
@@ -608,24 +653,20 @@ function mount() {
       card.classList.toggle('speaking', identity === presentation.activeSpeaker);
     }
     const balancedGrid = layout.mode === 'grid' && !layout.sharedVisible && presentation.focused !== true && geometry.columns > 1;
-    if (balancedGrid) {
-      // 两列卡片宽度 = (容器宽 - 左右 padding 20 - 列间 gap 10) / 2；行高取同值得到正方形。
-      const rowHeight = Math.max(1, Math.floor(((grid.clientWidth || 382) - 30) / 2));
-      const verticalPadding = presentation.paged === true ? 58 : 20;
-      grid.style.flex = '0 0 auto';
-      grid.style.height = `${geometry.rows * rowHeight + (geometry.rows - 1) * 10 + verticalPadding}px`;
-      grid.style.margin = 'auto 0';
-    } else {
-      grid.style.flex = '';
-      grid.style.height = '';
-      grid.style.margin = '';
-    }
+    balancedGridRows = balancedGrid ? geometry.rows : 0;
+    sizeBalancedGrid();
     stage.dataset.layout = layout.mode;
     stage.classList.toggle('shared', layout.sharedVisible);
     stage.classList.toggle('fullscreen', fullscreen);
     stage.classList.toggle('solo', layout.members.size <= 1);
     stage.classList.toggle('focused', presentation.focused === true);
     stage.classList.toggle('paged', !layout.sharedVisible && presentation.paged === true);
+    const mode = ['grid', 'speaker', 'topThumbs', 'sideThumbs'].includes(layout.mode) ? layout.mode : 'other';
+    const trace = `layout mode=${mode} fullscreen=${fullscreen} focused=${presentation.focused === true} shared=${Boolean(shared)} sharedInGrid=${layout.sharedInGrid} cells=${activeKeys.length} columns=${geometry.columns}`;
+    if (trace !== lastLayoutTrace) {
+      lastLayoutTrace = trace;
+      traceStage(trace);
+    }
   }
 
   const mediaRoom = createMeetingMedia((event) => window.NuwaxMeeting?.postMessage(JSON.stringify(event)), render);

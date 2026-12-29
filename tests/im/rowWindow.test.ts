@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, expect, it } from "vitest";
-import { buildContactDirectory, ContactPaneWindow, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT } from "@/pages/message/components/contact-directory-window.uts";
+import { activeContactLetter, buildContactDirectory, ContactPaneWindow, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT } from "@/pages/message/components/contact-directory-window.uts";
 import { fixedImRowWindow, ImRowOffsets, ImRowSlots, IM_CONTACT_ROW_HEIGHT } from "@/utils/im/rowWindow.uts";
 import { ImContactRow } from "@/pages/message/components/im-row-models.uts";
 
@@ -56,6 +56,28 @@ describe("IM row windows", () => {
     const end = directory.offsets.range(100_000, 700);
     expect(end.end).toBe(directory.entries.length);
     expect(directory.entries[end.end - 1].showDivider).toBe(true);
+  });
+
+  it("highlights the letter whose anchor the contact list has scrolled past", () => {
+    const contacts = Array.from({ length: 8 }, (_, index) => {
+      const row = new ImContactRow();
+      row.userId = String(index);
+      row.displayName = ["Anna", "Ben", "张", "9"][index % 4] + index;
+      return row;
+    });
+    const directory = buildContactDirectory(contacts);
+    const contactsTop = 180;
+    const topOf = (letter: string): number =>
+      contactsTop + directory.offsets.at(directory.anchors.get(letter)!);
+    expect(activeContactLetter(directory, 0, contactsTop)).toBe("");
+    expect(activeContactLetter(directory, contactsTop - 1, -1)).toBe("");
+    expect(activeContactLetter(directory, topOf("A") - 3, contactsTop)).toBe("");
+    expect(activeContactLetter(directory, topOf("A") - 1, contactsTop)).toBe("A");
+    expect(activeContactLetter(directory, topOf("B") - 3, contactsTop)).toBe("A");
+    expect(activeContactLetter(directory, topOf("B"), contactsTop)).toBe("B");
+    expect(activeContactLetter(directory, topOf("Z") + 10, contactsTop)).toBe("Z");
+    expect(activeContactLetter(directory, topOf("#") + 10, contactsTop)).toBe("#");
+    expect(activeContactLetter(directory, 100_000, contactsTop)).toBe("#");
   });
 
   it("keeps directory row coverage and extent stable across 1,000 records", () => {

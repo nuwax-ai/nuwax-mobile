@@ -223,7 +223,7 @@ it("ends each Harmony top pull once and drops canceled or horizontal gestures", 
     return { start: handlePaneTouchStart, move: handlePaneTouchMove, end: handlePaneTouchEnd, cancel: handlePaneTouchCancel };
   `, { emit, props: { pullEntryEnabled: false, menuVisible: false, scrollLocked: false } });
 
-  const touch = (screenX: number, screenY: number) => ({ touches: [{ screenX, screenY }] });
+  const touch = (screenX: number, screenY: number) => ({ touches: [{ screenX, screenY }], preventDefault() {} });
   pane.start(touch(100, 200));
   pane.move(touch(103, 199));
   pane.move(touch(100, 400));

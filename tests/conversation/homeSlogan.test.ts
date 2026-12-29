@@ -10,4 +10,9 @@ describe("homeSloganNodesPlainText", () => {
   it("falls back to empty string when slogan has only blocked markup", () => {
     expect(homeSloganNodesPlainText(parseHomeSloganNodes("<script>alert(1)</script>", "left"))).toBe("");
   });
+
+  it("ignores trailing br and source whitespace so placeholder does not reserve an extra line", () => {
+    const nodes = parseHomeSloganNodes("{{USER_NAME}}，今天做点什么呢？\n<br/>\n", "left");
+    expect(homeSloganNodesPlainText(nodes)).toBe("{{USER_NAME}}，今天做点什么呢？");
+  });
 });

@@ -1,0 +1,1 @@
+import{r as a,w as t,j as e,a$ as r}from"./index-Cu75zxgZ.js";import{a as s,r as n}from"./imAvatarDisplay.CVGhXB2L.js";function i(i,l,o=r){const u=a("");let m=0;return t(i,(a=>{const t=++m;if(u.value=s(a,l,o),0==a.length||u.value.length>0)return null;n(a,l,o).then((e=>{m==t&&i()==a&&e!=a&&(u.value=e)}))}),{immediate:!0}),e((()=>{m++})),u}export{i as u};

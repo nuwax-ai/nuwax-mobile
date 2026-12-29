@@ -1332,3 +1332,27 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 停稳后交替预取两�
   expect(urls).not.toContain("/api/f/s3/21.jpg?w=448");
   expect(new Set(urls).size).toBe(urls.length);
 });
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 贴底进入九图消息优先恢复末三张，历史重挂恢复全组", platform => {
+  const ref = <T>(value: T) => ({ value });
+  const Media = loadChatMedia({
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatThumbnailCache,
+    ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    peekLocalChatImage: (url: string) => "/nuwax-media/" + url.split("/").pop(),
+  }, platform);
+  let first = true;
+  const media = new Media({
+    session: { convId: ref("chat"), isChatCurrent: () => true },
+    timeline: { enteringLatest: () => first, historyDiagnostics: {listInstance:"test"},
+      chatRenderProtected: ref(false), chatScrolling: ref(false) },
+  });
+  vi.spyOn(media, "avatarRawOfRow").mockReturnValue("");
+  const atts = Array.from({length: 9}, (_, i) => Object.assign(new ImMsgAtt(), { url: "/api/f/s3/b/" + i + ".jpg" }));
+  const row = Object.assign(new ImMsgRow(), {msgId:"gallery", imageAtts:atts});
+  const bound = () => atts.map(a => (a.thumbnailUrl || a.url).startsWith("/nuwax-media/"));
+  media.restoreCachedChatWindowRow(row, {start:0, end:1});
+  expect(bound()).toEqual([false, false, false, false, false, false, true, true, true]);
+  first = false;
+  media.restoreCachedChatWindowRow(row, {start:0, end:1});
+  expect(bound().every(Boolean)).toBe(true);
+});

@@ -88,3 +88,45 @@ describe("首页私人智能体的固定电脑与目录", () => {
   });
 
 });
+
+describe("首页默认智能体详情初始化", () => {
+  const init = transformSync([
+    fragment("  const defaultAgentId = ref", ";"),
+    fragment("  const activeAgentId = computed(", "\n  });"),
+    fragment("  const activeRecId = computed(", "\n  });"),
+    fragment("  const activeAgentDetailKey = computed(", ";"),
+    fragment("  function applyDefaultAgentConfig(", "\n  }"),
+    fragment("  async function loadActiveAgentDetail(", "\n  }"),
+    fragment("  const activeAgentType = computed(", "\n  });"),
+    fragment("  const showHomeComputerSelector = computed(", "\n  });"),
+    fragment("  watch(activeAgentDetailKey,", "\n\n"),
+    "({applyDefaultAgentConfig, showHomeComputerSelector});",
+  ].join("\n"), { loader: "ts" }).code;
+
+  it.each([null, { defaultAgentId: 7 }])("缓存 %j 时首次加载一次，同 ID 刷新不重复，切换后加载新详情", async (cache) => {
+    const context = setup("-1");
+    context.activeAllowPrivateSandbox.value = false;
+    let flush = () => {};
+    const page = runInNewContext(init, {
+      ...context, initialTenantConfig: cache, effectiveTaskAgent: { value: false },
+      summonedExpertId: { value: 0 }, selectedRecommend: { value: null }, isUserAppPinned: { value: false },
+      ref: (value: unknown) => ({ value }),
+      watch(key: { value: string }, callback: (value: string) => void, options?: { immediate?: boolean }) {
+        let last = key.value;
+        if (options?.immediate) callback(last);
+        flush = () => {
+          if (last === key.value) return;
+          last = key.value;
+          callback(last);
+        };
+      },
+    });
+    for (const defaultAgentId of [7, 7, 8]) {
+      page.applyDefaultAgentConfig({ defaultAgentId }, false);
+      flush();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(page.showHomeComputerSelector.value).toBe(true);
+    }
+    expect(context.apiPublishedAgentInfo.mock.calls).toEqual([[7, false, null], [8, false, null]]);
+  });
+});

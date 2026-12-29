@@ -65,8 +65,10 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 退出后触顶不翻页�
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 无手势的触顶和零位移不翻页，手动上翻一次只加载一页", async platform => {
   const { timeline: t, apiImMessages } = fixture(platform);
   const scroll = (scrollTop: number, deltaY: number) => t.handleChatScroll({ detail: { scrollTop, deltaY } });
+  const body = { scrollTop: 25 };
   const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {
-    ...chatTimelineImports, resetChatSwipeClickGuard: vi.fn(), startChatVideoBackSwipe: vi.fn(), AndroidChatBodyTouchLock: { setLocked: vi.fn(), stopFling: () => false },
+    ...chatTimelineImports, uni: { ...chatTimelineImports.uni, hideKeyboard: vi.fn(), getElementById: () => body },
+    chatMoreDrawerShown: { value: false }, resetChatSwipeClickGuard: vi.fn(), startChatVideoBackSwipe: vi.fn(), finishChatVideoBackSwipe: vi.fn(), markChatSwipeClickSwallowed: vi.fn(), AndroidChatBodyTouchLock: { setLocked: vi.fn(), stopFling: () => false },
   }, platform);
   const gestures = new Gestures({ timeline: t, keyboard: { dismissInputLift: vi.fn() } });
   const cancel = vi.spyOn(t, "cancelSettle");
@@ -78,9 +80,38 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 无手势的触顶和零�
   expect(apiImMessages).not.toHaveBeenCalled();
   expect(cancel).not.toHaveBeenCalled();
   scroll(25, 15);
-  gestures.handleBodyTouchStart({ touches: [{ screenX: 100, screenY: 200, clientX: 100, clientY: 200, identifier: 1 }] });
+  const touch = (x: number, y: number, identifier: number) => ({ screenX: x, screenY: y, clientX: x, clientY: y, identifier });
+  if (platform === "APP-HARMONY") {
+    const drawer = vi.fn();
+    gestures.moreDrawerRef.value = { $callMethod: drawer };
+    gestures.handleBodyTouchStart({ touches: [touch(100, 200, 1)] });
+    await t.handleLoadOlder(true);
+    scroll(24, 1);
+    const preventDefault = vi.fn();
+    gestures.handlePageTouchMove({ touches: [touch(30, 212, 1)], preventDefault });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(drawer).toHaveBeenCalledWith("beginOpenDrag");
+    expect(gestures.moreDrawerBodyDirection).toBe("vertical");
+    expect(body.scrollTop).toBe(25);
+    await t.handleLoadOlder(true);
+    const loadOlder = vi.spyOn(t, "handleLoadOlder");
+    scroll(0, 24);
+    expect(loadOlder).not.toHaveBeenCalled();
+    expect(apiImMessages).not.toHaveBeenCalled();
+    gestures.handlePageTouchEnd({ touches: [], changedTouches: [touch(30, 212, 1)] });
+    body.scrollTop = 0;
+    expect(gestures.keepHarmonyDrawerBodyPosition()).toBe(true);
+    expect(body.scrollTop).toBe(25);
+    expect(apiImMessages).not.toHaveBeenCalled();
+    scroll(25, -25);
+  }
+  gestures.handleBodyTouchStart({ touches: [touch(100, 200, 2)] });
   scroll(25, 0);
   expect(apiImMessages).not.toHaveBeenCalled();
+  if (platform === "APP-HARMONY") {
+    expect(gestures.keepHarmonyDrawerBodyPosition()).toBe(false);
+    gestures.handlePageTouchMove({ touches: [touch(103, 225, 2)] });
+  }
   scroll(130, 105);
   scroll(35, -95);
   await vi.advanceTimersByTimeAsync(0);

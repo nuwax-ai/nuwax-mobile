@@ -1,6 +1,7 @@
+import { loadUtsClass } from "./runtimeHarness";
 import assert from "node:assert/strict";
 import { describe, expect, it } from "vitest";
-import { buildContactDirectory, ContactPaneWindow, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT } from "@/pages/message/components/contact-directory-window.uts";
+import { activeContactLetter, buildContactDirectory, ContactPaneWindow, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT } from "@/pages/message/components/contact-directory-window.uts";
 import { fixedImRowWindow, ImRowOffsets, ImRowSlots, IM_CONTACT_ROW_HEIGHT } from "@/utils/im/rowWindow.uts";
 import { ImContactRow } from "@/pages/message/components/im-row-models.uts";
 
@@ -58,6 +59,28 @@ describe("IM row windows", () => {
     expect(directory.entries[end.end - 1].showDivider).toBe(true);
   });
 
+  it("highlights the letter whose anchor the contact list has scrolled past", () => {
+    const contacts = Array.from({ length: 8 }, (_, index) => {
+      const row = new ImContactRow();
+      row.userId = String(index);
+      row.displayName = ["Anna", "Ben", "张", "9"][index % 4] + index;
+      return row;
+    });
+    const directory = buildContactDirectory(contacts);
+    const contactsTop = 180;
+    const topOf = (letter: string): number =>
+      contactsTop + directory.offsets.at(directory.anchors.get(letter)!);
+    expect(activeContactLetter(directory, 0, contactsTop)).toBe("");
+    expect(activeContactLetter(directory, contactsTop - 1, -1)).toBe("");
+    expect(activeContactLetter(directory, topOf("A") - 3, contactsTop)).toBe("");
+    expect(activeContactLetter(directory, topOf("A") - 1, contactsTop)).toBe("A");
+    expect(activeContactLetter(directory, topOf("B") - 3, contactsTop)).toBe("A");
+    expect(activeContactLetter(directory, topOf("B"), contactsTop)).toBe("B");
+    expect(activeContactLetter(directory, topOf("Z") + 10, contactsTop)).toBe("Z");
+    expect(activeContactLetter(directory, topOf("#") + 10, contactsTop)).toBe("#");
+    expect(activeContactLetter(directory, 100_000, contactsTop)).toBe("#");
+  });
+
   it("keeps directory row coverage and extent stable across 1,000 records", () => {
     const count = 1000;
     const rowHeight = IM_CONTACT_ROW_HEIGHT;
@@ -102,6 +125,85 @@ describe("IM row windows", () => {
     const window = fixedImRowWindow(3, IM_CONTACT_ROW_HEIGHT, 700, 30_000);
     expect(window.start).toBe(0);
     expect(window.end).toBe(3);
+  });
+
+  it("keeps the extra conversation buffer bounded across a reversal and drops it under pressure", () => {
+    const count = 500, row = 68, viewport = 800;
+    const extra = Math.ceil(viewport / row * 0.5);
+    for (const first of [0, 50, 210, 199, 173, 495]) {
+      const offset = Math.min(first * row, count * row - viewport);
+      const w = fixedImRowWindow(count, row, viewport, offset, false, extra);
+      expect(w.start * row).toBeLessThanOrEqual(Math.max(0, offset - viewport));
+      expect(w.end * row).toBeGreaterThanOrEqual(Math.min(count * row, offset + 2 * viewport));
+      expect(w.end - w.start).toBeLessThanOrEqual(46);
+      expect(fixedImRowWindow(count, row, viewport, offset, true, extra))
+        .toEqual(fixedImRowWindow(count, row, viewport, offset, true));
+    }
+  });
+
+  it("supports a smaller step without enlarging the window or churning more than 2 rows per step", () => {
+    const count = 200, row = 68, viewport = 800, total = count * row;
+    const compactCapacity = fixedImRowWindow(count, row, viewport, 0, true, 0, 2);
+    const defaultCompact = fixedImRowWindow(count, row, viewport, 0, true);
+    expect(compactCapacity.end - compactCapacity.start).toBeLessThanOrEqual(defaultCompact.end - defaultCompact.start);
+
+    let prev = fixedImRowWindow(count, row, viewport, 0, false, 0, 2);
+    for (let first = 0; first <= count - 12; first += 2) {
+      const offset = Math.min(first * row + 17, total - viewport);
+      const w = fixedImRowWindow(count, row, viewport, offset, false, 0, 2);
+      const d = fixedImRowWindow(count, row, viewport, offset, false);
+      expect(w.start * row).toBeLessThanOrEqual(offset);
+      expect(w.end * row).toBeGreaterThanOrEqual(offset + viewport);
+      expect(w.end - w.start).toBeLessThanOrEqual(d.end - d.start);
+      expect(spacerHeight(w.beforeStyle) + (w.end - w.start) * row + spacerHeight(w.afterStyle)).toBe(total);
+      expect(Math.abs(w.start - prev.start)).toBeLessThanOrEqual(2);
+      expect(Math.abs(w.end - prev.end)).toBeLessThanOrEqual(2);
+      prev = w;
+
+      const c = fixedImRowWindow(count, row, viewport, offset, true, 0, 2);
+      const dc = fixedImRowWindow(count, row, viewport, offset, true);
+      expect(c.end - c.start).toBe(compactCapacity.end - compactCapacity.start);
+      expect(c.end - c.start).toBeLessThanOrEqual(dc.end - dc.start);
+      expect(c.start * row).toBeLessThanOrEqual(offset);
+      expect(c.end * row).toBeGreaterThanOrEqual(offset + viewport);
+      expect(spacerHeight(c.beforeStyle) + (c.end - c.start) * row + spacerHeight(c.afterStyle)).toBe(total);
+    }
+  });
+
+  it("iPhone 小幅折返复用整窗，长距离跳转双侧有余量，触边不反复卸载行槽", () => {
+    const iosConversationWindow = loadUtsClass("utils/im/rowWindow.uts", "iosConversationWindow", {}, "APP-IOS");
+    const row = 68, viewport = 800, count = 500;
+    const initial = iosConversationWindow(count, row, viewport, 200 * row, null);
+    let w = initial;
+    for (const first of [204, 195, 206, 200]) {
+      w = iosConversationWindow(count, row, viewport, first * row, w);
+      expect(w).toBe(initial);
+    }
+    for (const first of [0, 20, 199, 210, 173, 495, 0]) {
+      const offset = Math.min(first * row, count * row - viewport);
+      w = iosConversationWindow(count, row, viewport, offset, w);
+      expect(w.start * row).toBeLessThanOrEqual(Math.max(0, offset - viewport));
+      expect(w.end * row).toBeGreaterThanOrEqual(Math.min(count * row, offset + 2 * viewport));
+      expect(w.end - w.start).toBe(initial.end - initial.start);
+      expect(w.end - w.start).toBeLessThanOrEqual(60);
+      expect(spacerHeight(w.beforeStyle) + (w.end - w.start) * row + spacerHeight(w.afterStyle)).toBe(count * row);
+    }
+    expect(iosConversationWindow(3, row, viewport, 901, w)).toMatchObject({ start: 0, end: 3 });
+  });
+
+  it("keeps both sides of fast chat scrolls ready for a one-screen reversal", () => {
+    const rows = new ImRowOffsets();
+    rows.replace(Array.from({length: 200}, (_, n) => [66, 230, 92, 75][n % 4]));
+    const viewport = 700;
+    for (const direction of [-1, 1]) {
+      for (const top of [0, 3600, 4200, 4950, 3700, rows.at(200) - viewport]) {
+        const win = rows.range(top, viewport, false, direction, null, true);
+        expect(rows.at(win.start)).toBeLessThanOrEqual(Math.max(0, top - viewport));
+        expect(rows.at(win.end)).toBeGreaterThanOrEqual(Math.min(rows.at(200), top + 2 * viewport));
+        expect(rows.at(win.end) - rows.at(win.start)).toBeLessThanOrEqual(4.5 * viewport + 460);
+        expect(rows.range(top, viewport, true, direction, null, true)).toEqual(rows.range(top, viewport, true, direction));
+      }
+    }
   });
 
   it("covers a viewport and distant anchors for 1,000 mixed-height messages", () => {

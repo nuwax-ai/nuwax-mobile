@@ -279,11 +279,10 @@
     <view
       v-for="L in letters"
       :key="L"
-      :class="letterDragLetter == L ? 'letter-index__item letter-index__item--active' : 'letter-index__item'"
-      hover-class="letter-index__item--active"
+      :class="letterDragLetter == L || letterActiveLetter == L ? 'letter-index__item letter-index__item--active' : 'letter-index__item'"
       @click.stop="onLetterClick(L)"
     >
-      <text class="letter-index__text">{{ L }}</text>
+      <text :class="letterDragLetter == L || letterActiveLetter == L ? 'letter-index__text letter-index__text--active' : 'letter-index__text'">{{ L }}</text>
     </view>
   </view>
   </view>
@@ -308,7 +307,7 @@
   import iconMyBot from "@/static/icons/my_bot.svg";
   import { ImContactRow, ImConvRow } from "./im-row-models.uts";
   import { IM_CONTACT_ROW_HEIGHT, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
-  import { buildContactDirectory, ContactDirectory, ContactDirectoryEntry, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT, ContactPaneWindow } from "./contact-directory-window";
+  import { activeContactLetter, buildContactDirectory, ContactDirectory, ContactDirectoryEntry, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT, ContactPaneWindow } from "./contact-directory-window";
   import { useReleaseDetachedDom } from "@/utils/harmonyDomRelease.uts";
   import ContactRowItem from "./contact-row-item.uvue";
 
@@ -427,6 +426,8 @@
   const directory = computed<ContactDirectory>((): ContactDirectory => buildContactDirectory(props.contacts));
   const letters = computed<string[]>((): string[] => directory.value.letters);
   const letterAnchor = ref<string>("");
+  /** 右侧字母索引当前激活项：手动选中/滑动时跟随手指，其余时候跟随列表滚动到的字母锚点。 */
+  const letterActiveLetter = ref<string>("");
   let contactViewportHeight = uni.getWindowInfo().windowHeight;
   const partnerEntryStyle = "height: " + PARTNER_ENTRY_HEIGHT + "px; box-sizing: border-box;";
   const requestRowStyle = "height: " + REQUEST_ROW_HEIGHT + "px; box-sizing: border-box;";
@@ -514,6 +515,14 @@
     updateContactWindow();
   }
 
+  /** 按当前滚动位置刷新字母索引高亮（拖动字母条时由拖动逻辑接管，不在这里覆盖）。 */
+  function syncLetterActiveByScroll(): void {
+    const next = activeContactLetter(directory.value, contactScrollTop, contactRowsOffset);
+    if (letterActiveLetter.value != next) {
+      letterActiveLetter.value = next;
+    }
+  }
+
   function scrollToLetter(letter: string): void {
     if (contactRowsOffset < 0) measureContactWindow();
     const index = directory.value.anchors.get(letter);
@@ -539,7 +548,10 @@
       contactRowsOffset = -1;
     }
     updateContactWindow(true);
-    nextTick(measureContactWindow);
+    nextTick((): void => {
+      measureContactWindow();
+      syncLetterActiveByScroll();
+    });
   });
   watch((): ImContactRow[] => props.pendingIn, (): void => { updateContactWindow(true); });
   watch((): ImContactRow[] => props.pendingOut, (): void => { updateContactWindow(true); });
@@ -675,7 +687,7 @@
 
   // ===== 字母导航滑动切换（微信式）：按住/滑过字母即切换锚点，不需要逐个点 =====
   /** 单个字母项高度（px，与 .letter-index__item 同步），容器测量失败时兜底。 */
-  const LETTER_ITEM_HEIGHT = 16;
+  const LETTER_ITEM_HEIGHT = 20;
   /** 字母导航容器在视口中的位置（touch clientY 同坐标系）；-1 = 未测到。 */
   let letterIndexTop = -1;
   let letterIndexHeight = 0;
@@ -685,6 +697,8 @@
   let letterDragMovedAt = 0;
   /** 当前滑动命中的字母：用于高亮与去重（同一字母不重复滚动）。 */
   const letterDragLetter = ref<string>("");
+  /** 手指是否正按在右侧字母条上：拖动期间滚动事件不覆盖手动选中的高亮。 */
+  let letterTouching = false;
 
   function applyLetterAtY(y: number): void {
     const list = letters.value;
@@ -710,6 +724,7 @@
       return;
     }
     letterDragLetter.value = letter;
+    letterActiveLetter.value = letter;
     scrollToLetter(letter);
   }
 
@@ -751,7 +766,11 @@
 
 
   function onLetterTouchStart(eventValue: Any): void {
+    letterTouching = true;
+    // 按下瞬间先清掉上一次的高亮，避免手指滑到别的字母后旧字母仍亮着直到松手
+    // （原生 hover-class 在滑动时不会随手指移走，所以字母项不再使用 hover-class）。
     letterDragLetter.value = "";
+    letterActiveLetter.value = "";
     letterTouchY = letterTouchClientY(eventValue as UniTouchEvent);
     // 列表/键盘/窗口变化会挪动容器：每次按下重测一次，量到后补应用
     measureLetterIndex();
@@ -775,12 +794,16 @@
     if (Date.now() - letterDragMovedAt < 400) {
       return;
     }
+    letterActiveLetter.value = letter;
     scrollToLetter(letter);
   }
 
   function onLetterTouchEnd(): void {
+    letterTouching = false;
     letterTouchY = -1;
     letterDragLetter.value = "";
+    // 松手后按最终定位到的锚点校正一次，后续滚动由 emitScroll 持续同步。
+    syncLetterActiveByScroll();
   }
 
   // 字母集合变化（首次加载/扩容）后重新量一次位置
@@ -809,6 +832,10 @@
     if (tabVisible) {
       if (contactRowsOffset < 0 && props.contacts.length > 0) measureContactWindow();
       updateContactWindow();
+    }
+    // 列表滚动进入某个字母锚点时同步高亮；手指按在字母条上时保持手动选中项。
+    if (!letterTouching) {
+      syncLetterActiveByScroll();
     }
     emit("scroll");
   }
@@ -1078,16 +1105,17 @@
 
   .letter-index__item {
     width: 20px;
-    height: 16px;
-    border-radius: 8px;
+    height: 20px;
+    border-radius: 10px;
     display: flex;
     flex-direction: row;
     align-items: center;
     justify-content: center;
   }
 
+  /* 选中/滑动/滚动命中时：绿色圆形底 + 白色字母（与设计稿一致） */
   .letter-index__item--active {
-    background-color: #eef0f4;
+    background-color: #2aae68;
   }
 
   .letter-index__text {
@@ -1095,6 +1123,11 @@
     line-height: 14px;
     font-weight: 400;
     color: #b0aebc;
+  }
+
+  .letter-index__text--active {
+    font-weight: 500;
+    color: #ffffff;
   }
 
   /* ===== 我的群组折叠分类 ===== */

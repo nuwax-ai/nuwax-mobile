@@ -159,6 +159,27 @@ describe("Harmony release queue", () => {
     expect(settled).toHaveBeenCalledOnce();
   });
 
+  it("splits large batches across multiple deferred turns when batchLimit is set", () => {
+    const disposed: FakeNode[] = [];
+    const wait = holder();
+    const queue = new Core.ReleaseQueue(tracking(disposed).dispose, wait.defer, null, true, 2);
+    queue.add(detached("n1", "n2", "n3", "n4", "n5"));
+    expect(Core.hasPendingDetachedDomReleases()).toBe(true);
+    expect(wait.tasks).toHaveLength(1);
+    wait.tasks.shift()!();
+    expect(labelled(disposed)).toEqual(["n1", "n2"]);
+    expect(Core.hasPendingDetachedDomReleases()).toBe(true);
+    expect(wait.tasks).toHaveLength(1);
+    wait.tasks.shift()!();
+    expect(labelled(disposed)).toEqual(["n1", "n2", "n3", "n4"]);
+    expect(Core.hasPendingDetachedDomReleases()).toBe(true);
+    expect(wait.tasks).toHaveLength(1);
+    wait.tasks.shift()!();
+    expect(labelled(disposed)).toEqual(["n1", "n2", "n3", "n4", "n5"]);
+    expect(Core.hasPendingDetachedDomReleases()).toBe(false);
+    expect(wait.tasks).toHaveLength(0);
+  });
+
   it("keeps one deferred task while more nodes are queued", () => {
     const { queue, disposed, wait } = setup();
     queue.add(detached("a"));

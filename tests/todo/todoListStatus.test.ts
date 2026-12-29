@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveTodoListCompleted } from "@/utils/todoListStatus.uts";
+import { resolveTodoListCompleted, resolveTodoMyPartCompleted } from "@/utils/todoListStatus.uts";
 
 describe("待办列表完成态", () => {
   it("我要办的按自己的 myStatus 判定完成", () => {
@@ -18,5 +18,14 @@ describe("待办列表完成态", () => {
     expect(resolveTodoListCompleted("COMPLETED", "ACTIVE", 1)).toBe(true);
     expect(resolveTodoListCompleted("COMPLETED", "PENDING", 2)).toBe(true);
     expect(resolveTodoListCompleted("ACTIVE", "COMPLETED", 3)).toBe(false);
+  });
+});
+
+describe("待办我自己那一份的完成态", () => {
+  it("仅 myStatus 为已完成时判定为已完成", () => {
+    expect(resolveTodoMyPartCompleted("COMPLETED")).toBe(true);
+    expect(resolveTodoMyPartCompleted("PENDING")).toBe(false);
+    expect(resolveTodoMyPartCompleted("ACTIVE")).toBe(false);
+    expect(resolveTodoMyPartCompleted("")).toBe(false);
   });
 });

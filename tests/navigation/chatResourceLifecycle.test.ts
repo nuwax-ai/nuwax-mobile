@@ -801,8 +801,10 @@ it.each([
 
 it("keeps message scans out of repeated chat scroll position probes", () => {
   const probe = body(timeline, "checkJumpLatest");
-  expect(probe).toContain("markNewMsgTipSeen()");
-  expect(probe).toContain("refreshNewMsgTipCount()");
+  const apply = body(timeline, "applyChatBottomDistance");
+  expect(probe).toContain("this.applyChatBottomDistance(");
+  expect(apply).toContain("markNewMsgTipSeen()");
+  expect(apply).toContain("refreshNewMsgTipCount()");
   expect(body(timeline, "maxSeq")).toContain("return this.latestMessageSeq.value");
   expect(body(timeline, "refreshNewMsgTipCount")).toContain("newMsgTipCount = this.unreadTipCount.value");
   expect(body(timeline, "maxSeq")).not.toContain("messages.value");

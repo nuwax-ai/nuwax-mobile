@@ -265,12 +265,105 @@ function entryLayout(platform: string, bottomTop: () => number | null, session: 
     } },
     ...scope,
   }, platform);
-  const timeline = new Timeline({ session: { isChatActive: () => true, allowsHiddenEntrySettle: () => false, ...session } });
+  const timeline = new Timeline({ gestures: { pullEntryDialog: false }, session: { isChatActive: () => true, allowsHiddenEntrySettle: () => false, ...session } });
   timeline.messages.value = [new ImMsgRow()];
   timeline.putChatAnchorInWindow = vi.fn();
   timeline.scheduleJumpLatestCheck = vi.fn();
   return timeline;
 }
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 下拉首屏等待正文高度稳定，松手不重复滚底，晚到的撑高仍补位", async platform => {
+  vi.useFakeTimers();
+  try {
+    let height = 900;
+    let bottom = 698;
+    const body = { get scrollHeight() { return height; }, getBoundingClientRect: () => ({ top: 100, height: 600 }) };
+    const end = { getBoundingClientRect: () => ({ top: bottom, height: 2 }) };
+    const row = { getBoundingClientRect: () => ({ top: bottom - 56, height: 56 }) };
+    const t = entryLayout(platform, () => bottom, { scheduleChatUiTimeout: setTimeout }, undefined, {
+      uni: { ...chatTimelineImports.uni, getElementById: (id: string) =>
+        id === "im-chat-body" ? body : id === "chat-bottom" ? end : id.startsWith("msg-") ? row : null },
+    });
+    t.view.gestures = { pullEntryDialog: true, resetStageSwipe: vi.fn(), pageTouchResetTimer: 0 };
+    t.historyDiagnostics.scroll = vi.fn();
+    t.updateChatWindow = vi.fn();
+    t.historyGaps.prefetchVisible = vi.fn();
+    t.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(20);
+    t.handleChatScroll({ detail: { scrollTop: 300, deltaY: 300 } });
+    expect(t.listSettled.value).toBe(false);
+    height += 100; // 上方长文撑开，原生仍跟随底部，末行位置不变。
+    await vi.advanceTimersByTimeAsync(20);
+    expect(t.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(t.listSettled.value).toBe(true);
+
+    const scroll = vi.spyOn(t, "scrollToBottom");
+    t.preparePullEntryCommit();
+    await vi.advanceTimersByTimeAsync(40);
+    expect(scroll).not.toHaveBeenCalled();
+    t.preparePullEntryCommit();
+    bottom += 50;
+    await vi.advanceTimersByTimeAsync(40);
+    expect(scroll).toHaveBeenCalledExactlyOnceWith(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["APP-ANDROID", "APP-IOS"])("%s 松手沿用预加载的贴底探测，期间高度变化需重新确认", async platform => {
+  vi.useFakeTimers();
+  try {
+    let active = false;
+    let height = 800;
+    const t = entryLayout(platform, () => 698, {
+      isChatActive: () => active, allowsHiddenEntrySettle: () => !active, scheduleChatUiTimeout: setTimeout,
+    }, undefined, {
+      uni: { ...chatTimelineImports.uni, getElementById: (id: string) => id === "im-chat-body"
+        ? { scrollHeight: height, getBoundingClientRect: () => ({ top: 100, height: 600 }) }
+        : { getBoundingClientRect: () => ({ top: 698, height: 2 }) } },
+    });
+    t.view.gestures = { pullEntryDialog: true, resetStageSwipe: vi.fn(), pageTouchResetTimer: 0 };
+    t.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(185);
+    active = true;
+    t.preparePullEntryCommit();
+    height += 100;
+    await vi.advanceTimersByTimeAsync(34);
+    expect(t.listSettled.value).toBe(false);
+    expect(t.putChatAnchorInWindow).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(32);
+    expect(t.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["APP-ANDROID", "APP-IOS"])("%s 预加载消息晚到时在松手前补位，不干扰普通隐藏页和用户上翻", async platform => {
+  vi.useFakeTimers();
+  try {
+    let preloaded = false;
+    const t = entryLayout(platform, () => 800, {
+      isChatActive: () => false, allowsHiddenEntrySettle: () => preloaded,
+    });
+    t.listSettled.value = true;
+    t.scrollAnchor.value = "chat-bottom";
+    t.handleChatContentResize();
+    expect(t.putChatAnchorInWindow).not.toHaveBeenCalled();
+    preloaded = true;
+    t.entryUserTouched = true;
+    t.handleChatContentResize();
+    expect(t.putChatAnchorInWindow).not.toHaveBeenCalled();
+    t.entryUserTouched = false;
+    t.handleChatContentResize();
+    await Promise.resolve();
+    t.handleChatContentResize();
+    expect(t.putChatAnchorInWindow).toHaveBeenCalledExactlyOnceWith("chat-bottom");
+    expect(t.scrollAnchor.value).toBe("chat-bottom");
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('does not move a settled text page on late sync or redundant size notifications on %s', async platform => {
   vi.useFakeTimers();
@@ -920,6 +1013,50 @@ function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0, prese
   return { timeline, rows, restore };
 }
 
+it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('%s 仅为有效待办和日程预留卡片高度，撤回后恢复文字高度', platform => {
+  const { timeline } = firstPageFixture(platform);
+  for (const msgType of ['todo', 'schedule']) {
+    const row = Object.assign(new ImMsgRow(), { msgType, dataCard: { dataId: '123' } });
+    expect(timeline.estimateChatRowHeight(row, 0)).toBe(platform === 'APP-IOS' ? 70 : 148 + 18 + 23 + 34);
+    row.revoked = true;
+    expect(timeline.estimateChatRowHeight(row, 0)).toBe(70);
+    row.revoked = false;
+    row.dataCard.dataId = '';
+    expect(timeline.estimateChatRowHeight(row, 0)).toBe(70);
+  }
+});
+
+it.each(['APP-HARMONY', 'APP-ANDROID'])('%s 上方长文从占位换成折叠预览时保持正文位置，窄屏换行后重算', platform => {
+  const { timeline } = firstPageFixture(platform);
+  const row = Object.assign(new ImMsgRow(), {
+    msgId: 'long', msgType: 'text', bodyText: ('一二三四五六七八九十'.repeat(3) + '\n').repeat(80),
+  });
+  applyChatRichText(row, [], true);
+  timeline.messages.value = [row];
+  timeline.syncChatWindowRows();
+  const before = timeline.chatRowOffsets.at(1);
+  expect(row.bodyPreviewDeferred).toBe(true);
+  expect(before).toBeGreaterThan(25 * 30);
+  applyChatRichText(row, []);
+  expect(timeline.estimateChatRowHeight(row, 0)).toBe(before);
+  timeline.updateChatListWidth(244);
+  expect(timeline.chatRowOffsets.at(1)).toBeGreaterThan(before);
+});
+
+it('鸿蒙按实际独占的地图和转发卡片估高，普通文本及混排保留原路径', () => {
+  const { timeline } = firstPageFixture('APP-HARMONY');
+  const row = Object.assign(new ImMsgRow(), { msgType: 'text', bodyText: 'https://uri.amap.com/marker?position=116.4,39.9' });
+  const height = () => timeline.estimateChatRowHeight(row, 1);
+  expect(height()).toBe(228 + 18 + 23);
+  row.hasOrderedSegments = true;
+  expect(height()).toBeLessThan(228);
+  row.hasOrderedSegments = false;
+  row.bodyText = '文字 ' + row.bodyText;
+  expect(height()).toBeLessThan(228);
+  row.msgType = 'merge_forward';
+  expect(height()).toBe(84 + 18 + 23);
+});
+
 it('鸿蒙按当前列表的消息 ID 测高，跳过占位和离屏节点，换绑后重新取高且不扫描整页', () => {
   const globalLookup = vi.fn(() => null);
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
@@ -1098,7 +1235,8 @@ it('Android 缓存进群从 40 条补到 43 条，原生未回传位置时保留
   expect(t.chatRenderWindow.value.start).toBe(0);
 });
 
-it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 缓存进群时按单图和整条多图的实际尺寸挂载尾屏，首屏不提前恢复屏外媒体', platform => {
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'].flatMap(platform => [true, false].map(cached => ({platform, cached}))))(
+  '$platform 进群 cached=$cached 按已知单图和整组图片尺寸挂载末屏，不提前恢复屏外媒体', ({platform, cached}) => {
   const { timeline, rows, restore } = firstPageFixture(platform, 0);
   const single = Object.assign(new ImMsgRow(), {
     msgId: 'single', msgType: 'image', imageUrl: '/last', imageNaturalWidth: 300, imageNaturalHeight: 600,
@@ -1108,7 +1246,7 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 缓存进群时按单图�
     imageAtts: ['a', 'b', 'c'].map(url => Object.assign(new ImMsgAtt(), { url, width: 200, height: 400 })),
   });
   timeline.messages.value = [...rows, gallery, single];
-  timeline.entryFromCache.value = true;
+  timeline.entryFromCache.value = cached;
   timeline.updateChatWindow();
   timeline.putChatAnchorInWindow('chat-bottom');
   expect(timeline.chatRenderWindow.value).toMatchObject({ start: rows.length, end: rows.length + 2 });
@@ -1128,6 +1266,56 @@ it('鸿蒙缓存首帧前按整窗预算挂载末屏，不按未测量放大的 
   // 整窗 800 预算：短文本行估算 56，覆盖首屏但不再挂到 1000 预算的 18 行。
   expect((end - start) * 56).toBeGreaterThanOrEqual(800);
   expect((end - start) * 56).toBeLessThan(1000);
+});
+
+it('iOS 退场时撤销待测量任务并阻止迟到的重排，若路由取消可恢复测量', () => {
+  vi.useFakeTimers();
+  try {
+    const getElementById = vi.fn(() => null);
+    const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+      ...chatTimelineImports, uni: {...chatTimelineImports.uni, getElementById},
+      createListDiagnosticPerformance: () => ({}), setTimeout, clearTimeout, Date,
+    }, 'APP-IOS');
+    const t = new Timeline({ session: { isChatActive: () => true } });
+    t.scheduleChatWindowMeasure();
+    t.chatScrolling.value = true;
+    t.scheduleJumpLatestCheck(60);
+    const rev = t.historyVisibilityRevision;
+    t.pauseChatWindowForBack();
+    expect(t.chatScrolling.value).toBe(false);
+    expect(t.historyVisibilityRevision).toBeGreaterThan(rev);
+    expect(vi.getTimerCount()).toBe(0);
+    t.scheduleChatWindowMeasure();
+    vi.advanceTimersByTime(350);
+    expect(getElementById).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(200);
+    t.scheduleChatWindowMeasure();
+    vi.advanceTimersByTime(100);
+    expect(getElementById).toHaveBeenCalledWith('im-chat-body');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('鸿蒙缓存长文按已建的行索引减少首批挂载，始终覆盖末屏且不影响下拉和网络进入', () => {
+  function tail(cached: boolean, pull: boolean) {
+    const {timeline: t} = firstPageFixture('APP-HARMONY', 0);
+    t.view.media.harmonyImgOn = {value: false};
+    t.entryFromCache.value = cached;
+    t.view.gestures.pullEntryDialog = pull;
+    t.messages.value = Array.from({length: 40}, (_, i) => Object.assign(new ImMsgRow(), {
+      msgId: String(i + 1), msgType: 'text', bodyText: '项目进展和测试结果'.repeat(28),
+    }));
+    t.putChatAnchorInWindow('chat-bottom');
+    const {start,end} = t.chatRenderWindow.value;
+    expect(end).toBe(40);
+    expect(t.chatRowOffsets.at(end) - t.chatRowOffsets.at(start)).toBeGreaterThanOrEqual(800);
+    return end - start;
+  }
+  const regular = tail(true, false);
+  expect(regular).toBeGreaterThanOrEqual(4);
+  expect(regular).toBeLessThan(tail(true, true));
+  expect(regular).toBeLessThan(tail(false, false));
 });
 
 it('uses the actual list height for text and falls back safely during transitions', () => {
@@ -1196,7 +1384,8 @@ it('keeps the live history window bounded and tracks only actual window updates'
     setTimeout: vi.fn(() => 1),
   }, 'APP-HARMONY');
   const timeline = new Timeline({
-    session: { isChatActive: () => true },
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "" },
     gestures: { cancelChatRowPress: vi.fn() },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
   });
@@ -1297,8 +1486,8 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("retires overscan and rehydra
   const releaseChatWindowRow = vi.fn();
   const cancelChatRowPress = vi.fn();
   const timeline = new Timeline({
-    session: { isChatActive: () => true },
-    presentation: { applyRichToRow: (row: ImMsgRow) => { row.lines = [new ImRichLine()]; } },
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "", applyRichToRow: (row: ImMsgRow) => { row.lines = [new ImRichLine()]; } },
     gestures: { cancelChatRowPress },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow, restoreCachedChatWindowRow: vi.fn() },
   });
@@ -1396,8 +1585,8 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares deferred long histo
     setTimeout: vi.fn(() => 1),
   }, platform);
   const timeline = new Timeline({
-    session: { isChatActive: () => true },
-    presentation: { applyRichToRow: (row: ImMsgRow) => applyChatRichText(row, []) },
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "", applyRichToRow: (row: ImMsgRow) => applyChatRichText(row, []) },
     gestures: { cancelChatRowPress: vi.fn() },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
   });
@@ -2448,4 +2637,22 @@ it('未展开的引用和撤回通知不会把已删除内容补回旧快照', (
   push(11, { replyToMsgId: '9' });
   push(11, { msgStatus: 2 });
   expect(c.getCachedChatRecords('a', 11)).toEqual([msg(10)]);
+});
+
+it("鸿蒙缓存进群在 scrollTop 滞后时仍用当前列表实测位置确认末行", async () => {
+  vi.useFakeTimers();
+  try {
+    const { timeline, body, slot } = harmonySlowEntry();
+    body.children[1].getBoundingClientRect = () => ({ top: 698, height: 2 });
+    slot.children[0].getBoundingClientRect = () => ({ top: 608, height: 90 });
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(90);
+    expect(timeline.listSettled.value).toBe(false);
+    body.children[0].getBoundingClientRect = () => ({ top: -1900, height: 0 });
+    await vi.advanceTimersByTimeAsync(170);
+    expect(body.scrollTop).toBe(0);
+    expect(timeline.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
 });

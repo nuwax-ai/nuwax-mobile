@@ -1,9 +1,15 @@
 <template>
   <view class="create">
-    <custom-nav-bar :title="pageTitle" className="border-b" hasSafetyZone :show-back="false">
+    <custom-nav-bar :title="pageTitle" className="border-b" hasSafetyZone :show-back="detailView">
       <template #left>
-        <view class="create__nav-hit" @click="onCancel">
+        <view v-if="!detailView" class="create__nav-hit" @click="onCancel">
           <text class="create__nav">{{ t("Mobile.Common.cancel") }}</text>
+        </view>
+      </template>
+      <template #right>
+        <!-- 日程详情态：仅创建者可见编辑入口 -->
+        <view v-if="detailView && isCreator && !detailLoading" class="create__nav-hit create__nav-hit--right" @click="onEditDetail">
+          <svg-icon name="icon-Edit" size="20" unit="px" color="#1f2329" />
         </view>
       </template>
     </custom-nav-bar>
@@ -110,7 +116,7 @@
         </view>
         <text class="create__label create__label--fixed">{{ t("Mobile.Discover.scheduleRepeat") }}</text>
         <text class="create__value create__value--ellipsis text-ellipsis" :lines="1">{{ repeatLabel }}</text>
-        <view v-if="canEdit" class="create__chevron">
+        <view v-if="canEdit && !repeatLocked" class="create__chevron">
           <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c9cdd4" />
         </view>
       </view>
@@ -165,8 +171,8 @@
         </view>
       </view>
       <view v-if="canEdit || notes.length > 0" class="create__line"></view>
-      <!-- 删除仅创建者可操作 -->
-      <view v-if="editing && canEdit" class="create__delete" @click="onDelete">
+      <!-- 删除仅创建者可操作：详情查看态也展示，进入编辑后同样可用 -->
+      <view v-if="editing && isCreator && !detailLoading" class="create__delete" @click="onDelete">
         <text class="create__delete-text">{{ t("Mobile.Discover.scheduleDelete") }}</text>
       </view>
     </scroll-view>
@@ -708,6 +714,14 @@
   const footerStyle = "padding-bottom:" + Math.max(getSafeAreaBottom(), 16).toString() + "px;";
   const pageTitle = ref<string>(t("Mobile.Discover.scheduleCreate"));
   const editing = ref<boolean>(false);
+  /** 详情查看态：进入页面先只读展示日程详情，点右上角编辑后才切换到修改态。 */
+  const detailView = ref<boolean>(false);
+  /** 重复日程在编辑前选择的范围（THIS / FOLLOWING / ALL）；非重复日程编辑为空串。 */
+  let editScope = "";
+  /** 仅编辑此日程时重复规则固定为「不重复」，禁止更改。 */
+  const repeatLocked = ref<boolean>(false);
+  /** 此及后续 / 所有日程编辑时，重复选择弹窗不提供「不重复」选项。 */
+  let repeatExcludeNone = false;
   let editingId = "";
   /**
    * 详情里的日程是否属于重复系列（只在详情回显时写入，不随页面上的重复选项变化）。
@@ -724,8 +738,16 @@
   const canSave = computed((): boolean => title.value.trim().length > 0 && pickedCount.value > 0);
   /** 详情里记录的创建者是否是当前用户：非创建者只读，标题显示「日程详情」。 */
   const isCreator = ref<boolean>(true);
-  /** 是否允许修改：新建页恒可编辑；编辑页只有创建者可以改。 */
-  const canEdit = computed((): boolean => !editing.value || isCreator.value);
+  /** 是否允许修改：新建页恒可编辑；详情查看态只读；进入编辑态后只有创建者可以改。 */
+  const canEdit = computed((): boolean => {
+    if (!editing.value) {
+      return true;
+    }
+    if (detailView.value) {
+      return false;
+    }
+    return isCreator.value;
+  });
   /**
    * 范围 action sheet 的底部安全距离：App 端样式表 env(safe-area-inset-bottom) 不可靠，
    * 内联 8px 基础 + 系统安全区（px）；H5/小程序走样式表 env()。
@@ -835,7 +857,7 @@
   let pendingDeleteScope = "";
   let pendingDeleteTimer = 0;
   /** 编辑时详情尚未回包：禁止保存，避免用空表单覆盖服务端数据。 */
-  let detailLoading = false;
+  const detailLoading = ref<boolean>(false);
 
   function pad2(n: number): string {
     if (n < 10) {
@@ -1748,6 +1770,10 @@
     const rows: RemindRow[] = [];
     const keys = scheduleRepeatModes();
     for (let i = 0; i < keys.length; i++) {
+      // 重复日程选「此及后续 / 所有日程」编辑时不能把系列改成不重复
+      if (repeatExcludeNone && keys[i] == REPEAT_MODE_NONE) {
+        continue;
+      }
       const row = new RemindRow();
       row.key = keys[i];
       // 固定选项：不重复 / 每天 / 每周一…每周日 / 每个工作日。
@@ -1767,7 +1793,7 @@
   }
 
   function pickRepeat(): void {
-    if (!canEdit.value) {
+    if (!canEdit.value || repeatLocked.value) {
       return;
     }
     buildRepeatRows();
@@ -1781,6 +1807,9 @@
   }
 
   function onPickRepeat(key: string): void {
+    if (repeatLocked.value || (repeatExcludeNone && key == REPEAT_MODE_NONE)) {
+      return;
+    }
     repeat.value = key;
     refreshChoiceText();
     closeRepeat();
@@ -3210,9 +3239,48 @@
     callPopup(scopePopupRef.value, "close");
   }
 
-  /** 保存。scope 只在编辑重复日程时由范围弹窗传入；新建 / 非重复日程传空串。 */
+  /**
+   * 进入修改日程状态。scope 为空表示非重复日程（或新建流程），可自由修改重复规则；
+   * THIS：仅编辑此日程，重复规则固定显示「不重复」且不可更改；
+   * FOLLOWING / ALL：保留原重复规则，重复选择弹窗不再提供「不重复」。
+   */
+  function enterEditMode(scope: string): void {
+    if (!isCreator.value) {
+      return;
+    }
+    detailView.value = false;
+    editScope = scope;
+    if (scope == `${CalendarScopeEnum.THIS}`) {
+      repeatLocked.value = true;
+      repeatExcludeNone = false;
+      repeat.value = REPEAT_MODE_NONE;
+      refreshChoiceText();
+    } else if (scope == `${CalendarScopeEnum.FOLLOWING}` || scope == `${CalendarScopeEnum.ALL}`) {
+      repeatLocked.value = false;
+      repeatExcludeNone = true;
+    } else {
+      editScope = "";
+      repeatLocked.value = false;
+      repeatExcludeNone = false;
+    }
+    pageTitle.value = t("Mobile.Discover.scheduleEdit");
+  }
+
+  /** 日程详情右上角编辑入口：非重复日程直接进入编辑；重复日程先选编辑范围。 */
+  function onEditDetail(): void {
+    if (!detailView.value || !isCreator.value || detailLoading.value || saving.value) {
+      return;
+    }
+    if (detailRepeating) {
+      openScopeSheet("edit");
+      return;
+    }
+    enterEditMode("");
+  }
+
+  /** 保存。scope 只在编辑重复日程时由编辑范围选择确定；非重复日程传空串。 */
   async function performSave(scope: string): Promise<void> {
-    if (saving.value || detailLoading || !canSave.value) {
+    if (saving.value || detailLoading.value || !canSave.value) {
       return;
     }
     saving.value = true;
@@ -3325,6 +3393,11 @@
 
   function onPickScope(key: string): void {
     const action = scopeAction;
+    if (action == "edit") {
+      closeScope();
+      enterEditMode(key);
+      return;
+    }
     if (action == "delete") {
       if (pendingDelete) {
         return;
@@ -3341,16 +3414,11 @@
   }
 
   async function onSave(): Promise<void> {
-    if (saving.value || detailLoading || pendingDelete || !canSave.value || !canEdit.value) {
+    if (saving.value || detailLoading.value || pendingDelete || !canSave.value || !canEdit.value) {
       return;
     }
-    // 是否先弹范围只看详情里的重复状态（detailRepeating）：
-    // 详情重复 → 即使本次切成「不重复」也先选范围；详情不重复 → 即使本次切成重复也不弹。
-    if (editingId.length > 0 && detailRepeating) {
-      openScopeSheet("save");
-      return;
-    }
-    await performSave("");
+    // 重复日程进入编辑前已选好范围，保存时直接沿用该范围；非重复日程不传 scope。
+    await performSave(editScope);
   }
 
   function readQueryText(options: any, key: string): string {
@@ -3398,8 +3466,8 @@
 
   function onDelete(): void {
     // 详情未回包前不删：此时还不知道是否重复系列，无法决定要不要弹范围选择。
-    // 非创建者没有删除权限（按钮已隐藏，这里再兜一层）。
-    if (saving.value || detailLoading || pendingDelete || !canEdit.value || editingId.length == 0 || deleteOpen.value || scopeOpen.value) {
+    // 非创建者没有删除权限（按钮已隐藏，这里再兜一层）；详情查看态创建者也可直接删除。
+    if (saving.value || detailLoading.value || pendingDelete || !isCreator.value || editingId.length == 0 || deleteOpen.value || scopeOpen.value) {
       return;
     }
     // 详情是重复日程：先选删除范围并直接执行；非重复日程保持原确认弹窗。
@@ -3524,7 +3592,7 @@
         leaveMissing();
         return;
       }
-      detailLoading = false;
+      detailLoading.value = false;
       // 只有创建者可以修改：详情 creatorId 与当前用户比对。
       // 非创建者标题改为「日程详情」，页面只读（保存 / 删除入口隐藏，交互入口在模板与处理函数里拦截）。
       const detailObj = asPersonObject(data);
@@ -3538,9 +3606,7 @@
         }
       }
       isCreator.value = myId.length > 0 && creatorId == myId;
-      pageTitle.value = isCreator.value
-        ? t("Mobile.Discover.scheduleEdit")
-        : t("Mobile.Discover.scheduleDetailTitle");
+      pageTitle.value = t("Mobile.Discover.scheduleDetailTitle");
       applyEvent(event);
       // 详情已带昵称/头像，立即用它填充已选参与人，避免先闪一下 userId 再换成昵称。
       applyRemoteParticipants(data);
@@ -3640,8 +3706,9 @@
       // 编辑只认服务端详情回显；本地草稿（editableEvent）不再参与编辑。
       editingId = eventId;
       editing.value = true;
-      pageTitle.value = t("Mobile.Discover.scheduleEdit");
-      detailLoading = true;
+      detailView.value = true;
+      pageTitle.value = t("Mobile.Discover.scheduleDetailTitle");
+      detailLoading.value = true;
       void loadRemoteEvent(eventId);
       return;
     }
@@ -3683,6 +3750,10 @@
     display: flex;
     flex-direction: row;
     align-items: center;
+  }
+
+  .create__nav-hit--right {
+    justify-content: flex-end;
   }
 
   .create__nav {

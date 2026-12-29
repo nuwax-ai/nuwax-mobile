@@ -68,10 +68,12 @@ export function fixedImRowWindow(
   viewportHeight: number,
   scrollOffset: number,
   compact: boolean = false,
+  extraRows: number = 0,
+  stepRows: number = 4,
 ): ImRowWindow {
   const visibleRows = Math.max(1, Math.ceil(viewportHeight / rowHeight));
   const first = Math.min(Math.max(0, Math.floor(scrollOffset / rowHeight)), Math.max(0, count - visibleRows));
-  const step = 4;
+  const step = Math.max(1, Math.floor(stepRows));
   const aligned = Math.floor(first / step) * step;
   const buffer = Math.max(step, Math.ceil(visibleRows * (compact ? 0.5 : 0.75)));
   if (compact) {
@@ -81,10 +83,31 @@ export function fixedImRowWindow(
     const end = start + size;
     return new ImRowWindow(start, end, start * rowHeight, (count - end) * rowHeight);
   }
-  const start = Math.max(0, aligned - buffer);
-  const end = Math.min(count, aligned + visibleRows + step + buffer);
+  const start = Math.max(0, aligned - buffer - extraRows);
+  const end = Math.min(count, aligned + visibleRows + step + buffer + extraRows);
   return new ImRowWindow(start, end, start * rowHeight, (count - end) * rowHeight);
 }
+
+// #ifdef APP-IOS
+/** iPhone 会话列表两端也保持相同数量的行槽。折返仍在安全范围时沿用整个窗口，
+ *  越界后往前多留一屏，反向保留一屏。大幅跳转直接落在目的行。 */
+export function iosConversationWindow(
+  count: number, rowHeight: number, viewportHeight: number, offset: number, previous: ImRowWindow | null,
+): ImRowWindow {
+  const screen = Math.max(1, Math.ceil(viewportHeight / rowHeight));
+  const size = Math.min(count, 4 * screen + 4);
+  const first = Math.max(0, Math.min(Math.floor(offset / rowHeight), count - screen));
+  let behind = Math.floor(1.5 * screen);
+  if (previous != null && previous.end - previous.start == size && previous.end <= count) {
+    const left = Math.max(0, first - screen);
+    const right = Math.min(count, first + 2 * screen);
+    if (previous.start <= left && previous.end >= right) return previous;
+    behind = previous.end < right ? screen : 2 * screen;
+  }
+  const start = Math.max(0, Math.min(first - first % 4 - behind, count - size));
+  return new ImRowWindow(start, start + size, start * rowHeight, (count - start - size) * rowHeight);
+}
+// #endif
 
 /** Geometry for messages whose height depends on the content and its loaded media. */
 export class ImRowOffsets {
@@ -147,20 +170,22 @@ export class ImRowOffsets {
   }
 
   range(offset: number, viewport: number, compact: boolean = false, direction: number = 0,
-    previous: ImRowWindow | null = null): ImRowWindow {
+    previous: ImRowWindow | null = null, guardReversal: boolean = false): ImRowWindow {
     const count = this.offsets.length - 1;
     const first = Math.max(0, Math.min(offset, this.at(count) - viewport));
     // 双侧提前准备，快滑时向前多留一屏。缩小步进以控制换窗时同时新增的行数。
     const moving = !compact && direction != 0;
     const step = compact ? 0 : Math.max(1, viewport * 0.5);
-    const overscan = compact ? viewport / 4 : viewport * (moving ? 0.5 : 0.625);
+    // 快速折返时原生视口可能领先一帧。把一部分前向余量分给反向，避免掉头时才从半屏开始补行。
+    const bothSides = moving && guardReversal;
+    const overscan = compact ? viewport / 4 : viewport * (bothSides ? 1.25 : (moving ? 0.5 : 0.625));
     const aligned = compact ? first : Math.floor(first / step) * step;
-    const lead = moving ? viewport : 0;
+    const lead = bothSides ? viewport * 0.5 : (moving ? viewport : 0);
     let start = this.indexAt(aligned - overscan - (direction < 0 ? lead : 0));
     let end = Math.min(count, this.indexAt(aligned + step + viewport + overscan + (direction > 0 ? lead : 0)) + 1);
     // 连续快滑按行推进，避免半屏对齐让多条短消息在同一帧挂载和卸载。
     // 前方保留一屏，后方半屏。大位移直接按新的坐标补齐，不逐行追赶。
-    if (moving && previous != null && previous.start < previous.end &&
+    if (moving && !bothSides && previous != null && previous.start < previous.end &&
         previous.start < end && previous.end > start && previous.end <= count) {
       if (direction < 0) {
         start = Math.max(start, Math.min(previous.start - 1, this.indexAt(first - viewport)));

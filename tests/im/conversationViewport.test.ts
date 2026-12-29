@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { afterEach, expect, it, vi } from "vitest";
-import { fixedImRowWindow } from "@/utils/im/rowWindow.uts";
+import { CONV_AVATAR_MARGIN, fixedImRowWindow } from "@/utils/im/rowWindow.uts";
 import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
 
 const source = readFileSync("pages/message/components/conv-list-pane.uvue", "utf8");
@@ -11,7 +11,7 @@ function fixture(platform: string, enabled = true) {
   vi.useFakeTimers();
   const emit = vi.fn(), record = vi.fn();
   let mounted = () => {}, unmount = () => {};
-  const props = { instanceId: "1798208373503-525", pageActive: true, scrollAnchor: "", conversations: Array(50) };
+  const props = { instanceId: "1798208373503-525", pageActive: true, scrollAnchor: "", conversations: Array(100) };
   const scope = {
     uni: { getWindowInfo: () => ({ windowHeight: 810, windowWidth: 390 }) },
     canRecordLocalDiagnosticLogs: () => enabled, recordDiagnosticMeasurements: record,
@@ -25,22 +25,28 @@ function fixture(platform: string, enabled = true) {
     ref: (value: unknown) => ({ value }), watch: () => {},
     onMounted: (cb: () => void) => { mounted = cb; },
     onUnmounted: (cb: () => void) => { unmount = cb; },
-    convRowHeight: 68, avatarFirst: { value: 40 }, avatarRows: { value: 11 }, sampleWindow: vi.fn(),
-    conversationWindow: (count: number, top: number) => fixedImRowWindow(count, 68, 810, top),
+    scrollGesture: { scroll: vi.fn() }, CONV_AVATAR_MARGIN, convRowHeight: 68, avatarFirst: { value: 40 }, avatarRows: { value: 11 }, sampleWindow: vi.fn(),
+    fixedImRowWindow, viewportHeight: 810, chatForegroundPressure: { value: false },
+    isLocalAvatarPath: loadUtsClass("utils/im/useAvatarFallback.uts", "isLocalAvatarPath", {}, platform), conversationScrollId: "test-conversation",
+    iosConversationWindow: loadUtsClass("utils/im/rowWindow.uts", "iosConversationWindow", {}, "APP-IOS"),
   };
   const code = utsForPlatform(source, platform);
+  const active = code.slice(code.indexOf("  function avatarInWindow("),
+    code.indexOf(platform === "APP-IOS" ? "  function absoluteRow(" : "  const rowWindow ="));
   const update = code.slice(code.indexOf("  function updateRowWindow("), code.indexOf("  const requestedScrollTop"));
   const monitor = code.slice(code.indexOf("  const fillViewport ="), code.indexOf("  function dampPullDistance("));
-  const script = transformSync(update + monitor.split("  // Android scroll-view")[0], { loader: "ts" }).code;
+  const scroll = code.slice(code.indexOf("  function handlePaneScroll("), code.indexOf("  function handlePaneTouchStart("));
+  const script = transformSync(scroll + active + update + monitor.split("  // Android scroll-view")[0], { loader: "ts" }).code;
   const model = new Function(...Object.keys(context), `
     let paneScrollTop = 2720;
-    const rowWindow = ref(conversationWindow(50, paneScrollTop));
+    const rowWindow = ref(conversationWindow(props.conversations.length, paneScrollTop));
     ${script}
-    return {paneElement, paneBody, rowWindow, fillViewport, queueViewportCheck};
+    return {avatarFirst, avatarInWindow, handlePaneScroll, updateRowWindow, paneElement, paneBody, rowWindow, fillViewport, queueViewportCheck};
   `)(...Object.values(context));
   let offset = 0, height = 660;
   const pane = {
     getBoundingClientRect: () => ({ width: 390, height, top: 90, bottom: 90 + height, left: 0, right: 390 }),
+    get scrollHeight() { return props.conversations.length * 68; },
     get scrollTop() {
       if (platform == "APP-HARMONY") throw Error("unsupported");
       return offset;
@@ -52,9 +58,9 @@ function fixture(platform: string, enabled = true) {
     }),
   };
   model.paneElement.value = pane;
-  model.paneBody.value = { getBoundingClientRect: () => ({ top: 90 - offset, height: 3400 }) };
+  model.paneBody.value = platform === "APP-IOS" ? null : { getBoundingClientRect: () => ({ top: 90 - offset, height: props.conversations.length * 68 }) };
   mounted();
-  return { emit, record, model, props, unmount, move: (n: number) => { offset = n; }, resize: (n: number) => { height = n; } };
+  return { emit, record, model, props, unmount, pressure: context.chatForegroundPressure, move: (n: number) => { offset = n; }, resize: (n: number) => { height = n; } };
 }
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 仅在连续两次确认渲染窗口落在屏外时切回实际可见行", platform => {
@@ -127,4 +133,90 @@ it("主壳交接只记录栈形态和实例序号，页面参数不入日志", (
   }, "APP-IOS");
   log("show", 4);
   expect(record).toHaveBeenCalledExactlyOnceWith("message_navigation", "", "stage=show owner=4 foreground=56 depth=3 shells=2 top=shell");
+});
+
+it.each(["APP-ANDROID", "APP-HARMONY", "APP-IOS"])("%s 正反向慢滑不漏可见头像，跳转仍恢复到准确行", platform => {
+  const { model, props, unmount, emit } = fixture(platform);
+  props.conversations = Array(1000);
+  vi.advanceTimersByTime(350);
+  const anchors = new Set<number>();
+  const steps = Array.from({ length: 100 }, (_, i) => i);
+  for (const first of [...steps, ...steps.slice().reverse(), 980, 501, 500, 37, 0]) {
+    model.handlePaneScroll({ detail: { scrollTop: first * 68 + 32 } });
+    vi.advanceTimersByTime(100);
+    expect(emit).toHaveBeenLastCalledWith("scroll", first);
+    if (first < 100) anchors.add(model.avatarFirst.value);
+    expect(model.avatarInWindow(first) && model.avatarInWindow(first + 10)).toBe(true);
+    expect(model.avatarInWindow(first - 4) || model.avatarInWindow(first + 14)).toBe(false);
+  }
+  expect(anchors.size).toBeLessThanOrEqual(25);
+  model.updateRowWindow(37 * 68);
+  expect(model.avatarFirst.value).toBe(37);
+  unmount();
+});
+
+it.each(["APP-ANDROID", "APP-HARMONY", "APP-IOS"])("%s 快滑只推迟途经行的头像，减速、骤停和跳转都能补齐", platform => {
+  const { model, props, unmount, emit } = fixture(platform);
+  props.conversations = Array(1000);
+  vi.advanceTimersByTime(350);
+  function move(row: number) {
+    model.handlePaneScroll({ detail: { scrollTop: row * 68 } });
+    expect(emit).toHaveBeenLastCalledWith("scroll", row);
+    if (platform === "APP-IOS") return; // 原生列表只用这个范围控制头像层。
+    expect(model.rowWindow.value.start).toBeLessThanOrEqual(row);
+    expect(model.rowWindow.value.end).toBeGreaterThan(row + 10);
+  }
+  const retained = model.rowWindow.value;
+  move(80);
+  vi.advanceTimersByTime(60);
+  move(140);
+  if (platform === "APP-IOS") expect(model.rowWindow.value).toBe(retained);
+  // 快滑时只允许曾显示过的本地头像越过延迟条件，未命中的地址仍留给队列。
+  expect(model.avatarInWindow(140, true, "unifile://usr/nuwax-media/a.jpg")).toBe(true);
+  expect(model.avatarInWindow(140, false, "unifile://usr/nuwax-media/a.jpg")).toBe(false);
+  expect(model.avatarInWindow(140, true, "https://example.com/avatar.jpg")).toBe(false);
+  expect(model.avatarInWindow(140, true, "")).toBe(false);
+  vi.advanceTimersByTime(50);
+  expect(model.avatarFirst.value).toBe(40);
+  vi.advanceTimersByTime(41);
+  expect(model.avatarInWindow(150)).toBe(true);
+  expect(model.rowWindow.value.start).toBeLessThanOrEqual(140);
+  expect(model.rowWindow.value.end).toBeGreaterThan(150);
+  move(300);
+  vi.advanceTimersByTime(12);
+  move(311);
+  vi.advanceTimersByTime(80);
+  move(312);
+  expect(model.avatarInWindow(322)).toBe(true);
+  expect(model.rowWindow.value.start).toBeLessThanOrEqual(312);
+  expect(model.rowWindow.value.end).toBeGreaterThan(322);
+  move(800);
+  model.updateRowWindow(37 * 68);
+  vi.runAllTimers();
+  expect(model.avatarFirst.value).toBe(37);
+  move(400);
+  unmount();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("鸿蒙在原窗口内折返保留已加载行，出现内存压力立即缩窗", () => {
+  const { model, props, pressure, unmount } = fixture("APP-HARMONY");
+  props.conversations = Array(1000);
+  model.updateRowWindow(0);
+  const initial = model.rowWindow.value;
+  model.handlePaneScroll({ detail: { scrollTop: 4 * 68 } });
+  expect(model.rowWindow.value.end - initial.end).toBe(4);
+  model.updateRowWindow(200 * 68);
+  const w = model.rowWindow.value;
+  for (const row of [204, 198, 200]) {
+    model.handlePaneScroll({ detail: { scrollTop: row * 68 } });
+    expect(model.rowWindow.value).toBe(w);
+  }
+  pressure.value = true;
+  model.handlePaneScroll({ detail: { scrollTop: 201 * 68 } });
+  const compact = model.rowWindow.value;
+  expect(compact.end - compact.start).toBeLessThan(w.end - w.start);
+  expect(compact.start).toBeLessThanOrEqual(201);
+  expect(compact.end).toBeGreaterThanOrEqual(212);
+  unmount();
 });

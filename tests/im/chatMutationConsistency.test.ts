@@ -107,6 +107,8 @@ it("follows a filtered page and reconciles only covered rows present before sync
   }, "APP-ANDROID");
   const timeline = new Timeline({ session: { convId: ref("group"), isChatCurrent: () => true }, realtime: { scheduleReadRefresh: vi.fn() } });
   timeline.mergeSyncedMessages = vi.fn();
+  timeline.listSettled.value = true;
+  timeline.scheduleJumpLatestCheck = vi.fn();
   const pending = { msgId: "pending", seq: 0, local: true };
   timeline.messages.value = [row(2), row(10), row(20), row(21), pending];
   const sync = timeline.silentSyncLatest();
@@ -117,6 +119,13 @@ it("follows a filtered page and reconciles only covered rows present before sync
   expect(save).toHaveBeenLastCalledWith("group", [row(20)], true);
   expect(timeline.messages.value).toEqual([row(2), row(20), pending, row(41)]);
   expect(timeline.hasMore.value).toBe(false); // already reached the beginning via older pages
+  expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+  const visible = timeline.messages.value;
+  history.mockResolvedValueOnce({ data: { records: [row(41), row(20)], nextCursor: 20, hasMore: true } });
+  timeline.mergeSyncedMessages.mockReturnValue(false);
+  await timeline.silentSyncLatest();
+  expect(timeline.messages.value).toBe(visible);
+  expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
 });
 
 it("keeps concurrent changes in history and reconnect responses without retrying either", async () => {

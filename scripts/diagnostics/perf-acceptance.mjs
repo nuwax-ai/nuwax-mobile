@@ -51,6 +51,8 @@ const TAB_ROUTES = new Set([
   "pages/index/index", "pages/expert-list/expert-list", "pages/app-dev/app-dev",
 ]);
 const CHAT_ROUTE = "pages/message/chat";
+const SCROLL_PAGES = new Map([["pages/message/message", "会话列表"], [CHAT_ROUTE, "聊天详情"]]);
+const scrollBucket = () => ({ valid: 0, short: 0, frames: 0, longFrames: 0, hitches: 0, freezes: 0, worst: null, ratio: null });
 const ROUTE_LABEL = {
   "pages/message/message": "消息", "pages/union-record/union-record": "智联录", "pages/discover/discover": "发现",
   "pages/mine/mine": "我的", "pages/index/index": "任务", "pages/expert-list/expert-list": "专家",
@@ -189,7 +191,7 @@ export function collectPerformance(events) {
     tabs: { total: 0, sessions: 0, byTarget: {}, gaps: [], handlerMax: 0, queueMax: 0, coalesced: 0, retap: 0, rebuilds: 0, requests: {} },
     lists: {},
     chat: { page: {}, pull: {}, entry: { legacy: 0, records: [] } },
-    scroll: { valid: 0, short: 0, frames: 0, longFrames: 0, hitches: 0, freezes: 0, worst: null },
+    scroll: { ...scrollBucket(), byPage: {} },
     navigation: { opened: [], other: 0 },
     viewport: { normal: 0, abnormal: 0, clipped: 0, restored: 0 },
     history: { failed: 0, slowApply: 0 },
@@ -265,18 +267,22 @@ export function collectPerformance(events) {
   for (const event of ofName("custom.perf.list_scroll")) {
     const frames = number(event.fields.frame_intervals);
     const interval = number(event.fields.max_interval_ms);
-    if (frames < LIMITS.scrollMinFrames) {
-      metrics.scroll.short += 1;
-      continue;
+    const buckets = [metrics.scroll];
+    if (SCROLL_PAGES.has(event.route)) buckets.push(metrics.scroll.byPage[event.route] ??= scrollBucket());
+    for (const bucket of buckets) {
+      if (frames < LIMITS.scrollMinFrames) {
+        bucket.short += 1;
+        continue;
+      }
+      bucket.valid += 1;
+      bucket.frames += frames;
+      bucket.longFrames += number(event.fields.intervals_ge_34ms);
+      if (interval >= LIMITS.scrollHitchMs) bucket.hitches += 1;
+      if (interval >= LIMITS.scrollFreezeMs) bucket.freezes += 1;
+      bucket.worst = Math.max(bucket.worst ?? 0, interval);
+      bucket.ratio = bucket.longFrames / bucket.frames;
     }
-    metrics.scroll.valid += 1;
-    metrics.scroll.frames += frames;
-    metrics.scroll.longFrames += number(event.fields.intervals_ge_34ms);
-    if (interval >= LIMITS.scrollHitchMs) metrics.scroll.hitches += 1;
-    if (interval >= LIMITS.scrollFreezeMs) metrics.scroll.freezes += 1;
-    metrics.scroll.worst = Math.max(metrics.scroll.worst ?? 0, interval);
   }
-  metrics.scroll.ratio = metrics.scroll.frames > 0 ? metrics.scroll.longFrames / metrics.scroll.frames : null;
 
   for (const event of ofName("custom.perf.conversation_navigation")) {
     if (event.fields.stage === "opened") metrics.navigation.opened.push(number(event.fields.duration_ms));
@@ -407,16 +413,26 @@ export function evaluatePerformance(metrics) {
   }
   if (unrevealed > 0) add("cache", "进页后到离开仍未揭幕", "warn", `${unrevealed} 次（reason=none）`, "0 次");
 
-  const scroll = metrics.scroll;
-  if (scroll.valid < LIMITS.minScrollSamples) {
-    add("scroll", "滚动流畅度", "insufficient", `有效采样段 ${scroll.valid}`, `n ≥ ${LIMITS.minScrollSamples}`);
-  } else {
-    add("scroll", "滚动长帧占比", scroll.ratio <= LIMITS.scrollLongFrameRatio ? "pass" : "fail",
+  const checkScroll = (scroll, prefix = "") => {
+    if (scroll.valid < LIMITS.minScrollSamples) {
+      add("scroll", prefix + "滚动采样", "insufficient", `有效采样段 ${scroll.valid}`, `n ≥ ${LIMITS.minScrollSamples}`);
+      return;
+    }
+    add("scroll", prefix + "滚动长帧占比", scroll.ratio <= LIMITS.scrollLongFrameRatio ? "pass" : "fail",
       `${(scroll.ratio * 100).toFixed(1)}%（${scroll.longFrames}/${scroll.frames} 帧，${scroll.valid} 段）`, `≤ ${LIMITS.scrollLongFrameRatio * 100}%`);
     const hitchRatio = scroll.hitches / scroll.valid;
-    add("scroll", "滚动卡顿段占比", hitchRatio <= LIMITS.scrollHitchRatio && scroll.freezes === 0 ? "pass" : "fail",
+    add("scroll", prefix + "滚动卡顿段占比", hitchRatio <= LIMITS.scrollHitchRatio && scroll.freezes === 0 ? "pass" : "fail",
       `≥ ${LIMITS.scrollHitchMs}ms 的 ${scroll.hitches}/${scroll.valid} 段，最长 ${ms(scroll.worst)}`,
       `≥ ${LIMITS.scrollHitchMs}ms 的段 ≤ ${LIMITS.scrollHitchRatio * 100}%，无 ≥ ${LIMITS.scrollFreezeMs}ms`);
+  };
+  checkScroll(metrics.scroll);
+  if (Object.keys(metrics.scroll.byPage).length > 0) {
+    for (const [route, label] of SCROLL_PAGES) {
+      const page = metrics.scroll.byPage[route] ?? scrollBucket();
+      checkScroll(page, label);
+      add("scroll", label + "滑动顺畅度", page.valid ? "unmeasured" : "insufficient",
+        page.valid ? "需同机对照录屏，抽样无法判断画面位移" : "未采到有效滚动", "无可复现的停顿、白屏、跳位、反向窜动或停稳后漂移");
+    }
   }
   add("scroll", "历史翻页", metrics.history.failed === 0 && metrics.history.slowApply === 0 ? "pass" : "warn",
     `失败 ${metrics.history.failed} 次，本地准备 ≥ ${LIMITS.historyApplyMs}ms ${metrics.history.slowApply} 次`, "0 / 0");
@@ -431,6 +447,15 @@ export function evaluatePerformance(metrics) {
 
 /** 同机型对比基线：中位数变慢超过比例且超出绝对余量才算回归，避免小数值上的百分比抖动误报。 */
 function compareBaseline(metrics, base, checks) {
+  for (const [route, label] of SCROLL_PAGES) {
+    const page = metrics.scroll.byPage[route];
+    const prior = base.scroll.byPage[route];
+    if (!page || !prior || page.valid < LIMITS.minScrollSamples || prior.valid < LIMITS.minScrollSamples) continue;
+    const rate = (bucket) => `${(bucket.ratio * 100).toFixed(1)}%（${bucket.longFrames}/${bucket.frames}）`;
+    checks.push({ group: "regression", name: label + "长帧占比对比基线",
+      status: page.ratio > prior.ratio ? "warn" : "pass",
+      result: `${rate(prior)} → ${rate(page)}`, limit: "升高时复测同一操作并核对录屏" });
+  }
   const worse = (current, previous, marginMs) => current > previous * LIMITS.regressionRatio && current - previous > marginMs;
   const add = (name, status, result) => checks.push({ group: "regression", name, status, result,
     limit: `中位数慢 ≥ ${Math.round((LIMITS.regressionRatio - 1) * 100)}%` });
@@ -464,7 +489,7 @@ export function analyzeDiagnosticsText(text, baselineText = null) {
     const metrics = collectPerformance(group.events);
     const checks = evaluatePerformance(metrics);
     if (baselineText != null) {
-      const sameDevice = baseline.filter((item) => item.meta.device === group.meta.device);
+      const sameDevice = baseline.filter((item) => group.meta.device && item.meta.device === group.meta.device);
       if (sameDevice.length === 0) {
         checks.push({ group: "regression", name: "基线机型一致", status: "warn",
           result: `基线来自 ${baseline.map((item) => item.meta.device || "未知机型").join("、")}，耗时不可直接对比`, limit: "同机型" });
@@ -488,7 +513,8 @@ function scenarioCoverage(checks) {
     tab: decided("tab", / (P50|P95|最大值)$/) ? "decided" : "insufficient",
     cache: chat.some((check) => check.status === "insufficient") ? "insufficient"
       : chat.some((check) => check.status === "unmeasured") ? "unmeasured" : "decided",
-    scroll: checks.some((check) => check.group === "scroll" && check.status === "insufficient") ? "insufficient" : "decided",
+    scroll: checks.some((check) => check.group === "scroll" && check.status === "unmeasured") ? "unmeasured"
+      : checks.some((check) => check.group === "scroll" && check.status === "insufficient") ? "insufficient" : "decided",
   };
 }
 

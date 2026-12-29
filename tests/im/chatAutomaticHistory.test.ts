@@ -464,9 +464,79 @@ it.each([false, true])("鸿蒙前插先补位，正文实测后修正，再次�
   boxes.get("content-msg-10")!.top = 206;
   timers[0]();
   expect(t.resumeScrollTop.value).toBe(1096);
-  t.shouldPullHistoryFromTop();
+  t.releasePrependAnchor();
   boxes.get("content-msg-10")!.top += 400;
   timers[1]();
   expect(t.resumeScrollTop.value).toBe(1096);
   if (bound) expect(lookup).not.toHaveBeenCalled();
+});
+
+it("鸿蒙前插后连续上滑不取消排版补偿，waitNativeRender 执行后零动画瞬移并同步滚动坐标", () => {
+  const boxes = new Map([
+    ["im-chat-body", { top: 100, height: 640 }],
+    ["content-msg-10", { top: 176, height: 120 }],
+    ["chat-window-origin", { top: 142, height: 0 }],
+  ]);
+  const timers: (() => void)[] = [];
+  const renderCallbacks: (() => void)[] = [];
+  const nativeScrollTo = vi.fn();
+  const element = (id: string) => ({
+    isConnected: true, getAttribute: () => id, getBoundingClientRect: () => boxes.get(id),
+    ...(id === "im-chat-body" ? {
+      scroller: { scrollTo: nativeScrollTo },
+      page: { document: { waitNativeRender: (fn: () => void) => renderCallbacks.push(fn) } },
+    } : {}),
+  });
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, nextTick: vi.fn(), createListDiagnosticPerformance: () => ({ scroll: vi.fn(), observeWindowFlush: vi.fn() }),
+    preserveImPrependAnchor: () => null,
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => boxes.has(id) ? element(id) : null },
+  }, "APP-HARMONY");
+  const t = new Timeline({
+    session: { isChatActive: () => true, scheduleChatUiTimeout: (fn: () => void) => timers.push(fn) },
+    presentation: { dividerTimeOf: () => "" },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+  });
+  t.chatRowsOrigin = 42;
+  t.chatLastScrollTop = 20;
+  t.chatScrolling.value = true;
+  t.chatScrollDirection = -1;
+  t.chatLastScrollAt = Date.now() - 16;
+  t.listSettled.value = true;
+  t.messages.value = [Object.assign(new ImMsgRow(), { msgId: "10", seq: 10 })];
+  const after = t.engagePrependAnchor("msg-10");
+  t.messages.value = [
+    Object.assign(new ImMsgRow(), { msgId: "8", seq: 8 }),
+    Object.assign(new ImMsgRow(), { msgId: "9", seq: 9 }),
+    Object.assign(new ImMsgRow(), { msgId: "10", seq: 10 }),
+  ];
+  t.chatMeasuredHeights.set("8", 500);
+  t.chatMeasuredHeights.set("9", 600);
+  t.chatMeasuredHeights.set("10", 120);
+  t.putChatAnchorInWindow("msg-10");
+  after();
+  // pre-layout 只更新 resumeScrollTop，不提前覆盖 chatLastScrollTop 以防旧高度截断后窗口脱节。
+  expect(t.resumeScrollTop.value).toBe(1066);
+  expect(t.chatLastScrollTop).toBe(20);
+  expect(renderCallbacks).toHaveLength(1);
+  // 连续上滑的 touchstart 不应取消正在进行的翻页补偿。
+  t.shouldPullHistoryFromTop();
+  boxes.get("chat-window-origin")!.top = 142 - 1066;
+  boxes.get("content-msg-10")!.top = 206;
+  renderCallbacks[0]();
+  expect(nativeScrollTo).toHaveBeenCalledWith({ xOffset: 0, yOffset: 1096, animation: false });
+  expect(t.resumeScrollTop.value).toBe(1096);
+  expect(t.chatLastScrollTop).toBe(1096);
+  expect(t.chatScrollDirection).toBe(0);
+  t.handleChatScroll({ detail: { scrollTop: t.resumeScrollTop.value, deltaY: 0 } });
+  expect(t.chatScrollDirection).toBe(0);
+  const win = t.chatRenderWindow.value;
+  expect(win.start).toBeLessThanOrEqual(2);
+  expect(win.end).toBeGreaterThan(2);
+  // 主动回到最新会取消剩余补偿。
+  t.scrollToBottom();
+  boxes.get("content-msg-10")!.top += 400;
+  timers[0]();
+  expect(t.resumeScrollTop.value).toBe(1096);
 });

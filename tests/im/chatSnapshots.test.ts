@@ -143,3 +143,37 @@ it("投票热缓存跟随会话、撤销和过期失效，重复挂载不再读�
     expect(s.readChatSnapshot("vote", "v")).toBeNull();
   } finally { get.mockRestore(); }
 });
+
+it.each(["vote", "calendar", "task", "meeting"])("%s 在落盘前和重挂时均直接使用最新卡片，撤销后不再显示", kind => {
+  const s = storage();
+  s.saveChatSnapshot(kind, "1", { status: 2 });
+  vi.runAllTimers();
+  s.saveChatSnapshot(kind, "1", { status: 3 });
+  const get = vi.spyOn(disk, "get");
+  try {
+    expect(s.readChatSnapshot(kind, "1")).toEqual({ status: 3 });
+    expect(get).not.toHaveBeenCalled();
+    vi.runAllTimers();
+    const restarted = storage();
+    expect(restarted.readChatSnapshot(kind, "1")).toEqual({ status: 3 });
+    get.mockClear();
+    expect(restarted.readChatSnapshot(kind, "1")).toEqual({ status: 3 });
+    expect(get).not.toHaveBeenCalled();
+    restarted.dropChatSnapshot(kind, "1");
+    expect(restarted.readChatSnapshot(kind, "1")).toBeNull();
+  } finally { get.mockRestore(); }
+});
+
+it("多种卡片共用内存上限，淘汰后仍能从当前会话的磁盘恢复", () => {
+  const s = storage();
+  s.saveChatSnapshot("vote", "1", { title: "投票" });
+  for (let i = 0; i < 32; i++) s.saveChatSnapshot("task", String(i), { title: "任务" });
+  vi.runAllTimers();
+  const get = vi.spyOn(disk, "get");
+  try {
+    expect(s.readChatSnapshot("vote", "1")).toEqual({ title: "投票" });
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(s.readChatSnapshot("task", "1")).toEqual({ title: "任务" });
+    expect(get).toHaveBeenCalledTimes(1);
+  } finally { get.mockRestore(); }
+});

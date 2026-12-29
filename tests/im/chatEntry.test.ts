@@ -1026,6 +1026,37 @@ it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('%s 仅为有效待办和日�
   }
 });
 
+it.each(['APP-HARMONY', 'APP-ANDROID'])('%s 上方长文从占位换成折叠预览时保持正文位置，窄屏换行后重算', platform => {
+  const { timeline } = firstPageFixture(platform);
+  const row = Object.assign(new ImMsgRow(), {
+    msgId: 'long', msgType: 'text', bodyText: ('一二三四五六七八九十'.repeat(3) + '\n').repeat(80),
+  });
+  applyChatRichText(row, [], true);
+  timeline.messages.value = [row];
+  timeline.syncChatWindowRows();
+  const before = timeline.chatRowOffsets.at(1);
+  expect(row.bodyPreviewDeferred).toBe(true);
+  expect(before).toBeGreaterThan(25 * 30);
+  applyChatRichText(row, []);
+  expect(timeline.estimateChatRowHeight(row, 0)).toBe(before);
+  timeline.updateChatListWidth(244);
+  expect(timeline.chatRowOffsets.at(1)).toBeGreaterThan(before);
+});
+
+it('鸿蒙按实际独占的地图和转发卡片估高，普通文本及混排保留原路径', () => {
+  const { timeline } = firstPageFixture('APP-HARMONY');
+  const row = Object.assign(new ImMsgRow(), { msgType: 'text', bodyText: 'https://uri.amap.com/marker?position=116.4,39.9' });
+  const height = () => timeline.estimateChatRowHeight(row, 1);
+  expect(height()).toBe(228 + 18 + 23);
+  row.hasOrderedSegments = true;
+  expect(height()).toBeLessThan(228);
+  row.hasOrderedSegments = false;
+  row.bodyText = '文字 ' + row.bodyText;
+  expect(height()).toBeLessThan(228);
+  row.msgType = 'merge_forward';
+  expect(height()).toBe(84 + 18 + 23);
+});
+
 it('鸿蒙按当前列表的消息 ID 测高，跳过占位和离屏节点，换绑后重新取高且不扫描整页', () => {
   const globalLookup = vi.fn(() => null);
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
@@ -1302,7 +1333,8 @@ it('keeps the live history window bounded and tracks only actual window updates'
     setTimeout: vi.fn(() => 1),
   }, 'APP-HARMONY');
   const timeline = new Timeline({
-    session: { isChatActive: () => true },
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "" },
     gestures: { cancelChatRowPress: vi.fn() },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
   });
@@ -1403,8 +1435,8 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("retires overscan and rehydra
   const releaseChatWindowRow = vi.fn();
   const cancelChatRowPress = vi.fn();
   const timeline = new Timeline({
-    session: { isChatActive: () => true },
-    presentation: { applyRichToRow: (row: ImMsgRow) => { row.lines = [new ImRichLine()]; } },
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "", applyRichToRow: (row: ImMsgRow) => { row.lines = [new ImRichLine()]; } },
     gestures: { cancelChatRowPress },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow, restoreCachedChatWindowRow: vi.fn() },
   });
@@ -1502,8 +1534,8 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares deferred long histo
     setTimeout: vi.fn(() => 1),
   }, platform);
   const timeline = new Timeline({
-    session: { isChatActive: () => true },
-    presentation: { applyRichToRow: (row: ImMsgRow) => applyChatRichText(row, []) },
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "", applyRichToRow: (row: ImMsgRow) => applyChatRichText(row, []) },
     gestures: { cancelChatRowPress: vi.fn() },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
   });

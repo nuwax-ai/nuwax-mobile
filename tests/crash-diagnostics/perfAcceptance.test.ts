@@ -190,7 +190,7 @@ it("does not let smooth scrolling hide unverified cached entries", () => {
   expect(check(incomplete, BLANK)).toBe("unmeasured");
   expect(incomplete.status).toBe("warn");
   expect(report({ reason: "timeout" }).status).toBe("warn");
-  expect(report({ reason: "timeout", target: "unread" }).status).toBe("pass");
+  expect(check(report({ reason: "timeout", target: "unread" }), BLANK)).toBe("pass");
   expect(report({ reason: "timeout", revealMs: 600 }).status).toBe("fail");
 });
 
@@ -224,6 +224,23 @@ it("ignores scroll tail samples, fails on frozen frames and blocks on memory war
   const smooth = firstReport(section("1.5.0", "150", [...steady, ...tails]));
   expect(check(smooth, "滚动长帧占比")).toBe("pass");
   expect(check(smooth, "滚动卡顿段占比")).toBe("pass");
+  expect(check(smooth, "会话列表滑动顺畅度")).toBe("unmeasured");
+  expect(check(smooth, "聊天详情滑动顺畅度")).toBe("insufficient");
+  expect(smooth.status).toBe("warn");
+
+  // 长帧占比合计只有 5%，但聊天详情单独达到 10%，不能被列表平均掉。
+  const chat = [4, 5, 6].map(i => scroll(1000 + i * 8000, i, 20, 2, 65).replace(MESSAGE, "pages/message/chat"));
+  const mixed = firstReport(section("1.5.0", "150", [...steady, ...chat]));
+  expect(check(mixed, "滚动长帧占比")).toBe("pass");
+  expect(check(mixed, "会话列表滚动长帧占比")).toBe("pass");
+  expect(check(mixed, "聊天详情滚动长帧占比")).toBe("fail");
+  expect(mixed.status).toBe("fail");
+
+  const baseline = section("1.5.0", "150", steady);
+  const higher = [1, 2, 3].map(i => scroll(1000 + i * 8000, i, 40, 1, 45));
+  const [trend] = analyzeDiagnosticsText(section("1.5.0", "151", higher), baseline);
+  expect(check(trend, "会话列表滚动长帧占比")).toBe("pass");
+  expect(check(trend, "会话列表长帧占比对比基线")).toBe("warn");
 
   // 四十段里只有一段冻结：卡顿段占比不超标，也必须拦下。
   const many = Array.from({ length: 40 }, (_, index) => scroll(1000 + index * 8000, index + 1, 20, 0, 40));

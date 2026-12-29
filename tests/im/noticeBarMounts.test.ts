@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { isImNoticeRouteAllowed } from '@/utils/im/noticeRouteGate';
+import { isImNoticeRouteAllowed, isNoticeSuppressedByActiveChat } from '@/utils/im/noticeRouteGate';
 
 const PAGES_JSON = readFileSync('pages.json', 'utf8');
 
@@ -96,5 +96,19 @@ describe('IM notice bar mounts and route gate', () => {
     ]) {
       expect(isImNoticeRouteAllowed(route), route).toBe(true);
     }
+  });
+
+  it('suppresses the banner when the message belongs to the chat page currently open', () => {
+    // 聊天页 + 同一会话：不弹（单聊即当前对端，群聊即当前群内任意发送者）
+    expect(isNoticeSuppressedByActiveChat('pages/message/chat', 'conv-1', 'conv-1')).toBe(true);
+    expect(isNoticeSuppressedByActiveChat('/pages/message/chat', 'conv-1', 'conv-1')).toBe(true);
+    // 聊天页 + 别的会话（含同一发送者从别的会话发来）：照弹
+    expect(isNoticeSuppressedByActiveChat('pages/message/chat', 'conv-2', 'conv-1')).toBe(false);
+    // 非聊天页：不按会话静默
+    expect(isNoticeSuppressedByActiveChat('pages/discover/discover', 'conv-1', 'conv-1')).toBe(false);
+    expect(isNoticeSuppressedByActiveChat('pages/message/quote-detail', 'conv-1', 'conv-1')).toBe(false);
+    // 聊天页上下文还没注册 / 消息缺 convId：不静默
+    expect(isNoticeSuppressedByActiveChat('pages/message/chat', 'conv-1', '')).toBe(false);
+    expect(isNoticeSuppressedByActiveChat('pages/message/chat', 'CONV', 'conv-1')).toBe(false);
   });
 });

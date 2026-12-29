@@ -7,21 +7,24 @@ const INDEX = PREFIX + "index";
 const MAX_AGE = 24 * 60 * 60 * 1000;
 const queued = new Map<string, number>();
 
-// 同一投票离窗再进入时直接按上次详情排版，不在每一帧重复读盘和解析。
-const voteSnapshots = new Map<string, UTSJSONObject>();
-const voteOrder: string[] = [];
-function forgetVote(key: string): void {
-  if (!voteSnapshots.has(key)) return;
-  voteSnapshots.delete(key);
-  const index = voteOrder.indexOf(key);
-  if (index >= 0) voteOrder.splice(index, 1);
+// 卡片共用 32 个内存位置，翻页和成员仍由各自缓存管理，不保留组件或消息行。
+function isCardSnapshot(kind: string): boolean {
+  return kind == "vote" || kind == "calendar" || kind == "task" || kind == "meeting";
+}
+const cardSnapshots = new Map<string, UTSJSONObject>();
+const cardOrder: string[] = [];
+function forgetCard(key: string): void {
+  if (!cardSnapshots.has(key)) return;
+  cardSnapshots.delete(key);
+  const index = cardOrder.indexOf(key);
+  if (index >= 0) cardOrder.splice(index, 1);
 }
 
-function rememberVote(key: string, entry: UTSJSONObject): void {
-  forgetVote(key);
-  if (voteOrder.length >= 32) forgetVote(voteOrder[0]);
-  voteOrder.push(key);
-  voteSnapshots.set(key, entry);
+function rememberCard(key: string, entry: UTSJSONObject): void {
+  forgetCard(key);
+  if (cardOrder.length >= 32) forgetCard(cardOrder[0]);
+  cardOrder.push(key);
+  cardSnapshots.set(key, entry);
 }
 
 function snapshotKey(kind: string, id: string): string {
@@ -42,8 +45,8 @@ function savedKeys(): string[] {
 export function clearChatSnapshots(): void {
   queued.forEach((timer: number, _key: string): void => { clearTimeout(timer); });
   queued.clear();
-  voteSnapshots.clear();
-  voteOrder.splice(0, voteOrder.length);
+  cardSnapshots.clear();
+  cardOrder.splice(0, cardOrder.length);
   try {
     // 同时清理索引损坏或中途被系统终止遗留的键。仅在登出/切换会话时执行。
     const keys = uni.getStorageInfoSync().keys;
@@ -62,7 +65,7 @@ function cancelWrite(key: string): void {
 export function dropChatSnapshot(kind: string, id: string): void {
   const key = snapshotKey(kind, id);
   cancelWrite(key);
-  if (kind == "vote") forgetVote(key);
+  if (isCardSnapshot(kind)) forgetCard(key);
   try { uni.removeStorageSync(key); } catch (_error) {}
 }
 
@@ -72,7 +75,7 @@ export function readChatSnapshot(kind: string, id: string): UTSJSONObject | null
     const owner = getPersistentAuthSessionId();
     if (owner.length == 0) return null;
     const key = snapshotKey(kind, id);
-    let entry: UTSJSONObject | null = kind == "vote" ? voteSnapshots.get(key) ?? null : null;
+    let entry: UTSJSONObject | null = isCardSnapshot(kind) ? cardSnapshots.get(key) ?? null : null;
     const fromMemory = entry != null;
     if (entry == null) {
       const text = readStorageString(key);
@@ -84,7 +87,7 @@ export function readChatSnapshot(kind: string, id: string): UTSJSONObject | null
     if (!Number.isFinite(age) || age < -300000 || age > MAX_AGE) return null;
     const data = entry["data"];
     if (data == null || typeof data != "object" || Array.isArray(data)) return null;
-    if (kind == "vote" && !fromMemory) rememberVote(key, entry);
+    if (isCardSnapshot(kind) && !fromMemory) rememberCard(key, entry);
     return data as UTSJSONObject;
   } catch (_error) {
     return null;
@@ -98,15 +101,18 @@ export function saveChatSnapshot(kind: string, id: string, data: UTSJSONObject):
   if (owner.length == 0) return;
   const key = snapshotKey(kind, id);
   cancelWrite(key);
+  // 复用等待写盘的同一份数据，避免 240ms 内离窗又回来时读到旧值。
+  const card = isCardSnapshot(kind);
+  const entry = { owner: owner, key: key, at: Date.now(), data: data } as UTSJSONObject;
+  if (card) rememberCard(key, entry);
   const timer = setTimeout((): void => {
     queued.delete(key);
     try {
       if (owner != getPersistentAuthSessionId()) return;
       const large = kind == "page" || kind == "members";
-      const entry = { owner: owner, key: key, at: Date.now(), data: data } as UTSJSONObject;
       const text = JSON.stringify(entry);
       if (text == null || text.length > (large ? 180000 : 24000)) {
-        if (kind == "vote") forgetVote(key);
+        if (isCardSnapshot(kind)) forgetCard(key);
         uni.removeStorageSync(key);
         return;
       }
@@ -118,7 +124,7 @@ export function saveChatSnapshot(kind: string, id: string, data: UTSJSONObject):
         if (old == key) keys.splice(i, 1);
         else if (old.startsWith(group)) {
           if (remaining <= 0) {
-            if (kind == "vote") forgetVote(old);
+            if (isCardSnapshot(kind)) forgetCard(old);
             uni.removeStorageSync(old);
             keys.splice(i, 1);
           } else remaining--;
@@ -127,9 +133,8 @@ export function saveChatSnapshot(kind: string, id: string, data: UTSJSONObject):
       keys.push(key);
       uni.setStorageSync(INDEX, JSON.stringify(keys) ?? "[]");
       uni.setStorageSync(key, text);
-      if (kind == "vote") rememberVote(key, entry);
     } catch (_error) {
-      if (kind == "vote") forgetVote(key);
+      if (isCardSnapshot(kind)) forgetCard(key);
       try { uni.removeStorageSync(key); } catch (_ignored) {}
     }
   }, 240) as number;

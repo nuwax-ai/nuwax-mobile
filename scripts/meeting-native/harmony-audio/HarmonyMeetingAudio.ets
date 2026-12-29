@@ -25,7 +25,6 @@ class MeetingAudioSession {
   taskOwned: boolean = false
   connected: boolean = false
   microphoneRequested: boolean = false
-  loggedConnectedCapture: boolean = false
   readonly generation: number
   readonly handle: number
   readonly event: MeetingNativeAudioEvent
@@ -53,17 +52,12 @@ export class HarmonyMeetingAudio {
     await HarmonyMeetingAudio.stopCurrent()
     if (lifecycle !== HarmonyMeetingAudio.lifecycle) throw new Error('MEETING_NATIVE_AUDIO_CANCELLED')
     const owner = 'meeting-native:' + generation
-    console.info('[HarmonyMeetingAudio] starting id=' + generation + ' micRequested=' + microphone)
-    const taskStartedAt = Date.now()
     const taskOwned = await EntryVoipBackgroundTask.acquire(owner, context, () => {
       const current = HarmonyMeetingAudio.current
       return current == null || current.generation === generation
     }).catch((error: BusinessError) => {
-      console.warn('[HarmonyMeetingAudio] VOIP task acquisition failed id=' + generation + ' code=' + error.code)
       throw new Error('MEETING_NATIVE_AUDIO_VOIP_TASK_FAILED:' + error.code)
     })
-    console.info('[HarmonyMeetingAudio] VOIP task id=' + generation + ' acquired=' + taskOwned +
-      ' elapsedMs=' + (Date.now() - taskStartedAt))
     if (!taskOwned) throw new Error('MEETING_NATIVE_AUDIO_BACKGROUND_DENIED')
     if (lifecycle !== HarmonyMeetingAudio.lifecycle) {
       await EntryVoipBackgroundTask.release(owner)
@@ -72,7 +66,6 @@ export class HarmonyMeetingAudio {
 
     const handle = rtc.start(endpoint, token) as number
     if (!handle) {
-      console.warn('[HarmonyMeetingAudio] RTC start failed id=' + generation)
       await EntryVoipBackgroundTask.release(owner)
       throw new Error('MEETING_NATIVE_AUDIO_START_FAILED')
     }
@@ -86,7 +79,6 @@ export class HarmonyMeetingAudio {
       await HarmonyMeetingAudio.setMicrophone(session, microphone)
       if (lifecycle !== HarmonyMeetingAudio.lifecycle) throw new Error('MEETING_NATIVE_AUDIO_CANCELLED')
       await HarmonyMeetingAudio.waitUntilConnected(session)
-      console.info('[HarmonyMeetingAudio] connected id=' + generation + ' micRequested=' + session.microphoneRequested)
     } catch (_) {
       if (HarmonyMeetingAudio.current === session) await HarmonyMeetingAudio.stop()
       throw new Error('MEETING_NATIVE_AUDIO_FAILED')
@@ -129,11 +121,9 @@ export class HarmonyMeetingAudio {
   private static async openMicrophone(context: common.UIAbilityContext, microphone: MeetingMicrophone,
     needed: () => boolean): Promise<boolean> {
     if (HarmonyMeetingAudio.microphone !== microphone || !needed()) return false
-    let phase = 'permission'
     try {
       const manager = abilityAccessCtrl.createAtManager()
       if (manager.checkAccessTokenSync(context.applicationInfo.accessTokenId, 'ohos.permission.MICROPHONE') !== 0) return false
-      phase = 'create'
       const capturer = await audio.createAudioCapturer({
         streamInfo: HarmonyMeetingAudio.streamInfo(audio.AudioChannel.CHANNEL_1),
         capturerInfo: { source: audio.SourceType.SOURCE_TYPE_VOICE_COMMUNICATION, capturerFlags: 0 },
@@ -150,21 +140,13 @@ export class HarmonyMeetingAudio {
         if (HarmonyMeetingAudio.microphone !== microphone || !session || !session.connected ||
             session.generation !== microphone.generation || !session.microphoneRequested) return
         rtc.writePcm(session.handle, data)
-        if (!session.loggedConnectedCapture) {
-          session.loggedConnectedCapture = true
-          console.info('[HarmonyMeetingAudio] microphone frames received id=' + session.generation)
-        }
       })
-      phase = 'start'
       await capturer.start()
-      console.info('[HarmonyMeetingAudio] foreground microphone started id=' + microphone.generation)
       return true
-    } catch (error) {
+    } catch (_) {
       const capturer = microphone.capturer
       microphone.capturer = undefined
       if (capturer) await HarmonyMeetingAudio.closeCapturer(capturer)
-      console.warn('[HarmonyMeetingAudio] foreground microphone failed id=' + microphone.generation +
-        ' phase=' + phase + ' code=' + (error as BusinessError).code)
       return false
     }
   }
@@ -180,11 +162,9 @@ export class HarmonyMeetingAudio {
     if (HarmonyMeetingAudio.current !== session || !session.microphoneRequested) return
     if (ready && HarmonyMeetingAudio.microphone === microphone) {
       rtc.mute(session.handle, false)
-      console.info('[HarmonyMeetingAudio] reusing foreground microphone id=' + session.generation)
       return
     }
     session.microphoneRequested = false
-    console.warn('[HarmonyMeetingAudio] foreground microphone unavailable at handoff id=' + session.generation)
     session.event(session.generation, 'mic_failed')
   }
 
@@ -206,7 +186,6 @@ export class HarmonyMeetingAudio {
     })
     session.playbackStartup = renderer.start()
     await session.playbackStartup
-    console.info('[HarmonyMeetingAudio] playback started id=' + session.generation)
     session.pollTimer = setInterval(() => HarmonyMeetingAudio.poll(session), 120)
   }
 
@@ -224,7 +203,6 @@ export class HarmonyMeetingAudio {
           session.connectDeadlineTimer = -1
           resolve()
         } else if (phase < 0) {
-          console.warn('[HarmonyMeetingAudio] RTC connect failed id=' + session.generation + ' phase=' + phase)
           if (session.connectDeadlineTimer >= 0) clearTimeout(session.connectDeadlineTimer)
           session.connectDeadlineTimer = -1
           reject(new Error('MEETING_NATIVE_AUDIO_CONNECT_FAILED'))
@@ -235,7 +213,6 @@ export class HarmonyMeetingAudio {
       session.connectTimer = setTimeout(check, 0)
       session.connectDeadlineTimer = setTimeout(() => {
         if (!session.connected && HarmonyMeetingAudio.current === session) {
-          console.warn('[HarmonyMeetingAudio] RTC connect timeout id=' + session.generation)
           reject(new Error('MEETING_NATIVE_AUDIO_CONNECT_TIMEOUT'))
         }
       }, 10000)
@@ -309,9 +286,6 @@ export class HarmonyMeetingAudio {
   }
 
   private static async releaseResource(release: () => Promise<void>): Promise<void> {
-    try { await release() } catch (error) {
-      const code = (error as BusinessError).code
-      console.warn('[HarmonyMeetingAudio] resource release failed code=' + code)
-    }
+    try { await release() } catch (_) {}
   }
 }

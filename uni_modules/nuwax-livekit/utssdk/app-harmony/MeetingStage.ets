@@ -493,8 +493,14 @@ export class MeetingStageSession {
   }
 
   private static nativeAudioEvent(generation: number, event: string): void {
-    if (generation !== MeetingStageSession.id || event !== 'disconnected' ||
-        MeetingStageSession.audioOwner !== 'native') return
+    if (generation !== MeetingStageSession.id) return
+    if (event === 'mic_failed') {
+      MeetingStageSession.mic = false
+      MeetingStageSession.restoreMicOn = false
+      MeetingStageSession.controlError = 'mic'
+      return
+    }
+    if (event !== 'disconnected' || MeetingStageSession.audioOwner !== 'native') return
     MeetingStageSession.controlError = 'native_audio'
     MeetingStageSession.audioOwner = 'nativeFailed'
     MeetingStageSession.scheduleAudioHandoff()

@@ -132,6 +132,7 @@ export class ChatTimeline {
   private resumeRowId = "";
   private resumeRowTop = 0;
   private resumeRevision = 0;
+  private prependRevision = 0;
   private chatPressureTimer = 0;
   readonly chatRenderProtected = chatForegroundPressure;
 
@@ -1016,10 +1017,6 @@ export class ChatTimeline {
     }
     // #endif
     let movingWindow: ImRowWindow | null = null;
-    // #ifdef APP-HARMONY
-    // 前插或定位时索引可能已经变化，只在同一批消息的连续滚动中限制新挂载量。
-    if (!rebuilt && !anchoring && !this.historyLock.value) movingWindow = previous;
-    // #endif
     let next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction, movingWindow)
       : new ImRowWindow(start, count, this.chatRowOffsets.at(start), 0);
     // #ifdef APP
@@ -1163,6 +1160,7 @@ export class ChatTimeline {
   }
 
   resetChatWindow(): void {
+    this.prependRevision++;
     this.source.reset();
     this.historyGaps.reset();
     this.historyCache.reset();
@@ -1277,6 +1275,7 @@ export class ChatTimeline {
   private cancelPrependAnchor: (() => void) | null = null;
 
   releasePrependAnchor(): void {
+    this.prependRevision++;
     // #ifdef APP-ANDROID
     this.releaseWindowExpansion();
     // #endif
@@ -1525,10 +1524,69 @@ export class ChatTimeline {
    *  族查询真机实测 App 端拿不到值；键盘/面板展开时视口整体平移，两组矩形同处
    *  平移后坐标系，差值仍有效，照常探测。★须定义在 scheduleJumpLatestCheck 之前
    *  （UTS 不提升声明，error18：定时器回调体里的调用同样要求先定义）。 */
+  private applyChatBottomDistance(distBottom: number): void {
+    // 让位平移量记账：余量快照驱动 bodyShiftPx 插值（clamp），发送/翻页后探测刷新即
+    // 连续重定目标——末行始终齐输入坞上缘，不满屏不触发滚动（无溢出可滚），满屏后交回
+    // scroll-into-view 贴底（此时主体已全量平移，与旧刚体行为一致）。
+    // 让位过渡窗内（升降 250ms + dock 安全区 padding 收放）distBottom 处于布局中间态：
+    // 此刻写入会让 bodyShiftPx 中途重定目标＝二段抖动，跳过；窗后首次探测自然校准
+    //（浮钮/贴底态与让位无关，照常刷新）
+    if (Date.now() - this.view.keyboard.kbLandedTs >= 400) {
+      this.view.keyboard.bodySlackPx.value = distBottom;
+    }
+    if (this.historyGaps.readBoundary.value > 0) {
+      this.nearChatBottom.value = false;
+      this.lastDistBottomPx = Math.max(distBottom, this.NEAR_BOTTOM_PX + 1);
+      this.refreshNewMsgTipCount();
+      this.showJumpLatest.value = this.newMsgTipCount == 0;
+      return;
+    }
+    // #ifdef APP-HARMONY
+    // 新消息跟随的 120px 容差可能遮掉末条的几行正文，首次定位按实际底边判断。
+    if (this.correctMissedEntryBottom(distBottom)) {
+      this.scheduleJumpLatestCheck(120);
+      return;
+    }
+    // #endif
+    this.nearChatBottom.value = !this.loadingOlder.value && !this.historyLock.value && distBottom <= this.NEAR_BOTTOM_PX;
+    this.lastDistBottomPx = distBottom;
+    // 「N 条新消息」：真贴底（或正被主动滚底）→ 基线推进、提示清零；否则由基线之后
+    //  的行为动态推导。★两条判据缺一不可：
+    //  ①严格阈值 NEW_MSG_TIP_AT_BOTTOM_PX——后台/离页期间消息只落列表不滚动，
+    //    几十像素内的几条不能被 NEAR_BOTTOM_PX 的宽容差当成「已经看到」；
+    //  ②滚底跟进窗——贴底收消息会自动滚底，动画中途的余量不能点亮提示（会闪）。
+    if (distBottom <= this.NEW_MSG_TIP_AT_BOTTOM_PX || Date.now() < this.bottomFollowUntilTs) {
+      this.markNewMsgTipSeen();
+    } else {
+      this.refreshNewMsgTipCount();
+    }
+    // 提示在场时由它承担「回最新」入口（同一位置不叠两枚浮钮）
+    this.showJumpLatest.value = distBottom > this.JUMP_LATEST_TRIGGER_PX && this.newMsgTipCount == 0;
+  }
+
   private checkJumpLatest(): void {
     if (!this.view.session.isChatCurrent() || this.view.messageActions.multiSelectMode.value || this.messages.value.length == 0 || this.listSettled.value != true) {
       return;
     }
+    // #ifdef APP-HARMONY
+    // 滚动中或停滑后无待查资料库预览时，直接读取已缓存的列表父容器和底部锚点，避免全页递归扫描。
+    const hasPendingRepoDoc = this.view.session.isChatActive() &&
+      this.messages.value.some((row: ImMsgRow): boolean => row.repoDocPending && row.status == 1 && !row.revoked) &&
+      !isWorkCommercialBlockedSync();
+    if (this.chatScrolling.value || !hasPendingRepoDoc) {
+      const nodes = this.readChatWindowNodes(false);
+      const body = nodes?.get("im-chat-body") ?? null;
+      const end = nodes?.get("chat-bottom") ?? null;
+      if (body != null && end != null && body.isConnected && end.isConnected) {
+        const bodyRect = body.getBoundingClientRect();
+        const endRect = end.getBoundingClientRect();
+        if (bodyRect.height > 0) {
+          this.applyChatBottomDistance(endRect.top - (bodyRect.top + bodyRect.height));
+          return;
+        }
+      }
+    }
+    // #endif
     const query = uni.createSelectorQuery();
     query.select(".chat-body").boundingClientRect();
     query.select("#chat-bottom").boundingClientRect();
@@ -1549,43 +1607,7 @@ export class ChatTimeline {
       }
       // 距底余量 = 底部锚点 top（视口坐标）- 滚动区可视底缘：在读历史为正，贴底 ≈ 0
       const distBottom = parseFloat(`${endRect.top}`) - (parseFloat(`${bodyRect.top}`) + parseFloat(`${bodyRect.height}`));
-      // 让位平移量记账：余量快照驱动 bodyShiftPx 插值（clamp），发送/翻页后探测刷新即
-      // 连续重定目标——末行始终齐输入坞上缘，不满屏不触发滚动（无溢出可滚），满屏后交回
-      // scroll-into-view 贴底（此时主体已全量平移，与旧刚体行为一致）。
-      // 让位过渡窗内（升降 250ms + dock 安全区 padding 收放）distBottom 处于布局中间态：
-      // 此刻写入会让 bodyShiftPx 中途重定目标＝二段抖动，跳过；窗后首次探测自然校准
-      //（浮钮/贴底态与让位无关，照常刷新）
-      if (Date.now() - this.view.keyboard.kbLandedTs >= 400) {
-        this.view.keyboard.bodySlackPx.value = distBottom;
-      }
-      if (this.historyGaps.readBoundary.value > 0) {
-        this.nearChatBottom.value = false;
-        this.lastDistBottomPx = Math.max(distBottom, this.NEAR_BOTTOM_PX + 1);
-        this.refreshNewMsgTipCount();
-        this.showJumpLatest.value = this.newMsgTipCount == 0;
-        return;
-      }
-      // #ifdef APP-HARMONY
-      // 新消息跟随的 120px 容差可能遮掉末条的几行正文，首次定位按实际底边判断。
-      if (this.correctMissedEntryBottom(distBottom)) {
-        this.scheduleJumpLatestCheck(120);
-        return;
-      }
-      // #endif
-      this.nearChatBottom.value = !this.loadingOlder.value && !this.historyLock.value && distBottom <= this.NEAR_BOTTOM_PX;
-      this.lastDistBottomPx = distBottom;
-      // 「N 条新消息」：真贴底（或正被主动滚底）→ 基线推进、提示清零；否则由基线之后
-      //  的行为动态推导。★两条判据缺一不可：
-      //  ①严格阈值 NEW_MSG_TIP_AT_BOTTOM_PX——后台/离页期间消息只落列表不滚动，
-      //    几十像素内的几条不能被 NEAR_BOTTOM_PX 的宽容差当成「已经看到」；
-      //  ②滚底跟进窗——贴底收消息会自动滚底，动画中途的余量不能点亮提示（会闪）。
-      if (distBottom <= this.NEW_MSG_TIP_AT_BOTTOM_PX || Date.now() < this.bottomFollowUntilTs) {
-        this.markNewMsgTipSeen();
-      } else {
-        this.refreshNewMsgTipCount();
-      }
-      // 提示在场时由它承担「回最新」入口（同一位置不叠两枚浮钮）
-      this.showJumpLatest.value = distBottom > this.JUMP_LATEST_TRIGGER_PX && this.newMsgTipCount == 0;
+      this.applyChatBottomDistance(distBottom);
     });
   }
 
@@ -1900,6 +1922,7 @@ export class ChatTimeline {
   scrollToAnchorWithSettle(anchorId: string, followLatest: boolean = false): void {
     this.resumeRowId = "";
     this.resumeRevision++;
+    this.prependRevision++;
     this.historyGestureUntil = 0;
     this.cancelSettle();
     if (!this.canSettleEntry()) {
@@ -2338,23 +2361,25 @@ export class ChatTimeline {
         return;
       }
       this.chatScrolling.value = false;
-      this.updateChatWindow();
       this.historyGaps.prefetchVisible();
-      this.historyCache.update(this.chatRenderWindow.value);
-      // #ifdef APP-HARMONY
-      if (this.view.media.harmonyAvaHeldIds.size > 0) {
-        this.view.media.harmonyAvaHeldIds.clear();
-        this.view.media.harmonyAvaSettleTick.value = this.view.media.harmonyAvaSettleTick.value + 1;
-      }
-      // #endif
-      this.view.media.refreshChatWindowMedia();
-      this.scheduleChatWindowMeasure();
+      if (this.scrollMemoSaveTimer != 0) clearTimeout(this.scrollMemoSaveTimer);
       this.scrollMemoSaveTimer = setTimeout((): void => {
         this.scrollMemoSaveTimer = 0;
+        if (this.chatScrolling.value) return;
+        this.updateChatWindow();
+        this.historyCache.update(this.chatRenderWindow.value);
+        // #ifdef APP-HARMONY
+        if (this.view.media.harmonyAvaHeldIds.size > 0) {
+          this.view.media.harmonyAvaHeldIds.clear();
+          this.view.media.harmonyAvaSettleTick.value = this.view.media.harmonyAvaSettleTick.value + 1;
+        }
+        // #endif
+        this.view.media.refreshChatWindowMedia();
+        this.scheduleChatWindowMeasure();
         this.saveScrollMemo();
         this.chatPerformance.historyAnchor(this.chatWorkStage(), this.messages.value.length,
           this.chatRowOffsets.indexAt(Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin)), this.historyCache.measurements());
-      }, 340);
+      }, 360);
     }, delay);
   }
 
@@ -2623,9 +2648,9 @@ export class ChatTimeline {
     const row = target.getBoundingClientRect();
     const top = row.top - viewport.top;
     if (viewport.height <= 0 || row.height <= 0 || top >= viewport.height || top + row.height <= 0) return null;
-    const revision = ++this.resumeRevision;
+    const revision = ++this.prependRevision;
     const correct = (): void => {
-      if (revision != this.resumeRevision || !this.view.session.isChatActive() ||
+      if (revision != this.prependRevision || !this.view.session.isChatActive() ||
           this.jumpLocating || this.unreadLocating || this.pendingJumpId.length > 0) return;
       // 换窗可能复用了行槽。按新树重新取正文，不让其它预载会话的同名节点参与校正。
       const current = this.readChatWindowNodes(true, anchorId);
@@ -2635,9 +2660,15 @@ export class ChatTimeline {
       if (node == null || origin == null) return;
       const rect = node.getBoundingClientRect();
       if (rect.height <= 0 || Math.abs(rect.top - body.getBoundingClientRect().top - top) < 2) return;
-      // 用同一次布局的相对坐标消除 scroll 事件延迟。新手势或显式定位会使 revision 失效。
+      // 排版更新完 wrapper 高度后再用原生 Scroller 零动画瞬移，避免 pre-layout 截断造成白屏。
       const offset = this.chatRowsOrigin + rect.top - origin.getBoundingClientRect().top - top;
       if (Number.isFinite(offset) && offset >= 0) {
+        try {
+          const scroller = (body as any)?.scroller;
+          if (scroller != null && typeof scroller.scrollTo == "function") {
+            scroller.scrollTo({ xOffset: 0, yOffset: offset, animation: false });
+          }
+        } catch (_e) {}
         this.resumeScrollTop.value = this.resumeScrollTop.value == offset ? offset + 1 : offset;
         this.chatLastScrollTop = offset;
         this.chatScrollDirection = 0;
@@ -2645,12 +2676,14 @@ export class ChatTimeline {
     };
     return (): void => {
       const index = this.chatRowIndices.get(anchorId.substring(4));
-      if (index == null || revision != this.resumeRevision) return;
+      if (index == null || revision != this.prependRevision) return;
       const divider = targetId != anchorId && this.view.presentation.dividerTimeOf(index).length > 0 ? 34 : 0;
       const target = Math.max(0, this.chatRowsOrigin + this.chatRowOffsets.at(index) + divider - top);
       this.resumeScrollTop.value = this.resumeScrollTop.value == target ? target + 1 : target;
-      this.chatLastScrollTop = target;
-      this.chatScrollDirection = 0;
+      try {
+        const doc = (body as any)?.page?.document;
+        if (doc != null && typeof doc.waitNativeRender == "function") doc.waitNativeRender(correct);
+      } catch (_e) {}
       this.view.session.scheduleChatUiTimeout(correct, 32);
       this.view.session.scheduleChatUiTimeout(correct, 220);
     };

@@ -1235,7 +1235,8 @@ it('Android 缓存进群从 40 条补到 43 条，原生未回传位置时保留
   expect(t.chatRenderWindow.value.start).toBe(0);
 });
 
-it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 缓存进群时按单图和整条多图的实际尺寸挂载尾屏，首屏不提前恢复屏外媒体', platform => {
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'].flatMap(platform => [true, false].map(cached => ({platform, cached}))))(
+  '$platform 进群 cached=$cached 按已知单图和整组图片尺寸挂载末屏，不提前恢复屏外媒体', ({platform, cached}) => {
   const { timeline, rows, restore } = firstPageFixture(platform, 0);
   const single = Object.assign(new ImMsgRow(), {
     msgId: 'single', msgType: 'image', imageUrl: '/last', imageNaturalWidth: 300, imageNaturalHeight: 600,
@@ -1245,7 +1246,7 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('%s 缓存进群时按单图�
     imageAtts: ['a', 'b', 'c'].map(url => Object.assign(new ImMsgAtt(), { url, width: 200, height: 400 })),
   });
   timeline.messages.value = [...rows, gallery, single];
-  timeline.entryFromCache.value = true;
+  timeline.entryFromCache.value = cached;
   timeline.updateChatWindow();
   timeline.putChatAnchorInWindow('chat-bottom');
   expect(timeline.chatRenderWindow.value).toMatchObject({ start: rows.length, end: rows.length + 2 });
@@ -1277,7 +1278,13 @@ it('iOS 退场时撤销待测量任务并阻止迟到的重排，若路由取消
     }, 'APP-IOS');
     const t = new Timeline({ session: { isChatActive: () => true } });
     t.scheduleChatWindowMeasure();
+    t.chatScrolling.value = true;
+    t.scheduleJumpLatestCheck(60);
+    const rev = t.historyVisibilityRevision;
     t.pauseChatWindowForBack();
+    expect(t.chatScrolling.value).toBe(false);
+    expect(t.historyVisibilityRevision).toBeGreaterThan(rev);
+    expect(vi.getTimerCount()).toBe(0);
     t.scheduleChatWindowMeasure();
     vi.advanceTimersByTime(350);
     expect(getElementById).not.toHaveBeenCalled();
@@ -2630,4 +2637,22 @@ it('未展开的引用和撤回通知不会把已删除内容补回旧快照', (
   push(11, { replyToMsgId: '9' });
   push(11, { msgStatus: 2 });
   expect(c.getCachedChatRecords('a', 11)).toEqual([msg(10)]);
+});
+
+it("鸿蒙缓存进群在 scrollTop 滞后时仍用当前列表实测位置确认末行", async () => {
+  vi.useFakeTimers();
+  try {
+    const { timeline, body, slot } = harmonySlowEntry();
+    body.children[1].getBoundingClientRect = () => ({ top: 698, height: 2 });
+    slot.children[0].getBoundingClientRect = () => ({ top: 608, height: 90 });
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(90);
+    expect(timeline.listSettled.value).toBe(false);
+    body.children[0].getBoundingClientRect = () => ({ top: -1900, height: 0 });
+    await vi.advanceTimersByTimeAsync(170);
+    expect(body.scrollTop).toBe(0);
+    expect(timeline.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
 });

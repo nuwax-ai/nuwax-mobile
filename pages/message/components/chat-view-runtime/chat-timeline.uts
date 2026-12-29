@@ -17,6 +17,9 @@ import { ImMsgRow } from "../chat-view-model/message-types";
 import { peekLocalVideoAspect } from "@/utils/im/localMediaCache";
 import { videoBoxHeight } from "../chat-view-model/video-layout";
 // #endif
+// #ifdef APP-ANDROID
+import { AndroidChatBodyTouchLock } from "@/utils/androidChatBodyTouchLock.uts";
+// #endif
 import { chatBubbleMaxWidth, pictureContentHeight, bubbleContentWidth } from "../chat-view-model/picture-layout";
 // #ifdef APP-ANDROID || APP-HARMONY
 import { estimateChatTextHeight } from "../chat-view-model/message-rich-text";
@@ -130,6 +133,7 @@ export class ChatTimeline {
   private chatScrollDirection = 0;
   // #ifdef APP-IOS
   private rapidChatScroll = false;
+  private tailBuffered = false;
   // #endif
   readonly resumeScrollTop = ref<number>(0);
   private resumeRowId = "";
@@ -734,7 +738,7 @@ export class ChatTimeline {
     // 只在建索引时计数。文字为主的首屏保留已挂载行，避免来回快划反复创建视图。
     this.chatRowOffsets.replace(heights);
     let heavyEntry = mediaRows * 3 >= count;
-    // #ifdef APP-HARMONY
+    // #ifdef APP-HARMONY || APP-IOS
     // 多屏长文也会让整页 40 行一直驻留，到首次前插时再集中卸载。
     heavyEntry = heavyEntry || this.chatRowOffsets.at(count) > this.chatViewport * 6;
     // #endif
@@ -821,22 +825,53 @@ export class ChatTimeline {
       }
     }
     // Shorter measured rows can shrink a compact window below the actual viewport.
+    // #ifdef APP-IOS
+    // 揭幕后第一次空闲测量才补上向上快滑的缓冲。只在用户仍跟随末条时执行一次。
+    if (!this.tailBuffered && this.listSettled.value && this.chatRenderWindow.value.start > 0 &&
+        this.chatWindowAnchor == "chat-bottom" && this.chatWindowAnchorUntil > 0 &&
+        this.canCorrectEntryBottom() && !this.chatRenderProtected.value && !this.view.gestures.pullEntryDialog) {
+      this.tailBuffered = true;
+      this.updateChatWindow(true);
+      return;
+    }
+    // #endif
     if (geometryChanged && this.chatWindowCompact && !this.chatScrolling.value) this.updateChatWindow();
   }
 
-  // #ifdef APP-IOS
+  // #ifdef APP
   private windowMeasurePausedUntil = 0;
 
   pauseChatWindowForBack(): void {
-    // 返回动画中 getElementById 的原生页面可能已经为空。拦住迟到的媒体重排，
-    // 若路由取消，下一次滚动或尺寸变化仍可正常测量。
     this.windowMeasurePausedUntil = Date.now() + 500;
+    this.historyVisibilityRevision++;
+    // #ifdef APP-ANDROID
+    if (this.chatScrolling.value) AndroidChatBodyTouchLock.stopFling();
+    // #endif
+    // #ifdef APP-HARMONY
+    if (this.chatScrolling.value) {
+      const body = this.chatListElement?.parentElement;
+      if (body != null && body.isConnected) {
+        try {
+          const scroller = (body as any)?.scroller;
+          if (scroller != null && typeof scroller.stopAnimation == "function") scroller.stopAnimation();
+        } catch (_detached) {
+          // 原生容器已解绑时仍须清理本页排队的回调。
+        }
+      }
+    }
+    // #endif
+    this.cancelChatScrollSettle();
+    this.cancelSettle();
+    if (this.jumpLatestCheckTimer != 0) clearTimeout(this.jumpLatestCheckTimer);
+    this.jumpLatestCheckTimer = 0;
     this.cancelChatWindowMeasure();
+    this.releasePrependAnchor();
+    this.releaseEntryBottomPin();
   }
   // #endif
 
   scheduleChatWindowMeasure(): void {
-    // #ifdef APP-IOS
+    // #ifdef APP
     if (this.windowMeasurePausedUntil > Date.now()) return;
     // #endif
     if (this.chatWindowLayoutTimer != 0 || !this.view.session.isChatActive()) return;
@@ -851,6 +886,12 @@ export class ChatTimeline {
   }
 
   // #ifdef APP
+  enteringLatest(next: ImRowWindow): boolean {
+    return !this.listSettled.value && next.end == this.messages.value.length && this.entryFollowLatest &&
+      !this.entryUserTouched && !this.unreadViewportRead && !this.unreadLocating &&
+      !this.jumpLocating && this.pendingJumpId.length == 0;
+  }
+
   // 首次贴底只挂载末尾一屏和向上滚动的缓冲，仍由原有窗口生成顶部等高占位。
   // 未测量前保守估计，避免把折叠长文当成多行，空系统消息不占预算。
   private initialTailStart(count: number): number {
@@ -870,6 +911,9 @@ export class ChatTimeline {
     // 缓存重进在首帧前落行，直接用已量到的列表视口（未测到则为整窗高度，已大于列表视口）；
     // 预算不再叠 1.25 倍缓冲，避免多挂几行拖慢缓存首屏，装不下时由下一拍测量再补行。
     if (this.entryFromCache.value) remaining = this.chatViewport;
+    // #ifdef APP-IOS
+    if (this.tailBuffered && !this.entryUserTouched && !this.chatRenderProtected.value) remaining = this.chatViewport * 2;
+    // #endif
     if (remaining <= 0) return 0;
     const rows = this.messages.value;
     while (start > 0 && remaining > 0) {
@@ -882,14 +926,24 @@ export class ChatTimeline {
         if (row.videoUrl.length > 0 && (row.msgType == "video" || row.msgType == "file")) {
           remaining -= this.chatRowOffsets.at(start + 1) - this.chatRowOffsets.at(start);
         } else if (row.msgType == "image" && row.imageUrl.length > 0) remaining -= pictureContentHeight(row, this.bubbleWidth.value) + 18;
-        else if (row.msgType == "location" && row.locationValid) remaining -= 96 + 18;
+        else if (row.msgType == "location" && row.locationValid) remaining -= 210;
         else if (row.imageAtts.length > 0) {
-          // 缓存首屏按纵排图片的总高度（含间距）、上下内边距 24 和行距 18 计入。
-          // 网络首屏仍保守估高，以便补齐尚未确定尺寸的内容。
-          const pictures = pictureContentHeight(row, this.bubbleWidth.value) + 42;
-          remaining -= this.entryFromCache.value ? pictures : Math.min(126, pictures);
+          // 已知尺寸的多图按纵排总高计算。旧消息缺尺寸时每张只计最小框高，
+          // 避免网络首屏把整组图片算作一行，连带挂载数屏不可见的图片。
+          const network = !this.entryFromCache.value;
+          const pictures = pictureContentHeight(row, this.bubbleWidth.value, network && row.imageAtts.length > 1) + 42;
+          remaining -= network && row.imageAtts.length == 1 ? Math.min(126, pictures) : pictures;
         } else if (row.videoUrl.length > 0 || row.imageUrl.length > 0) remaining -= 126;
         else if (row.msgType == "vote" && row.dataCard != null) remaining -= 144;
+        // #ifdef APP-HARMONY
+        else if (this.entryFromCache.value && !this.view.gestures.pullEntryDialog &&
+            (((row.msgType == "todo" || row.msgType == "schedule") && row.dataCard != null) ||
+              (row.msgType == "card" && row.cardTitle.length > 0) || row.msgType == "meeting_invite" ||
+              row.msgType == "merge_forward" || row.repoDocLinks.length > 0)) {
+          // 卡片正文可能为空，复用已建好的行索引并给未排版的行留余量。
+          remaining -= (this.chatRowOffsets.at(start + 1) - this.chatRowOffsets.at(start)) * 0.8;
+        }
+        // #endif
         else if (row.bodyText.length > 0) {
           // 长文本首屏不用按单行挂载十几条。折叠态只计最多四行，测量后仍可向上补行。
           let budget = 56 + Math.min(3, Math.floor(row.bodyText.length / 36)) * 18;
@@ -1725,7 +1779,12 @@ export class ChatTimeline {
     // 屏外末行可能拿到临时高度，不能用它阻塞首次补滚。
     if (anchor.top < viewport.top || anchor.top + anchor.height > viewport.top + viewport.height + 1) return "";
     // #ifdef APP-HARMONY
-    if (nodes != null && body.scrollHeight - body.scrollTop > viewport.height + 2) return "";
+    if (nodes != null && body.scrollHeight - body.scrollTop > viewport.height + 2) {
+      // 缓存首帧的 scrollTop 可能还停在 0。用同一棵树的起点与末端复核，
+      // 仍需下方末行真实排版才能显示，不能仅凭锚点提前揭幕。
+      const origin = nodes.get("chat-window-origin");
+      if (origin == null || body.scrollHeight - (viewport.top - origin.getBoundingClientRect().top) > viewport.height + 2) return "";
+    }
     // #endif
     const id = rows[rows.length - 1].msgId;
     const last = nodes != null ? nodes.get("msg-" + id) : uni.getElementById("msg-" + id);
@@ -2428,13 +2487,17 @@ export class ChatTimeline {
     const delta = this.chatLastScrollTop - previousTop;
     const elapsed = Math.max(8, now - this.chatLastScrollAt);
     // #ifdef APP-IOS
-    // 仅当视口约 120ms 就能滑过一屏时扩展折返缓冲。慢拖、贴底和静止都沿用原窗口。
-    this.rapidChatScroll = this.chatScrolling.value && elapsed <= 160 && Math.abs(delta) * 120 >= this.chatViewport * elapsed;
+    // 只在手势接管后扩展折返缓冲。首个事件也可能已经滑过一段较长的距离。
+    this.rapidChatScroll = this.entryUserTouched && (Math.abs(delta) >= this.chatViewport * 0.15 ||
+      (this.chatScrolling.value && elapsed <= 160 && Math.abs(delta) * 180 >= this.chatViewport * elapsed));
     // #endif
     // 按实际位移识别快滑，忽略程序化定位及首个没有速度样本的事件。
     if (!this.chatScrolling.value || elapsed > 160) this.chatScrollDirection = 0;
     else if (Math.abs(delta) * 400 >= this.chatViewport * elapsed) this.chatScrollDirection = delta < 0 ? -1 : 1;
     else if (delta * this.chatScrollDirection < 0) this.chatScrollDirection = 0;
+    // #ifdef APP-IOS
+    if (this.rapidChatScroll) this.chatScrollDirection = delta < 0 ? -1 : 1;
+    // #endif
     this.chatLastScrollAt = now;
     this.historyDiagnostics.scroll(now);
     if (this.chatScrolling.value != true) {

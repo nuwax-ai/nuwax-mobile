@@ -78,6 +78,7 @@ it("iOS 全屏视频或下拉层消费返回时保留测量，真正退栈时才
   const closePullEntryDialog = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
   const pauseChatWindowForBack = vi.fn();
   const session = new Session({ composer, gestures: { closePullEntryDialog }, timeline: { pauseChatWindowForBack } });
+  session.pageVisible = true;
   const back = () => session.onPageBackPress({ from: "navigateBack" });
   expect(back()).toBe(true);
   expect(back()).toBe(true);

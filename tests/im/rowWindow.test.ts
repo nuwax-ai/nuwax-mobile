@@ -118,6 +118,50 @@ describe("IM row windows", () => {
     }
   });
 
+  it("supports smaller HarmonyOS step without enlarging the window or churning more than 2 rows per step", () => {
+    const count = 200, row = 68, viewport = 800, total = count * row;
+    const compactCapacity = fixedImRowWindow(count, row, viewport, 0, true, 0, 2);
+    const defaultCompact = fixedImRowWindow(count, row, viewport, 0, true);
+    expect(compactCapacity.end - compactCapacity.start).toBeLessThanOrEqual(defaultCompact.end - defaultCompact.start);
+
+    let prev = fixedImRowWindow(count, row, viewport, 0, false, 0, 2);
+    for (let first = 0; first <= count - 12; first += 2) {
+      const offset = Math.min(first * row + 17, total - viewport);
+      const w = fixedImRowWindow(count, row, viewport, offset, false, 0, 2);
+      const d = fixedImRowWindow(count, row, viewport, offset, false);
+      expect(w.start * row).toBeLessThanOrEqual(offset);
+      expect(w.end * row).toBeGreaterThanOrEqual(offset + viewport);
+      expect(w.end - w.start).toBeLessThanOrEqual(d.end - d.start);
+      expect(spacerHeight(w.beforeStyle) + (w.end - w.start) * row + spacerHeight(w.afterStyle)).toBe(total);
+      expect(Math.abs(w.start - prev.start)).toBeLessThanOrEqual(2);
+      expect(Math.abs(w.end - prev.end)).toBeLessThanOrEqual(2);
+      prev = w;
+
+      const c = fixedImRowWindow(count, row, viewport, offset, true, 0, 2);
+      const dc = fixedImRowWindow(count, row, viewport, offset, true);
+      expect(c.end - c.start).toBe(compactCapacity.end - compactCapacity.start);
+      expect(c.end - c.start).toBeLessThanOrEqual(dc.end - dc.start);
+      expect(c.start * row).toBeLessThanOrEqual(offset);
+      expect(c.end * row).toBeGreaterThanOrEqual(offset + viewport);
+      expect(spacerHeight(c.beforeStyle) + (c.end - c.start) * row + spacerHeight(c.afterStyle)).toBe(total);
+    }
+  });
+
+  it("keeps iOS step=6 and one-screen extra buffer bounded and clears extra rows under pressure", () => {
+    const count = 500, row = 68, viewport = 800, total = count * row;
+    const extra = Math.ceil(viewport / row);
+    for (const first of [0, 20, 199, 210, 173, 495]) {
+      const offset = Math.min(first * row, total - viewport);
+      const w = fixedImRowWindow(count, row, viewport, offset, false, extra, 6);
+      expect(w.start * row).toBeLessThanOrEqual(Math.max(0, offset - Math.floor(1.5 * viewport)));
+      expect(w.end * row).toBeGreaterThanOrEqual(Math.min(total, offset + Math.floor(2.5 * viewport)));
+      expect(w.end - w.start).toBeLessThanOrEqual(60);
+      expect(spacerHeight(w.beforeStyle) + (w.end - w.start) * row + spacerHeight(w.afterStyle)).toBe(total);
+      expect(fixedImRowWindow(count, row, viewport, offset, true, extra, 6))
+        .toEqual(fixedImRowWindow(count, row, viewport, offset, true, 0, 6));
+    }
+  });
+
   it("keeps both sides of fast chat scrolls ready for a one-screen reversal", () => {
     const rows = new ImRowOffsets();
     rows.replace(Array.from({length: 200}, (_, n) => [66, 230, 92, 75][n % 4]));

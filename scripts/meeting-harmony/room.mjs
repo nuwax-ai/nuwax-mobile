@@ -52,7 +52,7 @@ export function createMeetingMedia(post, render) {
     const shared = remotes.find((participant) => participant.identity === shareHolder);
     const share = shared?.getTrackPublication(Track.Source.ScreenShare);
     const audioPublications = remotes.flatMap((participant) => [...participant.audioTrackPublications.values()]);
-    render(
+    const sharedReady = render(
       cameras,
       share?.track && !share.isMuted ? { participant: shared, track: share.track } : undefined,
       audioPublications.flatMap((publication) => publication.track ? [publication.track] : []),
@@ -69,7 +69,7 @@ export function createMeetingMedia(post, render) {
       raised: local.attributes.handRaised === '1', metadata: room.metadata || '',
       remoteSpeaker: room.activeSpeakers.find(participant => participant !== local)?.identity || '',
       videos: cameras.filter(({ participant }) => participant !== local).map(({ participant }) => participant.identity).join(','),
-      shared: !!share?.track && !share.isMuted, sharing: session.share?.published === true,
+      shared: sharedReady === true, sharing: session.share?.published === true,
       shareId: session.share?.shareId,
       captureAllowed, awaitingCapture,
     });
@@ -294,7 +294,11 @@ export function createMeetingMedia(post, render) {
     if (current) dispatch({ type: 'flip', id: current.id });
   }
 
-  return { dispatch, disconnect, startCapture, stageTap, switchCamera };
+  function refresh() {
+    if (current) update(current);
+  }
+
+  return { dispatch, disconnect, startCapture, stageTap, switchCamera, refresh };
 }
 
 export function meetingGridGeometry(count, preferredColumns) {
@@ -378,34 +382,18 @@ function mount() {
   let mainCamera = '';
   let sharedVisible = false;
   let balancedGridRows = 0;
-  let lastGridSizeTrace = '';
-  let lastLayoutTrace = '';
-  const traceStart = performance.now();
-  const traceStage = (message) => {
-    console.info(`[MeetingStageTrace] elapsed=${Math.round(performance.now() - traceStart)}ms ${message}`);
-  };
 
   function sizeBalancedGrid() {
     const width = balancedGridRows > 0 ? grid.clientWidth : 0;
-    // The native view is 1px wide while hidden. Recompute from the actual width when it is shown.
     const rowHeight = width > 30 ? Math.floor((width - 30) / 2) : 0;
     const verticalPadding = presentation.paged === true ? 58 : 20;
     grid.style.flex = rowHeight > 0 ? '0 0 auto' : '';
     grid.style.height = rowHeight > 0 ? `${balancedGridRows * rowHeight + (balancedGridRows - 1) * 10 + verticalPadding}px` : '';
     grid.style.margin = rowHeight > 0 ? 'auto 0' : '';
-    const trace = `grid_size width=${width} rows=${balancedGridRows} rowHeight=${rowHeight} height=${grid.style.height || 'auto'}`;
-    if (trace !== lastGridSizeTrace) {
-      lastGridSizeTrace = trace;
-      traceStage(trace);
-    }
   }
 
   if (typeof ResizeObserver === 'function') {
-    new ResizeObserver(([entry]) => {
-      const { width, height } = entry.contentRect;
-      traceStage(`stage_size width=${Math.round(width)} height=${Math.round(height)}`);
-      sizeBalancedGrid();
-    }).observe(stage);
+    new ResizeObserver(sizeBalancedGrid).observe(stage);
   } else {
     window.addEventListener('resize', sizeBalancedGrid);
   }
@@ -479,13 +467,12 @@ function mount() {
 
   function render(nextCameras, nextShared, audio, request, remoteAudioMuted = false) {
     cameras = nextCameras;
-    shared = nextShared;
     capture = request;
     actions.hidden = !request;
     confirm.textContent = request?.label || '';
     cancel.textContent = request?.cancel || '';
     const visible = new Set([
-      ...cameras.map(({ track }) => track), ...audio, ...(shared ? [shared.track] : []),
+      ...cameras.map(({ track }) => track), ...audio, ...(nextShared ? [nextShared.track] : []),
     ]);
     for (const [track, node] of tracks) {
       if (visible.has(track)) continue;
@@ -518,17 +505,13 @@ function mount() {
           });
         }
         if (track.source === Track.Source.ScreenShare) {
-          traceStage('share_attached');
+          // Keep the pending video laid out so LiveKit adaptive stream can deliver a frame.
+          element.classList.add('share-pending');
           media.addEventListener('loadeddata', () => {
-            if (!tracks.has(track)) return;
-            traceStage(`share_loaded_data width=${media.videoWidth} height=${media.videoHeight}`);
+            if (tracks.get(track)?.media !== media) return;
+            element.classList.remove('share-pending');
+            mediaRoom.refresh();
           }, { once: true });
-          if (typeof media.requestVideoFrameCallback === 'function') {
-            media.requestVideoFrameCallback((_now, frame) => {
-              if (!tracks.has(track)) return;
-              traceStage(`share_first_frame width=${frame.width} height=${frame.height}`);
-            });
-          }
         }
         track.attach(media);
         container.append(element);
@@ -537,13 +520,16 @@ function mount() {
     }
     cameras.forEach(({ participant, track }) => attach(track, grid, participant));
     // Keep the same ArkWeb video in the grid when its card expands to fullscreen.
-    if (shared) attach(shared.track, grid, shared.participant);
+    if (nextShared) attach(nextShared.track, grid, nextShared.participant);
+    const shareCard = nextShared && tracks.get(nextShared.track);
+    shared = shareCard && !shareCard.element.classList.contains('share-pending') ? nextShared : undefined;
     audio.forEach((track) => attach(track, stage, undefined));
     for (const track of audio) {
       const node = tracks.get(track);
       if (node) node.media.muted = remoteAudioMuted;
     }
     renderLayout();
+    return !!shared;
   }
 
   function renderLayout() {
@@ -661,12 +647,6 @@ function mount() {
     stage.classList.toggle('solo', layout.members.size <= 1);
     stage.classList.toggle('focused', presentation.focused === true);
     stage.classList.toggle('paged', !layout.sharedVisible && presentation.paged === true);
-    const mode = ['grid', 'speaker', 'topThumbs', 'sideThumbs'].includes(layout.mode) ? layout.mode : 'other';
-    const trace = `layout mode=${mode} fullscreen=${fullscreen} focused=${presentation.focused === true} shared=${Boolean(shared)} sharedInGrid=${layout.sharedInGrid} cells=${activeKeys.length} columns=${geometry.columns}`;
-    if (trace !== lastLayoutTrace) {
-      lastLayoutTrace = trace;
-      traceStage(trace);
-    }
   }
 
   const mediaRoom = createMeetingMedia((event) => window.NuwaxMeeting?.postMessage(JSON.stringify(event)), render);

@@ -2449,3 +2449,25 @@ it('未展开的引用和撤回通知不会把已删除内容补回旧快照', (
   push(11, { msgStatus: 2 });
   expect(c.getCachedChatRecords('a', 11)).toEqual([msg(10)]);
 });
+
+it('鸿蒙缓存末窗按日程卡预算挂载，贴底前不读临时行高，揭幕后再测量', () => {
+  vi.useFakeTimers();
+  try {
+    const { timeline } = firstPageFixture('APP-HARMONY', 640);
+    timeline.entryFromCache.value = true;
+    timeline.messages.value = Array.from({ length: 40 }, (_, i) => Object.assign(new ImMsgRow(), {
+      msgId: String(i + 1), msgType: 'schedule', dataCard: { dataId: String(i + 1) },
+    }));
+    timeline.putChatAnchorInWindow('chat-bottom');
+    const { start, end } = timeline.chatRenderWindow.value;
+    expect(end).toBe(40);
+    expect(end - start).toBe(Math.ceil(timeline.chatViewport / 184));
+    const measure = vi.spyOn(timeline.viewport, 'measureWindow').mockReturnValue(false);
+    timeline.measureChatWindow();
+    expect(measure).not.toHaveBeenCalled();
+    timeline.revealChatList('scroll');
+    vi.advanceTimersByTime(100);
+    expect(measure).toHaveBeenCalledTimes(1);
+    timeline.scheduler.reset();
+  } finally { vi.useRealTimers(); }
+});

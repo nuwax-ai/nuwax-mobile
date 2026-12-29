@@ -106,6 +106,21 @@ enum NuwaxVoipClientPolicy {
     static func canRunAudio(state: String?, outgoing: Bool, terminal: Bool, active: Bool, paused: Bool, interrupted: Bool) -> Bool {
         active && !paused && !interrupted && NuwaxVoipCallPolicy.mayActivateAudio(state: state, outgoing: outgoing, terminal: terminal)
     }
+
+    // The UI can deliver an older play command after the peer has already joined.
+    static func canPlayRingback(call: [String: Any], userID: String, deviceID: String, now: Double,
+                                peerReady: Bool, routePending: Bool) -> Bool {
+        !peerReady && !routePending && call["state"] as? String == "ringing" &&
+            call["callerId"] as? String == userID && call["callerDeviceId"] as? String == deviceID &&
+            (call["expiresAt"] as? Double ?? 0) > now
+    }
+
+    // A newly connected headset takes precedence over a previous built-in choice.
+    static func routeAfterAudioRepair(chosen: String?, externalOutput: Bool, availableInputs: [String]) -> String? {
+        guard let chosen, !externalOutput else { return nil }
+        if chosen == "speaker" || chosen == "earpiece" { return chosen }
+        return availableInputs.contains(chosen) ? chosen : nil
+    }
 }
 
 /// Repeated reconnect callbacks cannot extend the original deadline.

@@ -271,8 +271,8 @@ export function appendScheduleItems(existing: ScheduleItem[], incoming: Schedule
   return merged;
 }
 
-/** 每页条数（与待办列表分页一致）。 */
-export const SCHEDULE_PAGE_SIZE = 10;
+/** 日程列表单次请求条数；时间范围内超过该条数时自动继续拉取下一页。 */
+export const SCHEDULE_PAGE_SIZE = 300;
 
 /** 一页日程查询结果：items 为折好的日历条目，page 为当前页码，hasMore 表示是否还有下一页。 */
 export class SchedulePageResult {
@@ -315,10 +315,10 @@ function pageHasMore(obj: UTSJSONObject, page: number, rowCount: number): boolea
 }
 
 /**
- * 拉取我的工作日程指定页：我创建的 + 我参与的，由服务端合并去重（自己创建且参与的只返回一次）。
+ * 拉取我的工作日程：我创建的 + 我参与的，由服务端合并去重（自己创建且参与的只返回一次）。
  * beginDate、endDate 为 yyyy-mm-dd，请求里补成当天的起止时间。
  * groupConvId 非空表示日程页由群进入，按来源群过滤（int64 十进制字符串）。
- * 接口为分页结构（{queryFilter,current,pageSize} → SuperPage），调用方按页追加实现加载更多。
+ * 每页 300 条；接口返回该时间范围内还有下一页时自动继续查询，直到没有下一页后一次性返回。
  * 失败时返回 null，并提示一次。
  */
 export async function fetchMySchedulePage(beginDate: string, endDate: string, groupConvId: string = "", current: number = 1): Promise<SchedulePageResult | null> {
@@ -343,22 +343,33 @@ export async function fetchMySchedulePage(beginDate: string, endDate: string, gr
   }
   const pageQuery = new CalendarEventPageQueryReq();
   pageQuery.queryFilter = query;
-  pageQuery.current = page;
   pageQuery.pageSize = SCHEDULE_PAGE_SIZE;
   try {
-    const res = await apiCalendarListMyCreatedAndParticipated(pageQuery);
-    if (apiResCode(res) != SUCCESS_CODE) {
-      noteFailure();
-      return null;
+    const allRecords = [] as UTSJSONObject[];
+    let nextPage = page;
+    let hasMore = true;
+    while (hasMore) {
+      pageQuery.current = nextPage;
+      const res = await apiCalendarListMyCreatedAndParticipated(pageQuery);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        noteFailure();
+        return null;
+      }
+      const pageObj = asObject(apiResData<any>(res));
+      if (pageObj == null) {
+        break;
+      }
+      const records = asRecordList(pageObj["records"]);
+      for (let i = 0; i < records.length; i++) {
+        allRecords.push(records[i]);
+      }
+      hasMore = pageHasMore(pageObj, nextPage, records.length);
+      nextPage = nextPage + 1;
     }
-    const pageObj = asObject(apiResData<any>(res));
     const result = new SchedulePageResult();
     result.page = page;
-    if (pageObj != null) {
-      const records = asRecordList(pageObj["records"]);
-      result.items = mapRecords(records, begin, end);
-      result.hasMore = pageHasMore(pageObj, page, records.length);
-    }
+    result.items = mapRecords(allRecords, begin, end);
+    result.hasMore = false;
     scheduleItemsCache.set(cacheKey, result);
     return result;
   } catch (_error) {

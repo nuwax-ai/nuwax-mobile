@@ -14,6 +14,12 @@ function nativeStage() {
     release: vi.fn(async (_owner: string) => {}),
     acceptsNotification: vi.fn((_want: unknown) => false),
   };
+  const callSession = {
+    activate: vi.fn(async () => {}),
+    setAVCallState: vi.fn(async (_state: { state: number; muted: boolean }) => {}),
+    destroy: vi.fn(async () => {}),
+  };
+  const createCallSession = vi.fn(async () => callSession);
   const nativeAudio = {
     enabled: false,
     available: vi.fn(() => nativeAudio.enabled),
@@ -21,6 +27,8 @@ function nativeStage() {
       _event: (generation: number, event: string) => void) => {}),
     stop: vi.fn(async () => {}),
     mute: vi.fn((_muted: boolean) => {}),
+    prepareMicrophone: vi.fn((_generation: number, _needed: () => boolean) => {}),
+    releaseMicrophone: vi.fn((_generation: number) => {}),
     setRemoteAudioMuted: vi.fn((_muted: boolean) => {}),
   };
   const permissions = {
@@ -71,6 +79,7 @@ function nativeStage() {
     buildMeetingStage: vi.fn(),
     EntryVoipBackgroundTask: task,
     MeetingNativeAudio: nativeAudio,
+    avSession: { createAVSession: createCallSession, CallState: { CALL_STATE_ACTIVE: 2 } },
     PiPWindow: { PiPTemplateType: { VIDEO_MEETING: 2 } },
     HarmonyVideoPiP: class {
       setEnabled = vi.fn();
@@ -100,7 +109,8 @@ function nativeStage() {
     clearTimeout(id: number) { timers.delete(id); },
   });
   const session = vm.runInContext(stripTypeScriptTypes(hostSource) + '\nMeetingStageSession;', context);
-  return { session, stages, request, destroy, timers, task, nativeAudio, permissions, routing, audioSession };
+  return { session, stages, request, destroy, timers, task, nativeAudio, permissions, routing, audioSession,
+    callSession, createCallSession };
 }
 
 describe('Harmony meeting native stage', () => {
@@ -254,6 +264,37 @@ describe('Harmony meeting share lease', () => {
 });
 
 describe('Harmony meeting background lifecycle', () => {
+  it('activates one call AVSession before lock and keeps it through both audio handoffs', async () => {
+    const { session, nativeAudio, callSession, createCallSession } = connectedStage();
+    const { host, id } = session;
+    nativeAudio.enabled = true;
+    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
+    await settle();
+    expect(createCallSession).toHaveBeenCalledWith(expect.anything(), 'nuwax-meeting', 'voice_call');
+    expect(callSession.activate).toHaveBeenCalledOnce();
+    expect(callSession.setAVCallState).toHaveBeenLastCalledWith({ state: 2, muted: false });
+    expect(nativeAudio.prepareMicrophone).toHaveBeenCalledWith(id, expect.any(Function));
+    expect(nativeAudio.prepareMicrophone.mock.lastCall?.[1]()).toBe(true);
+
+    session.setAppForeground(false);
+    await settle();
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    await settle();
+    expect(nativeAudio.start).toHaveBeenCalledWith(id, 'wss://room.test', 'seat-token', true, expect.any(Function));
+    expect(callSession.destroy).not.toHaveBeenCalled();
+
+    session.setAppForeground(true);
+    await settle();
+    session.receive({ type: 'state', id, connection: 'connected', mic: false, micAllowed: true });
+    await settle();
+    expect(createCallSession).toHaveBeenCalledOnce();
+    expect(callSession.destroy).not.toHaveBeenCalled();
+    void session.disconnect();
+    await settle();
+    expect(callSession.destroy).toHaveBeenCalledOnce();
+    expect(nativeAudio.releaseMicrophone).toHaveBeenCalledWith(id);
+  });
+
   it('hands the same meeting seat to native audio in background and restores ArkWeb in foreground', async () => {
     const { session, nativeAudio } = connectedStage();
     const host = session.host;
@@ -285,6 +326,32 @@ describe('Harmony meeting background lifecycle', () => {
     expect(commands.some((command: string) => command.includes('"type":"mic"') && command.includes('"on":true'))).toBe(true);
     expect(commands.some((command: string) => command.includes('"type":"camera"') && command.includes('"on":true'))).toBe(true);
   });
+
+  it.each([true, false])('respects foreground microphone publish permission (%s) after native capture fails',
+    async (micAllowed) => {
+      const { session, nativeAudio } = connectedStage();
+      const { host, id } = session;
+      nativeAudio.enabled = true;
+      nativeAudio.start.mockImplementation(async (generation, _url, _token, _mic, event) => {
+        event(generation, 'mic_failed');
+      });
+      session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
+      session.setAppForeground(false);
+      await settle();
+      host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+      await settle();
+      expect(session.mic).toBe(false);
+      expect(session.isConnected()).toBe(true);
+
+      session.setAppForeground(true);
+      await settle();
+      host.controller.runJavaScript.mockClear();
+      session.receive({ type: 'state', id, connection: 'connected', mic: false, micAllowed });
+      await settle();
+      const commands = host.controller.runJavaScript.mock.calls.map((call: string[]) => call[0]);
+      expect(commands.some((command: string) => command.includes('"type":"mic"') &&
+        command.includes('"on":true'))).toBe(micAllowed);
+    });
 
 });
 

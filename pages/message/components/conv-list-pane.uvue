@@ -50,8 +50,13 @@
         <text class="im-state__text">{{ failed ? t("Mobile.Message.loadFailed") : t("Mobile.Message.emptyMessages") }}</text>
       </view>
       <template v-else>
+        <!-- #ifdef APP-ANDROID || APP-HARMONY -->
+        <nuwax-fixed-list :count="totalRows" :item-height="convRowHeight">
+        <!-- #endif -->
+        <!-- #ifndef APP-ANDROID || APP-HARMONY -->
         <view :style="rowWindow.beforeStyle" />
-        <view v-for="(conv, index) in visibleConversations" :key="conversationSlotKey(conv.convId)">
+        <!-- #endif -->
+        <view v-for="(conv, index) in visibleConversations" :key="slotKey(conv.convId, index)" :style="slotStyle(index)">
           <view
             :id="`row-${conv.convId}`"
             class="chat-item"
@@ -70,7 +75,8 @@
             <view class="chat-item__row">
               <conv-row-item
                 :conv="conv"
-                :avatar-active="pageActive && avatarInWindow(rowWindow.start + index)"
+                :avatar-active="pageActive"
+                :row-index="slotIndex(index)"
                 @avatar-loaded="emitAvatarLoaded(conv)"
                 @avatar-error="emitAvatarError(conv)"
               />
@@ -78,7 +84,12 @@
             <view class="chat-item__divider"></view>
           </view>
         </view>
+        <!-- #ifndef APP-ANDROID || APP-HARMONY -->
         <view :style="rowWindow.afterStyle" />
+        <!-- #endif -->
+        <!-- #ifdef APP-ANDROID || APP-HARMONY -->
+        </nuwax-fixed-list>
+        <!-- #endif -->
         <view v-if="loadingMore" class="im-foot">
           <text class="im-foot__text">{{ t("Mobile.Page.loadingMore") }}</text>
         </view>
@@ -91,7 +102,9 @@
   // #ifdef APP-IOS
   import { IosScrollGesture } from "@/utils/diagnostics/iosScrollGesture";
   // #endif
-  import { computed, getCurrentInstance, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+  import NuwaxFixedList from "@/uni_modules/nuwax-virtual-list/components/nuwax-fixed-list/nuwax-fixed-list.uvue";
+  import { FixedListController, VisibleRange } from "@/uni_modules/nuwax-virtual-list/core/controller";
+  import { provide, computed, getCurrentInstance, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
   // #ifdef APP
   import { appBackgroundRevision, appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
   import { MESSAGE_SHELL_OWNER } from "@/utils/diagnostics/messageNavigation";
@@ -143,6 +156,7 @@
     defineProps<{
       instanceId: string;
       conversations: ImConvRow[];
+      appendRevision: number;
       pageActive: boolean;
       loading: boolean;
       failed: boolean;
@@ -160,6 +174,7 @@
     {
       instanceId: "",
       conversations: [] as ImConvRow[],
+      appendRevision: 0,
       pageActive: true,
       loading: false,
       failed: false,
@@ -178,7 +193,7 @@
   // 页面重建时旧、新列表可能同时存在；原生定位和清理必须指向各自的实例。
   const conversationScrollId = "partner-conv-scroll-" + props.instanceId;
   const componentInstance = getCurrentInstance();
-  useReleaseDetachedDom("im-conv-window-origin");
+
   /**
    * 长按操作浮层打开时是否用 direction='none' 锁住列表滚动。
    * ★鸿蒙关掉：App 平台 scroll-view 不支持运行期切换滚动方向，鸿蒙实测把
@@ -201,30 +216,73 @@
   const viewportHeight = uni.getWindowInfo().windowHeight;
   // 一页 50 行，最远提前半页预取，避免大屏持续触发翻页。
   const CONV_PREFETCH_THRESHOLD_PX = Math.min(25 * convRowHeight, Math.max(800, Math.ceil(viewportHeight * 1.75)));
+  const fixed = new FixedListController(convRowHeight, viewportHeight, Math.ceil(viewportHeight / convRowHeight * 0.75));
   const avatarFirst = ref<number>(0);
   const avatarRows = ref<number>(Math.ceil(viewportHeight / convRowHeight) + 1);
-  function avatarInWindow(index: number): boolean {
-    return index >= avatarFirst.value - CONV_AVATAR_MARGIN &&
-      index < avatarFirst.value + avatarRows.value + CONV_AVATAR_MARGIN;
+  const activeRows = new VisibleRange();
+  provide("conversationActiveRows", activeRows);
+  function updateActiveRows(): void {
+    const first = avatarFirst.value;
+    activeRows.update(first - CONV_AVATAR_MARGIN, first + avatarRows.value + CONV_AVATAR_MARGIN);
   }
+  updateActiveRows();
+  const totalRows = ref<number>(props.conversations.length);
+  onUnmounted((): void => { fixed.cancel(); });
   // 只在原有滚动、刷新和定位时读取压力状态，后台收到内存告警不额外触发渲染。
   function conversationWindow(count: number, offset: number): ImRowWindow {
     let compact = false;
     // #ifdef APP-HARMONY
     compact = chatForegroundPressure.value;
     // #endif
+    // #ifdef APP-ANDROID || APP-HARMONY
+    return fixed.range(count, offset, compact);
+    // #endif
+    // #ifndef APP-ANDROID || APP-HARMONY
     return fixedImRowWindow(count, convRowHeight, viewportHeight, offset, compact);
+    // #endif
   }
   const rowWindow = ref<ImRowWindow>(conversationWindow(props.conversations.length, 0));
-  const visibleConversations = computed<ImConvRow[]>((): ImConvRow[] =>
-    props.conversations.slice(rowWindow.value.start, rowWindow.value.end));
+  // 只在壳层增删时扫描。行内部 v-if 由单根的行组件跟踪。
+  useReleaseDetachedDom("im-conv-window-origin", (): string =>
+    (rowWindow.value.end - rowWindow.value.start).toString() + ":" + props.loading + ":" + props.loadingMore);
+  function slotIndex(slot: number): number {
+    // #ifdef APP-ANDROID || APP-HARMONY
+    return fixed.index(rowWindow.value, slot);
+    // #endif
+    // #ifndef APP-ANDROID || APP-HARMONY
+    return rowWindow.value.start + slot;
+    // #endif
+  }
+  function slotStyle(slot: number): string {
+    // #ifdef APP-ANDROID || APP-HARMONY
+    return fixed.style(slotIndex(slot));
+    // #endif
+    // #ifndef APP-ANDROID || APP-HARMONY
+    return "";
+    // #endif
+  }
+  const visibleConversations = computed<ImConvRow[]>((): ImConvRow[] => {
+    const visible: ImConvRow[] = [];
+    const count = rowWindow.value.end - rowWindow.value.start;
+    for (let i = 0; i < count; i++) {
+      const index = slotIndex(i);
+      if (index < props.conversations.length) visible.push(props.conversations[index]);
+    }
+    return visible;
+  });
+  // #ifndef APP-ANDROID || APP-HARMONY
   const conversationSlots = new ImRowSlots();
   const visibleConversationSlots = computed<Map<string, number>>((): Map<string, number> =>
     conversationSlots.assign(visibleConversations.value.map((row: ImConvRow): string => row.convId)));
-
-  function conversationSlotKey(convId: string): string {
+  // #endif
+  function slotKey(convId: string, index: number): string {
+    // #ifdef APP-ANDROID || APP-HARMONY
+    return "slot-" + index;
+    // #endif
+    // #ifndef APP-ANDROID || APP-HARMONY
     const slot = visibleConversationSlots.value.get(convId);
     return slot == null ? "conversation-" + convId : "slot-" + slot;
+    // #endif
   }
 
   const renderedScrollAnchor = ref<string>("");
@@ -233,6 +291,7 @@
   function updateRowWindow(offset: number): void {
     const count = props.conversations.length;
     avatarFirst.value = Math.floor(offset / convRowHeight);
+    updateActiveRows();
     const next = conversationWindow(count, offset);
     const previous = rowWindow.value;
     if (next.start == previous.start && next.end == previous.end && next.afterStyle == previous.afterStyle) return;
@@ -242,14 +301,7 @@
 
   const requestedScrollTop = ref<number>(0);
 
-  function restoreConversationWindow(current: ImConvRow[], previous: ImConvRow[]): void {
-    const oldOffset = paneScrollTop;
-    const target = refreshedConversationOffset(previous, current, oldOffset, convRowHeight);
-    updateRowWindow(target);
-    if (target == oldOffset) return;
-    renderedScrollAnchor.value = "";
-    paneScrollTop = target;
-    emit("window-restored", avatarFirst.value);
+  function setScrollOffset(target: number, oldOffset: number): void {
     if (requestedScrollTop.value != target) {
       requestedScrollTop.value = target;
     } else {
@@ -258,18 +310,41 @@
       nextTick((): void => { if (paneScrollTop == target) requestedScrollTop.value = target; });
     }
   }
+  function restoreConversationWindow(current: ImConvRow[], previous: ImConvRow[]): void {
+    totalRows.value = current.length;
+    const oldOffset = paneScrollTop;
+    const target = refreshedConversationOffset(previous, current, oldOffset, convRowHeight);
+    updateRowWindow(target);
+    if (target == oldOffset) return;
+    renderedScrollAnchor.value = "";
+    paneScrollTop = target;
+    emit("window-restored", avatarFirst.value);
+    setScrollOffset(target, oldOffset);
+  }
   watch((): ImConvRow[] => props.conversations, restoreConversationWindow);
+  watch((): number => props.appendRevision, (): void => {
+    totalRows.value = props.conversations.length;
+    updateRowWindow(paneScrollTop);
+  });
   watch((): string => props.scrollAnchor, (anchor: string): void => {
     renderedScrollAnchor.value = "";
     if (anchor.length == 0) return;
     const index = props.conversations.findIndex((row: ImConvRow): boolean => "row-" + row.convId == anchor);
     if (index < 0) return;
+    fixed.cancel();
+    const previousOffset = paneScrollTop;
     paneScrollTop = index * convRowHeight;
     updateRowWindow(paneScrollTop);
     emit("window-restored", avatarFirst.value);
+    // transform 不改变布局坐标，原生端直接按行高定位。
+    // #ifdef APP-ANDROID || APP-HARMONY
+    setScrollOffset(paneScrollTop, previousOffset);
+    // #endif
+    // #ifndef APP-ANDROID || APP-HARMONY
     nextTick((): void => {
       if (props.scrollAnchor == anchor) renderedScrollAnchor.value = anchor;
     });
+    // #endif
   });
 
   let pullCandidate = false;
@@ -331,6 +406,7 @@
       const count = Math.ceil(sample.height / convRowHeight) + 1;
       if (avatarRows.value != count) {
         avatarRows.value = count;
+        updateActiveRows();
         emit("viewport-rows", count);
       }
     }
@@ -567,7 +643,7 @@
     // #endif
     const e = eventValue as UniScrollEvent;
     paneScrollTop = Math.max(0, e.detail.scrollTop);
-    updateRowWindow(paneScrollTop);
+    fixed.schedule((): void => { updateRowWindow(paneScrollTop); });
     emit("scroll", Math.floor(paneScrollTop / convRowHeight));
   }
 

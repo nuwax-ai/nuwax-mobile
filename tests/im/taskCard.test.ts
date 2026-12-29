@@ -202,3 +202,16 @@ it("任务状态事件只更新对应任务，并兼容缺省状态", async () =
   expect(taskStatusFromEvent({ eventType: "chat_finished", payload: { conversationId: "999" } }, "1696763")).toBe("");
   expect(taskStatusFromEvent({ eventType: "vote_changed", payload: { conversationId: "1696763" } }, "1696763")).toBe("");
 });
+
+it("静默刷新临时失败保留快照，明确无权后撤销并停止复用旧列表", async () => {
+  const [link] = parseImTaskLinks("/home/chat/80000/90000");
+  const revoked = vi.fn();
+  state.request.mockReset().mockResolvedValueOnce({ code: "0000", data: [{ id: 80000, agentId: 90000, topic: "历史任务" }] })
+    .mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ code: "403" }).mockResolvedValueOnce({ code: "403" });
+  expect((await loadImTaskCard(link))?.title).toBe("历史任务");
+  expect(await loadImTaskCard(link, true, revoked)).toBeNull();
+  expect(revoked).not.toHaveBeenCalled();
+  expect(await loadImTaskCard(link, true, revoked)).toBeNull();
+  expect(revoked).toHaveBeenCalledOnce();
+  expect(await loadImTaskCard(link)).toBeNull();
+});

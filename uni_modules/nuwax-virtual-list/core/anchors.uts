@@ -1,0 +1,172 @@
+import { preserveImPrependAnchor } from "./scroll-anchor";
+import type { ListViewport } from "./viewport";
+import type { DynamicListController } from "./window";
+
+type Cleanup = () => void;
+type Schedule = (run: Cleanup, delay: number) => void;
+
+/** 一个滚动容器只允许一个补偿目标。前插优先于换窗和异步内容回填。 */
+export class ListAnchors {
+  private viewport: ListViewport;
+  private layout: DynamicListController;
+  private root: () => UniElement | null;
+  private origin: () => number;
+  private valid: () => boolean;
+  private scroll: (offset: number) => void;
+  private later: Schedule;
+  private expansion: Cleanup | null = null;
+  private prepend: Cleanup | null = null;
+  private content: Cleanup | null = null;
+  private afterContent: Cleanup | null = null;
+  revision = 0;
+
+  constructor(viewport: ListViewport, layout: DynamicListController, root: () => UniElement | null,
+    origin: () => number, valid: () => boolean, scroll: (offset: number) => void, later: Schedule) {
+    this.viewport = viewport;
+    this.layout = layout;
+    this.root = root;
+    this.origin = origin;
+    this.valid = valid;
+    this.scroll = scroll;
+    this.later = later;
+  }
+
+  releaseExpansion(): void {
+    const cancel = this.expansion;
+    this.expansion = null;
+    cancel?.();
+  }
+
+  cancelContent(): void {
+    this.afterContent = null;
+    const cancel = this.content;
+    this.content = null;
+    cancel?.();
+  }
+
+  cancel(): void {
+    this.revision++;
+    this.cancelContent();
+    this.releaseExpansion();
+    const cancel = this.prepend;
+    this.prepend = null;
+    cancel?.();
+  }
+
+  hasPrepend(): boolean { return this.prepend != null; }
+
+  expand(id: string): void {
+    if (this.hasPrepend()) return;
+    this.releaseExpansion();
+    this.cancelContent();
+    this.expansion = preserveImPrependAnchor(this.viewport.bodyId, id, (_reason: string): void => { this.expansion = null; });
+  }
+
+  recheck(run: Cleanup): void {
+    const revision = this.revision;
+    const correct = (): void => {
+      if (revision == this.revision && this.valid()) run();
+    };
+    this.later(correct, 32);
+    this.later(correct, 220);
+  }
+
+  // #ifdef APP-HARMONY
+  // 缓存首屏只有末窗已挂载，顶部是虚拟占位。与锚点同帧给出末端坐标，
+  // 避免原生布局尚未注册 scroll-into-view 目标时露出整屏占位。
+  primeTail(start: number, count: number, viewport: number): void {
+    if (start <= 0 || start >= count || this.hasPrepend()) return;
+    const bottom = this.layout.offsets.at(count);
+    if (bottom > 0) this.scroll(Math.ceil(bottom + Math.max(0, viewport)));
+  }
+
+  // 预定位可能早于原生滚动范围就绪。仅在整屏都是顶部占位时补一次。
+  confirmTail(start: number): void {
+    if (start <= 0 || this.hasPrepend()) return;
+    const root = this.root();
+    if (root == null || !root.isConnected) return;
+    const body = root.parentElement;
+    if (body == null || !body.isConnected || body.getAttribute("id") != this.viewport.bodyId) return;
+    const height = body.getBoundingClientRect().height;
+    if (height <= 0 || this.layout.offsets.at(start) < body.scrollTop + height) return;
+    const target = Math.ceil(Math.max(root.getBoundingClientRect().height, body.scrollHeight));
+    if (target > height) body.scrollTo(0, target);
+  }
+
+  // 鸿蒙通过 scroll-top 先预补前插距离，再按同一布局中的位置差校准。
+  private capture(anchor: string, target: string, nodes: Map<string, UniElement> | null,
+    divider: ((index: number) => number) | null): Cleanup | null {
+    const view = this.viewport;
+    const body = view.element(nodes, view.bodyId);
+    const node = view.element(nodes, target);
+    if (body == null || node == null) return null;
+    const rect = body.getBoundingClientRect();
+    const row = node.getBoundingClientRect();
+    const top = row.top - rect.top;
+    if (rect.height <= 0 || row.height <= 0 || top >= rect.height || top + row.height <= 0) return null;
+    const revision = ++this.revision;
+    return (): void => {
+      const index = this.layout.indices.get(anchor.substring(view.rowPrefix.length));
+      if (index == null || revision != this.revision) return;
+      if (divider != null) {
+        const chrome = target != anchor ? divider(index) : 0;
+        this.scroll(Math.max(0, this.origin() + this.layout.offsets.at(index) + chrome - top));
+      }
+      this.recheck((): void => {
+        const current = view.read(this.root(), true, anchor);
+        if (nodes != null && (current == null || current.get(view.bodyId) !== body)) return;
+        const element = view.element(current, target);
+        const origin = view.element(current, view.originId);
+        if (element == null || origin == null) return;
+        const now = element.getBoundingClientRect();
+        if (now.height <= 0 || Math.abs(now.top - body.getBoundingClientRect().top - top) < 2) return;
+        const offset = this.origin() + now.top - origin.getBoundingClientRect().top - top;
+        if (Number.isFinite(offset) && offset >= 0) this.scroll(offset);
+      });
+    };
+  }
+  // #endif
+
+  beforeContent(anchor: string): void {
+    if (this.hasPrepend()) return;
+    this.cancelContent();
+    // #ifdef APP-ANDROID
+    if (this.expansion == null) this.content = preserveImPrependAnchor(this.viewport.bodyId, anchor, null);
+    // #endif
+    // #ifdef APP-HARMONY
+    this.afterContent = this.capture(anchor, anchor, this.viewport.read(this.root(), true, anchor), null);
+    // #endif
+  }
+
+  afterCommit(): void {
+    const restore = this.afterContent;
+    this.afterContent = null;
+    restore?.();
+  }
+
+  beforePrepend(anchor: string, divider: (index: number) => number,
+    done: ((reason: string) => void) | null, fallback: () => void): Cleanup | null {
+    this.cancel();
+    try {
+      const view = this.viewport;
+      const nodes = view.read(this.root(), true, anchor);
+      const content = view.contentPrefix + anchor;
+      const target = view.element(nodes, content) == null ? anchor : content;
+      this.prepend = preserveImPrependAnchor(view.bodyId, target, (reason: string): void => {
+        // 原生守卫会自行到期。到期后允许后续卡片回填重新捕获阅读位置。
+        this.prepend = null;
+        done?.(reason);
+      });
+      // #ifdef APP-HARMONY
+      if (this.prepend == null) {
+        const restore = this.capture(anchor, target, nodes, divider);
+        if (restore != null) return restore;
+      }
+      // #endif
+    } catch (_error) {
+      this.prepend = null;
+    }
+    if (this.prepend == null) fallback();
+    return null;
+  }
+}

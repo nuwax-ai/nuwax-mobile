@@ -180,14 +180,18 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("finishes cached image paints
         chatWorkStage: () => "visible", updateChatWindow,
       },
     });
+    const touched = vi.fn(), unrelated = vi.fn();
+    media.rowSignals.bind("photo", touched);
+    media.rowSignals.bind("other", unrelated);
     media.handleImageRenderLoaded(row);
     media.handleAttImageRenderLoaded(row, attachment);
     expect(row.imageLoaded).toBe(true);
     expect(attachment.loaded).toBe(true);
-    expect(media.chatMediaRevision.value).toBe(0);
+    expect(touched).not.toHaveBeenCalled();
     vi.advanceTimersByTime(50);
     expect([row.imageLoading, attachment.imageLoading]).toEqual([false, false]);
-    if (platform === "APP-ANDROID") expect(media.chatMediaRevision.value).toBe(1);
+    if (platform === "APP-ANDROID") expect(touched).toHaveBeenCalledTimes(1);
+    expect(unrelated).not.toHaveBeenCalled();
     expect(updateChatWindow).not.toHaveBeenCalled();
 
     row.imageLoaded = false;

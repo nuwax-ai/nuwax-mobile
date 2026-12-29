@@ -1,0 +1,195 @@
+/** 同一命名空间的有界快照。owner 由宿主提供，不能使用 token。 */
+export class CachePolicy {
+  limit: number;
+  maxChars: number;
+  age: number;
+  memory: boolean;
+  constructor(limit: number, maxChars: number, age: number, memory: boolean) {
+    this.limit = limit;
+    this.maxChars = maxChars;
+    this.age = age;
+    this.memory = memory;
+  }
+}
+
+export class CacheController {
+  private prefix: string;
+  private index: string;
+  private current: () => string;
+  private readText: (key: string) => string;
+  private policy: (kind: string) => CachePolicy;
+  private entries = new Map<string, UTSJSONObject>();
+  private orders = new Map<string, string[]>();
+  private queued = new Map<string, number>();
+  private sequence = 0;
+  private versions = new Map<string, number>();
+  private pending = new Map<string, Promise<UTSJSONObject | null>>();
+
+  constructor(prefix: string, current: () => string, readText: (key: string) => string, policy: (kind: string) => CachePolicy) {
+    this.prefix = prefix;
+    this.index = prefix + "index";
+    this.current = current;
+    this.readText = readText;
+    this.policy = policy;
+  }
+
+  private key(kind: string, id: string): string {
+    return this.prefix + kind + "_" + encodeURIComponent(id);
+  }
+
+  private forget(kind: string, key: string): void {
+    this.entries.delete(key);
+    const order = this.orders.get(kind);
+    if (order == null) return;
+    const index = order.indexOf(key);
+    if (index >= 0) order.splice(index, 1);
+  }
+
+  private remember(kind: string, key: string, entry: UTSJSONObject): void {
+    const policy = this.policy(kind);
+    if (!policy.memory) return;
+    this.forget(kind, key);
+    const order = this.orders.get(kind) ?? ([] as string[]);
+    if (order.length >= policy.limit) this.forget(kind, order[0]);
+    order.push(key);
+    this.orders.set(kind, order);
+    this.entries.set(key, entry);
+  }
+
+  private keys(): string[] {
+    let keys: string[] | null = null;
+    const text = this.readText(this.index);
+    if (text.length > 0) {
+      try { keys = JSON.parse<string[]>(text); } catch (_error) {}
+    }
+    const items = keys != null && Array.isArray(keys) ? keys : uni.getStorageInfoSync().keys;
+    return items.filter((key: string): boolean => typeof key == "string" && key.startsWith(this.prefix) && key != this.index);
+  }
+
+  clear(): void {
+    this.versions.clear();
+    this.pending.clear();
+    this.queued.forEach((timer: number, _key: string): void => { clearTimeout(timer); });
+    this.queued.clear();
+    this.entries.clear();
+    this.orders.clear();
+    try {
+      const keys = uni.getStorageInfoSync().keys;
+      for (let i = 0; i < keys.length; i++) {
+        if (keys[i].startsWith(this.prefix)) uni.removeStorageSync(keys[i]);
+      }
+    } catch (_error) {}
+  }
+
+  private cancel(key: string): void {
+    this.pending.delete(key);
+    this.versions.delete(key);
+    const timer = this.queued.get(key);
+    if (timer != null) clearTimeout(timer);
+    this.queued.delete(key);
+  }
+
+  drop(kind: string, id: string): void {
+    const key = this.key(kind, id);
+    this.cancel(key);
+    this.forget(kind, key);
+    try { uni.removeStorageSync(key); } catch (_error) {}
+  }
+
+  private accept(kind: string, key: string, owner: string, entry: UTSJSONObject | null): UTSJSONObject | null {
+    if (entry == null || owner.length == 0 || entry["owner"] != owner || entry["key"] != key) return null;
+    const age = Date.now() - parseFloat(`${entry["at"]}`);
+    if (!Number.isFinite(age) || age < -300000 || age > this.policy(kind).age) return null;
+    const data = entry["data"];
+    if (data == null || typeof data != "object" || Array.isArray(data)) return null;
+    this.remember(kind, key, entry);
+    return data as UTSJSONObject;
+  }
+
+  peek(kind: string, id: string, owner: string): UTSJSONObject | null {
+    const key = this.key(kind, id);
+    return this.accept(kind, key, owner, this.entries.get(key) ?? null);
+  }
+
+  read(kind: string, id: string): UTSJSONObject | null {
+    if (id.length == 0) return null;
+    try {
+      const owner = this.current();
+      if (owner.length == 0) return null;
+      const key = this.key(kind, id);
+      if (this.entries.has(key)) return this.peek(kind, id, owner);
+      const text = this.readText(key);
+      if (text.length == 0 || text.length > this.policy(kind).maxChars) return null;
+      return this.accept(kind, key, owner, JSON.parse<UTSJSONObject>(text));
+    } catch (_error) { return null; }
+  }
+
+  /** 读取完成前更新、撤销或清空的键不能被旧磁盘结果复活。 */
+  warm(kind: string, id: string, owner: string): Promise<UTSJSONObject | null> {
+    if (owner.length == 0 || id.length == 0 || owner != this.current()) return Promise.resolve<UTSJSONObject | null>(null);
+    const key = this.key(kind, id);
+    const hit = this.peek(kind, id, owner);
+    if (hit != null) return Promise.resolve<UTSJSONObject | null>(hit);
+    const pending = this.pending.get(key);
+    if (pending != null) return pending;
+    const version = ++this.sequence;
+    this.versions.set(key, version);
+    const read = new Promise<string>((resolve) => {
+      uni.getStorage({
+        key: key,
+        success: (result) => { resolve(typeof result.data == "string" ? result.data as string : ""); },
+        fail: () => { resolve(""); },
+      });
+    });
+    const task = read.catch((_error: any | null): string => "").then((text: string): UTSJSONObject | null => {
+      if (this.versions.get(key) != version) return null;
+      this.versions.delete(key);
+      this.pending.delete(key);
+      if (text.length == 0 || text.length > this.policy(kind).maxChars || owner != this.current()) return null;
+      try { return this.accept(kind, key, owner, JSON.parse<UTSJSONObject>(text)); } catch (_error) { return null; }
+    });
+    this.pending.set(key, task);
+    return task;
+  }
+
+  save(kind: string, id: string, data: UTSJSONObject): void {
+    if (id.length == 0) return;
+    const owner = this.current();
+    if (owner.length == 0) return;
+    const key = this.key(kind, id);
+    const policy = this.policy(kind);
+    this.cancel(key);
+    const entry = { owner: owner, key: key, at: Date.now(), data: data } as UTSJSONObject;
+    this.remember(kind, key, entry);
+    const timer = setTimeout((): void => {
+      this.queued.delete(key);
+      try {
+        if (owner != this.current()) return;
+        const text = JSON.stringify(entry);
+        if (text == null || text.length > policy.maxChars) {
+          this.drop(kind, id);
+          return;
+        }
+        const keys = this.keys();
+        const group = this.prefix + kind + "_";
+        let remaining = policy.limit - 1;
+        for (let i = keys.length - 1; i >= 0; i--) {
+          const old = keys[i];
+          if (old == key) keys.splice(i, 1);
+          else if (old.startsWith(group)) {
+            if (remaining <= 0) {
+              uni.removeStorageSync(old);
+              keys.splice(i, 1);
+            } else remaining--;
+          }
+        }
+        keys.push(key);
+        uni.setStorageSync(this.index, JSON.stringify(keys) ?? "[]");
+        uni.setStorageSync(key, text);
+      } catch (_error) {
+        try { uni.removeStorageSync(key); } catch (_ignored) {}
+      }
+    }, 240) as number;
+    this.queued.set(key, timer);
+  }
+}

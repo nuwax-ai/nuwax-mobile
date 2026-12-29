@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { loadUtsClass } from "./runtimeHarness";
 
 const BufferedAvatarState = loadUtsClass(
-  "utils/im/bufferedAvatar.uts",
+  "uni_modules/nuwax-media-view/core/bufferedAvatar.uts",
   "BufferedAvatarState",
   {},
 );

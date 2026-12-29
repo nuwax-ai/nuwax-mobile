@@ -1,7 +1,7 @@
 import { dropChatSnapshot, readChatSnapshot, saveChatSnapshot } from "./chatSnapshots";
 import { nextTick, ref } from "vue";
 import { apiImVoteDetail, apiImVoteSubmit, buildImVoteIdBody, buildImVoteSubmitBody, validateImVoteId } from "@/servers/imVote/imVote";
-import { apiResData, apiResMessage, isApiSuccess } from "@/utils/apiResponse";
+import { apiResCode, apiResData, apiResMessage, isApiSuccess } from "@/utils/apiResponse";
 import { trackDiagnostic } from "@/utils/diagnostics/index";
 import { emptyI18nParams, t } from "@/utils/i18n";
 import { EVENT_TYPE } from "@/constants/event.constants";
@@ -61,16 +61,16 @@ export class ImVoteCardState {
     else trackDiagnostic("im.vote_card", { fields });
   }
 
-  attach(deferLoad: boolean = false): void {
+  attach(deferLoad: boolean = false, memoryOnly: boolean = false): void {
     this.cards++;
     this.trace("mount", this.cards == 1 ? "first" : "shared");
     // 快滑只延迟远程刷新，命中的选项和标题从首帧就参与布局。
-    if (this.cards == 1 && validateImVoteId(this.id)) this.restoreSnapshot();
+    if (!memoryOnly && this.cards == 1 && validateImVoteId(this.id)) this.restoreSnapshot(readChatSnapshot("vote", this.id));
     if (!deferLoad) this.startDetail();
   }
 
-  private restoreSnapshot(): void {
-    const cached = readChatSnapshot("vote", this.id);
+  restoreSnapshot(cached: UTSJSONObject | null): void {
+    if (this.started || this.cards == 0 || !this.loading.value) return;
     if (cached != null && `${cached["id"]}` == this.id && Array.isArray(cached["options"])) {
       const model = parseImVoteCard(cached, Date.now());
       this.view.value = model;
@@ -81,7 +81,7 @@ export class ImVoteCardState {
   }
 
   // 无快照时保留占位，停稳后只启动仍挂载的首查。
-  startDetail(): void {
+  async startDetail(): Promise<void> {
     if (this.started || !this.current()) return;
     this.started = true;
     if (!validateImVoteId(this.id)) {
@@ -93,7 +93,7 @@ export class ImVoteCardState {
     }
     eventBus.on(`${EVENT_TYPE.ImCustomEvent}`, this.onPush);
     this.refreshPending = true;
-    void this.sync();
+    await this.sync();
   }
 
   release(): void {
@@ -192,6 +192,9 @@ export class ImVoteCardState {
       const raw = apiResData<any>(res);
       const data = raw != null && typeof raw == "object" && !Array.isArray(raw) ? (raw as UTSJSONObject) : null;
       if (!isApiSuccess(res) || data == null || data["id"] == null || `${data["id"]}` != this.id) {
+        const code = apiResCode(res);
+        if (this.showingSnapshot && !isApiSuccess(res) &&
+            (code == null || code == "408" || code == "429" || (code.length == 3 && code.startsWith("5")))) return;
         const message = !isApiSuccess(res) ? apiResMessage(res) : "";
         const key = isApiSuccess(res) && raw == null ? "Mobile.Message.voteMissing" : "Mobile.Message.cardLoadFailed";
         this.failureMessage.value = message.length > 0 ? message : t(key, emptyI18nParams(), "");
@@ -244,14 +247,14 @@ export class ImVoteCardState {
   }
 }
 
-export function acquireImVoteCard(id: string, deferLoad: boolean = false): ImVoteCardState {
-  const stamp = getImSessionStamp();
+export function acquireImVoteCard(id: string, deferLoad: boolean = false, session: string = ""): ImVoteCardState {
+  const stamp = session.length > 0 ? session : getImSessionStamp();
   const key = stamp + "|" + id;
   let state = activeCards.get(key);
   if (state == null) {
     state = new ImVoteCardState(id, stamp);
     activeCards.set(key, state);
   }
-  state.attach(deferLoad);
+  state.attach(deferLoad, session.length > 0);
   return state;
 }

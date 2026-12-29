@@ -1,3 +1,8 @@
+import { DynamicListController } from "@/uni_modules/nuwax-virtual-list/core/window.uts";
+import { cardBodyHeight, textBodyHeight } from "@/pages/message/components/chat-view-model/row-layout.uts";
+import { MediaFrames } from "@/uni_modules/nuwax-media-view/core/media-frame.uts";
+import { RowSignals } from "@/uni_modules/nuwax-virtual-list/core/controller.uts";
+import { RefreshQueue } from "@/uni_modules/nuwax-data-cache/core/refresh-queue.uts";
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 
@@ -36,12 +41,18 @@ export function loadUtsClass(path: string, className: string, scope: Record<stri
     }, platform);
     scope = { ...scope, getAvatarFailures };
   }
+  if (path.endsWith("/chat-message-actions.uts") || path.endsWith("/chat-realtime.uts")) {
+    scope = { RowSignals, ...scope };
+  }
   if (path.endsWith("/chat-media.uts")) {
-    scope = { ...scope, ChatAvatarSource: loadUtsClass(
+    scope = { RowSignals, ...scope, ChatAvatarSource: loadUtsClass(
       "pages/message/components/chat-view-runtime/chat-avatar-source.uts", "ChatAvatarSource", scope, platform) };
   }
   if (path.endsWith("/chat-timeline.uts")) {
-    scope = { ...scope, ChatHistorySource: loadUtsClass(
+    const ListScheduler = loadUtsClass("uni_modules/nuwax-virtual-list/core/scheduler.uts", "ListScheduler", {}, platform);
+    const ListViewport = loadUtsClass("uni_modules/nuwax-virtual-list/core/viewport.uts", "ListViewport", scope, platform);
+    const ListAnchors = loadUtsClass("uni_modules/nuwax-virtual-list/core/anchors.uts", "ListAnchors", scope, platform);
+    scope = { ListAnchors, ListScheduler, ListViewport, cardBodyHeight, textBodyHeight, DynamicListController, RowSignals, MediaFrames, RefreshQueue, ...scope, ChatHistorySource: loadUtsClass(
       "pages/message/components/chat-view-runtime/chat-history-source.uts", "ChatHistorySource", scope, platform) };
   }
   const source = readFileSync(path, "utf8");

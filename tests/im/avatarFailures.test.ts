@@ -63,7 +63,7 @@ it("快速命中不闪默认图，慢加载时先显示默认图，同址重试�
     let failed = false;
     const updates: Array<() => void> = [];
     let dispose = () => {};
-    const fallback = loadUtsClass("utils/im/useAvatarFallback.uts", "useAvatarFallback", {
+    const fallback = loadUtsClass("uni_modules/nuwax-media-view/core/useAvatarFallback.uts", "useAvatarFallback", {
       ref: (value: boolean) => ({ value }),
       watch: (_source: unknown, update: () => void, options: any) => {
         updates.push(update);

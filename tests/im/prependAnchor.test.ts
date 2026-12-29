@@ -24,7 +24,7 @@ function fixture(pixelRatio = 1) {
     getAndroidView: () => view,
   };
   const anchor = { id: "anchor", getBoundingClientRect: () => ({ top: 100 + (contentTop - scrollY) / pixelRatio }) };
-  const preserve = loadUtsClass("utils/im/imPrependAnchor.uts", "preserveImPrependAnchor", {
+  const preserve = loadUtsClass("uni_modules/nuwax-virtual-list/core/scroll-anchor.uts", "preserveImPrependAnchor", {
     uni: { getWindowInfo: () => ({ pixelRatio }), getElementById: (id: string) => id === 'body' ? body : anchor.id === id ? anchor : null },
   });
   const cancel = preserve('body', 'anchor');
@@ -95,7 +95,7 @@ function pinFixture(pixelRatio = 1) {
   };
   const body = { height: 600, getAndroidView: () => view, getBoundingClientRect: () => ({ top: 100, height: body.height }) };
   const end = { getBoundingClientRect: () => ({ top: 98 + contentBottom - (live ? scrollY / pixelRatio : 0), height: 2 }) };
-  const pin = loadUtsClass("utils/im/imPrependAnchor.uts", "pinChatBottomBeforeDraw", {
+  const pin = loadUtsClass("uni_modules/nuwax-virtual-list/core/scroll-anchor.uts", "pinChatBottomBeforeDraw", {
     uni: { getWindowInfo: () => ({ pixelRatio }), getElementById: (id: string) => id === 'body' ? body : id === 'end' ? end : null },
   }, 'APP-ANDROID');
   return {
@@ -235,6 +235,6 @@ it('按物理像素换算；到期与外部取消只撤除一次监听；用户�
   expect(touched.observer.removeOnPreDrawListener).toHaveBeenCalledOnce();
 });
 it('不是 Android 时没有原生通道，返回 null', () => {
-  const pin = loadUtsClass("utils/im/imPrependAnchor.uts", "pinChatBottomBeforeDraw", {}, 'APP-IOS');
+  const pin = loadUtsClass("uni_modules/nuwax-virtual-list/core/scroll-anchor.uts", "pinChatBottomBeforeDraw", {}, 'APP-IOS');
   expect(pin('body', 'end', () => true)).toBeNull();
 });

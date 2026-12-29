@@ -6,13 +6,15 @@ let owner = "";
 function storage() {
   return loadUtsClass("utils/im/chatSnapshots.uts",
     "({ readChatSnapshot, saveChatSnapshot, clearChatSnapshots, dropChatSnapshot })", {
+      ...loadUtsClass("uni_modules/nuwax-data-cache/core/cache.uts", "({CacheController, CachePolicy})", {
+        uni: {
+          getStorageInfoSync: () => ({ keys: [...disk.keys()] }),
+          setStorageSync: (key: string, value: string) => disk.set(key, value),
+          removeStorageSync: (key: string) => disk.delete(key),
+        },
+      }),
       getPersistentAuthSessionId: () => owner,
       readStorageString: (key: string) => disk.get(key) ?? "",
-      uni: {
-        getStorageInfoSync: () => ({ keys: [...disk.keys()] }),
-        setStorageSync: (key: string, value: string) => disk.set(key, value),
-        removeStorageSync: (key: string) => disk.delete(key),
-      },
     });
 }
 function chat() {

@@ -1,5 +1,5 @@
 import { apiTaskCardConversationDetail, apiTaskCardConversations } from "@/servers/conversation";
-import { apiResData, isApiSuccess } from "@/utils/apiResponse";
+import { apiResCode, apiResData, isApiSuccess } from "@/utils/apiResponse";
 import { ensureMyUserIdReady, resolveMyUserId } from "@/utils/im/currentUserId";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { taskField, taskTimestamp } from "@/utils/taskExecution";
@@ -53,7 +53,13 @@ function parseImTaskLinksExact(text: string): ImTaskLink[] {
   return result;
 }
 
+// 共享请求把明确的拒绝和暂时失败分开，标记只在模块内部使用。
+const unavailable = new ImTaskMeta();
+function denied(code: string | null): boolean {
+  return code == "401" || code == "403" || code == "404" || code == "410";
+}
 class TaskCardList {
+  unavailable = false;
   at: number = 0;
   mayHaveMore: boolean = false;
   items = new Map<string, ImTaskMeta>();
@@ -93,6 +99,7 @@ async function fetchScheduledTask(link: ImTaskLink, stamp: string): Promise<ImTa
   body["current"] = 1;
   body["pageSize"] = 20;
   const res = await apiTaskCenterLogList(body, true);
+  if (denied(apiResCode(res))) return unavailable;
   if (stamp != getImSessionStamp() || !isApiSuccess(res)) return null;
   const data = apiResData<any>(res) as UTSJSONObject | null;
   const records = data != null ? data["records"] : null;
@@ -127,7 +134,7 @@ async function fetchScheduledTask(link: ImTaskLink, stamp: string): Promise<ImTa
     } catch (_error) { /* 名称不可用时保留通用标题和执行状态。 */ }
     return meta;
   }
-  return null;
+  return unavailable;
 }
 
 async function loadScheduledTask(link: ImTaskLink, stamp: string): Promise<ImTaskMeta | null> {
@@ -174,11 +181,12 @@ async function fetchDetail(link: ImTaskLink, stamp: string, key: string): Promis
   if (userId.length == 0) userId = await ensureMyUserIdReady();
   if (userId.length == 0 || stamp != getImSessionStamp()) return null;
   const res = await apiTaskCardConversationDetail(parseFloat(link.convId));
+  if (denied(apiResCode(res))) return unavailable;
   if (stamp != getImSessionStamp() || !isApiSuccess(res)) return null;
   const data = apiResData<any>(res);
-  if (data == null || typeof data != "object" || Array.isArray(data)) return null;
+  if (data == null || typeof data != "object" || Array.isArray(data)) return unavailable;
   const row = data as UTSJSONObject;
-  if (!isOwnListConversation(row, link, userId)) return null;
+  if (!isOwnListConversation(row, link, userId)) return unavailable;
   const meta = taskMeta(row);
   const entry = new TaskCardEntry();
   entry.at = Date.now();
@@ -202,6 +210,11 @@ async function loadDetail(link: ImTaskLink, stamp: string): Promise<ImTaskMeta |
 
 async function fetchList(agentId: string, stamp: string): Promise<TaskCardList | null> {
   const res = await apiTaskCardConversations(parseFloat(agentId));
+  if (denied(apiResCode(res))) {
+    const result = new TaskCardList();
+    result.unavailable = true;
+    return result;
+  }
   if (stamp != getImSessionStamp() || !isApiSuccess(res)) return null;
   const data = apiResData<any>(res);
   if (data == null) return null;
@@ -222,10 +235,30 @@ async function fetchList(agentId: string, stamp: string): Promise<TaskCardList |
   return list;
 }
 
-export async function loadImTaskCard(link: ImTaskLink, force: boolean = false): Promise<ImTaskMeta | null> {
+export async function loadImTaskCard(link: ImTaskLink, force: boolean = false, onUnavailable: (() => void) | null = null): Promise<ImTaskMeta | null> {
+  const stamp = getImSessionStamp();
+  const meta = await queryTaskCard(link, force, stamp);
+  if (stamp != getImSessionStamp()) return null;
+  if (meta !== unavailable) return meta;
+  const key = stamp + "|" + link.agentId;
+  detailCache.delete(key + "|" + link.convId);
+  cache.get(key)?.items.delete(link.convId);
+  onUnavailable?.();
+  return null;
+}
+
+// 未进入普通列表的定时任务仍需独立核验本人执行记录。
+async function queryOlderTask(link: ImTaskLink, stamp: string): Promise<ImTaskMeta | null> {
+  const meta = await loadDetail(link, stamp);
+  if (meta != null && meta !== unavailable) return meta;
+  if (stamp != getImSessionStamp()) return null;
+  const scheduled = await loadScheduledTask(link, stamp);
+  return scheduled ?? meta;
+}
+
+async function queryTaskCard(link: ImTaskLink, force: boolean, stamp: string): Promise<ImTaskMeta | null> {
   // 移动端详情页接收 number，不能把超出安全精度的链接跳到另一条会话。
   if (parseFloat(link.agentId) > 9007199254740991 || parseFloat(link.convId) > 9007199254740991) return null;
-  const stamp = getImSessionStamp();
   const key = stamp + "|" + link.agentId;
   const detail = detailCache.get(key + "|" + link.convId);
   if (detail != null) {
@@ -236,10 +269,7 @@ export async function loadImTaskCard(link: ImTaskLink, force: boolean = false): 
   if (!force && cached != null && Date.now() - cached.at < 60000) {
     const hit = cached.items.get(link.convId);
     if (hit != null) return hit;
-    if (cached.mayHaveMore) {
-      const meta = await loadDetail(link, stamp);
-      return meta != null ? meta : await loadScheduledTask(link, stamp);
-    }
+    if (cached.mayHaveMore) return await queryOlderTask(link, stamp);
     // 新建任务可能晚于缓存生成，未命中时重新拉取列表。
   }
   let request = pending.get(key);
@@ -250,12 +280,10 @@ export async function loadImTaskCard(link: ImTaskLink, force: boolean = false): 
   }
   const list = await request;
   if (list == null || stamp != getImSessionStamp()) return null;
+  if (list.unavailable) return unavailable;
   const hit = list.items.get(link.convId);
   if (hit != null) return hit;
-  if (list.mayHaveMore) {
-    const meta = await loadDetail(link, stamp);
-    if (meta != null) return meta;
-  }
+  if (list.mayHaveMore) return await queryOlderTask(link, stamp);
   return await loadScheduledTask(link, stamp);
 }
 

@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { apiRepoPageBySlug } from "@/servers/repo";
-import { ImMsgRow } from "@/pages/message/components/chat-view-model/message-types.uts";
+import { RefreshQueue } from "@/uni_modules/nuwax-data-cache/core/refresh-queue.uts";
 import { loadUtsClass } from "./runtimeHarness";
-import { chatTimelineImports } from "./chatTimelineHarness";
+
 import {
-  formatImRepoDocExcerpt,
+  ImRepoDocLink, formatImRepoDocExcerpt,
   applyImRepoDocPreview,
   loadImRepoDocPreview,
   parseImRepoDocLinks,
@@ -76,52 +76,66 @@ it("待校验时先使用资料卡占位，成功或失败后按结果更新", (
   expect(failed).toMatchObject({ resolving: false, raw: link, title: "", excerpt: "" });
 });
 
-it("打开已缓存会话时只提前检查末屏最近一个文档，过期的行不接收回包", async () => {
-  let finish!: (preview: unknown) => void;
-  const load = vi.fn(() => new Promise(resolve => { finish = resolve; }));
-  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
-    ...chatTimelineImports, parseImRepoDocLinks, applyImRepoDocPreview,
-    resolveRepoRequestOrigin: () => origin, loadImRepoDocPreview: load,
-    createListDiagnosticPerformance: () => ({}),
-  }, "APP-HARMONY");
-  const timeline = new Timeline({
-    session: { isChatCurrent: () => true, pageSessionStamp: "user-a" },
-    gestures: { pullEntryDialog: false },
-  });
-  const earlier = Object.assign(new ImMsgRow(), { msgId: "earlier", bodyText: link });
-  const latest = Object.assign(new ImMsgRow(), { msgId: "latest", bodyText: "/repo/doc/second" });
-  timeline.messages.value = [earlier, latest];
-  timeline.prepareCachedEntryRepoDoc();
-  expect(load).toHaveBeenCalledExactlyOnceWith("second", "user-a");
-  expect(latest.repoDocLinks[0]).toMatchObject({ resolving: true, title: "" });
-  expect(earlier.repoDocLinks).toEqual([]);
+function documentFlow() {
+  let stamp = "user-a";
+  const Flow = loadUtsClass("components/im-message-cards/card-flow.uts", "CardFlow", {
+    ImRepoDocLink, applyImRepoDocPreview, loadImRepoDocPreview,
+    getImSessionStamp: () => stamp, getPersistentAuthSessionId: () => "owner",
+    isWorkCommercialBlockedSync: () => false,
+  }, "APP-ANDROID");
+  const queue = new RefreshQueue(2, vi.fn(), vi.fn());
+  const flow = new Flow(queue, stamp, "1", () => true, vi.fn(), vi.fn());
+  const render = vi.fn();
+  const mount = () => {
+    const card = flow.bind("msg");
+    card.document(parseImRepoDocLinks(link, origin)[0], render);
+    return card;
+  };
+  return { queue, flow, render, mount, changeUser: () => { stamp = "user-b"; } };
+}
 
-  timeline.messages.value = [earlier];
-  finish({ title: "旧文档", excerpt: "", owner: "", iconFileName: "", permissionKey: "", inaccessible: false });
-  await Promise.resolve();
-  expect(latest.repoDocLinks[0].title).toBe("");
-  expect(timeline.repoDocTick.value).toBe(0);
+it("资料卡滚动时冻结，可读确认后才显示同页摘要，静默换新不改其他行", async () => {
+  vi.useFakeTimers();
+  try {
+    const { flow, queue, mount, render } = documentFlow();
+    flow.rememberExcerpt(pageId, "原摘要");
+    let finish!: (reply: unknown) => void;
+    request.mockResolvedValueOnce(metadata({viewable: true}))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    queue.pause();
+    mount();
+    expect(request).not.toHaveBeenCalled();
+    queue.resume();
+    expect(render).not.toHaveBeenCalled();
+    await vi.runAllTimersAsync();
+    expect(render.mock.calls[0][0]).toMatchObject({ excerpt: "原摘要", resolving: false });
+    queue.pause();
+    finish({ code: "0000", data: { markdown: "新摘要" } });
+    await vi.runAllTimersAsync();
+    expect(render).toHaveBeenCalledTimes(1);
+    queue.resume();
+    await vi.runAllTimersAsync();
+    expect(render.mock.calls[1][0]).toMatchObject({ excerpt: "新摘要", resolving: false });
+    expect(flow.excerpt(pageId)).toBe("新摘要");
+  } finally { vi.useRealTimers(); }
 });
 
-it("缓存文档预览回包应用后递增卡片版本号，驱动 Android 重建卡片", async () => {
-  let finish!: (preview: unknown) => void;
-  const load = vi.fn(() => new Promise(resolve => { finish = resolve; }));
-  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
-    ...chatTimelineImports, parseImRepoDocLinks, applyImRepoDocPreview,
-    resolveRepoRequestOrigin: () => origin, loadImRepoDocPreview: load,
-    createListDiagnosticPerformance: () => ({}),
-  }, "APP-ANDROID");
-  const timeline = new Timeline({
-    session: { isChatCurrent: () => true, pageSessionStamp: "user-a" },
-    gestures: { pullEntryDialog: false },
-  });
-  const latest = Object.assign(new ImMsgRow(), { msgId: "latest", bodyText: "/repo/doc/second" });
-  timeline.messages.value = [latest];
-  timeline.prepareCachedEntryRepoDoc();
-  finish({ title: "已授权文档", excerpt: "摘要", owner: "作者", iconFileName: "doc.docx", permissionKey: "Mobile.ImDocCard.view", inaccessible: false });
-  await Promise.resolve();
-  expect(latest.repoDocLinks[0]).toMatchObject({ resolving: false, title: "已授权文档", excerpt: "摘要" });
-  expect(timeline.repoDocTick.value).toBe(1);
+it.each(["denied", "deleted", "unmounted", "changed"])("资料卡 %s 时不展示缓存或过期回包", async action => {
+  vi.useFakeTimers();
+  try {
+    const { flow, render, mount, changeUser } = documentFlow();
+    flow.rememberExcerpt(pageId, "原摘要");
+    request.mockResolvedValueOnce(action === "deleted" ? { code: "404" } : metadata({ viewable: action !== "denied" }, {pageType:"folder"}));
+    const card = mount();
+    if (action === "unmounted") card.dispose();
+    if (action === "changed") changeUser();
+    await vi.runAllTimersAsync();
+    if (action === "unmounted" || action === "changed") expect(render).not.toHaveBeenCalled();
+    else {
+      expect(render).toHaveBeenCalledTimes(1);
+      expect(render.mock.calls[0][0]).toMatchObject({ excerpt: "", title: "", inaccessible: action === "denied" });
+    }
+  } finally { vi.useRealTimers(); }
 });
 
 describe("聊天资料库卡片权限", () => {

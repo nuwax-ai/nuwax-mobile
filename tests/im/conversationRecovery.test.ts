@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { ConversationSnapshot, refreshedConversationOffset, sumConversationBadgeUnread } from "@/pages/message/components/conversation-list-refresh.uts";
+import { ConversationRows } from "@/pages/message/components/conversation-rows.uts";
 import { CONV_AVATAR_MARGIN } from "@/utils/im/rowWindow.uts";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex.uts";
 import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
@@ -120,7 +121,7 @@ it.each(["APP-ANDROID", "APP-IOS"])("restores visible avatars before the downloa
   const pending = new Map<string, (path: string) => void>();
   const lookupLocalMediaFile = (url: string) => new Promise<string>(resolve => pending.set(url, resolve));
   const scope = {
-    conversations, visibleConvRows: 8, CONV_AVATAR_MARGIN, messagePageVisible: { value: true },
+    conversationRows: new ConversationRows(), conversations, visibleConvRows: 8, CONV_AVATAR_MARGIN, messagePageVisible: { value: true },
     getApiBaseUrl, localMediaResourceKey, lookupLocalMediaFile, isRemoteSvgUrl: () => false,
     ...imageWidths,
     getLocalMediaCacheRevision: () => revision, getImSessionStamp: () => "session",
@@ -144,6 +145,8 @@ it.each(["APP-ANDROID", "APP-IOS"])("restores visible avatars before the downloa
   `)(...Object.values(scope));
   vi.useFakeTimers();
   try {
+    const refresh = vi.fn();
+    scope.conversationRows.avatars.bind("20", refresh);
     schedule(rows, 1);
     await vi.advanceTimersByTimeAsync(1);
     expect(pending.size).toBeLessThanOrEqual(12);
@@ -155,7 +158,8 @@ it.each(["APP-ANDROID", "APP-IOS"])("restores visible avatars before the downloa
     pending.get("/api/f/s3/user.jpg?ak=fresh&w=192")!("/cached");
     await vi.advanceTimersByTimeAsync(40);
     expect(scope.resolveIconInto).not.toHaveBeenCalled();
-    expect(conversations.value[20]).not.toBe(rows[20]);
+    expect(conversations.value).toBe(rows);
+    expect(refresh).toHaveBeenCalledTimes(1);
     expect(conversations.value[20].avatarDisplay).toBe("/cached");
     expect(conversations.value[23].avatarDisplay).toBe("");
     revision++;
@@ -189,7 +193,7 @@ function fixture() {
   let finish: (v: any) => void = () => {};
   const api = vi.fn(() => new Promise(resolve => finish = resolve));
   const scope = {
-    scheduleConvRefresh,
+    conversationRows: new ConversationRows(), scheduleConvRefresh,
     // WS 更新不原位改行：克隆出新行对象后从列表移除旧行、把新行插回所属分区（行不在列表里就不更新）。
     cloneConvRow: (original: any) => ({ ...original }), chatDraftHasContent: () => false,
     conversations: { value: [row] },
@@ -287,12 +291,12 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
   expect(conversations.value).toEqual(remote);
   expect(nextCursor.value).toBe("");
 
-  const code = transformSync(extract("restoreConversationWindow", false, pane), { loader: "ts" }).code;
+  const code = transformSync(extract("setScrollOffset", false, pane) + "\n" + extract("restoreConversationWindow", false, pane), { loader: "ts" }).code;
   const avatarFirst = { value: 0 };
   const emit = vi.fn();
   const updateWindow = vi.fn((offset: number) => { avatarFirst.value = Math.floor(offset / 68); });
   const restore = new Function("updateRowWindow", "refreshedConversationOffset", "emit", "avatarFirst", `
-    const convRowHeight = 68, requestedScrollTop = {value: 0}, renderedScrollAnchor = {value: ""};
+    const convRowHeight = 68, totalRows = {value: 0}, requestedScrollTop = {value: 0}, renderedScrollAnchor = {value: ""};
     let paneScrollTop = ${offset};
     ${code}
     return (rows, old) => { restoreConversationWindow(rows, old); return requestedScrollTop.value; };

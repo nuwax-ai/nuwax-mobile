@@ -1,3 +1,4 @@
+import { RowSignals } from "@/uni_modules/nuwax-virtual-list/core/controller";
 // #ifdef APP
 import { openChatVideoOverlay } from "@/utils/chatVideoControl.uts";
 // #endif
@@ -126,10 +127,11 @@ export class ChatMedia {
   // 写后去抖刷新当前渲染窗口，保留已有节点和滚动位置。
   // （UTS 无提升，先声明后调用）。
   chatMediaRefreshTimer = 0;
-  readonly chatMediaRevision = ref<number>(0);
+  readonly rowSignals = new RowSignals();
   private chatWindowRefreshPending = false;
 
-  scheduleChatMediaRefresh(rebuildWindow: boolean = true): void {
+  scheduleChatMediaRefresh(rebuildWindow: boolean = true, id: string = ""): void {
+    if (id.length > 0) this.rowSignals.enqueue(id);
     // 同一批中即使先收到图片 load，也不能吞掉后续替换地址或发送确认的刷新。
     if (rebuildWindow) this.chatWindowRefreshPending = true;
     if (this.chatMediaRefreshTimer != 0) return;
@@ -141,11 +143,7 @@ export class ChatMedia {
       const timeline = this.view.timeline;
       this.sampleChatMediaRefresh(timeline.chatWorkStage(), timeline.messages.value.length,
         this.chatImageWorkers, this.view.session.chatUiTimerCount());
-      // #ifdef APP-ANDROID
-      // Reused message components keep the same row instance, so the window
-      // refresh alone does not notify them of image state changes on Android.
-      this.chatMediaRevision.value++;
-      // #endif
+      this.rowSignals.flush();
       if (refreshWindow) timeline.updateChatWindow(true);
     }, 50);
   }
@@ -906,7 +904,7 @@ export class ChatMedia {
       if (row.videoUrl.length == 0 || row.revoked) continue;
       if (n < visible) {
         if (this.restoreVideoCover(row)) {
-          this.scheduleChatMediaRefresh();
+          this.scheduleChatMediaRefresh(false, row.msgId);
         } else if (candidate == null && !this.videoCoverAttempts.has(row.videoUrl) &&
             (row.videoCoverUrl.length == 0 || row.videoLocalSource.length > 0 || (row.local && row.localPath.length > 0))) {
           candidate = row;
@@ -941,7 +939,7 @@ export class ChatMedia {
             this.videoStartId.value == target.msgId || target.videoUrl != url)) return;
         if (target.videoCoverLoading == loading) return;
         target.videoCoverLoading = loading;
-        if (current()) this.scheduleChatMediaRefresh();
+        if (current()) this.scheduleChatMediaRefresh(false, target.msgId);
       }).then((cover: ChatVideoCover | null): void => {
       if (generation != this.videoCoverGeneration || !this.view.session.isChatCurrent()) return;
       if (cover != null) {
@@ -973,7 +971,7 @@ export class ChatMedia {
     if (!this.view.session.isChatCurrent()) return;
     const row = this.videoRow(msgId);
     if (row == null || row.revoked || row.videoUrl.length == 0 || row.videoCoverUrl.length > 0) return;
-    if (this.restoreVideoCover(row)) this.scheduleChatMediaRefresh();
+    if (this.restoreVideoCover(row)) this.scheduleChatMediaRefresh(false, row.msgId);
     const url = row.videoUrl;
     if (row.videoCoverUrl.length > 0 || this.loadingVideoCoverUrl == url) return;
     // 全屏返回给已失败的取帧一次重试机会。仍由原队列串行处理，失败后不自动重试。
@@ -1058,13 +1056,13 @@ export class ChatMedia {
       // 用户点播无需等图片队列的去抖刷新，首轮渲染后即可启动。
       if (this.videoStartId.value == msgId) {
         // #ifdef APP-ANDROID
-        this.chatMediaRevision.value++;
+        this.rowSignals.publish(msgId);
         // #endif
         this.startSelectedVideo(row);
         return;
       }
       // #endif
-      this.scheduleChatMediaRefresh();
+      this.scheduleChatMediaRefresh(false, row.msgId);
     } catch (_e) {
       if (this.preparingVideoRows.get(msgId) == version && this.videoStartId.value == msgId) {
         this.videoStartId.value = "";
@@ -1214,10 +1212,11 @@ export class ChatMedia {
       }
     }
     // #endif
+    this.avatarUpdates.enqueue(this.avatarRawOfRow(row));
     if (this.avatarPaintTimer != 0) return;
     this.avatarPaintTimer = this.view.session.scheduleChatUiTimeout((): void => {
       this.avatarPaintTimer = 0;
-      this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+      this.avatarUpdates.flush();
     }, 60);
   }
 
@@ -1268,9 +1267,7 @@ export class ChatMedia {
   }
   // #endif
 
-  /** 头像解析版本号：App-Android 方法调用绑定不收集方法体内依赖（readInfoTick 先例），
-   * 解析完成 bump 一次强制模板重算 avatarSrcOf。 */
-  readonly avatarResolveTick = ref<number>(0);
+  readonly avatarUpdates = new RowSignals();
 
   /** 该行头像原始地址：行内快照优先；我方=我的头像，单聊对方=对端头像。
    *  ★群聊里其他成员没有快照头像时**不回落群头像**（回落会让整群消息都顶着群头像，
@@ -1330,7 +1327,7 @@ export class ChatMedia {
     this.avatars.displayCache.set(url, resolved);
     this.pendingAvatarThumbnails.delete(url);
     this.scheduleChatMediaTrim();
-    this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+    this.avatarUpdates.publish(url);
   }
 
   // #endif
@@ -1368,7 +1365,7 @@ export class ChatMedia {
         (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value || this.avatars.requests.size > 0)) return;
     // #ifdef APP
     if (this.restoreChatAvatar(url)) {
-      this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+      this.avatarUpdates.publish(url);
       return;
     }
     // #endif
@@ -1396,7 +1393,7 @@ export class ChatMedia {
         }, 400 * (wTries + 1));
       } else {
         this.avatars.markFailed(url);
-        this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+        this.avatarUpdates.publish(url);
       }
     }, 3000);
     // #endif
@@ -1442,12 +1439,12 @@ export class ChatMedia {
           } else {
             // #ifdef APP-ANDROID || APP-IOS
             this.avatars.directFallbacks.add(url);
-            this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+            this.avatarUpdates.publish(url);
             // #endif
             // #ifdef APP-HARMONY
             // 一直解析不出来＝这张头像永远不会出：收口默认头像（留白不能永久空着）
             this.avatars.markFailed(url);
-            this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+            this.avatarUpdates.publish(url);
             // #endif
           }
           return;
@@ -1463,7 +1460,7 @@ export class ChatMedia {
         // #endif
         // #ifndef APP-HARMONY
         this.avatars.displayCache.set(url, resolved);
-        this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+        this.avatarUpdates.publish(url);
         // #endif
       })
       .catch((_e: any | null) => {
@@ -1489,11 +1486,11 @@ export class ChatMedia {
         } else {
           // #ifdef APP-ANDROID || APP-IOS
           this.avatars.directFallbacks.add(url);
-          this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+          this.avatarUpdates.publish(url);
           // #endif
           // #ifdef APP-HARMONY
           this.avatars.markFailed(url);
-          this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+          this.avatarUpdates.publish(url);
           // #endif
         }
       }).finally((): void => {
@@ -1519,6 +1516,9 @@ export class ChatMedia {
   }
 
   releaseChatImages(): void {
+    this.rowSignals.discard();
+    this.avatarUpdates.discard();
+    this.chatWindowRefreshPending = false;
     this.warmVote("");
     this.pendingPictureErrors = [];
     this.chatWindowMediaEpoch++;
@@ -1590,7 +1590,7 @@ export class ChatMedia {
     }
     this.releaseChatImages();
     this.releaseChatVideos();
-    this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+    this.avatarUpdates.invalidateAll();
   }
 
   releaseChatWindowRow(row: ImMsgRow): void {
@@ -1747,11 +1747,12 @@ export class ChatMedia {
     return true;
   }
 
-  private restoreRowPreviews(row: ImMsgRow, displayedPath: string = ""): void {
-    this.restoreChatPreview(row, null, false, displayedPath);
+  private restoreRowPreviews(row: ImMsgRow, displayedPath: string = ""): boolean {
+    let changed = this.restoreChatPreview(row, null, false, displayedPath);
     for (let i = 0; i < row.imageAtts.length; i++) {
-      this.restoreChatPreview(row, row.imageAtts[i], false, displayedPath);
+      if (this.restoreChatPreview(row, row.imageAtts[i], false, displayedPath)) changed = true;
     }
+    return changed;
   }
 
   onChatPreviewDisplayed(original: string, request: string, path: string): void {
@@ -1764,9 +1765,8 @@ export class ChatMedia {
     for (let i = range.start; i < range.end && i < rows.length; i++) {
       const row = rows[i];
       if (row.historyReservedHeight > 0) continue;
-      this.restoreRowPreviews(row, path);
+      if (this.restoreRowPreviews(row, path)) this.scheduleChatMediaRefresh(false, row.msgId);
     }
-    this.scheduleChatMediaRefresh(false);
   }
   // #endif
 
@@ -1853,12 +1853,12 @@ export class ChatMedia {
     // #ifdef APP
     if (!failed) {
       // #ifdef APP-ANDROID
-      this.scheduleChatMediaRefresh(false);
+      this.scheduleChatMediaRefresh(false, row.msgId);
       // #endif
       return;
     }
     // #endif
-    this.scheduleChatMediaRefresh();
+    this.scheduleChatMediaRefresh(false, row.msgId);
   }
 
   retryChatPicture(row: ImMsgRow, attachment: ImMsgAtt | null = null, automatic: boolean = false): void {
@@ -1892,7 +1892,7 @@ export class ChatMedia {
       attachment.url = original;
     }
     row.mediaPrepared = false;
-    this.scheduleChatMediaRefresh();
+    this.scheduleChatMediaRefresh(false, row.msgId);
     if (automatic) this.refreshChatWindowMedia();
     else this.resolveRowMedia(row, true, attachment);
   }
@@ -1920,7 +1920,7 @@ export class ChatMedia {
     const edge = attachment == null ? 300 : 260;
     // #ifdef APP
     if (this.restoreChatPreview(row, attachment)) {
-      this.scheduleChatMediaRefresh(false);
+      this.scheduleChatMediaRefresh(false, row.msgId);
       return;
     }
     // #endif
@@ -1956,7 +1956,7 @@ export class ChatMedia {
         if (!isCurrent()) return "";
         // 冷启动时第一次异步查询才会装入磁盘索引。
         if (this.restoreChatPreview(row, attachment)) {
-          this.scheduleChatMediaRefresh(false);
+          this.scheduleChatMediaRefresh(false, row.msgId);
           return "";
         }
         if (cached.length > 0) {
@@ -1970,7 +1970,7 @@ export class ChatMedia {
       if (requestUrl.startsWith("https:") || requestUrl.startsWith("http:") || isAuthProtectedFileUrl(requestUrl)) {
         if (attachment == null) row.imageLoading = !row.imageLoaded;
         else attachment.imageLoading = !attachment.loaded;
-        this.scheduleChatMediaRefresh();
+        this.scheduleChatMediaRefresh(false, row.msgId);
       }
       return await this.resolveChatImage(requestUrl, edge, retry == 0);
     };
@@ -2019,7 +2019,7 @@ export class ChatMedia {
     if (resolved == url) return;
     this.bindChatImageSource(row, attachment, url, resolved);
     // #endif
-    this.scheduleChatMediaRefresh();
+    this.scheduleChatMediaRefresh(false, row.msgId);
   }
 
   private async prepareChatRowMedia(row: ImMsgRow, epoch: number, binding: number, userInitiated: boolean,
@@ -2036,7 +2036,7 @@ export class ChatMedia {
     if (row.previewPending) {
       row.previewPending = false;
       this.restoreRowPreviews(row);
-      this.scheduleChatMediaRefresh(false);
+      this.scheduleChatMediaRefresh(false, row.msgId);
     }
     // #endif
     if (row.imageUrl.length > 0 && !row.imageFailed && !row.imageLoaded && row.imageThumbnailUrl.length == 0) {
@@ -2173,7 +2173,7 @@ export class ChatMedia {
             target.historyReservedHeight > 0 || !timeline.chatScrolling.value) return;
         this.restoreCachedChatWindowRow(target);
         // #ifdef APP-ANDROID
-        this.scheduleChatMediaRefresh(false);
+        this.scheduleChatMediaRefresh(false, target.msgId);
         // #endif
       })
       .catch((_e: any | null): void => {})
@@ -2306,7 +2306,7 @@ export class ChatMedia {
       attachment.loaded = false;
       attachment.imageFailed = false;
     }
-    this.scheduleChatMediaRefresh();
+    this.scheduleChatMediaRefresh(false, row.msgId);
     // #endif
     // #ifndef APP-HARMONY
     if (shown == resolved) return;
@@ -2319,7 +2319,7 @@ export class ChatMedia {
       attachment.imageFailed = false;
     }
     this.bindChatImageSource(row, attachment, original, resolved);
-    this.scheduleChatMediaRefresh(false);
+    this.scheduleChatMediaRefresh(false, row.msgId);
     // #endif
   }
 
@@ -2392,7 +2392,7 @@ export class ChatMedia {
       if (this.videoStartId.value == msgId) this.cancelVideoStartTimer();
       row.videoStarting = false;
       // #ifdef APP-ANDROID
-      this.chatMediaRevision.value++;
+      this.rowSignals.publish(msgId);
       // #endif
     }
     // #endif
@@ -2479,7 +2479,7 @@ export class ChatMedia {
     row.videoPlayUrl = "";
     row.videoStarting = false;
     // #ifdef APP-ANDROID
-    this.chatMediaRevision.value++;
+    this.rowSignals.publish(msgId);
     // #endif
   }
   // #endif
@@ -2522,7 +2522,7 @@ export class ChatMedia {
     }
     unsupported = eventValue != null && this.unsupportedVideo(eventValue as UniVideoErrorEvent);
     row.videoStarting = false;
-    this.chatMediaRevision.value++;
+    this.rowSignals.publish(msgId);
     // #endif
     const active = this.view.session.isChatActive() && (this.videoStartId.value.length == 0 || this.videoStartId.value == msgId);
     let canRetry = active && !unsupported && retry && !this.videoRetryIds.has(msgId);
@@ -2572,7 +2572,7 @@ export class ChatMedia {
     // #ifndef APP
     if (this.videoStartId.value == msgId) this.videoStartId.value = "";
     // #endif
-    this.scheduleChatMediaRefresh();
+    this.scheduleChatMediaRefresh(false, msgId);
     if (!active) return;
     const title = unsupported ? t("Mobile.Message.videoCodecUnsupported") :
       (hevc ? t("Mobile.Message.videoHevcFailed") : t("Mobile.Message.videoPlayFailed"));
@@ -2992,7 +2992,7 @@ export class ChatMedia {
       }
       row.mediaPrepared = false;
       this.restoreCachedChatWindowRow(row);
-      this.scheduleChatMediaRefresh(false);
+      this.scheduleChatMediaRefresh(false, row.msgId);
       this.refreshChatWindowMedia();
       return;
     }
@@ -3014,7 +3014,7 @@ export class ChatMedia {
           // #ifdef APP-ANDROID || APP-IOS
           this.bindChatImageSource(row, attachment, originalUrl, fallback);
           // #endif
-          this.scheduleChatMediaRefresh(false);
+          this.scheduleChatMediaRefresh(false, row.msgId);
           return;
         }
       }
@@ -3063,11 +3063,11 @@ export class ChatMedia {
       } else if (attachment == null) {
         row.imageUrl = resolved;
         row.imageLoaded = false;
-        this.scheduleChatMediaRefresh();
+        this.scheduleChatMediaRefresh(false, row.msgId);
       } else {
         attachment.url = resolved;
         attachment.loaded = false;
-        this.scheduleChatMediaRefresh();
+        this.scheduleChatMediaRefresh(false, row.msgId);
       }
     }).catch((_error: any | null): void => {
       if (this.chatPictureIsCurrent(row, attachment) && this.chatPictureBindingMatches(row, attachment, source, retry)) {
@@ -3162,7 +3162,7 @@ export class ChatMedia {
 
   // ===== 头像 =====
   /** ★尾参 tick（App-Android 方法调用绑定不收集方法体内依赖，readInfoTick 先例）：
-   * 头像异步解析完成后 bump avatarResolveTick 强制本绑定重算，换上可展示地址。 */
+   * 头像异步解析完成后通知相同资源的行，换上可展示地址。 */
   avatarSrcOf(msg: ImMsgRow, _tick: number = 0): string {
     return this.avatars.display(this.avatarRawOfRow(msg));
   }
@@ -3192,7 +3192,7 @@ export class ChatMedia {
           invalidateLocalMediaFile(request, CHAT_AVATAR_VARIANT);
           if (original.length > 0) {
             this.avatars.displayCache.set(raw, original);
-            this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+            this.avatarUpdates.publish(this.avatarRawOfRow(msg));
             return;
           }
         } else {
@@ -3206,7 +3206,7 @@ export class ChatMedia {
       this.avatars.remounts.set(raw, 1);
       this.avatars.displayCache.delete(raw);
       this.avatars.attempted.delete(raw);
-      this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+      this.avatarUpdates.publish(this.avatarRawOfRow(msg));
       this.resolveChatAvatarUrl(raw);
       return;
     }
@@ -3230,7 +3230,7 @@ export class ChatMedia {
         this.avatars.attempted.delete(raw);
         this.avatars.suppressed.add(raw);
         // 先重渲一次让旧 <image> 卸载（鸿蒙不重绘已存在节点）；此拍 v-if 因抑制而为假
-        this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+        this.avatarUpdates.publish(this.avatarRawOfRow(msg));
         setTimeout((): void => {
           if (!this.view.session.isChatCurrent()) return;
           this.avatars.suppressed.delete(raw);
@@ -3242,7 +3242,7 @@ export class ChatMedia {
           // 站点根相对路径先补成绝对地址（App <image> 把它当本地文件，必失败）
           const absRaw = (raw.indexOf("/") == 0 && raw.indexOf("//") != 0) ? resolveAuthProtectedFileFetchUrl(raw) : raw;
           this.avatars.displayCache.set(raw, `${absRaw}${sep}_r=${Date.now()}`);
-          this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+          this.avatarUpdates.publish(this.avatarRawOfRow(msg));
         }, 260);
         return;
       }
@@ -3251,7 +3251,7 @@ export class ChatMedia {
     // 按原地址收口，避免同一人所有消息重复失败；本人换头像也不会继承旧的失败状态。
     this.avatars.markFailed(this.avatarRawOfRow(msg));
     // App-Android 方法绑定不收集依赖：bump 通知上方 v-if 重算，切到字母渐变兜底
-    this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+    this.avatarUpdates.publish(this.avatarRawOfRow(msg));
   }
 
   /** 默认头像取字：与 PC 一致 —— 显示名首码点、原样（不转大写），空名 `?`。 */

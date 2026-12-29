@@ -2076,7 +2076,7 @@ it('安卓封面迟到时在绘制前保留底部间距，用户接管后不再�
     const end = { getBoundingClientRect: () => ({ top: top - (scrollY - 900) / 3, height: 2 }) };
     const uni = { getWindowInfo: () => ({ pixelRatio: 3 }), getElementById: (id: string) =>
       id === 'im-chat-body' ? body : id === 'chat-bottom' ? end : null };
-    const pinChatBottomBeforeDraw = loadUtsClass('utils/im/imPrependAnchor.uts', 'pinChatBottomBeforeDraw', { uni }, 'APP-ANDROID');
+    const pinChatBottomBeforeDraw = loadUtsClass('uni_modules/nuwax-virtual-list/core/scroll-anchor.uts', 'pinChatBottomBeforeDraw', { uni }, 'APP-ANDROID');
     const timeline = entryLayout('APP-ANDROID', () => null, {}, undefined, { uni, pinChatBottomBeforeDraw });
     timeline.view.gestures = { pullEntryDialog: false };
     timeline.listSettled.value = true;

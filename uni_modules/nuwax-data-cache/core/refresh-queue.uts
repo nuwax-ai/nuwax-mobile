@@ -1,0 +1,107 @@
+type Job = () => Promise<void>;
+type Commit = () => void;
+
+class PendingJob {
+  key: number;
+  run: Job;
+  priority: () => boolean;
+  constructor(key: number, run: Job, priority: () => boolean) {
+    this.key = key;
+    this.run = run;
+    this.priority = priority;
+  }
+}
+
+/** 每个视图独享。网络结果和布局提交分别排队，滚动时两者都可暂停。 */
+export class RefreshQueue {
+  private pending: PendingJob[] = [];
+  private commits = new Map<number, Commit>();
+  private running = 0;
+  private limit: number;
+  private paused = false;
+  private timer = 0;
+  private before: () => void;
+  private after: () => void;
+  private serial = 0;
+
+  constructor(limit: number, before: () => void, after: () => void) {
+    this.limit = Math.max(1, limit);
+    this.before = before;
+    this.after = after;
+  }
+
+  activeCount(): number { return this.running; }
+  pendingCount(): number { return this.pending.length; }
+  allocate(): number { return ++this.serial; }
+
+  pause(): void {
+    this.paused = true;
+    if (this.timer != 0) clearTimeout(this.timer);
+    this.timer = 0;
+  }
+
+  resume(): void {
+    this.paused = false;
+    this.schedule();
+    this.pump();
+  }
+
+  cancel(key: number): void {
+    this.commits.delete(key);
+    for (let i = this.pending.length - 1; i >= 0; i--) {
+      if (this.pending[i].key == key) this.pending.splice(i, 1);
+    }
+  }
+
+  enqueue(key: number, run: Job, priority: () => boolean): void {
+    for (let i = 0; i < this.pending.length; i++) {
+      if (this.pending[i].key == key) {
+        this.pending[i].run = run;
+        return;
+      }
+    }
+    this.pending.push(new PendingJob(key, run, priority));
+    this.pump();
+  }
+
+  private pump(): void {
+    while (!this.paused && this.running < this.limit && this.pending.length > 0) {
+      const index = this.pending.findIndex((job: PendingJob): boolean => job.priority());
+      const next = this.pending.splice(Math.max(0, index), 1)[0];
+      this.running++;
+      void this.execute(next);
+    }
+  }
+
+  private async execute(job: PendingJob): Promise<void> {
+    try { await job.run(); } finally {
+      this.running--;
+      this.pump();
+    }
+  }
+
+  commit(key: number, apply: Commit): void {
+    this.commits.set(key, apply);
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (this.paused || this.timer != 0 || this.commits.size == 0) return;
+    this.timer = setTimeout((): void => {
+      this.timer = 0;
+      if (this.paused || this.commits.size == 0) return;
+      const ready = this.commits;
+      this.commits = new Map<number, Commit>();
+      this.before();
+      try { ready.forEach((apply: Commit, _key: number): void => { apply(); }); }
+      finally { this.after(); }
+    }, 0);
+  }
+
+  reset(): void {
+    this.pause();
+    this.pending = [];
+    this.commits.clear();
+    this.paused = false;
+  }
+}

@@ -16,7 +16,7 @@ function fixture() {
     peekPullChatRecords: cache.peekPullChatRecords,
     getCachedMyInfo: () => me,
     currentListAvatars: () => ({ resolved }), peekLocalChatAvatar, imageWidthVariant, IMAGE_AVATAR_WIDTH,
-    isLocalAvatarPath: loadUtsClass("utils/im/useAvatarFallback.uts", "isLocalAvatarPath", {}),
+    isLocalAvatarPath: loadUtsClass("uni_modules/nuwax-media-view/core/useAvatarFallback.uts", "isLocalAvatarPath", {}),
     isBundledStaticPath: (url: string) => url.startsWith("/static/"), isRemoteSvgUrl: (url: string) => url.endsWith(".svg"),
     ...loadUtsClass("utils/im/defaultAvatar.uts", "({defaultAvatarInitial, defaultAvatarTone})", {}),
   }, "APP-HARMONY");

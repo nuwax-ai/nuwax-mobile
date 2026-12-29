@@ -19,7 +19,7 @@ it("keeps the visible message at its reading position when older history is inse
   const visible = { getBoundingClientRect: () => ({ top: 170 + insertedHeight - scrollTop, height: 100 }) };
   const elements: Record<string, unknown> = { "msg-list": body, "msg-wrapper-old_1": oldOffscreen, "msg-wrapper-visible_2": visible };
   const uni = { getElementById: (id: string) => elements[id] ?? null };
-  const preserve = loadUtsClass("utils/im/imPrependAnchor.uts", "preserveImPrependAnchor", {
+  const preserve = loadUtsClass("uni_modules/nuwax-virtual-list/core/scroll-anchor.uts", "preserveImPrependAnchor", {
     uni, requestAnimationFrame: (cb: () => void) => setTimeout(cb, 16), cancelAnimationFrame: clearTimeout,
   }, "H5");
   const source = readFileSync("subpackages/pages/chat-conversation-component/layers/ScrollManager.uts", "utf8")

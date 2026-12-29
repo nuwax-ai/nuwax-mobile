@@ -28,6 +28,7 @@ it("日程详情为空时说明内容不存在，重试中显示加载并恢复�
     ensureMyUserIdReady: async () => "1", resolveMyUserId: () => "1", getImSessionStamp: () => "s",
     CalendarIdReq: class { id = ""; }, apiCalendarDetail: detail, validateImVoteId: () => true,
     isApiSuccess: (r: { code: string }) => r.code === "0000", apiResData: (r: { data: unknown }) => r.data,
+    apiResCode: (r: { code: string }) => r.code,
     apiResMessage: (r: { message?: string }) => r.message ?? "",
     eventBus: { on: () => {}, off: () => {} }, EVENT_TYPE: { ImCustomEvent: "custom" }, t: (key: string) => key,
   };

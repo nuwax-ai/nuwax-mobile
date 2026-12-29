@@ -1,29 +1,19 @@
 <template>
-  <view class="buffered-avatar" :class="props.showFirstImage && props.delayedFallback ? 'buffered-avatar--direct' : ''">
-    <view v-if="fallbackVisible" class="buffered-avatar__fallback">
-      <slot />
-    </view>
-    <image
-      v-for="layer in layers"
-      :key="layer.id"
-      class="buffered-avatar__image"
-      :style="{ opacity: layer.loaded || (props.showFirstImage && layers.length == 1) ? 1 : 0 }"
-      :src="layer.url"
-      mode="aspectFill"
-      :fade-show="false"
-      @load="handleLoad(layer.id, $event)"
-      @error="handleError(layer.id)"
-    />
-  </view>
+  <nuwax-avatar
+    :owner-key="props.ownerKey" :source-key="props.sourceKey" :src="props.src"
+    :failed="props.failed" :active="props.active" :show-first-image="props.showFirstImage"
+    :delayed-fallback="props.delayedFallback" :show-fallback-while-loading="props.showFallbackWhileLoading"
+    :release-anchor-id="props.releaseAnchorId"
+    @avatar-loaded="emit('avatar-loaded')" @avatar-error="emit('avatar-error')"
+  ><slot /></nuwax-avatar>
 </template>
-
 <script setup lang="uts">
-  import { computed, onBeforeUnmount, ref, watchEffect } from "vue";
-  import { isLocalAvatarPath, useAvatarFallback } from "@/utils/im/useAvatarFallback";
-  import { BufferedAvatarLayer, BufferedAvatarState } from "@/utils/im/bufferedAvatar";
-  import { reportedAvatarPixels, useConversationAvatarImageDiagnostics } from "@/utils/diagnostics/conversationAvatar";
-  import { useReleaseDetachedDom } from "@/utils/harmonyDomRelease.uts";
-
+  import { provide } from "vue";
+  import NuwaxAvatar from "@/uni_modules/nuwax-media-view/components/nuwax-avatar/nuwax-avatar.uvue";
+  import { useConversationAvatarImageDiagnostics } from "@/utils/diagnostics/conversationAvatar";
+  import { useReleaseDetachedDom } from "@/utils/harmonyDomRelease";
+  provide("nuwaxAvatarObserver", useConversationAvatarImageDiagnostics());
+  provide("nuwaxAvatarRelease", (id: string): void => { useReleaseDetachedDom(id); });
   const props = defineProps({
     ownerKey: { type: String, default: "" },
     sourceKey: { type: String, default: "" },
@@ -37,117 +27,4 @@
     releaseAnchorId: { type: String, default: "" },
   });
   const emit = defineEmits<{ "avatar-loaded": []; "avatar-error": [] }>();
-  const state = new BufferedAvatarState();
-  const layers = ref<BufferedAvatarLayer[]>([]);
-  const loading = ref<boolean>(false);
-  // #ifdef APP-HARMONY
-  // ArkUI 的 load 可能早于首帧合成。首图立即显示，稍后再移除下面的文字层。
-  const pendingPaintId = ref<number>(0);
-  let paintTimer = 0;
-  // #endif
-  const delayed = useAvatarFallback((): string => {
-    if (!props.delayedFallback || !props.active) return "";
-    if (props.showFirstImage && !props.failed && isLocalAvatarPath(props.src)) return "";
-    const current = layers.value;
-    if (current.length > 0 && current[0].loaded) return "";
-    return props.sourceKey;
-  }, (): boolean => props.failed);
-  const fallbackVisible = computed((): boolean => {
-    const current = layers.value;
-    if (current.length == 0) {
-      // 原生图片报错后、下一次重试前 loading 会短暂变为 false。继续沿用同址等待状态。
-      if (props.delayedFallback && props.active && props.sourceKey.length > 0) {
-        return props.failed || props.showFallbackWhileLoading || delayed.value;
-      }
-      return !loading.value || props.showFallbackWhileLoading;
-    }
-    // #ifdef APP-HARMONY
-    if (current[0].id == pendingPaintId.value && props.showFallbackWhileLoading) return true;
-    // #endif
-    return (props.showFallbackWhileLoading || delayed.value) && !current[0].loaded;
-  });
-  let disposed = false;
-
-  const observeAvatarImage = useConversationAvatarImageDiagnostics();
-  useReleaseDetachedDom(props.releaseAnchorId);
-
-  function renderState(outcome: string = "", pixels: number = 0): void {
-    const renderedLayers = state.layers.slice();
-    layers.value = renderedLayers;
-    loading.value = state.loading;
-    const count = renderedLayers.length;
-    const last = count > 0 ? renderedLayers[count - 1] : null;
-    observeAvatarImage(count, last != null && !last.loaded ? last.id : 0, outcome, pixels);
-  }
-
-  function syncSource(): void {
-    state.update(props.sourceKey, props.src, props.failed, props.ownerKey, props.active);
-  }
-
-  function updateSource(): void {
-    syncSource();
-    renderState();
-  }
-
-  function handleLoad(id: number, event: any | null): void {
-    if (disposed || !props.active) return;
-    syncSource();
-    if (state.imageLoaded(id)) {
-      // #ifdef APP-HARMONY
-      // 已有图片时沿用双层换图。仅首图保留底层，按图层 ID 隔离列表复用。
-      if (props.showFallbackWhileLoading && layers.value.length == 1) {
-        if (paintTimer != 0) clearTimeout(paintTimer);
-        pendingPaintId.value = id;
-        paintTimer = setTimeout((): void => {
-          paintTimer = 0;
-          pendingPaintId.value = 0;
-        }, 120);
-      }
-      // #endif
-      renderState("loaded", reportedAvatarPixels(event));
-      emit("avatar-loaded");
-    }
-  }
-
-  function handleError(id: number): void {
-    if (disposed || !props.active) return;
-    syncSource();
-    if (state.imageFailed(id)) {
-      renderState("failed");
-      emit("avatar-error");
-    }
-  }
-
-  // 同一轮换绑只提交一次图层更新。
-  watchEffect(updateSource);
-  onBeforeUnmount((): void => {
-    disposed = true;
-    // #ifdef APP-HARMONY
-    if (paintTimer != 0) clearTimeout(paintTimer);
-    // #endif
-    state.pause();
-  });
 </script>
-
-<style lang="scss" scoped>
-  .buffered-avatar {
-    position: relative;
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-    background-color: #f0eff5;
-  }
-
-  .buffered-avatar--direct {
-    background-color: transparent;
-  }
-
-  .buffered-avatar__fallback,
-  .buffered-avatar__image {
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-  }
-</style>

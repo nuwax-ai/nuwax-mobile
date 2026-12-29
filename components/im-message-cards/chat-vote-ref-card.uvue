@@ -4,7 +4,7 @@
       <text class="vote-badge">{{ view.ended ? t("Mobile.ImVote.statusEnded") : t("Mobile.ImVote.cardTitle") }}</text>
       <text v-if="!loading && !failed" class="vote-muted">{{ votedText }}</text>
     </view>
-    <text v-if="loading" class="vote-muted">{{ t("Mobile.Common.loading") }}</text>
+    <nuwax-media-placeholder v-if="loading" :height="132" />
     <chat-card-load-error v-else-if="failed" :message="failureMessage" @retry="retry" />
     <template v-else>
       <text class="vote-title" :lines="2">{{ view.title }}</text>
@@ -25,6 +25,8 @@
   </view>
 </template>
 <script setup lang="uts">
+import NuwaxMediaPlaceholder from "@/uni_modules/nuwax-media-view/components/nuwax-media-placeholder/nuwax-media-placeholder.uvue";
+import { CardFlow } from "./card-flow";
 import { computed, onUnmounted, ref, watch } from "vue";
 import { validateImVoteId } from "@/servers/imVote/imVote";
 import { acquireImVoteCard } from "@/utils/im/imVoteCardState";
@@ -36,20 +38,45 @@ import { t } from "@/pages/message/components/chat-view-runtime/chat-text";
 import { useReleaseDetachedDom } from "@/utils/harmonyDomRelease.uts";
 import ChatCardLoadError from "./chat-card-load-error.uvue";
 
-const props = defineProps<{ dataId: string; convId: string; canActivate: () => boolean; preview?: UTSJSONObject | null; releaseAnchorId?: string; deferLoad?: boolean }>();
+const props = defineProps<{ flow?: CardFlow | null; messageId?: string; dataId: string; convId: string; canActivate: () => boolean; preview?: UTSJSONObject | null; releaseAnchorId?: string; deferLoad?: boolean }>();
+const flow = props.flow as CardFlow | null;
+const binding = flow != null && props.preview == null ? flow.bind(props.messageId ?? "") : null;
 const emit = defineEmits(["openLink", "loaded"]);
 // 卡片独立更新时，外层消息行不会重新跟踪它新增又移除的节点。
 useReleaseDetachedDom(props.releaseAnchorId ?? "");
 const preview = props.preview;
-const card = preview == null ? acquireImVoteCard(props.dataId, props.deferLoad == true) : null;
-if (card != null && props.deferLoad == true) {
+const card = preview == null ? acquireImVoteCard(props.dataId, binding != null || props.deferLoad == true, flow != null ? flow.stamp : "") : null;
+// 同一投票的业务状态共享，布局提交属于各自的滚动容器。
+if (card != null && binding != null) {
+  binding.start("vote", props.dataId, (data: UTSJSONObject): void => { card?.restoreSnapshot(data); },
+    async (): Promise<void> => { if (card != null) await card.startDetail(); });
+} else if (card != null && props.deferLoad == true) {
   watch((): boolean => props.deferLoad == true, (defer: boolean): void => {
     if (!defer) card?.startDetail();
   });
 }
-const view = card != null ? card.view : ref<ImVoteCardView>(parseImVoteCard(preview as UTSJSONObject, Date.now()));
+const view = ref<ImVoteCardView>(card != null ? card.view.value : parseImVoteCard(preview as UTSJSONObject, Date.now()));
 const selected = card != null ? card.selected : ref<number[]>(view.value.myVotes.slice());
-const loading = card != null ? card.loading : ref(false);
+const loading = ref(card != null && card.loading.value);
+if (card != null) {
+  const shared = card;
+  const paint = (): void => {
+    if (shared.failed.value) {
+      binding?.cancel();
+      loading.value = false;
+      return;
+    }
+    const apply = (): void => {
+      view.value = shared.view.value;
+      loading.value = shared.loading.value;
+    };
+    if (binding == null || shared.loading.value) apply();
+    else binding.commit(apply);
+  };
+  watch(shared.view, (): void => { paint(); });
+  watch(shared.loading, (): void => { paint(); });
+  watch(shared.failed, (): void => { paint(); });
+}
 const failed = card != null ? card.failed : ref(false);
 const failureMessage = card != null ? card.failureMessage : ref("");
 watch(loading, (value: boolean, previous: boolean): void => {
@@ -77,6 +104,7 @@ function cast(no: number): void {
   if (longPress) { longPress = false; return; }
   if (!props.canActivate()) return;
   if (card != null) {
+    if (loading.value || view.value !== card.view.value) return;
     card.cast(no);
     return;
   }
@@ -84,7 +112,7 @@ function cast(no: number): void {
   const choices = imVoteCardSelection(view.value, no, selected.value);
   if (choices.length > 0) selected.value = choices;
 }
-onUnmounted((): void => { card?.release(); });
+onUnmounted((): void => { binding?.dispose(); card?.release(); });
 </script>
 <style scoped lang="scss">
 .vote-card { width: 100%; max-width: 250px; box-sizing: border-box; padding: 12px; border: 1px solid #e3e9f7; border-radius: 12px; background-color: #ffffff; }

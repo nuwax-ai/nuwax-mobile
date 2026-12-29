@@ -1,0 +1,161 @@
+import { ImRepoDocLink, ImRepoDocPreview, applyImRepoDocPreview, loadImRepoDocPreview } from "@/utils/im/imRepoDocPreview";
+import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
+import { apiCalendarDetail } from "@/servers/calendar/calendar";
+import type { CalendarIdReq, CalendarEventDto } from "@/types/interfaces/calendar";
+import type { RequestResponse } from "@/types/interfaces/request";
+import { RefreshQueue } from "@/uni_modules/nuwax-data-cache/core/refresh-queue";
+import type { ImMsgRow } from "@/pages/message/components/chat-view-model/message-types";
+import { peekChatSnapshot, warmChatSnapshot, saveChatSnapshot } from "@/utils/im/chatSnapshots";
+import { getPersistentAuthSessionId } from "@/utils/authSessionIdentity";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+
+/** 列表提供生命周期和可见范围，卡片只持有本次挂载的绑定。 */
+export class CardFlow {
+  readonly queue: RefreshQueue;
+  readonly stamp: string;
+  readonly userId: string;
+  // 摘要只驻留当前聊天页。每次挂载先查权限，确认文档 ID 后再复用。
+  private excerpts = new Map<string, string>();
+  private recentDocs: string[] = [];
+  excerpt(id: string): string { return this.excerpts.get(id) ?? ""; }
+  rememberExcerpt(id: string, text: string): void {
+    if (id.length == 0 || text.length == 0) return;
+    const index = this.recentDocs.indexOf(id);
+    if (index >= 0) this.recentDocs.splice(index, 1);
+    this.recentDocs.push(id);
+    this.excerpts.set(id, text);
+    if (this.recentDocs.length > 32) this.excerpts.delete(this.recentDocs.splice(0, 1)[0]);
+  }
+  private calendars = new Map<string, Promise<RequestResponse<CalendarEventDto>>>();
+  invalidateCalendar(id: string): void { this.calendars.delete(id); }
+  async calendar(query: CalendarIdReq): Promise<RequestResponse<CalendarEventDto>> {
+    const previous = this.calendars.get(query.id);
+    if (previous != null) return await previous;
+    const pending = apiCalendarDetail(query, true);
+    this.calendars.set(query.id, pending);
+    try { return await pending; } finally { if (this.calendars.get(query.id) === pending) this.calendars.delete(query.id); }
+  }
+  readonly owner: string;
+  readonly expanded = new Set<string>();
+  private readonly ready = new Set<string>();
+  private sample: (stage: string, rows: number, items: number, queued: number) => void;
+  private invalidate: (id: string) => void;
+  markReady(id: string, stage: string): void {
+    this.ready.add(id);
+    if (stage != "memory") this.invalidate(id);
+    this.sample(stage, this.ready.size, this.queue.activeCount(), this.queue.pendingCount());
+  }
+  release(id: string): void { this.ready.delete(id); }
+
+  private layoutKey(row: ImMsgRow): string {
+    const key = row.msgId + ":" + (row.dataCard?.dataId ?? "");
+    return key + (this.expanded.has(key) ? ":expanded" : ":collapsed");
+  }
+
+  height(row: ImMsgRow, width: number, chrome: number): number {
+    const card = row.dataCard;
+    if (card == null) return 0;
+    const layout = peekChatSnapshot("layout", this.layoutKey(row), this.owner);
+    if (layout == null || layout["width"] != width || layout["chrome"] != chrome ||
+        layout["version"] != row.revisionAt || layout["kind"] != row.msgType) return 0;
+    const height = layout["height"];
+    return typeof height == "number" && Number.isFinite(height as number) ? height as number : 0;
+  }
+
+  rememberHeight(row: ImMsgRow, width: number, chrome: number, height: number): void {
+    if (row.dataCard == null || !this.ready.has(row.msgId) || this.height(row, width, chrome) == height) return;
+    saveChatSnapshot("layout", this.layoutKey(row), {
+      width: width, chrome: chrome, height: height, version: row.revisionAt, kind: row.msgType,
+    } as UTSJSONObject);
+  }
+  readonly visible: (id: string) => boolean;
+  constructor(queue: RefreshQueue, stamp: string, userId: string, visible: (id: string) => boolean,
+    invalidate: (id: string) => void, sample: (stage: string, rows: number, items: number, queued: number) => void) {
+    this.sample = sample;
+    this.invalidate = invalidate;
+    this.queue = queue;
+    this.stamp = stamp;
+    this.userId = userId;
+    this.owner = getPersistentAuthSessionId();
+    this.visible = visible;
+  }
+
+  bind(msgId: string): CardBinding { return new CardBinding(this, msgId); }
+}
+
+export class CardBinding {
+  private flow: CardFlow;
+  private key: number;
+  private msgId: string;
+  private disposed = false;
+  private generation = 0;
+  constructor(flow: CardFlow, msgId: string) {
+    this.flow = flow;
+    this.key = flow.queue.allocate();
+    this.msgId = msgId;
+  }
+  peek(kind: string, id: string): UTSJSONObject | null {
+    return peekChatSnapshot(kind, id, this.flow.owner);
+  }
+  load(task: () => Promise<void>): void {
+    if (this.disposed) return;
+    this.flow.queue.enqueue(this.key, async (): Promise<void> => {
+      if (!this.disposed && this.flow.stamp == getImSessionStamp()) await task();
+    }, (): boolean => this.flow.visible(this.msgId));
+  }
+  document(source: ImRepoDocLink, render: (value: ImRepoDocLink) => void): void {
+    const flow = this.flow;
+    const show = (preview: ImRepoDocPreview | null, cached: string): void => {
+      const value = new ImRepoDocLink();
+      value.slug = source.slug;
+      value.raw = source.raw;
+      applyImRepoDocPreview(value, preview);
+      if (!value.inaccessible && value.title.length > 0 && value.excerpt.length == 0) value.excerpt = cached;
+      this.commit((): void => { render(value); });
+    };
+    this.load(async (): Promise<void> => {
+      if (isWorkCommercialBlockedSync()) { show(null, ""); return; }
+      let pageId = "";
+      let cached = "";
+      const preview = await loadImRepoDocPreview(source.slug, flow.stamp, (id: string, metadata: ImRepoDocPreview): void => {
+        if (this.disposed || flow.stamp != getImSessionStamp() || isWorkCommercialBlockedSync()) return;
+        pageId = id;
+        cached = flow.excerpt(id);
+        if (cached.length > 0) show(metadata, cached);
+      });
+      if (this.disposed || flow.stamp != getImSessionStamp()) return;
+      if (isWorkCommercialBlockedSync()) { show(null, ""); return; }
+      if (preview != null && !preview.inaccessible) flow.rememberExcerpt(pageId, preview.excerpt);
+      show(preview, "");
+    });
+  }
+  start(kind: string, id: string, restore: (data: UTSJSONObject) => void, refresh: () => Promise<void>): void {
+    const generation = this.generation;
+    const cached = this.peek(kind, id);
+    if (cached != null) { restore(cached); this.flow.markReady(this.msgId, "memory"); }
+    this.load(async (): Promise<void> => {
+      if (kind != "task") {
+        const base = this.msgId + ":" + id;
+        void warmChatSnapshot("layout", base + (this.flow.expanded.has(base) ? ":expanded" : ":collapsed"), this.flow.owner);
+      }
+      if (cached == null) {
+        const data = await warmChatSnapshot(kind, id, this.flow.owner);
+        if (this.disposed || generation != this.generation || this.flow.stamp != getImSessionStamp()) return;
+        if (data != null) {
+          // 投票首查启动后不再接受旧快照，必须先提交快照。
+          this.commit((): void => { restore(data); this.load(refresh); }, "disk");
+          return;
+        }
+      }
+      this.load(refresh);
+    });
+  }
+  commit(apply: () => void, stage: string = "apply"): void {
+    if (this.disposed) return;
+    this.flow.queue.commit(this.key, (): void => {
+      if (!this.disposed && this.flow.stamp == getImSessionStamp()) { this.flow.markReady(this.msgId, stage); apply(); }
+    });
+  }
+  cancel(): void { this.generation++; this.flow.queue.cancel(this.key); }
+  dispose(): void { this.disposed = true; this.cancel(); this.flow.release(this.msgId); }
+}

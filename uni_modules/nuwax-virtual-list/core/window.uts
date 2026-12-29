@@ -1,0 +1,271 @@
+/** End is exclusive. Spacers retain the scroll extent of rows outside the window. */
+export class ImRowWindow {
+  start: number;
+  end: number;
+  beforeStyle: string;
+  afterStyle: string;
+
+  constructor(start: number, end: number, beforePx: number, afterPx: number) {
+    this.start = start;
+    this.end = end;
+    this.beforeStyle = "height: " + beforePx + "px; flex-shrink: 0;";
+    this.afterStyle = "height: " + afterPx + "px; flex-shrink: 0;";
+  }
+
+  matches(other: ImRowWindow): boolean {
+    return this.start == other.start && this.end == other.end &&
+      this.beforeStyle == other.beforeStyle && this.afterStyle == other.afterStyle;
+  }
+}
+
+/** Keep overlapping rows in their slots and recycle the slots of rows that left the window. */
+export class ImRowSlots {
+  private active = new Map<string, number>();
+  private available: number[] = [];
+  private next = 0;
+
+  assign(ids: string[]): Map<string, number> {
+    const wanted = new Set<string>();
+    for (let i = 0; i < ids.length; i++) wanted.add(ids[i]);
+    const expired: string[] = [];
+    this.active.forEach((slot: number, id: string): void => {
+      if (!wanted.has(id)) {
+        expired.push(id);
+        this.available.push(slot);
+      }
+    });
+    for (let i = 0; i < expired.length; i++) this.active.delete(expired[i]);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (this.active.has(id)) continue;
+      const last = this.available.length - 1;
+      if (last >= 0) {
+        this.active.set(id, this.available[last]);
+        this.available.pop();
+      } else {
+        this.active.set(id, this.next++);
+      }
+    }
+    return this.active;
+  }
+}
+
+/** Align changes to a few rows so an ordinary swipe does not rebuild the slice every frame. */
+export function fixedImRowWindow(
+  count: number,
+  rowHeight: number,
+  viewportHeight: number,
+  scrollOffset: number,
+  compact: boolean = false,
+): ImRowWindow {
+  const visibleRows = Math.max(1, Math.ceil(viewportHeight / rowHeight));
+  const first = Math.min(Math.max(0, Math.floor(scrollOffset / rowHeight)), Math.max(0, count - visibleRows));
+  const step = 4;
+  const aligned = Math.floor(first / step) * step;
+  const buffer = Math.max(step, Math.ceil(visibleRows * (compact ? 0.5 : 0.75)));
+  if (compact) {
+    // 以列表顶部的行数为上限，两侧共享缓冲。触边只平移窗口，避免滚回来时补挂整行。
+    const size = Math.min(count, visibleRows + step + buffer);
+    const start = Math.max(0, Math.min(aligned - Math.floor(buffer / 2), count - size));
+    const end = start + size;
+    return new ImRowWindow(start, end, start * rowHeight, (count - end) * rowHeight);
+  }
+  const start = Math.max(0, aligned - buffer);
+  const end = Math.min(count, aligned + visibleRows + step + buffer);
+  return new ImRowWindow(start, end, start * rowHeight, (count - end) * rowHeight);
+}
+
+/** Geometry for messages whose height depends on the content and its loaded media. */
+export class ImRowOffsets {
+  // 树状数组。更正单行高度和查找首个可见位置均为 O(log N)，不重算后续所有行。
+  private sums: number[] = [0];
+  private steps: number[] = [0];
+  private heights: number[] = [];
+  private highest = 0;
+
+  replace(heights: number[]): void {
+    this.sums = [0];
+    this.steps = [0];
+    this.heights = [];
+    this.highest = 0;
+    for (let i = 1; i <= heights.length; i++) {
+      const height = Math.max(1, heights[i - 1]);
+      this.heights.push(height);
+      this.sums.push(height);
+      // 避免跨端位运算的整型转换差异。
+      const step = i % 2 == 1 ? 1 : 2 * this.steps[Math.floor(i / 2)];
+      this.steps.push(step);
+      if (step == i) this.highest = step;
+    }
+    for (let i = 1; i < this.sums.length; i++) {
+      const parent = i + this.steps[i];
+      if (parent < this.sums.length) this.sums[parent] += this.sums[i];
+    }
+  }
+
+  setHeight(index: number, height: number): void {
+    if (index < 0 || index >= this.heights.length || !Number.isFinite(height)) return;
+    const next = Math.max(1, height);
+    const delta = next - this.heights[index];
+    if (delta == 0) return;
+    this.heights[index] = next;
+    for (let i = index + 1; i < this.sums.length; i += this.steps[i]) this.sums[i] += delta;
+  }
+
+  at(index: number): number {
+    let total = 0;
+    for (let i = Math.min(index, this.heights.length); i > 0; i -= this.steps[i]) total += this.sums[i];
+    return total;
+  }
+
+  indexAt(offset: number): number {
+    let position = 0;
+    let total = 0;
+    for (let step = this.highest; step > 0; step = Math.floor(step / 2)) {
+      const next = position + step;
+      if (next < this.sums.length && total + this.sums[next] <= offset) {
+        total += this.sums[next];
+        position = next;
+      }
+    }
+    return position;
+  }
+
+  /** Retain the mounted rows while they cover the viewport and a small scroll margin. */
+  coversViewport(window: ImRowWindow, offset: number, viewport: number, direction: number = 0): boolean {
+    if (window.start >= window.end || window.end >= this.sums.length) return false;
+    const total = this.at(this.sums.length - 1);
+    const first = Math.max(0, Math.min(offset, total - viewport));
+    // 快滑时提前补前方的行，反方向只留通常的回滚余量。
+    const before = viewport * (direction < 0 ? 1 : 0.25);
+    const after = viewport * (direction > 0 ? 1 : 0.25);
+    return this.at(window.start) <= Math.max(0, first - before)
+      && this.at(window.end) >= Math.min(total, first + viewport + after);
+  }
+
+  range(offset: number, viewport: number, compact: boolean = false, direction: number = 0,
+    previous: ImRowWindow | null = null): ImRowWindow {
+    const count = this.sums.length - 1;
+    const first = Math.max(0, Math.min(offset, this.at(count) - viewport));
+    // 双侧提前准备，快滑时向前多留一屏。缩小步进以控制换窗时同时新增的行数。
+    const moving = !compact && direction != 0;
+    const step = compact ? 0 : Math.max(1, viewport * 0.5);
+    const overscan = compact ? viewport / 4 : viewport * (moving ? 0.5 : 0.625);
+    const aligned = compact ? first : Math.floor(first / step) * step;
+    const lead = moving ? viewport : 0;
+    let start = this.indexAt(aligned - overscan - (direction < 0 ? lead : 0));
+    let end = Math.min(count, this.indexAt(aligned + step + viewport + overscan + (direction > 0 ? lead : 0)) + 1);
+    // 连续快滑按行推进，避免半屏对齐让多条短消息在同一帧挂载和卸载。
+    // 前方保留一屏，后方半屏。大位移直接按新的坐标补齐，不逐行追赶。
+    if (moving && previous != null && previous.start < previous.end &&
+        previous.start < end && previous.end > start && previous.end <= count) {
+      if (direction < 0) {
+        start = Math.max(start, Math.min(previous.start - 1, this.indexAt(first - viewport)));
+        end = Math.min(count, this.indexAt(first + viewport * 1.5) + 1);
+      } else {
+        start = this.indexAt(first - viewport * 0.5);
+        end = Math.min(end, Math.max(previous.end + 1, this.indexAt(first + viewport * 2) + 1));
+      }
+    }
+    return new ImRowWindow(start, end, this.at(start), this.at(count) - this.at(end));
+  }
+}
+
+/** 数据按业务 ID 排序，渲染位置由同一高度表计算。测量结果必须仍属于该索引。 */
+export class DynamicListController {
+  readonly offsets = new ImRowOffsets();
+  readonly measured = new Map<string, number>();
+  readonly indices = new Map<string, number>();
+  private versions = new Map<string, string>();
+
+  private pools = new Map<string, ImRowSlots>();
+
+  assignSlots(indices: number[], idAt: (index: number) => string, kindAt: (index: number) => string,
+    prefix: string): Map<string, string> {
+    const groups = new Map<string, string[]>();
+    for (let i = 0; i < indices.length; i++) {
+      const index = indices[i];
+      const kind = kindAt(index);
+      if (kind.length == 0) continue;
+      const ids = groups.get(kind) ?? [];
+      ids.push(idAt(index));
+      groups.set(kind, ids);
+      if (!this.pools.has(kind)) this.pools.set(kind, new ImRowSlots());
+    }
+    const keys = new Map<string, string>();
+    this.pools.forEach((pool: ImRowSlots, kind: string): void => {
+      const slots = pool.assign(groups.get(kind) ?? []);
+      slots.forEach((slot: number, id: string): void => { keys.set(id, prefix + kind + ":" + slot); });
+    });
+    return keys;
+  }
+
+  rebuild(count: number, idAt: (i: number) => string, versionAt: (i: number) => string,
+    estimate: (i: number) => number): void {
+    this.indices.clear();
+    const heights: number[] = [];
+    for (let i = 0; i < count; i++) {
+      const id = idAt(i);
+      this.index(id, i, versionAt(i));
+      heights.push(this.measured.get(id) ?? estimate(i));
+    }
+    const removed: string[] = [];
+    this.versions.forEach((_version: string, id: string): void => {
+      if (!this.indices.has(id)) removed.push(id);
+    });
+    for (let i = 0; i < removed.length; i++) {
+      this.measured.delete(removed[i]);
+      this.versions.delete(removed[i]);
+    }
+    this.offsets.replace(heights);
+  }
+
+  // 宽度或字体规格变化时重估，返回 0 表示保留未加载行的历史占位。
+  resize(estimate: (index: number) => number): boolean {
+    let changed = false;
+    this.indices.forEach((index: number, id: string): void => {
+      const height = estimate(index);
+      if (height <= 0) return;
+      this.measured.delete(id);
+      this.offsets.setHeight(index, height);
+      changed = true;
+    });
+    return changed;
+  }
+
+  reserve(id: string, index: number): number {
+    const height = this.offsets.at(index + 1) - this.offsets.at(index);
+    if (this.indices.get(id) == index) this.measured.set(id, height);
+    return height;
+  }
+
+  index(id: string, position: number, version: string): void {
+    const old = this.versions.get(id);
+    if (old != null && old != version) this.measured.delete(id);
+    this.versions.set(id, version);
+    this.indices.set(id, position);
+  }
+
+  measure(id: string, position: number, height: number): boolean {
+    if (this.indices.get(id) != position || !Number.isFinite(height) || height <= 0) return false;
+    const previous = this.measured.get(id);
+    if (previous != null && Math.abs(height - previous) < 1) return false;
+    this.measured.set(id, height);
+    this.offsets.setHeight(position, height);
+    return true;
+  }
+
+  visible(id: string, top: number, viewport: number): boolean {
+    const index = this.indices.get(id);
+    if (index == null) return false;
+    return this.offsets.at(index + 1) > top && this.offsets.at(index) < top + viewport;
+  }
+
+  clear(): void {
+    this.indices.clear();
+    this.versions.clear();
+    this.pools.clear();
+    this.measured.clear();
+    this.offsets.replace([]);
+  }
+}

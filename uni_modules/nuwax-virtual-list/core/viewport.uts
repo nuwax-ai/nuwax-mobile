@@ -1,0 +1,113 @@
+import type { DynamicListController } from "./window";
+
+type Elements = Map<string, UniElement> | null;
+
+/** 约定一层槽位和一层行根。业务组件配置节点 ID，插件只读本次布局的局部快照。 */
+export class ListViewport {
+  readonly bodyId: string;
+  readonly originId: string;
+  readonly endId: string;
+  readonly rowPrefix: string;
+  readonly contentPrefix: string;
+  height = 0;
+  origin = 0;
+  constructor(bodyId: string, originId: string, endId: string, rowPrefix: string, contentPrefix: string) {
+    this.bodyId = bodyId;
+    this.originId = originId;
+    this.endId = endId;
+    this.rowPrefix = rowPrefix;
+    this.contentPrefix = contentPrefix;
+  }
+
+  /** 鸿蒙 getElementById 每次递归扫描页面。只读列表的直接槽位和行根，
+   * 按实际 DOM id 对齐，不能假设复用槽位的次序与数据相同。索引仅本次测量使用。 */
+  read(root: UniElement | null, includeRows: boolean = true, anchor: string = ""): Map<string, UniElement> | null {
+    // #ifdef APP-HARMONY
+    if (root == null || !root.isConnected) return null;
+    const nodes = new Map<string, UniElement>();
+    const body = root.parentElement;
+    if (body != null && body.getAttribute("id") == this.bodyId) {
+      nodes.set(this.bodyId, body);
+      const siblings = body.children;
+      for (let i = 0; i < siblings.length; i++) {
+        const sibling = siblings[i];
+        const id = sibling.getAttribute("id");
+        if (id == this.originId || id == this.endId) nodes.set(id, sibling);
+      }
+    }
+    if (!includeRows) return nodes;
+    const slots = root.children;
+    for (let i = 0; i < slots.length; i++) {
+      const children = slots[i].children;
+      for (let j = 0; j < children.length; j++) {
+        const row = children[j];
+        const id = row.getAttribute("id");
+        if (!row.isConnected || id == null || !id.startsWith(this.rowPrefix)) continue;
+        nodes.set(id, row);
+        if (id == anchor) {
+          const contentId = this.contentPrefix + anchor;
+          const parts = row.children;
+          for (let k = 0; k < parts.length; k++) {
+            const part = parts[k];
+            if (part.isConnected && part.getAttribute("id") == contentId) nodes.set(contentId, part);
+          }
+          return nodes;
+        }
+      }
+    }
+    return nodes;
+    // #endif
+    // #ifndef APP-HARMONY
+    return null;
+    // #endif
+  }
+
+  firstVisible(nodes: Elements, start: number, end: number, idAt: (i: number) => string): number {
+    const body = nodes?.get(this.bodyId) ?? uni.getElementById(this.bodyId);
+    if (body != null) {
+      const bodyRect = body.getBoundingClientRect();
+      for (let i = start; i < end; i++) {
+        const row = idAt(i);
+        const el = nodes != null ? nodes.get(this.rowPrefix + row) : uni.getElementById(this.rowPrefix + row);
+        if (el == null) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.height > 0 && rect.top < bodyRect.top + bodyRect.height && rect.top + rect.height > bodyRect.top + 2) {
+          return i;
+        }
+      }
+    }
+    return 0;
+  }
+
+  element(nodes: Elements, id: string): UniElement | null {
+    if (nodes == null) return uni.getElementById(id);
+    return nodes.get(id) ?? null;
+  }
+
+  measureRow(layout: DynamicListController, nodes: Elements, id: string, index: number): boolean {
+    if (layout.indices.get(id) != index) return false;
+    const node = this.element(nodes, this.rowPrefix + id);
+    return node != null && layout.measure(id, index, node.getBoundingClientRect().height);
+  }
+
+  measureWindow(layout: DynamicListController, nodes: Elements, scrollTop: number, count: number,
+    idAt: (i: number) => string, indexAt: (i: number) => number,
+    measured: (i: number, height: number) => void): boolean {
+    this.height = 0;
+    const list = this.element(nodes, this.bodyId);
+    const origin = this.element(nodes, this.originId);
+    if (list == null || origin == null) return false;
+    const viewport = list.getBoundingClientRect();
+    if (viewport.height <= 0) return false;
+    this.height = viewport.height;
+    this.origin = Math.max(0, scrollTop + origin.getBoundingClientRect().top - viewport.top);
+    let changed = false;
+    for (let i = 0; i < count; i++) {
+      const id = idAt(i);
+      if (id.length == 0 || !this.measureRow(layout, nodes, id, indexAt(i))) continue;
+      measured(i, layout.measured.get(id) ?? 0);
+      changed = true;
+    }
+    return changed;
+  }
+}

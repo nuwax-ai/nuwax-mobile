@@ -75,6 +75,19 @@ it("本地投票立即展示，静默刷新前不提交，服务端拒绝时废�
   expect(mock.drop).toHaveBeenCalledWith("vote", id);
 });
 
+it("临时服务故障保留展示快照且不能用缓存选项提交", async () => {
+  mock.read.mockReturnValueOnce(detail([1]).data);
+  mock.request.mockResolvedValueOnce({ code: "503" }).mockResolvedValueOnce(detail([2]));
+  const card = mount();
+  await tick();
+  expect(card.failed.value).toBe(false);
+  expect(card.selected.value).toEqual([1]);
+  expect(mock.drop).not.toHaveBeenCalled();
+  card.cast(2);
+  await tick();
+  expect(submissions()).toEqual([]);
+});
+
 it("快速滑过的投票不发请求，停稳时仍在窗口的同一投票只查一次", async () => {
   const skipped = mount(true);
   push();

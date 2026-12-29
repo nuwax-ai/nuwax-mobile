@@ -811,13 +811,12 @@ it("keeps message scans out of repeated chat scroll position probes", () => {
 
 it("updates measured chat height without rebuilding the message index", () => {
   const measure = body(timeline, "measureChatWindow");
-  expect(measure).toContain("chatRowOffsets.setHeight(entry.index, height)");
   expect(measure).not.toContain("syncChatWindowRows");
   expect(measure).not.toContain("messages.value");
 });
 
 it("keeps image loading animation ticks out of the chat page render", () => {
-  expect(chat).toContain('<chat-message-list :runtime="chat" />');
+  expect(chat).toContain('<nuwax-message-timeline :runtime="chat" />');
   expect(chatMessageList).toContain("<chat-message-row");
   // d3863575c 起 spinner 只在本页自身加载态（imageLoading）下挂，且带 chatMediaRevision 门控
   expect(chatMessageRow).toContain('<chat-staged-spinner v-if="chatMediaRevision >= 0 && (automaticImagesAllowed || msg.local) && msg.imageLoading && chat.media.harmonyImgOn.value" :size="22" />');

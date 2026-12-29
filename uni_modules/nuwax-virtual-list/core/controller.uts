@@ -1,0 +1,129 @@
+import { ImRowWindow } from "./window";
+
+/** 保留一圈固定的物理槽位。滑动一个步长时，只有越过边界的槽位改变行号。 */
+export class FixedListController {
+  height: number;
+  viewport: number;
+  overscan: number;
+  private frame = 0;
+
+  constructor(height: number, viewport: number, overscan: number) {
+    this.height = Math.max(1, height);
+    this.viewport = viewport;
+    this.overscan = Math.max(0, Math.floor(overscan));
+  }
+
+  range(count: number, offset: number, compact: boolean): ImRowWindow {
+    const visible = Math.max(1, Math.ceil(this.viewport / this.height));
+    const margin = compact ? Math.ceil(visible / 4) : this.overscan;
+    const size = Math.min(count, visible + 4 + 2 * margin);
+    const first = Math.floor(Math.max(0, offset) / this.height / 4) * 4;
+    const start = Math.max(0, Math.min(count - size, first - margin));
+    return new ImRowWindow(start, start + size, start * this.height, (count - start - size) * this.height);
+  }
+
+  index(range: ImRowWindow, slot: number): number {
+    const size = range.end - range.start;
+    if (size <= 0) return -1;
+    return range.start + (slot + size - range.start % size) % size;
+  }
+
+  style(index: number): string {
+    return "position:absolute;left:0;right:0;top:0;height:" + this.height + "px;transform:translateY(" + (index * this.height) + "px);";
+  }
+
+  schedule(commit: () => void): void {
+    if (this.frame != 0) return;
+    // #ifdef APP-ANDROID
+    this.frame = requestAnimationFrame((): void => {
+      this.frame = 0;
+      commit();
+    });
+    // #endif
+    // #ifdef APP-HARMONY
+    this.frame = setTimeout((): void => {
+      this.frame = 0;
+      commit();
+    }, 16) as number;
+    // #endif
+    // #ifndef APP-ANDROID || APP-HARMONY
+    commit();
+    // #endif
+  }
+
+  cancel(): void {
+    // #ifdef APP-ANDROID
+    if (this.frame != 0) cancelAnimationFrame(this.frame);
+    // #endif
+    // #ifdef APP-HARMONY
+    if (this.frame != 0) clearTimeout(this.frame);
+    // #endif
+    this.frame = 0;
+  }
+}
+
+type RowListener = () => void;
+
+/** 每个列表按实体键分发。相同资源可以同时出现在多行，注销仅移除自己的订阅。 */
+export class RowSignals {
+  private listeners = new Map<string, Map<number, RowListener>>();
+  private next = 0;
+  private pending = new Set<string>();
+
+  bind(id: string, notify: RowListener): () => void {
+    const group = this.listeners.get(id) ?? new Map<number, RowListener>();
+    const key = ++this.next;
+    group.set(key, notify);
+    this.listeners.set(id, group);
+    return (): void => {
+      group.delete(key);
+      if (group.size == 0 && this.listeners.get(id) === group) this.listeners.delete(id);
+    };
+  }
+
+  publish(id: string): void {
+    this.listeners.get(id)?.forEach((notify: RowListener, _key: number): void => { notify(); });
+  }
+
+  // 只有全局数据源被清空时才失效全部订阅。
+  invalidateAll(): void {
+    this.listeners.forEach((_group: Map<number, RowListener>, id: string): void => { this.publish(id); });
+  }
+
+  enqueue(id: string): void { this.pending.add(id); }
+  flush(): void {
+    if (this.pending.size == 0) return;
+    const dirty = this.pending;
+    this.pending = new Set<string>();
+    dirty.forEach((id: string): void => { this.publish(id); });
+  }
+  discard(): void { this.pending.clear(); }
+  clear(): void { this.discard(); this.listeners.clear(); }
+}
+
+/** 仅通知进出资源加载范围的行，不把首行索引作为整个列表的响应式依赖。 */
+export class VisibleRange {
+  private start = 0;
+  private end = 0;
+  private changes = new RowSignals();
+
+  contains(index: number): boolean { return index >= this.start && index < this.end; }
+
+  watch(index: number, listener: () => void): () => void {
+    return this.changes.bind(index.toString(), listener);
+  }
+
+  update(start: number, end: number): void {
+    const oldStart = this.start;
+    const oldEnd = this.end;
+    if (oldStart == start && oldEnd == end) return;
+    this.start = start;
+    this.end = end;
+    for (let i = oldStart; i < oldEnd; i++) {
+      if (!this.contains(i)) this.changes.publish(i.toString());
+    }
+    for (let i = start; i < end; i++) {
+      if (i < oldStart || i >= oldEnd) this.changes.publish(i.toString());
+    }
+  }
+}

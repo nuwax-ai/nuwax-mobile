@@ -23,10 +23,11 @@
     <view class="im-body">
         <!-- loading 喂首拉加载态（convInitialLoading）而非在途标志 convLoading：
              空表后的静默刷新不回闪「加载中」，首拉前的间隙帧也不闪「暂无消息」 -->
-        <conv-list-pane
+        <nuwax-conversation-list
           ref="convPaneRef"
           :instance-id="listDiagnostics.listInstance"
           :conversations="conversations"
+          :append-revision="appendedRows"
           :page-active="messagePageVisible"
           :loading="convInitialLoading"
           :failed="convFailed"
@@ -140,7 +141,8 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, getCurrentInstance, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
+  import { ConversationRows } from "./components/conversation-rows";
+  import { provide, computed, getCurrentInstance, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
   import { provideConversationAvatarDiagnostics, type ConversationAvatarListSnapshot } from "@/utils/diagnostics/conversationAvatar";
   import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
   import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
@@ -161,7 +163,7 @@
   import RowMenuPop from "./components/row-menu-pop.uvue";
   import ImHeaderTabs from "./components/im-header-tabs.uvue";
   import { ConversationSnapshot, sumConversationBadgeUnread } from "./components/conversation-list-refresh";
-  import ConvListPane from "./components/conv-list-pane.uvue";
+  import NuwaxConversationList from "./components/conv-list-pane.uvue";
   // #ifdef APP-ANDROID
   import IncomingCallSetupHint from "@/features/voip/components/incoming-call-setup-hint.uvue";
   // #endif
@@ -673,6 +675,9 @@
 
   // ===== 会话列表状态 =====
   const conversations = ref<ImConvRow[]>([]);
+  const conversationRows = new ConversationRows();
+  provide("conversationAvatars", conversationRows.avatars);
+  const appendedRows = ref(0);
   const convLoading = ref<boolean>(false);
   const convLoaded = ref<boolean>(false);
   const convFailed = ref<boolean>(false);
@@ -848,23 +853,15 @@
     }
 
     sampleAvatarRefresh("commit", conversations.value.length, dirtyConvIconRowIds.size, iconLoadRetryTimers.size);
-    const nextRows: ImConvRow[] = copyConvRows(conversations.value);
-    let dirtyCount = 0;
-    for (let i = 0; i < nextRows.length; i++) {
-      if (!dirtyConvIconRowIds.has(nextRows[i].convId)) continue;
-      if (dirtyCount >= CONV_ICON_REFRESH_MAX_DIRTY_ROWS) break;
-      nextRows[i] = cloneConvRow(nextRows[i]);
-      dirtyConvIconRowIds.delete(nextRows[i].convId);
-      dirtyCount += 1;
-    }
-    if (dirtyCount == 0) {
-      // 全量刷新/会话切换后可能残留已不在列表中的 id，避免无效定时循环。
-      dirtyConvIconRowIds.clear();
-      return;
+    const batch: string[] = [];
+    dirtyConvIconRowIds.forEach((id: string): void => {
+      if (batch.length < CONV_ICON_REFRESH_MAX_DIRTY_ROWS) batch.push(id);
+    });
+    for (let i = 0; i < batch.length; i++) {
+      dirtyConvIconRowIds.delete(batch[i]);
+      conversationRows.avatars.publish(batch[i]);
     }
     const pendingDirtyCount = dirtyConvIconRowIds.size;
-
-    conversations.value = nextRows;
     if (pendingDirtyCount > 0) {
       convIconRowRefreshTimer = setTimeout(() => {
         runConvIconRowRefresh();
@@ -1356,13 +1353,7 @@
 
   // UTS/Kotlin 不支持此处引用后文才声明的函数，头像队列与 WS 更新路径共用该查找。
   function findConvRowById(convId: string): ImConvRow | null {
-    const list = conversations.value;
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].convId == convId) {
-        return list[i];
-      }
-    }
-    return null;
+    return conversationRows.find(conversations.value, convId);
   }
 
   // #ifdef APP-ANDROID || APP-IOS
@@ -1433,7 +1424,7 @@
   // #endif
 
   /**
-   * 首屏头像按 convId 回填当前表中的最新行对象。头像局部刷新会替换 conversations
+   * 首屏头像按 convId 回填当前表中的最新行对象。重排或实时消息可能替换 conversations
    * 的数组/行身份，不能继续把最初 rows 引用当作任务有效性的判断依据；否则第一批头像
    * 上屏后，后续批次会被误判成旧表任务并永久退出。
    *
@@ -1842,35 +1833,12 @@
       const rows = parseConvRecords(res, false);
       const prefetchedNextCursor = readConvNextCursor(res);
       // 游标页由服务端保持全局顺序；这里只收集新行，不重排已有数组，保证可见项锚点稳定。
-      const pendingRows: ImConvRow[] = [];
-      // convId 去重：缓存水合的 nextCursor 可能落后服务端头，翻页会带回已展示行
-      //（服务端游标边界重复同防），重复行直接跳过
-      const seen = new Set<string>();
-      for (let i = 0; i < conversations.value.length; i++) {
-        seen.add(conversations.value[i].convId);
-      }
-      for (let i = 0; i < rows.length; i++) {
-        if (seen.has(rows[i].convId)) {
-          continue;
-        }
-        seen.add(rows[i].convId);
-        // 新增行首帧只显示文字/渐变占位；整页挂载完成后再异步解析头像，
-        // 避免 20+ 图片节点创建与解码峰值撞上分页 DOM 提交。
-        rows[i].avatarDisplay = "";
-        rows[i].avatarLoaded = false;
-        pendingRows.push(rows[i]);
-      }
-      // 取字需要与已展示群名共享去重 map；仅计算字段，不提前挂真实图片节点。
-      const fallbackRows: ImConvRow[] = copyConvRows(conversations.value);
-      for (let i = 0; i < pendingRows.length; i++) {
-        fallbackRows.push(pendingRows[i]);
-      }
-      assignConvFallbacks(fallbackRows);
-
-      // 数据按服务端一页整批提交：请求 50 条就一次展示 50 条，不再拆成 6 条一批。
-      // 头像仍保持占位并在下方滚动空闲后分批解析，因此整页挂载不会同时触发图片解码。
+      const pendingRows = conversationRows.append(conversations.value, rows);
       if (pendingRows.length > 0) {
-        conversations.value = fallbackRows;
+        assignConvFallbacks(pendingRows);
+        for (let i = 0; i < pendingRows.length; i++) conversations.value.push(pendingRows[i]);
+        // Android 属性只比较数组身份，显式提交一次长度变更，不触发重排恢复。
+        appendedRows.value++;
       }
 
       // 整页提交后推进游标；不足 50 条或零新增页同样按服务端游标结束。

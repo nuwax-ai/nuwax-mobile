@@ -356,7 +356,7 @@ export function meetingStageLayout(presentation, cameras, shared, fullscreen) {
   const tiles = gridMode ? (presentation.grid?.length ? presentation.grid : [...members.keys()]) : [main];
   const sharedInGrid = !!shared && gridMode && tiles.includes(shared.participant.identity);
   const sharedVisible = !!shared && (fullscreen || (!gridMode && shared.participant.identity === main));
-  const visible = fullscreen || sharedVisible ? [] : tiles.filter(identity => members.has(identity));
+  const visible = sharedVisible ? [shared.participant.identity] : tiles.filter(identity => members.has(identity));
   const thumbs = !fullscreen && (mode === 'topThumbs' || mode === 'sideThumbs');
   return { mode, members, details, main, visible, thumbs, sharedVisible, sharedInGrid };
 }
@@ -364,7 +364,6 @@ export function meetingStageLayout(presentation, cameras, shared, fullscreen) {
 function mount() {
   const stage = document.querySelector('#stage');
   const grid = document.querySelector('#cameras');
-  const share = document.querySelector('#share');
   const thumbs = document.querySelector('#thumbs');
   const confirm = document.querySelector('#start-capture');
   const cancel = document.querySelector('#cancel-capture');
@@ -492,7 +491,8 @@ function mount() {
       }
     }
     cameras.forEach(({ participant, track }) => attach(track, grid, participant));
-    if (shared) attach(shared.track, share, shared.participant);
+    // Keep the same ArkWeb video in the grid when its card expands to fullscreen.
+    if (shared) attach(shared.track, grid, shared.participant);
     audio.forEach((track) => attach(track, stage, undefined));
     for (const track of audio) {
       const node = tracks.get(track);
@@ -513,7 +513,7 @@ function mount() {
     for (const { participant, track } of cameras) {
       const node = tracks.get(track);
       const order = activeKeys.indexOf(participant.identity);
-      const replacedByShare = layout.sharedInGrid && participant.identity === sharedIdentity;
+      const replacedByShare = sharedVisible && participant.identity === sharedIdentity;
       node.element.hidden = order < 0 || replacedByShare;
       node.element.style.order = order;
       updateCaption(node.caption, participant.identity, participant.name, layout.details);
@@ -525,19 +525,12 @@ function mount() {
     }
     if (shared) {
       const node = tracks.get(shared.track);
-      if (layout.sharedInGrid) {
-        const order = activeKeys.indexOf(sharedIdentity);
-        grid.append(node.element);
-        node.element.hidden = order < 0;
-        node.element.style.order = order;
-        if (order >= 0) {
-          visualKeys.add(sharedIdentity);
-          visibleCards.set(sharedIdentity, node.element);
-        }
-      } else {
-        share.append(node.element);
-        node.element.hidden = false;
-        node.element.style.order = '';
+      const order = sharedVisible ? activeKeys.indexOf(sharedIdentity) : -1;
+      node.element.hidden = order < 0;
+      node.element.style.order = order;
+      if (order >= 0) {
+        visualKeys.add(sharedIdentity);
+        visibleCards.set(sharedIdentity, node.element);
       }
       updateCaption(node.caption, sharedIdentity, shared.participant.name, layout.details);
       updateHand(node.hand, sharedIdentity, layout.details);
@@ -614,7 +607,7 @@ function mount() {
       card.style.gridColumn = `${cell.column} / span ${cell.span}`;
       card.classList.toggle('speaking', identity === presentation.activeSpeaker);
     }
-    const balancedGrid = layout.mode === 'grid' && presentation.focused !== true && geometry.columns > 1;
+    const balancedGrid = layout.mode === 'grid' && !layout.sharedVisible && presentation.focused !== true && geometry.columns > 1;
     if (balancedGrid) {
       // 两列卡片宽度 = (容器宽 - 左右 padding 20 - 列间 gap 10) / 2；行高取同值得到正方形。
       const rowHeight = Math.max(1, Math.floor(((grid.clientWidth || 382) - 30) / 2));
@@ -628,17 +621,13 @@ function mount() {
       grid.style.margin = '';
     }
     stage.dataset.layout = layout.mode;
-    share.hidden = !layout.sharedVisible;
     stage.classList.toggle('shared', layout.sharedVisible);
     stage.classList.toggle('fullscreen', fullscreen);
     stage.classList.toggle('solo', layout.members.size <= 1);
     stage.classList.toggle('focused', presentation.focused === true);
-    stage.classList.toggle('paged', presentation.paged === true);
+    stage.classList.toggle('paged', !layout.sharedVisible && presentation.paged === true);
   }
 
-  share.addEventListener('click', () => {
-    if (shared) mediaRoom.stageTap(shared.participant.identity, false, true);
-  });
   const mediaRoom = createMeetingMedia((event) => window.NuwaxMeeting?.postMessage(JSON.stringify(event)), render);
   function setStagePresentation(raw) {
     presentation = JSON.parse(raw);

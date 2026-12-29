@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoomEvent, Track } from 'livekit-client';
-import { createMeetingMedia, meetingVideoUsesContain } from '../../scripts/meeting-harmony/room.mjs';
+import { createMeetingMedia, meetingStageLayout, meetingVideoUsesContain } from '../../scripts/meeting-harmony/room.mjs';
 
 const rooms = vi.hoisted(() => [] as MockRoom[]);
 vi.mock('livekit-client', async (importOriginal) => {
@@ -63,6 +63,17 @@ afterEach(() => {
 });
 
 describe('Harmony LiveKit room', () => {
+  it('keeps the shared participant in the visible grid when entering and closing fullscreen', () => {
+    const shared = { participant: { identity: 'sharer', name: 'Sharer' } };
+    const presentation = { grid: ['viewer', 'sharer'], members: [{ identity: 'viewer' }], main: 'viewer' };
+
+    expect(meetingStageLayout(presentation, [], shared, false).visible).toEqual(['viewer', 'sharer']);
+    expect(meetingStageLayout(presentation, [], shared, true)).toMatchObject({
+      visible: ['sharer'], sharedVisible: true,
+    });
+    expect(meetingStageLayout(presentation, [], shared, false).visible).toEqual(['viewer', 'sharer']);
+  });
+
   it('fills camera cards while keeping shared screens fully visible', () => {
     const page = readFileSync(new URL('../../scripts/meeting-harmony/media.html', import.meta.url), 'utf8');
     expect(page).toContain('video { position: absolute; inset: 0;');

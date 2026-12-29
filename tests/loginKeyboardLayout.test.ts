@@ -100,6 +100,29 @@ describe('登录页键盘让位', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it.each([
+    ['account', 'password'], ['password', 'image'], ['phone', 'image'], ['image', 'code'], ['phone', 'code'],
+  ])('%s 转 %s 时过滤 iOS 短暂降低的键盘高度，稳定的新高度仍生效', (from, to) => {
+    vi.useFakeTimers();
+    try {
+      const h = mountLayout(true);
+      h.focus(from);
+      h.emit(328);
+      h.emit(301);
+      h.focus(to);
+      vi.advanceTimersByTime(60);
+      expect(h.layout.keyboardInset.value).toBe(328);
+      h.emit(328);
+      vi.advanceTimersByTime(200);
+      expect(h.layout.keyboardHeight.value).toBe(328);
+      h.setIme(295);
+      h.emit(295);
+      vi.advanceTimersByTime(200);
+      expect(h.layout.keyboardInset.value).toBe(295);
+      h.unmounted();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('点空白收起账号键盘，重复零高度不延长等待，卸载取消未完成的恢复', () => {
     vi.useFakeTimers();
     try {

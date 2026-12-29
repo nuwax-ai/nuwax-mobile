@@ -7,36 +7,48 @@ function mountLayout(compactOnKeyboard = false) {
   const source = readFileSync('subpackages/pages/login/components/login-layout/login-layout.uvue', 'utf8')
     .split('<script setup lang="uts">')[1].split('</script>')[0]
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '');
-  const code = transformSync(source + '\n;({ keyboardInset, keyboardHeight, topBarStyle, compactKeyboard })', { loader: 'ts' }).code;
+  const code = transformSync(source + '\n;({ keyboardInset, keyboardHeight, topBarStyle, compactKeyboard, handleLayoutTap })', { loader: 'ts' }).code;
   let windowHeight = 800;
   let onKeyboard: (event: { height: number }) => void = () => {};
-  let onFocus: (active: boolean) => void = () => {};
+  let onFocus: (field: string, previous: string) => void = () => {};
   let imeHeight = 0;
-  const props = { inputActive: false, compactOnKeyboard };
+  const props = { activeField: '', compactOnKeyboard };
   let mounted: () => void = () => {};
   let unmounted: () => void = () => {};
   const off = vi.fn();
+  const hideKeyboard = vi.fn();
   const layout = runInNewContext(code, {
     defineProps: () => props,
     useI18n: () => ({ t: () => '' }), emptyI18nParams: () => ({}),
     ref: (value: unknown) => ({ value }),
     computed: (fn: () => unknown) => ({ get value() { return fn(); } }),
-    watch: (_read: () => boolean, changed: (active: boolean) => void) => { onFocus = changed; },
+    watch: (_read: () => string, changed: typeof onFocus) => { onFocus = changed; },
     UTSAndroid: {
       getUniActivity: () => ({ getWindow: () => ({ getDecorView: () => ({ getRootWindowInsets: () => ({ getInsets: () => ({ bottom: imeHeight }) }) }) }) }),
       devicePX2px: (value: number) => value,
     },
     onMounted: (fn: () => void) => { mounted = fn; },
     onUnmounted: (fn: () => void) => { unmounted = fn; },
-    clearInterval, setInterval, Date,
+    clearInterval, setInterval, clearTimeout, setTimeout, Date,
     uni: {
+      hideKeyboard,
       getWindowInfo: () => ({ windowHeight }),
       onKeyboardHeightChange: (fn: typeof onKeyboard) => { onKeyboard = fn; return 7; },
       offKeyboardHeightChange: off,
     },
   });
   mounted();
-  return { layout, off, emit: (height: number) => onKeyboard({ height }), setWindowHeight: (height: number) => { windowHeight = height; }, focus: () => { props.inputActive = true; onFocus(true); }, blur: () => { props.inputActive = false; onFocus(false); }, setIme: (height: number) => { imeHeight = height; }, unmounted };
+  function focus(field = 'other') {
+    const previous = props.activeField;
+    props.activeField = field;
+    onFocus(field, previous);
+  }
+  return {
+    layout, off, hideKeyboard, focus, blur: () => focus(''), unmounted,
+    emit: (height: number) => onKeyboard({ height }),
+    setWindowHeight: (height: number) => { windowHeight = height; },
+    setIme: (height: number) => { imeHeight = height; },
+  };
 }
 
 describe('登录页键盘让位', () => {
@@ -65,6 +77,70 @@ describe('登录页键盘让位', () => {
     expect(h.layout.compactKeyboard.value).toBe(false);
     h.unmounted();
   });
+  it('账号切密码时忽略短暂零高度，保留原窗口基准并接收密码键盘的新高度', () => {
+    vi.useFakeTimers();
+    try {
+      const h = mountLayout(true);
+      h.focus('account');
+      h.setWindowHeight(550);
+      h.emit(300);
+      h.blur();
+      h.emit(0);
+      vi.advanceTimersByTime(60);
+      expect(h.layout.keyboardInset.value).toBe(50);
+      expect(h.layout.compactKeyboard.value).toBe(true);
+      expect(h.layout.topBarStyle.value).toContain('-300px');
+      h.focus('password');
+      h.emit(330);
+      vi.advanceTimersByTime(200);
+      expect(h.layout.keyboardInset.value).toBe(80);
+      expect(h.layout.keyboardHeight.value).toBe(330);
+      h.unmounted();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('点空白收起账号键盘，重复零高度不延长等待，卸载取消未完成的恢复', () => {
+    vi.useFakeTimers();
+    try {
+      const h = mountLayout(true);
+      h.focus('account');
+      h.emit(300);
+      h.layout.handleLayoutTap();
+      expect(h.hideKeyboard).toHaveBeenCalledOnce();
+      h.emit(0);
+      h.blur();
+      vi.advanceTimersByTime(100);
+      h.emit(0);
+      vi.advanceTimersByTime(100);
+      expect(h.layout.keyboardHeight.value).toBe(0);
+      expect(h.layout.compactKeyboard.value).toBe(false);
+      h.focus('account');
+      h.emit(300);
+      h.emit(0);
+      h.unmounted();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('Android 轮询读到相同高度也会撤销过渡期的收起，真正返回时允许保留焦点', () => {
+    vi.useFakeTimers();
+    try {
+      const h = mountLayout();
+      h.focus('account');
+      h.setIme(300);
+      h.emit(300);
+      vi.advanceTimersByTime(250);
+      h.emit(0);
+      vi.advanceTimersByTime(200);
+      expect(h.layout.keyboardHeight.value).toBe(300);
+      h.setIme(0);
+      vi.advanceTimersByTime(350);
+      expect(h.layout.keyboardHeight.value).toBe(0);
+      h.unmounted();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('Android 返回页面丢失事件时，保留焦点可反复弹起并在失焦后停止', () => {
     vi.useFakeTimers();
     try {

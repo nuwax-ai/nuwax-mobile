@@ -177,7 +177,7 @@
   import { MAIN_TAB_BAR_ITEMS_HEIGHT_PX, mainTabBarTotalHeight } from "@/utils/mainTabBarMetrics";
   import { appBackgroundRevision, appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
   // #ifdef APP-HARMONY
-  import { hasPendingDetachedDomReleases, releaseDetachedLayer, whenDetachedDomReleasesSettled } from "@/utils/harmonyDomRelease.uts";
+  import { hasPendingDetachedDomReleases, releaseDetachedLayer } from "@/utils/harmonyDomRelease.uts";
   import { chatBubbleMaxWidth } from "@/pages/message/components/chat-view-model/picture-layout";
   import { PullPreviewRow, pullChatPreview } from "@/pages/message/components/pull-chat-preview";
   // #endif
@@ -594,7 +594,6 @@
   let backgroundDeferredPullChatUrl = "";
   let resumePrepareGuardUntil = 0;
   const RESUME_PREPARE_GUARD_MS = 3000;
-  let deferredPullChatSettling = false;
   // #ifdef APP-ANDROID
   let pullChatLayoutPending = false;
   // #endif
@@ -1950,7 +1949,9 @@
     samplePullChatPrepare(pullChatPrepared.value ? "replace" : "create", 0, pullChatKey.value + 1, 0);
     if (pullChatPrepared.value) unloadPreparedChat();
     pullChatUrl = url;
+    // #ifndef APP-HARMONY
     pullChatSession = getImSessionStamp();
+    // #endif
     pullChatOptions = makePullChatOptions(url);
     // 末位工具格首帧形态：预挂载的 chat-view 在 initFromOptions 前就要按入口参数画画。
     applyDockCallHintFromOptions(pullChatOptions);
@@ -1962,26 +1963,6 @@
     const key = pullChatKey.value;
     nextTick((): void => { initPreparedChat(key, 0); });
   }
-
-  // #ifdef APP-HARMONY
-  function waitForDeferredPullChatReleases(): void {
-    if (deferredPullChatSettling) return;
-    deferredPullChatSettling = true;
-    whenDetachedDomReleasesSettled((): void => {
-      deferredPullChatSettling = false;
-      if (hasPendingDetachedDomReleases()) {
-        waitForDeferredPullChatReleases();
-        return;
-      }
-      if (backgroundDeferredPullChatUrl.length == 0 || isAppInBackground() || !props.visible) return;
-      if (Date.now() < resumePrepareGuardUntil) return;
-      if (stageAnimating || pullGestureActive || pullChatActive.value || closeGestureActive) return;
-      const url = backgroundDeferredPullChatUrl;
-      backgroundDeferredPullChatUrl = "";
-      preparePullChatWithGuard(url, true);
-    });
-  }
-  // #endif
 
   function preparePullChatWithGuard(url: string, ignoreResumeGuard: boolean): void {
     if (url.length == 0) return;
@@ -2030,15 +2011,9 @@
       backgroundDeferredPullChatUrl = url;
       return;
     }
-    // 回前台先等后台期间滞留的离屏节点释放完，再挂载/替换聊天页。
     // #ifdef APP-HARMONY
-    if (hasPendingDetachedDomReleases()) {
-      backgroundDeferredPullChatUrl = url;
-      waitForDeferredPullChatReleases();
-      return;
-    }
-    // 云助理列表和默认智能体预取可能交替返回不同字段。鸿蒙冷启动和
-    // 恢复时都只更新轻预览目标，整页只允许在用户松手确认下拉后创建。
+    // 这里只同步轻预览目标，不创建聊天页。旧文档的渲染回调可能不再返回，
+    // 不能让全局回收队列阻塞入口，也不在队列中保存当前页面的闭包。
     if (pullChatPrepared.value) discardPreparedChat();
     backgroundDeferredPullChatUrl = "";
     pullChatUrl = url;
@@ -2058,12 +2033,6 @@
     const url = backgroundDeferredPullChatUrl;
     if (url.length == 0 || isAppInBackground()) return false;
     if (Date.now() < resumePrepareGuardUntil && !allowDuringResume) return false;
-    // #ifdef APP-HARMONY
-    if (hasPendingDetachedDomReleases()) {
-      waitForDeferredPullChatReleases();
-      return false;
-    }
-    // #endif
     backgroundDeferredPullChatUrl = "";
     preparePullChatWithGuard(url, allowDuringResume || Date.now() >= resumePrepareGuardUntil);
     return true;
@@ -2087,6 +2056,7 @@
     const readyAtStart = pullChatReady;
     // #ifdef APP-HARMONY
     harmonyPullCanOpenChat = canOpenChat;
+    if (canOpenChat && !preparedAtStart) pullChatSession = getImSessionStamp();
     cancelPullIdleRelease();
     // #endif
     // #ifndef APP-HARMONY
@@ -2144,6 +2114,36 @@
     pullDiagnostics.move(distance, stageShellEl == null, pullChatPrepared.value && stageChatEl == null);
   }
 
+  // #ifdef APP-HARMONY
+  function scheduleHarmonyPullMount(target: string, firstFrame: boolean): void {
+    // 正常在松手后下一帧挂载。仍有积压时只额外让出 32ms，期间继续展示预览和展开动画。
+    // 这里只控制新页挂载时机，旧节点仍由原文档完成两帧渲染后分批释放。
+    pullChatInitTimer = setTimeout((): void => {
+      pullChatInitTimer = 0;
+      if (!pullCommitPending || !pullGestureActive) return;
+      if (!contentMounted || pullChatUrl != target || pullPreviewUrl.value != target ||
+          !props.visible || isAppInBackground() || activeIndex.value != 0 || !showCommercialTabs.value) {
+        pullDiagnostics.record("aborted", "reason=target_or_page_changed");
+        resetPullStage(false);
+        return;
+      }
+      if (firstFrame && hasPendingDetachedDomReleases()) {
+        pullDiagnostics.record("wait", "reason=dom_release_pending");
+        scheduleHarmonyPullMount(target, false);
+        return;
+      }
+      // 起手记录的会话在挂载前仍需有效，不能把旧目标绑定到新账号。
+      if (pullChatSession != getImSessionStamp()) {
+        pullDiagnostics.record("aborted", "reason=session_changed");
+        resetPullStage(false);
+        return;
+      }
+      mountPullChat(target);
+      waitForHarmonyPullEntry();
+    }, firstFrame ? 16 : 32);
+  }
+  // #endif
+
   function handlePullGestureEnd(distance: number, velocity: number): void {
     if (!pullGestureActive || stageAnimating || pullCommitPending) return;
     // #ifdef APP-HARMONY
@@ -2175,21 +2175,9 @@
       firePullHaptic();
       if (!pullChatPrepared.value) {
         // #ifdef APP-HARMONY
-        // 先把样式交给渲染层，下一帧再挂载。取消、切后台或换目标都不能穿透到旧会话。
-        const target = pullChatUrl;
         pullCommitPending = true;
         pullDiagnostics.record("wait", "reason=component_pending");
-        pullChatInitTimer = setTimeout((): void => {
-          pullChatInitTimer = 0;
-          if (!pullCommitPending || !pullGestureActive) return;
-          if (!contentMounted || pullChatUrl != target || pullPreviewUrl.value != target ||
-              !props.visible || isAppInBackground() || activeIndex.value != 0 || !showCommercialTabs.value) {
-            resetPullStage(false);
-            return;
-          }
-          mountPullChat(target);
-          waitForHarmonyPullEntry();
-        }, 16);
+        scheduleHarmonyPullMount(pullChatUrl, true);
         return;
         // #endif
         // #ifndef APP-HARMONY

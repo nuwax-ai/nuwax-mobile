@@ -1,5 +1,5 @@
-// #ifdef APP-ANDROID || APP-IOS
-import { getAuthSessionIdentity } from "@/utils/authSessionIdentity";
+// #ifdef APP
+import { getPersistentAuthSessionId } from "@/utils/authSessionIdentity";
 // #endif
 import { getApiBaseUrl } from "@/constants/config";
 import { IMAGE_CHAT_WIDTH } from "./imageWidthVariant";
@@ -224,10 +224,13 @@ function readSlot(name: string): IndexSnapshot | null {
   } catch (_error) { return null; }
 }
 
-// #ifdef APP-ANDROID || APP-IOS
 // 仅保存本会话的资源键和缓存文件名。共享文件仍由原媒体索引管理，不复制图片。
 const AVATAR_PATHS_KEY = "IM_AVATAR_PATHS_V1";
 let avatarPathsScope = "";
+let avatarPathsSession = "";
+let avatarNames: UTSJSONObject | null = null;
+// 首屏先显示，等完整索引打开再登记聊天引用，避免按会话清理时误删共享头像。
+const startupAvatarUses = new Map<string, string[]>();
 
 function avatarFileNames(entries: LocalMediaEntry[], scope: string, includePending: boolean = false): UTSJSONObject {
   const names = {} as UTSJSONObject;
@@ -254,36 +257,50 @@ function avatarFileNames(entries: LocalMediaEntry[], scope: string, includePendi
 }
 
 function saveAvatarPaths(names: UTSJSONObject, scope: string): void {
+  avatarNames = null;
+  avatarPathsScope = "";
+  avatarPathsSession = "";
   try {
-    const session = getAuthSessionIdentity();
-    // 老会话的回退标识可能含 token，禁止落盘。
+    const session = getPersistentAuthSessionId();
     if (!session.startsWith("session-") || session.includes("|") || scope.length == 0) return;
     const raw = JSON.stringify({ session: session, scope: scope, names: names } as UTSJSONObject);
     if (raw != null) {
       uni.setStorageSync(AVATAR_PATHS_KEY, raw);
       avatarPathsScope = scope;
+      avatarPathsSession = session;
+      avatarNames = names;
     }
   } catch (_error) {
     try { uni.removeStorageSync(AVATAR_PATHS_KEY); } catch (_ignored) {}
   }
 }
 
+/** 冷启动只信任本次登录保存的头像映射。不能用它恢复登录身份或读取其他媒体。 */
+function savedAvatarNames(base: string, scope: string): UTSJSONObject | null {
+  const session = getPersistentAuthSessionId();
+  if (!session.startsWith("session-") || session.includes("|")) return null;
+  if (avatarPathsSession != session || avatarNames == null) {
+    try {
+      const raw = uni.getStorageSync(AVATAR_PATHS_KEY);
+      const saved = raw != null ? JSON.parse<UTSJSONObject>(`${raw}`) : null;
+      if (saved == null || saved["session"] != session || saved["names"] == null) return null;
+      avatarPathsScope = `${saved["scope"]}`;
+      avatarPathsSession = session;
+      avatarNames = saved["names"] as UTSJSONObject;
+    } catch (_error) { return null; }
+  }
+  if (!avatarPathsScope.startsWith(base + "|") || (scope.length > 0 && scope != avatarPathsScope)) return null;
+  return avatarNames;
+}
+
 function readAvatarFileNames(base: string, scope: string): UTSJSONObject | null {
-  if (indexLoaded && scope.length > 0) return avatarFileNames(index.entries, scope);
-  try {
-    const raw = uni.getStorageSync(AVATAR_PATHS_KEY);
-    const saved = raw != null ? JSON.parse<UTSJSONObject>(`${raw}`) : null;
-    if (saved != null && saved["names"] != null) {
-      const owner = `${saved["scope"]}`;
-      const session = getAuthSessionIdentity();
-      if (session.startsWith("session-") && saved["session"] == session &&
-          owner.startsWith(base + "|") && (scope.length == 0 || scope == owner)) {
-        avatarPathsScope = owner;
-        return saved["names"] as UTSJSONObject;
-      }
-    }
-  } catch (_error) { /* iOS 上缺键也可能抛错。 */ }
-  if (scope.length == 0) return null;
+  if (indexLoaded && scope.length > 0) {
+    const current = avatarFileNames(index.entries, scope);
+    if (avatarPathsScope != scope || avatarPathsSession != getPersistentAuthSessionId()) saveAvatarPaths(current, scope);
+    return current;
+  }
+  const saved = savedAvatarNames(base, scope);
+  if (saved != null || scope.length == 0) return saved;
   // 升级后首次启动只读已校验的双槽快照，不触发全目录 stat、迁移或清理。
   const a = readSlot(SLOT_A);
   const b = readSlot(SLOT_B);
@@ -291,6 +308,40 @@ function readAvatarFileNames(base: string, scope: string): UTSJSONObject | null 
   const names = avatarFileNames(a.generation > b.generation ? a.entries : b.entries, scope);
   saveAvatarPaths(names, scope);
   return names;
+}
+
+function verifiedAvatarPath(names: UTSJSONObject, resource: string, minBytes: number): string {
+  try {
+    const name = names[resource];
+    if (typeof name != "string") return "";
+    const path = `${cacheDirectory()}/${name}`;
+    if (!isOwnedPath(path) || unavailablePaths.has(path) || pendingAvatarPaths.has(path)) return "";
+    const stats = uni.getFileSystemManager().statSync(path, false);
+    if (stats.length > 0 && stats[0].stats.size > 0 && stats[0].stats.size >= minBytes) return path;
+  } catch (_missing) { /* 文件可能已被系统回收。 */ }
+  return "";
+}
+
+/** 单张查询不触发全量索引加载，也不将头像原文件当作派生缩略图。 */
+function startupAvatarPath(resource: string, scope: string, conversation: string, minBytes: number = 0): string {
+  if (!indexAvailable || resource.length == 0) return "";
+  const names = savedAvatarNames(getApiBaseUrl(), scope);
+  if (names == null) return "";
+  const path = verifiedAvatarPath(names, resource, minBytes);
+  if (path.length == 0) return "";
+  const key = avatarPathsScope + "\n" + resource;
+  if (indexLoaded) {
+    const entry = reusableMediaEntry(key, resource);
+    if (entry == null || entry.path != path) return "";
+    rememberPeekReference(entry, "avatar", conversation);
+  } else if (conversation.length > 0) {
+    const refKey = key + "\n" + path;
+    const uses = startupAvatarUses.get(refKey);
+    if (uses == null) startupAvatarUses.set(refKey, [conversation]);
+    else if (!uses.includes(conversation)) uses.push(conversation);
+  }
+  hits++; scheduleReport();
+  return path;
 }
 
 /** 首屏只校验待展示的文件。没有本地身份或可信快照时，留给异步队列处理。 */
@@ -302,23 +353,15 @@ export function readLocalAvatarPaths(requests: string[], storedUserId: string): 
   const userId = info != null ? info.userId : storedUserId;
   const names = readAvatarFileNames(base, userId.length > 0 ? base + "|" + userId : "");
   if (names == null) return result;
-  const directory = cacheDirectory();
   for (let i = 0; i < requests.length; i++) {
     const url = requests[i];
     const resource = localMediaResourceKey(url, base);
     if (resource.length == 0 || result.has(url)) continue;
-    try {
-      const name = names[resource];
-      if (typeof name != "string") continue;
-      const path = `${directory}/${name}`;
-      if (!isOwnedPath(path) || unavailablePaths.has(path)) continue;
-      const stats = uni.getFileSystemManager().statSync(path, false);
-      if (stats.length > 0 && stats[0].stats.size > 0) result.set(url, path);
-    } catch (_missing) { /* 文件可能已被系统回收。 */ }
+    const path = verifiedAvatarPath(names, resource, 0);
+    if (path.length > 0) result.set(url, path);
   }
   return result;
 }
-// #endif
 
 function saveIndex(refreshAvatars: boolean = false, includePendingAvatars: boolean = false): boolean {
   if (!indexAvailable || !indexWritable || indexGeneration >= 9007199254740990) return false;
@@ -361,12 +404,10 @@ function saveIndex(refreshAvatars: boolean = false, includePendingAvatars: boole
       videoIndexMaxMs = Math.max(videoIndexMaxMs, Date.now() - startedAt);
       resetVideoBatch();
     }
-    // #ifdef APP-ANDROID || APP-IOS
     if (refreshAvatars) {
       const scope = accountScope();
       saveAvatarPaths(avatarFileNames(committedEntries, scope, includePendingAvatars), scope);
     }
-    // #endif
     return true;
   } catch (_error) { indexWritable = false; return false; }
 }
@@ -519,6 +560,12 @@ function loadIndex(): void {
     for (let i = 0; i < index.entries.length; i++) {
       const entry = index.entries[i];
       indexedPaths.add(entry.path);
+      if (startupAvatarUses.size > 0) {
+        const uses = startupAvatarUses.get(entry.key + "\n" + entry.path);
+        if (uses != null) {
+          for (let j = 0; j < uses.length; j++) rememberPeekReference(entry, "avatar", uses[j]);
+        }
+      }
       if (entry.key.endsWith("\n" + CHAT_TALL_VARIANT)) tallImageKeys.add(entry.key);
       // A missing or unreadable single file must not disable every other image.
       // Preserve its metadata and both snapshots; an actual lookup will miss and
@@ -529,6 +576,7 @@ function loadIndex(): void {
         else unavailablePaths.add(entry.path);
       } catch (_error) { unavailablePaths.add(entry.path); }
     }
+    startupAvatarUses.clear();
     // #ifdef APP-ANDROID
     markLegacyThumbnailCollisions();
     // #endif
@@ -945,13 +993,13 @@ export function rememberLocalChatImageSize(url: string, width: number, height: n
   if (indexWritable) void commitIndexSoon((): void => {});
 }
 
-/** 换窗时只查已加载的当前账号索引，不读盘、不取原图，也不把头像记入聊天图片。 */
+/** 冷启用会话头像映射，完整索引就绪后换窗沿用内存命中。 */
 export function peekLocalChatAvatar(url: string, conversation: string, originalOnly: boolean = false, minBytes: number = 0): string {
-  if (!indexLoaded || !indexAvailable) return "";
+  if (!indexAvailable) return "";
   const resource = localMediaResourceKey(url, getApiBaseUrl());
   if (resource.length == 0) return "";
   const scope = accountScope();
-  if (scope.length == 0) return "";
+  if (!indexLoaded || scope.length == 0) return startupAvatarPath(resource, scope, conversation, minBytes);
   const key = scope + "\n" + resource;
   // #ifdef APP-ANDROID
   if (!originalOnly) {
@@ -1014,7 +1062,12 @@ export function peekVerifiedLocalChatImage(url: string, conversation: string): s
 export async function lookupLocalMediaFile(url: string, kind: string, conversation: string, variant: string = ""): Promise<string> {
   // #ifdef APP
   const startStamp = getImSessionStamp();
-  if (accountScope().length == 0 && localMediaResourceKey(url, getApiBaseUrl()).length > 0) await ensureMediaCacheIdentity();
+  if (accountScope().length == 0) {
+    const requested = localMediaResourceKey(url, getApiBaseUrl());
+    const local = kind == "avatar" && variant.length == 0 ? startupAvatarPath(requested, "", conversation) : "";
+    if (local.length > 0) return local;
+    if (requested.length > 0) await ensureMediaCacheIdentity();
+  }
   if (startStamp != getImSessionStamp()) return "";
   const scope = accountScope();
   const resource = localMediaResourceKey(url, getApiBaseUrl());
@@ -1032,10 +1085,10 @@ export async function lookupLocalMediaFile(url: string, kind: string, conversati
   const oldLength = entry.conversations.length + entry.uses.length;
   index.addReference(entry, conversation, kind);
   if (oldLength != entry.conversations.length + entry.uses.length) saveIndex(kind == "avatar");
-  // #ifdef APP-ANDROID || APP-IOS
   // 升级首启若本地没有可确认的身份，首次异步命中时补建，避免以后的冷启动继续等接口。
-  if (kind == "avatar" && avatarPathsScope != scope) saveAvatarPaths(avatarFileNames(index.entries, scope), scope);
-  // #endif
+  if (kind == "avatar" && (avatarPathsScope != scope || avatarPathsSession != getPersistentAuthSessionId())) {
+    saveAvatarPaths(avatarFileNames(index.entries, scope), scope);
+  }
   hits++; scheduleReport();
   return entry.path;
   // #endif
@@ -1052,7 +1105,12 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
   fetchFile: () => Promise<string>, variant: string = ""): Promise<string> {
   // #ifdef APP
   const startStamp = getImSessionStamp();
-  if (accountScope().length == 0 && localMediaResourceKey(url, getApiBaseUrl()).length > 0) await ensureMediaCacheIdentity();
+  if (accountScope().length == 0) {
+    const requested = localMediaResourceKey(url, getApiBaseUrl());
+    const local = kind == "avatar" && variant.length == 0 ? startupAvatarPath(requested, "", conversation) : "";
+    if (local.length > 0) return local;
+    if (requested.length > 0) await ensureMediaCacheIdentity();
+  }
   if (startStamp != getImSessionStamp()) return "";
   const scope = accountScope();
   const resource = localMediaResourceKey(url, getApiBaseUrl());

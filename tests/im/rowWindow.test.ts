@@ -41,7 +41,7 @@ describe("IM row windows", () => {
       row.displayName = ["Anna", "Ben", "张", "9"][index % 4] + String(index).padStart(3, "0");
       return row;
     });
-    const directory = buildContactDirectory(contacts);
+    const directory = buildContactDirectory(contacts, "");
     expect(directory.letters).toEqual(["A", "B", "Z", "#"]);
     expect(directory.entries.filter((entry) => !entry.letter)).toHaveLength(500);
     expect(directory.offsets.at(directory.entries.length)).toBe(500 * IM_CONTACT_ROW_HEIGHT + 4 * 24);
@@ -59,6 +59,24 @@ describe("IM row windows", () => {
     expect(directory.entries[end.end - 1].showDivider).toBe(true);
   });
 
+  it("pins the self contact above letter groups and keeps API contacts sorted", () => {
+    const self = Object.assign(new ImContactRow(), { userId: "me", displayName: "蒲静" });
+    const feng = Object.assign(new ImContactRow(), { userId: "f", displayName: "冯飞" });
+    const lao = Object.assign(new ImContactRow(), { userId: "l", displayName: "老铁" });
+    const directory = buildContactDirectory([lao, self, feng], "me");
+    expect(directory.entries[0].letter).toBe("");
+    expect(directory.entries[0].contact.userId).toBe("me");
+    expect(directory.entries[0].showDivider).toBe(false);
+    expect(directory.letters).toEqual(["F", "L"]);
+    expect(directory.entries.filter((entry) => entry.contact.userId == "me")).toHaveLength(1);
+    expect(directory.entries[1].letter).toBe("F");
+    expect(directory.entries[2].contact.userId).toBe("f");
+    expect(directory.offsets.at(directory.entries.length)).toBe(3 * IM_CONTACT_ROW_HEIGHT + 2 * 24);
+    const contactsTop = 180;
+    expect(activeContactLetter(directory, contactsTop + IM_CONTACT_ROW_HEIGHT - 3, contactsTop)).toBe("");
+    expect(activeContactLetter(directory, contactsTop + IM_CONTACT_ROW_HEIGHT - 1, contactsTop)).toBe("F");
+  });
+
   it("highlights the letter whose anchor the contact list has scrolled past", () => {
     const contacts = Array.from({ length: 8 }, (_, index) => {
       const row = new ImContactRow();
@@ -66,7 +84,7 @@ describe("IM row windows", () => {
       row.displayName = ["Anna", "Ben", "张", "9"][index % 4] + index;
       return row;
     });
-    const directory = buildContactDirectory(contacts);
+    const directory = buildContactDirectory(contacts, "");
     const contactsTop = 180;
     const topOf = (letter: string): number =>
       contactsTop + directory.offsets.at(directory.anchors.get(letter)!);
@@ -319,7 +337,7 @@ it("bounds pending request rows throughout two 1,000-request sections, including
   const incomingTop = PARTNER_ENTRY_HEIGHT + REQUEST_TITLE_HEIGHT;
   const outgoingTop = incomingTop + count * height + REQUEST_TITLE_HEIGHT;
   const end = outgoingTop + count * height;
-  const directory = buildContactDirectory([Object.assign(new ImContactRow(), { userId: "a", displayName: "Alice" })]);
+    const directory = buildContactDirectory([Object.assign(new ImContactRow(), { userId: "a", displayName: "Alice" })], "");
   for (let scroll = 0; scroll <= end + viewport; scroll += 449) {
     let mounted = 0;
     const windows = new ContactPaneWindow(directory, count, count, end + 50, scroll, viewport);

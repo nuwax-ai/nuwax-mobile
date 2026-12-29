@@ -141,6 +141,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   };
   const settings = new Map<string, string>();
   const identity = { origin: "https://app.test", session: "session-a", user: "alice" };
+  const refreshIdentity = vi.fn(async () => {});
   const open = (clock: Pick<DateConstructor, "now"> = Date) => loadUtsClass("utils/im/localMediaCache.uts", `({
     readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
     recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
@@ -151,13 +152,14 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs,
       getStorageSync: key => settings.get(key), setStorageSync: (key, value) => settings.set(key, value),
       removeStorageSync: key => settings.delete(key) },
-    Date: clock, getAuthSessionIdentity: () => identity.session,
+    Date: clock, getPersistentAuthSessionId: () => identity.session,
+    ensureMediaCacheIdentity: refreshIdentity,
     getApiBaseUrl: () => identity.origin, getImSessionStamp: getSessionStamp,
     getCachedMyInfo: () => identity.user ? { userId: identity.user } : null, recordDiagnosticMeasurements: vi.fn(),
     LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, IMAGE_CHAT_WIDTH, setTimeout: (fn: () => void, ms: number) => ms <= 300 || ms === 8000 ? setTimeout(fn, ms) : 0,
     LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia,
   }, platform);
-  return { dir, indexPath, files, storage, fs, open, settings, identity };
+  return { dir, indexPath, files, storage, fs, open, settings, identity, refreshIdentity };
 }
 
 async function chatPictureFixture(platform: string) {
@@ -375,7 +377,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("commits concurrent avatars t
   await expectPendingCopies(h.files, 2);
   expect(await api.lookupLocalMediaFile(urls[0], "avatar", "g")).toBe("");
   expect(api.peekLocalChatAvatar(urls[0], "g")).toBe("");
-  if (platform != "APP-HARMONY") expect(api.readLocalAvatarPaths(urls, "").size).toBe(0);
+  expect(api.readLocalAvatarPaths(urls, "").size).toBe(0);
   expect(api.clearLocalMedia("*", "*")).toBe(2);
   await vi.advanceTimersToNextTimerAsync();
   const paths = await Promise.all(pending);
@@ -393,7 +395,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("commits concurrent avatars t
   expect(await restarted.lookupLocalMediaFile(urls[1], "avatar", "g")).toBe(paths[1]);
 });
 
-it.each(["APP-ANDROID", "APP-IOS"])("makes a shared image reusable as an avatar on first frame on %s", async platform => {
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("makes a shared image reusable as an avatar on first frame on %s", async platform => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
   const source = "/tmp/nuwax-thumb-avatar.jpg";
   h.files.set(source, 1024);
@@ -498,7 +500,7 @@ it("Android 头像小图独立持久化，普通图片和原图不被替换，�
   expect(reopened.peekLocalChatAvatar(url, "chat")).toBe(full);
 });
 
-it.each(["APP-ANDROID", "APP-IOS"])("restores account-scoped avatars offline before opening the full media index on %s", async platform => {
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("restores account-scoped avatars offline before opening the full media index on %s", async platform => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
   const url = "/api/f/s3/b/a.jpg?w=192";
   const source = "/tmp/nuwax-thumb-avatar.jpg";
@@ -519,18 +521,55 @@ it.each(["APP-ANDROID", "APP-IOS"])("restores account-scoped avatars offline bef
   expect(scan).not.toHaveBeenCalled();
   expect(read).not.toHaveBeenCalled();
   expect(stat).toHaveBeenCalledTimes(1);
+  expect(cold.peekLocalChatAvatar(rotated, "chat")).toBe(path);
+  expect(await cold.lookupLocalMediaFile(rotated, "avatar", "")).toBe(path);
+  const download = vi.fn(async () => "/tmp/source");
+  expect(await cold.resolveLocalMediaFile(rotated, "avatar", "chat", download)).toBe(path);
+  expect(download).not.toHaveBeenCalled();
+  expect(h.refreshIdentity).not.toHaveBeenCalled();
+  expect(scan).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+  expect(cold.peekLocalChatAvatar(url.replace("192", "448"), "chat")).toBe("");
+  expect(await cold.lookupLocalMediaFile(url, "image", "")).toBe("");
+  expect(await cold.lookupLocalMediaFile(url, "avatar", "", "chat-avatar-v1-192")).toBe("");
   expect(cold.readLocalAvatarPaths([url], "bob").size).toBe(0);
+  h.identity.session = "";
+  expect(cold.peekLocalChatAvatar(url, "chat")).toBe("");
+  expect(await cold.lookupLocalMediaFile(url, "avatar", "")).toBe("");
   h.identity.session = "session-b";
+  expect(await cold.lookupLocalMediaFile(url, "avatar", "")).toBe("");
   expect(cold.readLocalAvatarPaths([url], "").size).toBe(0);
   h.identity.session = "session-a";
   h.identity.origin = "https://other.test";
   expect(cold.readLocalAvatarPaths([url], "").size).toBe(0);
   h.identity.origin = "https://app.test";
   h.files.delete(path);
+  expect(await cold.lookupLocalMediaFile(url, "avatar", "")).toBe("");
   expect(cold.readLocalAvatarPaths([url], "").size).toBe(0);
 });
 
-it.each(["APP-ANDROID", "APP-IOS"])("upgrades a previously cached avatar, then respects invalidation and clearing on %s", async platform => {
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps a cold chat avatar when clearing its original conversation on %s", async platform => {
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+  const url = "/api/user/avatar/42/v2";
+  const source = "/tmp/nuwax-thumb-user.jpg";
+  h.files.set(source, 512);
+  const path = await h.open().resolveLocalMediaFile(url, "avatar", "first", async () => source);
+  h.identity.user = "";
+  const chat = h.open();
+  expect(chat.peekLocalChatAvatar(url, "second")).toBe(path);
+  h.identity.user = "alice";
+  expect(chat.clearLocalMedia("avatar", "first")).toBe(0);
+  expect(h.open().peekLocalChatAvatar(url, "second")).toBe(path);
+  h.identity.session = "session-relogin";
+  h.identity.user = "";
+  expect(chat.peekLocalChatAvatar(url, "second")).toBe("");
+  h.identity.user = "alice";
+  expect(await chat.lookupLocalMediaFile(url, "avatar", "second")).toBe(path);
+  h.identity.user = "";
+  expect(h.open().peekLocalChatAvatar(url, "second")).toBe(path);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("upgrades a previously cached avatar, then respects invalidation and clearing on %s", async platform => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
   const url = "/api/user/avatar/12/v1";
   const source = "/tmp/nuwax-thumb-user.png";
@@ -545,6 +584,11 @@ it.each(["APP-ANDROID", "APP-IOS"])("upgrades a previously cached avatar, then r
   expect(scan).not.toHaveBeenCalled();
   expect(stat).toHaveBeenCalledTimes(1);
   expect(h.open().readLocalAvatarPaths([url], "").get(url)).toBe(path);
+  h.settings.clear();
+  const openedFirst = h.open();
+  openedFirst.getLocalMediaSummary();
+  expect(openedFirst.readLocalAvatarPaths([url], "alice").get(url)).toBe(path);
+  expect(h.open().peekLocalChatAvatar(url, "c")).toBe(path);
   h.identity.user = "alice";
   migrated.invalidateLocalMediaFile(url);
   expect(h.files.has(path)).toBe(true);

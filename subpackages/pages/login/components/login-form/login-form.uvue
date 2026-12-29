@@ -12,7 +12,8 @@
       <text v-else-if="!isCaptchaVerify" class="form-subtitle">{{ t("Mobile.Auth.redesignAccountSubtitle") }}</text>
     </view>
     <view class="login-fields">
-      <view class="phone-input-wrapper" v-if="isCaptchaVerify && !codeSent" :style="fieldBgStyle">
+      <view class="phone-input-wrapper" v-if="isCaptchaVerify && (!codeSent || keepTargetInput)"
+        :style="keepTargetInput ? 'position: absolute; opacity: 0;' : fieldBgStyle" @tap.stop>
         <view class="country-code" v-if="!isTenantEmailAuth">
           <text class="country-code-text">{{ t("Mobile.Auth.defaultAreaCode") }}</text>
         </view>
@@ -28,7 +29,8 @@
           placeholder-class="login-input-placeholder"
           placeholder-style="color: #999999; font-size: 15px; font-weight: 400;"
           v-model="emailNumber"
-          :disabled="isSubmitting"
+          :disabled="inputDisabled"
+          :hold-keyboard="holdFormKeyboard"
           cursor-color="#111111"
           :adjust-position="inputAutoAdjust"
           @focus="handleInputFocus('email')"
@@ -48,7 +50,8 @@
           placeholder-style="color: #999999; font-size: 15px; font-weight: 400;"
           :value="phoneNumber"
           @input="handlePhoneInput"
-          :disabled="isSubmitting"
+          :disabled="inputDisabled"
+          :hold-keyboard="holdFormKeyboard"
           cursor-color="#111111"
           :adjust-position="inputAutoAdjust"
           @focus="handleInputFocus('phone')"
@@ -63,9 +66,11 @@
         </view>
       </view>
 
-      <view v-if="isCaptchaVerify && codeSent" class="verify-code-row">
+      <view v-if="isCaptchaVerify && codeSent" class="verify-code-row" @tap.stop>
         <input
+          ref="codeInput"
           :id="codeFieldId"
+          :hold-keyboard="holdFormKeyboard"
           name="one-time-code"
           :key="codeFieldId + '-' + inputResizeKey"
           class="verify-code-input"
@@ -104,7 +109,7 @@
             v-model="account"
             cursor-color="#111111"
             :adjust-position="inputAutoAdjust"
-            :hold-keyboard="holdAccountKeyboard"
+            :hold-keyboard="holdFormKeyboard"
             confirm-type="next"
             :confirm-hold="true"
             @confirm="handleAccountConfirm"
@@ -153,10 +158,11 @@
     </view>
 
     <image-captcha
-      v-if="needImageCaptcha && (!isCaptchaVerify || codeCountdown <= 0)"
+      v-if="needImageCaptcha && (!isCaptchaVerify || codeCountdown <= 0 || transferFrom == 'image')"
       :refreshToken="imageCaptchaRefreshToken"
       :inputResizeKey="inputResizeKey"
-      :disabled="isSubmitting"
+      :disabled="inputDisabled"
+      :holdKeyboard="holdFormKeyboard && isCaptchaVerify"
       :adjustPosition="inputAutoAdjust"
       @focus="handleInputFocus('image')"
       @blur="handleInputBlur('image')"
@@ -177,7 +183,7 @@
       :key="loginButtonRenderKey"
       :class="loginButtonReady ? 'nuwax-submit-btn--enabled' : ''"
       :hover-class="loginButtonReady ? 'nuwax-submit-btn--pressed' : 'none'"
-      @click="onFinish"
+      @click.stop="onFinish"
     >
       <text class="nuwax-submit-btn__text" :class="loginButtonReady ? 'nuwax-submit-btn__text--enabled' : ''">{{ isSubmitting && switchingEdition != true ? t("Mobile.Common.loading") : loginButtonText }}</text>
     </view>
@@ -234,7 +240,7 @@
 </template>
 
 <script setup lang="uts">
-  import { ref, computed, onMounted, onUnmounted, watch, getCurrentInstance } from "vue";
+  import { ref, computed, nextTick, onMounted, onUnmounted, watch, getCurrentInstance } from "vue";
   import { useLoginAutofill } from "../../login-autofill";
   // #ifdef APP
   import { isAppInBackground } from "@/utils/appLifecycle";
@@ -473,9 +479,11 @@
   const loginCompleted = ref<boolean>(false);
   let loginFormDisposed = false;
   let loginSuccessTimer: number | null = null;
-  const isSubmitting = computed((): boolean => {
-    return loading.value || idpBusy.value || loginCompleted.value || props.submitting == true || props.switchingEdition == true;
+  const formLocked = computed((): boolean => {
+    return idpBusy.value || loginCompleted.value || props.submitting == true || props.switchingEdition == true;
   });
+
+  const isSubmitting = computed((): boolean => loading.value || formLocked.value);
 
   const handleLoginEditionSwitch = () => {
     if (isSubmitting.value) return;
@@ -497,6 +505,15 @@
   const showPassword = ref<boolean>(false);
   const isCaptchaVerify = ref<boolean>(true);
   const codeSent = ref<boolean>(false);
+  const transferFrom = ref("");
+  const keepTargetInput = computed((): boolean => transferFrom.value == "phone" || transferFrom.value == "email");
+  // 发码及配置刷新时只锁提交按钮，禁用当前输入框会让系统收起键盘。
+  const inputDisabled = computed((): boolean => {
+    // #ifdef APP
+    if (isCaptchaVerify.value) return formLocked.value;
+    // #endif
+    return isSubmitting.value;
+  });
   let sentTarget = "";
   const loginButtonDisabled = computed((): boolean => isSubmitting.value || ((!isCaptchaVerify.value || !codeSent.value) && configUnavailable.value));
   const loginButtonRenderKey = computed((): string => {
@@ -598,15 +615,16 @@
     return isTenantEmailAuth.value ? "login-email" : "login-phone";
   }, (): number => inputResizeKey.value);
   let activeField = "";
-  let holdAccountKeyboard = false;
+  let holdFormKeyboard = false;
   // 鸿蒙只用原生 focus()，避免更新表单时把 false 回写到刚聚焦的密码框。
   // #ifndef APP-HARMONY
   const passwordFocusRequested = ref(false);
   // #endif
   // #ifdef APP
-  holdAccountKeyboard = true;
+  holdFormKeyboard = true;
   const accountInput = ref<UniInputElement | null>(null);
   const passwordInput = ref<UniInputElement | null>(null);
+  const codeInput = ref<UniInputElement | null>(null);
   // #endif
 
   // 点输入框边缘或键盘“下一项”时直接交接焦点，不先 blur 账号框。
@@ -935,6 +953,23 @@
   }
 
   // ====== 下一步（验证码登录） ======
+  function showCodeStep(): void {
+    // 先挂载验证码框，再交接原生焦点。直接替换 v-if 会让系统先收起键盘。
+    // #ifdef APP
+    transferFrom.value = activeField;
+    // #endif
+    codeSent.value = true;
+    // #ifdef APP
+    nextTick((): void => {
+      if (loginFormDisposed) return;
+      if (codeSent.value && isCaptchaVerify.value && sentTarget == verificationTarget.value && !isAppInBackground()) {
+        codeInput.value?.focus();
+      }
+      transferFrom.value = "";
+    });
+    // #endif
+  }
+
   async function handleNext(captchaVerifyParam: string): Promise<boolean> {
     if (!validateLoginParams()) {
       return false;
@@ -969,7 +1004,7 @@
         // 仅成功重发才作废上一轮输入。失败时仍可用上一次收到的验证码。
         verifyCode.value = "";
         startCodeCountdown();
-        codeSent.value = true;
+        showCodeStep();
       } else if (isTenantEmailAuth.value && code == AGENT_NOT_EXIST) {
         uni.showToast({ title: message, icon: "none", duration: 5000 });
         startCodeCountdown();
@@ -986,7 +1021,10 @@
       if (!loginFormDisposed) showAuthError(error);
       return false;
     } finally {
-      if (!loginFormDisposed) refreshImageCaptcha();
+      if (!loginFormDisposed) {
+        if (transferFrom.value == "image") handleImageCaptchaChange("", "");
+        else refreshImageCaptcha();
+      }
       loading.value = false;
     }
   }
@@ -1309,7 +1347,7 @@
   const submitCurrentLogin = () => {
     if (isCaptchaVerify.value) {
       if (codeSent.value) submitPhoneCodeLogin();
-      else if (canReturnToCode.value) codeSent.value = true;
+      else if (canReturnToCode.value) showCodeStep();
       else if (canSendCode.value) doLogin();
       else if (validateLoginParams() && codeCountdown.value > 0) {
         uni.showToast({ title: getCodeButtonText.value, icon: "none" });

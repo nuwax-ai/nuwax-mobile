@@ -140,7 +140,7 @@ describe("IM row windows", () => {
     }
   });
 
-  it("supports smaller HarmonyOS step without enlarging the window or churning more than 2 rows per step", () => {
+  it("supports a smaller step without enlarging the window or churning more than 2 rows per step", () => {
     const count = 200, row = 68, viewport = 800, total = count * row;
     const compactCapacity = fixedImRowWindow(count, row, viewport, 0, true, 0, 2);
     const defaultCompact = fixedImRowWindow(count, row, viewport, 0, true);

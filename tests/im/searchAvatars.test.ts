@@ -28,11 +28,22 @@ function setup(platform: string) {
   const list = new lib.ListAvatarCache();
   list.shareWithSearch();
   const failures = { until: vi.fn(() => 0), loaded: vi.fn() };
+  const cachedImAvatar = vi.fn(() => "");
   const Search = loadUtsClass("subpackages/pages/im-search/search-avatars.uts", "SearchAvatars",
-    { ...lib, getAvatarFailures: () => failures, releaseDisplayImageUrl: release }, platform);
-  return { list, search: new Search(), lib, cached, download, sign, thumbnail, release, failures,
+    { ...lib, cachedImAvatar, getAvatarFailures: () => failures, releaseDisplayImageUrl: release }, platform);
+  return { list, cachedImAvatar, search: new Search(), lib, cached, download, sign, thumbnail, release, failures,
     switchUser: () => { session = "b"; }, clearMedia: () => { revision++; } };
 }
+
+it.each(platforms)("%s 搜索冷启动优先本地头像，单行解码失败后仍保留兜底", platform => {
+  const s = setup(platform);
+  s.failures.until.mockReturnValue(Date.now() + 10000);
+  s.cachedImAvatar.mockReturnValue("/user/nuwax-media/image.jpg");
+  expect(s.search.cached(raw)).toBe("/user/nuwax-media/image.jpg");
+  s.search.imageFailed(raw);
+  expect(s.search.cached(raw)).toBe("");
+  expect(s.download).not.toHaveBeenCalled();
+});
 
 it.each(platforms)("borrows the mounted list's hits and pending work without releasing its files on %s", async platform => {
   const s = setup(platform);

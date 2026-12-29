@@ -77,11 +77,12 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avata
   expect(read({ peerAvatar: invalid + "?new" }, true).avatarFailed).toBe(false);
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("binds local avatars before the first conversation list commit on %s", platform => {
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("binds disk hits below the fold before cached and network pages appear on %s", platform => {
   const url = "/api/f/s3/pic.jpg";
   const cached = "/data/nuwax-media/nuwax-cache-v1-1-1.jpg";
-  const rows = [url, "", "/api/user/avatar/2/new", "/api/f/s3/icon.svg"].map(avatarUrl => ({
-    avatarUrl, avatarDisplay: "", avatarFailed: false,
+  const svg = "/api/f/s3/icon.svg";
+  const rows = [...Array(20).fill(""), url, "", "/api/user/avatar/2/new", svg, "https://other.test/icon.svg"].map(avatarUrl => ({
+    avatarUrl, avatarDisplay: "", avatarFailed: avatarUrl.length > 0,
   }));
   const commits: string[][] = [];
   const conversations = {
@@ -90,21 +91,27 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("binds local avatars before t
   };
   const scope = {
     ...imageWidths, getApiBaseUrl, localMediaResourceKey, conversations, resolvedIconCache: new Map(),
-    visibleConvRows: 14, CONV_AVATAR_MARGIN,
+    iconLoadRetryCounts: new Map(),
     messagePageDisposed: false, messagePageSession: "s", getImSessionStamp: () => "s", getMyUserIdSync: () => "alice",
     convLoaded: { value: false }, nextCursor: {}, convHasMore: {}, convRevision: 1, iconLoadRetryTimers: new Map(),
-    readImConvCache: () => ({ records: rows, nextCursor: "" }), readConvRow: row => row,
+    readImConvCache: () => ({ records: rows, nextCursor: "" }), readConvRow: row => ({ ...row }), apiResData: res => res,
     isRemoteSvgUrl: url => url.endsWith(".svg"), CONV_ICON_REFRESH_MAX_DIRTY_ROWS: 6,
-    readLocalAvatarPaths: vi.fn(() => new Map([[url + "?w=192", cached]])),
+    readLocalAvatarPaths: vi.fn(() => new Map([[url + "?w=192", cached], [svg + "?w=192", cached + ".svg"]])),
     mergeDraftConversationRows: items => items, reorderConvRows: items => items, assignConvFallbacks: vi.fn(),
     scheduleCurrentConvRowsIcons: vi.fn(), listDiagnostics: { startData: () => 0, timedDataReady: vi.fn() },
   };
   const page = utsForPlatform(source, platform);
-  const code = transformSync(extract("bindFirstScreenAvatars", false, page) +
-    extract("hydrateConversationsFromCache", false, page), { loader: "ts" }).code;
-  new Function(...Object.keys(scope), code + "hydrateConversationsFromCache();")(...Object.values(scope));
-  expect(scope.readLocalAvatarPaths).toHaveBeenCalledWith([url + "?w=192", rows[2].avatarUrl], "alice");
-  expect(commits).toEqual([[cached, "", "", ""]]);
+  const code = transformSync(extract("bindCachedPageAvatars", false, page) +
+    extract("hydrateConversationsFromCache", false, page) + extract("parseConvRecords", false, page), { loader: "ts" }).code;
+  const parse = new Function(...Object.keys(scope), code + "hydrateConversationsFromCache();return parseConvRecords;")(...Object.values(scope));
+  expect(scope.readLocalAvatarPaths).toHaveBeenCalledWith([url + "?w=192", rows[22].avatarUrl, svg + "?w=192"], "alice");
+  expect(commits[0].slice(20)).toEqual([cached, "", "", cached + ".svg", ""]);
+  const pageRows = parse({ records: rows }, false);
+  expect(pageRows[20]).toMatchObject({ avatarDisplay: cached, avatarFailed: false });
+  expect(pageRows[22]).toMatchObject({ avatarDisplay: "", avatarFailed: true });
+  expect(pageRows[23]).toMatchObject({ avatarDisplay: cached + ".svg", avatarFailed: false });
+  scope.iconLoadRetryCounts.set(url, 2);
+  expect(parse({ records: rows }, false)[20]).toMatchObject({ avatarDisplay: "", avatarFailed: true });
   expect(scope.resolvedIconCache.get(url)).toBe(cached);
 });
 
@@ -315,8 +322,9 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
 
 it("allows failed avatars to resolve again on a later visit without touching healthy rows", () => {
   const row = (avatarUrl: string, avatarFailed = true) => ({ avatarUrl, avatarFailed, avatarDisplay: "old", convId: avatarUrl });
-  const rows = [row("expired"), row("expired"), row("cooling"), row("healthy", false)];
+  const rows = [row("expired"), row("expired"), row("cooling"), row("healthy", false), { ...row("cooling", false), avatarDisplay: "/local" }];
   const scope = {
+    showFirstListAvatar: (path: string) => path === "/local",
     avatarFailures: { until: (url: string) => url === "cooling" ? Date.now() + 60000 : 0 },
     iconRetryAfter: new Map([["expired", Date.now()-1], ["cooling", Date.now()+60000]]),
     failedIconUrls: new Set(["expired", "cooling"]), iconLoadRetryCounts: new Map([["expired", 2]]),
@@ -326,7 +334,8 @@ it("allows failed avatars to resolve again on a later visit without touching hea
   };
   const code = transformSync(extract("retryCooledConversationAvatars"), { loader: "ts" }).code;
   new Function(...Object.keys(scope), code + "retryCooledConversationAvatars();")(...Object.values(scope));
-  expect(rows.map(r => r.avatarDisplay)).toEqual(["", "", "old", "old"]);
+  expect(rows.map(r => r.avatarDisplay)).toEqual(["", "", "old", "old", "/local"]);
+  expect(rows[4].avatarFailed).toBe(false);
   expect(scope.failedIconUrls).toEqual(new Set(["cooling"]));
   expect(scope.releaseDisplayImageUrl).toHaveBeenCalledOnce();
   expect(scope.iconLoadRetryCounts.has("expired")).toBe(false);
@@ -432,7 +441,8 @@ it("鸿蒙慢网时仅占两个头像槽，反向滑动后丢弃旧窗口的待�
 
 it("会话翻页只为新行计算默认头像，纯重复页不替换列表但仍推进游标", async () => {
   const previous = Array.from({ length: 1000 }, (_, i) => ({ convId: String(i) }));
-  const added = { convId: "1000", avatarDisplay: "old", avatarLoaded: true };
+  const cached = "unifile://usr//nuwax-media/1-0.jpg";
+  const added = { convId: "1000", avatarDisplay: cached, avatarLoaded: false };
   const conversations = { value: previous }, nextCursor = { value: "p1" };
   const assignConvFallbacks = vi.fn();
   const scope = {
@@ -442,7 +452,8 @@ it("会话翻页只为新行计算默认头像，纯重复页不替换列表但�
     convRevision: 0, convRefreshOwed: false, CONV_PAGE_SIZE: 50, CONV_PAGE_BATCH_RESUME_IDLE_MS: 0,
     apiImConversations: async (cursor: string) => cursor, apiResCode: () => 0, SUCCESS_CODE: 0,
     waitForConvPageCommitIdle: async () => true, waitConvPageCommitNextTick: async () => {},
-    parseConvRecords: () => [previous[999], added, { convId: "1000" }],
+    showFirstListAvatar: (value: string) => value === cached,
+    parseConvRecords: () => [previous[999], added, { convId: "1000" }, { convId: "1001", avatarDisplay: "https://external.test/a", avatarLoaded: true }],
     readConvNextCursor: (cursor: string) => cursor === "p1" ? "p2" : "",
     scheduleCurrentConvRowsIcons: vi.fn(),
   };
@@ -450,12 +461,13 @@ it("会话翻页只为新行计算默认头像，纯重复页不替换列表但�
   const load = new Function(...Object.keys(scope), `let conversationPageDepth = 0; ${code}; return loadMoreConversations;`)(...Object.values(scope));
   await load();
   const first = conversations.value;
-  expect(first).toHaveLength(1001);
+  expect(first).toHaveLength(1002);
   expect(first[999]).toBe(previous[999]);
-  expect(first[1000]).toMatchObject({ convId: "1000", avatarDisplay: "", avatarLoaded: false });
+  expect(first[1000]).toMatchObject({ convId: "1000", avatarDisplay: cached, avatarLoaded: false });
+  expect(first[1001]).toMatchObject({ avatarDisplay: "", avatarLoaded: false });
   expect(nextCursor.value).toBe("p2");
   await load();
   expect(conversations.value).toBe(first);
-  expect(assignConvFallbacks).toHaveBeenCalledExactlyOnceWith([added]);
+  expect(assignConvFallbacks).toHaveBeenCalledExactlyOnceWith([added, first[1001]]);
   expect(scope.convHasMore.value).toBe(false);
 });

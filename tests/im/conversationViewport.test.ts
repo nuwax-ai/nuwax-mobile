@@ -166,7 +166,7 @@ it.each(["APP-ANDROID", "APP-HARMONY", "APP-IOS"])("%s 正反向慢滑不漏可�
   unmount();
 });
 
-it.each(["APP-ANDROID", "APP-HARMONY", "APP-IOS"])("%s 快滑只推迟途经行的头像，减速、骤停和跳转都能补齐", platform => {
+it.each(["APP-ANDROID", "APP-HARMONY", "APP-IOS"])("%s 快滑只推迟未缓存的头像，减速、骤停和跳转都能补齐", platform => {
   const { model, props, unmount, emit } = fixture(platform);
   props.conversations = Array(1000);
   vi.advanceTimersByTime(350);
@@ -182,9 +182,10 @@ it.each(["APP-ANDROID", "APP-HARMONY", "APP-IOS"])("%s 快滑只推迟途经行�
   vi.advanceTimersByTime(60);
   move(140);
   if (platform === "APP-IOS") expect(model.rowWindow.value).toBe(retained);
-  // 快滑时只允许曾显示过的本地头像越过延迟条件，未命中的地址仍留给队列。
+  // 冷启动尚无加载回调时，已绑定的磁盘头像也应直接挂载，未命中仍留给队列。
   expect(model.avatarInWindow(140, true, "unifile://usr/nuwax-media/a.jpg")).toBe(true);
-  expect(model.avatarInWindow(140, false, "unifile://usr/nuwax-media/a.jpg")).toBe(false);
+  expect(model.avatarInWindow(140, false, "unifile://usr//nuwax-media/a.jpg")).toBe(true);
+  expect(model.avatarInWindow(140, false, "unifile://usr/other/a.jpg")).toBe(false);
   expect(model.avatarInWindow(140, true, "https://example.com/avatar.jpg")).toBe(false);
   expect(model.avatarInWindow(140, true, "")).toBe(false);
   vi.advanceTimersByTime(50);

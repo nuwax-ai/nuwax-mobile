@@ -1282,13 +1282,14 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("冷却中的头像不发起�
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("单聊预取和群成员首帧先用本人已缓存的头像，不等待异步回填 %s", platform => {
   const ref = <T>(value: T) => ({ value });
-  const urls = ["/api/f/s3/flower.jpg", "/api/user/avatar/2/rabbit"];
+  const urls = ["/api/f/s3/flower.svg", "/api/user/avatar/2/rabbit"];
   const paths = new Map([[urls[0] + "?w=192", "/cache/flower"], [urls[1], "/cache/rabbit"]]);
   const peek = vi.fn((url: string) => paths.get(url) ?? "");
   const load = vi.fn(async () => "/remote");
   const scope = {
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     ChatThumbnailCache, createImWorkSampler: () => () => {}, peekLocalChatAvatar: peek, resolveDisplayImageUrl: load,
+    isRemoteSvgUrl: (url: string) => url.includes(".svg"),
   };
   const Media = loadChatMedia(scope, platform);
   const session = { convId: ref("room"), isChatCurrent: () => true, isChatActive: () => true,
@@ -1296,8 +1297,11 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("单聊预取和群成员首�
   const timeline = { chatScrolling: ref(false), chatRenderProtected: ref(false), historyDiagnostics: {listInstance: "test"} };
   const media = new Media({timeline, session, presentation: {isMine: () => false}});
   const rows = [...urls, urls[0], ""].map((senderAvatar, i) => Object.assign(new ImMsgRow(), { msgId: String(i), senderAvatar }));
+  media.avatars.failures.fail(urls[1]);
+  expect(media.avatars.blocked(urls[1])).toBe(true);
   media.resolveChatAvatarUrl(urls[0]);
   for (const row of rows) media.restoreCachedChatWindowRow(row);
+  expect(media.avatarFailedOf(rows[1])).toBe(false);
   expect(rows.map(row => media.avatarSrcOf(row))).toEqual(["/cache/flower", "/cache/rabbit", "/cache/flower", ""]);
   expect(peek).toHaveBeenCalledTimes(2);
   expect(load).not.toHaveBeenCalled();

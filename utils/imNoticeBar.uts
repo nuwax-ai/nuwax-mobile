@@ -8,8 +8,9 @@ import { apiImConversations } from "@/servers/im";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import eventBus from "@/utils/eventBus";
 import { isAppInBackground } from "@/utils/appLifecycle.uts";
-import { isTabBarRoute } from "@/utils/imUnreadBadge";
 import { resolveMainTabPagePath } from "@/utils/mainTabNavigation";
+import { isImNoticeRouteAllowed, isNoticeSuppressedByActiveChat } from "@/utils/im/noticeRouteGate";
+import { chatTabsConvId } from "@/utils/im/chatTabsStore";
 import { t } from "@/utils/i18n";
 import { meetingMediaActiveRoom } from "@/utils/meeting/meetingMedia";
 import { isVoipBusy, showNativeMediaHint } from "@/features/voip/integration";
@@ -20,10 +21,12 @@ import { readImPushEnabled, IM_PUSH_PREFERENCE_CHANGED } from "@/utils/im/imPush
 /**
  * IM 新消息全局顶部横幅（模块单例，同 imUnreadBadge 模式）。
  *
- * 非「消息」tab 页收到新消息（WS im_message_received）→ 各 tab 页挂载的
+ * 除「消息」tab 外的任意页面/层级收到新消息（WS im_message_received）→ 页面模板挂载的
  * <im-notice-bar/> 顶部横幅显示（头像+名称+摘要），5s 自动消失，点击直达会话。
+ * uni-app x 的 App.uvue 不支持写 template（不能承载视图），所以由各页面模板各挂一个实例，
+ * 数据/显隐共用本模块单例；新增页面须同时挂 <im-notice-bar/>（tests/im/imNoticeBarPages.test.ts 兜底）。
  * 静默口径（对齐 IM Web 端 notify.ts，前后台两条链路共用同一套 gate）：
- * - 「消息」tab / 聊天页 / 二级页 → 不弹（横幅组件只挂 4 个非消息 tab 页）
+ * - 「消息」tab → 不弹/进入即收起（其它 tab、二级页、聊天页、通话页均弹出）
  * - App 后台 → Android 转系统本地通知（见下），其余端归离线推送/角标
  * - 自己在其他端发的多端同步消息（senderId == myUserId）→ 不弹/不通知
  * - 重连补拉重放（reqId == "sync-fallback"）→ 不弹（风暴源头）
@@ -329,8 +332,7 @@ function handleNoticeMessage(payload: any): void {
   if (isAppInBackground() && !isVoipBusy()) {
     return;
   }
-  // 普通页面仍只在非消息 tab 提示；通话页/会议页是例外：用户会在这里长时间停留，
-  // 又不能为了看消息而中断媒体会话，所以允许顶部轻提示。
+  // 任意层级页面都弹，只有「消息」tab 例外（当前就在消息 tab 时收起并丢弃）。
   const pages = getCurrentPages();
   if (pages.length == 0) {
     return;
@@ -339,17 +341,16 @@ function handleNoticeMessage(payload: any): void {
   if (currentPage == null) {
     return;
   }
-  const route = resolveMainTabPagePath(`${currentPage.route}`).substring(1);
-  const mediaPage = route == "subpackages/pages/voip-call/voip-call" ||
-    route == "subpackages/pages/im-call/im-call" ||
-    route == "subpackages/pages/im-meeting/im-meeting-room";
-  if (!isTabBarRoute(route) && !mediaPage) {
-    return;
-  }
-  if (route == "pages/message/message") {
+  const resolved = resolveMainTabPagePath(`${currentPage.route}`);
+  if (!isImNoticeRouteAllowed(resolved)) {
     hideImNoticeBar();
     return;
   }
+  const route = resolved.substring(1);
+  // 通话页/会议页长时间停留且不能中断媒体会话：横幅之外再发一条原生轻提示。
+  const mediaPage = route == "subpackages/pages/voip-call/voip-call" ||
+    route == "subpackages/pages/im-call/im-call" ||
+    route == "subpackages/pages/im-meeting/im-meeting-room";
   // 自己在其他端发的多端同步消息不弹；myUserId 未就绪时 fail-closed（拉取后下一条生效）
   const senderIdRaw = obj["senderId"];
   const senderId = senderIdRaw != null ? `${senderIdRaw}` : "";
@@ -365,6 +366,11 @@ function handleNoticeMessage(payload: any): void {
   const convIdRaw = obj["convId"];
   const convId = convIdRaw != null ? `${convIdRaw}` : "";
   if (convId.length == 0) {
+    return;
+  }
+  // 正在看这个会话的聊天页：消息已经显示在眼前，不弹横幅。
+  // 聊天页可见时会把当前会话 id 注册进 chatTabsStore（onShow bind / onHide unbind）。
+  if (isNoticeSuppressedByActiveChat(route, convId, chatTabsConvId())) {
     return;
   }
   // 免打扰会话且未 @到我 → 不弹（对齐 Web notify.ts shouldNotify 第 5 判据）
@@ -431,6 +437,24 @@ export function hideImNoticeBar(): void {
     hideTimerId = null;
   }
   imNoticeVisible.value = false;
+}
+
+/**
+ * 按当前栈顶页面决定是否收起横幅：回到「消息」tab（如从二级页返回根页面）时收起。
+ * 自定义底栏内部切 Tab 不产生路由事件，由调用方同时监听 mainTabActivePath。
+ */
+export function syncImNoticeRouteVisibility(): void {
+  const pages = getCurrentPages();
+  if (pages.length == 0) {
+    return;
+  }
+  const currentPage = pages[pages.length - 1];
+  if (currentPage == null) {
+    return;
+  }
+  if (!isImNoticeRouteAllowed(resolveMainTabPagePath(`${currentPage.route}`))) {
+    hideImNoticeBar();
+  }
 }
 
 /**

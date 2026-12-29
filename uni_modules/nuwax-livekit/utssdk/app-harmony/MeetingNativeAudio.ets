@@ -5,6 +5,8 @@ type MeetingNativeAudioStart = (context: common.UIAbilityContext, generation: nu
   endpoint: string, token: string, microphone: boolean, event: MeetingNativeAudioEvent) => Promise<void>
 type MeetingNativeAudioStop = () => Promise<void>
 type MeetingNativeAudioMute = (muted: boolean) => void
+type MeetingMicrophonePrepare = (context: common.UIAbilityContext, generation: number, needed: () => boolean) => void
+type MeetingMicrophoneRelease = (generation: number) => void
 
 /**
  * 会议插件与构建期注入的原生 RTC 宿主之间的窄桥。
@@ -19,6 +21,8 @@ export class MeetingNativeAudio {
   static nativeStop: MeetingNativeAudioStop | undefined
   static nativeMute: MeetingNativeAudioMute | undefined
   static nativeRemoteAudioMute: MeetingNativeAudioMute | undefined
+  static nativePrepareMicrophone: MeetingMicrophonePrepare | undefined
+  static nativeReleaseMicrophone: MeetingMicrophoneRelease | undefined
 
   static bind(context: common.UIAbilityContext): void {
     MeetingNativeAudio.context = context
@@ -35,6 +39,15 @@ export class MeetingNativeAudio {
     const start = MeetingNativeAudio.nativeStart
     if (!context || !start) return Promise.reject(new Error('MEETING_NATIVE_AUDIO_UNAVAILABLE'))
     return start(context, generation, endpoint, token, microphone, event)
+  }
+
+  static prepareMicrophone(generation: number, needed: () => boolean): void {
+    const context = MeetingNativeAudio.context
+    if (context) MeetingNativeAudio.nativePrepareMicrophone?.(context, generation, needed)
+  }
+
+  static releaseMicrophone(generation: number): void {
+    MeetingNativeAudio.nativeReleaseMicrophone?.(generation)
   }
 
   static stop(): Promise<void> {

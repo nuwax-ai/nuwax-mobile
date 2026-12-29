@@ -81,8 +81,20 @@ export class ChatGestures {
   /** 本轮手势已判定为左滑，抽屉正在跟手拉出。 */
   private moreDrawerDragging = false;
 
+  // #ifdef APP-HARMONY
+  private drawerBodyStartScrollTop: number | null = null;
+  private drawerBodyPinned = false;
+  private drawerBodyReleaseAt = 0;
+  // #endif
+
   get moreDrawerBodyDirection(): string {
+    // #ifdef APP-HARMONY
+    // 切换原生列表方向会重置鸿蒙的滚动位置，导致可见消息窗口留白。
+    return "vertical";
+    // #endif
+    // #ifndef APP-HARMONY
     return chatMoreDrawerShown.value ? "none" : "vertical";
+    // #endif
   }
 
   /** 本轮手势已排除（纵向滚动 / 右滑收抽屉），不再改判为左滑。 */
@@ -220,6 +232,11 @@ export class ChatGestures {
       // 与抽屉内右滑关闭同一阈值口径（10px + 横向占优），避免纵滚起手轻微横漂误拉面板
       if (dx <= -10 && Math.abs(dx) > Math.abs(dy) * 1.2 && !chatMoreDrawerShown.value) {
         this.moreDrawerDragging = true;
+        // #ifdef APP-HARMONY
+        this.drawerBodyPinned = true;
+        this.drawerBodyReleaseAt = 0;
+        this.keepHarmonyDrawerBodyPosition();
+        // #endif
         uni.hideKeyboard({ complete: () => {} });
         this.callMoreDrawer("beginOpenDrag");
       } else {
@@ -309,6 +326,13 @@ export class ChatGestures {
     const dy = this.stagePointY(touch.screenY, touch.clientY) - this.pageTouchStartY;
     // 会话详情抽屉：横向左滑一起手就跟手拉出（先于上滑/Stage 判定）
     const drawerFollowing = this.followMoreDrawerDrag(dx, dy);
+    // #ifdef APP-HARMONY
+    if (drawerFollowing) {
+      e.preventDefault();
+    } else {
+      this.confirmHarmonyHistoryPull(touch.identifier, dx, dy);
+    }
+    // #endif
     // #ifdef APP-IOS
     // iOS 的 scroll-view 是原生滚动：横向拖动只要带一点纵向分量，列表就跟着上下滚，
     // 抽屉跟手拉出时整页还在动（Android/鸿蒙原生列表会先截获纵滚，起手即分方向）。
@@ -389,6 +413,11 @@ export class ChatGestures {
   }
 
   handlePageTouchEnd(eventValue: Any): void {
+    // #ifdef APP-HARMONY
+    if (this.drawerBodyPinned && this.drawerBodyReleaseAt == 0) {
+      this.drawerBodyReleaseAt = Date.now() + 300;
+    }
+    // #endif
     finishChatVideoBackSwipe(eventValue);
     const e = eventValue as UniTouchEvent;
     // #ifdef APP-ANDROID
@@ -520,6 +549,20 @@ export class ChatGestures {
    *  视频返回手势，绝不动 Stage 手势状态——根节点仍在同一轮手势里持续收 move/end，
    *  提前 emit stage-swipe-cancel 会让父层进回弹动画并屏蔽后续 move（按住上滑持续抖动）。 */
   handlePageTouchCancel(eventValue: Any, fromBody: boolean): void {
+    // #ifdef APP-HARMONY
+    if (this.drawerBodyPinned && this.drawerBodyReleaseAt == 0) {
+      this.drawerBodyReleaseAt = Date.now() + 300;
+    }
+    // #endif
+    // #ifdef APP-HARMONY
+    // 原生列表接管时可能吞掉 move，用取消事件的触点确认正常纵向滚动。
+    if (fromBody) {
+      const event = eventValue as UniTouchEvent;
+      if (event.changedTouches != null && event.changedTouches.length == 1 && event.touches.length <= 1) {
+        this.confirmHarmonyHistoryPullFromEnd(event);
+      }
+    }
+    // #endif
     if (fromBody) this.historyPullFromTop = false;
     // 列表接管滚动时，取消可能只派到列表。先结束跟手，后续事件不能把这轮重新拉开。
     if (this.moreDrawerDragging) {
@@ -930,8 +973,50 @@ export class ChatGestures {
    */
   private historyPullFromTop = false;
 
+  // #ifdef APP-HARMONY
+  private historyPullConfirmed = false;
+
+  keepHarmonyDrawerBodyPosition(): boolean {
+    if (!this.drawerBodyPinned) return false;
+    if (this.drawerBodyReleaseAt != 0 && Date.now() >= this.drawerBodyReleaseAt && !chatMoreDrawerShown.value) {
+      this.drawerBodyPinned = false;
+      return false;
+    }
+    const top = this.drawerBodyStartScrollTop;
+    if (top != null) {
+      const body = uni.getElementById("im-chat-body");
+      if (body != null && Math.abs(body.scrollTop - top) > 0.5) {
+        body.scrollTop = top;
+      }
+    }
+    return true;
+  }
+
+  private confirmHarmonyHistoryPullFromEnd(event: UniTouchEvent): void {
+    const touch = event.changedTouches[0];
+    const dx = this.stagePointX(touch.screenX, touch.clientX) - this.pageTouchStartX;
+    const dy = this.stagePointY(touch.screenY, touch.clientY) - this.pageTouchStartY;
+    this.confirmHarmonyHistoryPull(touch.identifier, dx, dy);
+  }
+
+  private confirmHarmonyHistoryPull(touchId: number, dx: number, dy: number): void {
+    if (this.historyPullConfirmed || !this.moreDrawerSwipeOriginBody || this.pageMultiTouch ||
+        this.pageTouchId < 0 || touchId != this.pageTouchId || this.moreDrawerDragging ||
+        this.moreDrawerDragHandled || chatMoreDrawerShown.value) return;
+    if (dy > 8 && dy > Math.abs(dx) * 1.2) {
+      this.historyPullConfirmed = true;
+      this.moreDrawerDragRejected = true;
+      this.view.timeline.confirmHistoryScroll();
+    }
+  }
+  // #endif
+
   /** 旧页面的触点、吞击和长按不能跨显隐存活。保留历史锚点、输入草稿与录音。 */
   resetPageGestures(): void {
+    // #ifdef APP-HARMONY
+    this.drawerBodyPinned = false;
+    this.drawerBodyStartScrollTop = null;
+    // #endif
     this.historyPullFromTop = false;
     this.pageTouchId = -1;
     this.pageTouchCancelled = false;
@@ -956,7 +1041,17 @@ export class ChatGestures {
   }
 
   handleBodyTouchStart(eventValue: Any): void {
+    // #ifdef APP-HARMONY
+    this.drawerBodyPinned = false;
+    const body = uni.getElementById("im-chat-body");
+    this.drawerBodyStartScrollTop = body != null ? body.scrollTop : null;
+    this.historyPullConfirmed = false;
+    // 鸿蒙的原生触顶事件可能由横滑带出的少量纵向滚动产生，先清除上一轮翻页许可。
+    this.historyPullFromTop = this.view.timeline.shouldPullHistoryFromTop(false);
+    // #endif
+    // #ifndef APP-HARMONY
     this.historyPullFromTop = this.view.timeline.shouldPullHistoryFromTop();
+    // #endif
     // 左缘起手保留表情面板，等返回手势完成再收起，避免中途恢复 iOS 原生侧滑。
     let dismissInput = true;
     // #ifdef APP-IOS
@@ -979,6 +1074,11 @@ export class ChatGestures {
     const canLoadOlder = this.historyPullFromTop;
     this.historyPullFromTop = false;
     const event = eventValue as UniTouchEvent;
+    // #ifdef APP-HARMONY
+    if (event.changedTouches != null && event.changedTouches.length == 1 && event.touches.length == 0) {
+      this.confirmHarmonyHistoryPullFromEnd(event);
+    }
+    // #endif
     if (canLoadOlder && event.changedTouches != null && event.changedTouches.length > 0) {
       const point = event.changedTouches[0];
       const dx = this.stagePointX(point.screenX, point.clientX) - this.pageTouchStartX;

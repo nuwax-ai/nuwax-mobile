@@ -7,7 +7,7 @@ import { verifyRtcLibrary } from './rtc-integrity.mjs';
 const libraryName = 'libnuwax_harmony_rtc.so';
 const source = new URL('./', import.meta.url);
 const marker = '// nuwax-meeting-native-audio-hook';
-const hooks = [
+const baseHooks = [
   '    MeetingNativeAudio.bind(this.context)',
   '    MeetingNativeAudio.nativeStart = HarmonyMeetingAudio.start',
   '    MeetingNativeAudio.nativeStop = HarmonyMeetingAudio.stop',
@@ -16,6 +16,11 @@ const hooks = [
   '    VoipBridge.nativeVoiceStart = HarmonyNativeVoice.start',
   '    VoipBridge.nativeVoiceStop = HarmonyNativeVoice.stop',
   '    VoipBridge.nativeVoiceMute = HarmonyNativeVoice.mute',
+].join('\n');
+const hooks = [
+  baseHooks,
+  '    MeetingNativeAudio.nativePrepareMicrophone = HarmonyMeetingAudio.prepareMicrophone',
+  '    MeetingNativeAudio.nativeReleaseMicrophone = HarmonyMeetingAudio.releaseMicrophone',
 ].join('\n');
 
 export async function stageMeetingNativeAudio(project, library, entryAbility, abilitySource) {
@@ -46,7 +51,8 @@ export async function stageMeetingNativeAudio(project, library, entryAbility, ab
     .replace(hostImport, '')
     .replace(voiceImport, '')
     .replace(bridgeImport, '')
-    .replace('\n' + hooks, '');
+    .replace('\n' + hooks, '')
+    .replace('\n' + baseHooks, '');
   const prepared = marker + '\n' + bridgeImport + hostImport + voiceImport + unhooked.replace(anchor, anchor + '\n' + hooks);
   await mkdir(dirname(nativeLibrary), { recursive: true });
   await mkdir(types, { recursive: true });

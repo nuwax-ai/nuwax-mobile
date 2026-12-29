@@ -1,10 +1,10 @@
 import { abilityAccessCtrl, common, Permissions, Want } from '@kit.AbilityKit'
 import { webview } from '@kit.ArkWeb'
 import { audio } from '@kit.AudioKit'
+import { avSession } from '@kit.AVSessionKit'
 import { util } from '@kit.ArkTS'
 import { http } from '@kit.NetworkKit'
 import { BuilderNode, FrameNode, NodeController, PiPWindow, UIContext } from '@kit.ArkUI'
-import { BusinessError } from '@kit.BasicServicesKit'
 import { EntryVoipBackgroundTask } from './EntryVoipBackgroundTask.ets'
 import { MeetingNativeAudio } from './MeetingNativeAudio.ets'
 import { HarmonyVideoPiP, HarmonyVideoPiPSurface } from './HarmonyVideoPiP.ets'
@@ -76,6 +76,7 @@ interface BrowserEvent {
   message?: MeetingMessage
   identity?: string
   thumbnail?: boolean
+  screenShare?: boolean
 }
 
 export class MeetingStageSession {
@@ -277,12 +278,14 @@ export class MeetingStageSession {
         MeetingStageSession.disconnectWork) return MeetingStageSession.disconnectWork
     const host = MeetingStageSession.host
     host?.pip.setEnabled(false)
+    host?.closeCallSession()
     const connection = MeetingStageSession.connection
     let leaving = host?.leaving
     if (!leaving && host && MeetingStageSession.audioOwner === 'web' && connection.length > 0 &&
         connection !== 'disconnected' && !MeetingStageSession.pending) {
       leaving = host.leave(MeetingStageSession.id)
     }
+    MeetingNativeAudio.releaseMicrophone(MeetingStageSession.id)
     const nativeLeaving = MeetingNativeAudio.stop()
     if (MeetingStageSession.restoreRetryTimer >= 0) clearTimeout(MeetingStageSession.restoreRetryTimer)
     MeetingStageSession.restoreRetryTimer = -1
@@ -356,7 +359,8 @@ export class MeetingStageSession {
     const lifecycleChanged = MeetingStageSession.foreground !== foreground
     MeetingStageSession.foreground = foreground
     MeetingStageSession.host?.pip.setForeground(foreground)
-    if (MeetingNativeAudio.available() && MeetingStageSession.credential && MeetingStageSession.isConnected()) {
+    const nativeAvailable = MeetingNativeAudio.available()
+    if (nativeAvailable && MeetingStageSession.credential && MeetingStageSession.isConnected()) {
       if (!lifecycleChanged) return
       // 回前台要立即打断尚未完成的原生启动，避免串行队列等满连接超时后才恢复页面。
       if (foreground) {
@@ -492,8 +496,15 @@ export class MeetingStageSession {
   }
 
   private static nativeAudioEvent(generation: number, event: string): void {
-    if (generation !== MeetingStageSession.id || event !== 'disconnected' ||
-        MeetingStageSession.audioOwner !== 'native') return
+    if (generation !== MeetingStageSession.id) return
+    if (event === 'mic_failed') {
+      MeetingStageSession.mic = false
+      MeetingStageSession.host?.updateCallSession(generation, true)
+      // 原生采集失败只改变实际状态。回前台仍按退后台前的开麦状态尝试恢复。
+      MeetingStageSession.controlError = 'mic'
+      return
+    }
+    if (event !== 'disconnected' || MeetingStageSession.audioOwner !== 'native') return
     MeetingStageSession.controlError = 'native_audio'
     MeetingStageSession.audioOwner = 'nativeFailed'
     MeetingStageSession.scheduleAudioHandoff()
@@ -520,15 +531,13 @@ export class MeetingStageSession {
         // startBackgroundRunning 与窗口 onInactive 存在竞态。任务真正建立后再激活一次，
         // 否则会出现房间仍连接、但 ArkWeb 双向音频同时停掉的假在线状态。
         MeetingStageSession.host?.keepActive()
-        console.info('[MeetingStage] background task running')
       } else {
         MeetingStageSession.backgroundOwner = ''
       }
-    }).catch((error: BusinessError) => {
+    }).catch(() => {
       if (MeetingStageSession.backgroundOwner !== owner) return
       MeetingStageSession.backgroundOwner = ''
       MeetingStageSession.backgroundRetryAt = Date.now() + 5000
-      console.warn('[MeetingStage] background task failed code=' + error.code)
     })
   }
 
@@ -539,9 +548,7 @@ export class MeetingStageSession {
     // A detached meeting still needs time to send its leave and return screen-share ownership.
     const afterLeave = leaving ?? Promise.resolve(true)
     const shareRelease = MeetingStageSession.shareRelease ?? Promise.resolve()
-    afterLeave.then(() => shareRelease).finally(() => EntryVoipBackgroundTask.release(owner)).catch((error: BusinessError) => {
-      console.warn('[MeetingStage] background task release failed code=' + error.code)
-    })
+    afterLeave.then(() => shareRelease).finally(() => EntryVoipBackgroundTask.release(owner)).catch(() => {})
   }
 
   static isAppForeground(): boolean {
@@ -565,13 +572,16 @@ export class MeetingStageSession {
       if (type === 'mic') {
         MeetingStageSession.mic = on
         MeetingStageSession.restoreMicOn = on
+        MeetingStageSession.host?.updateCallSession(MeetingStageSession.id, !on)
         MeetingNativeAudio.mute(!on)
+        if (!on) MeetingNativeAudio.releaseMicrophone(MeetingStageSession.id)
       } else {
         MeetingStageSession.camera = on
         MeetingStageSession.restoreCameraOn = on
       }
       return
     }
+    if (type === 'mic' && !on) MeetingNativeAudio.releaseMicrophone(MeetingStageSession.id)
     const command = new Command()
     command.type = type
     command.on = on
@@ -677,7 +687,6 @@ export class MeetingStageSession {
       }
       if (attempt === 0) await new Promise<void>((resolve) => { setTimeout(resolve, 500) })
     }
-    console.warn('[MeetingStage] share release did not complete')
   }
 
   static receive(event: BrowserEvent): void {
@@ -701,12 +710,34 @@ export class MeetingStageSession {
         MeetingStageSession.control('remoteAudio', true)
       }
       if (becameConnected) MeetingStageSession.host?.readSpeaker()
-      if (MeetingStageSession.connection === 'disconnected') MeetingStageSession.releaseShare()
+      if (MeetingStageSession.connection === 'disconnected') {
+        MeetingStageSession.releaseShare()
+        MeetingStageSession.host?.closeCallSession()
+        MeetingNativeAudio.releaseMicrophone(event.id)
+      }
       MeetingStageSession.people = event.people ?? 0
-      MeetingStageSession.mic = event.mic === true
+      if (MeetingStageSession.audioOwner === 'web') {
+        const mic = event.mic === true
+        if (event.connection === 'connected' && (becameConnected || returningToWeb || mic !== MeetingStageSession.mic)) {
+          MeetingStageSession.host?.updateCallSession(event.id, !mic)
+        }
+        MeetingStageSession.mic = mic
+      }
       MeetingStageSession.camera = event.camera === true
       MeetingStageSession.micAllowed = event.micAllowed === true
       MeetingStageSession.cameraAllowed = event.cameraAllowed === true
+      if (MeetingStageSession.audioOwner === 'web' && MeetingStageSession.foreground &&
+          event.connection === 'connected') {
+        const restoringMic = returningToWeb && MeetingStageSession.restoreMicOn
+        if (MeetingStageSession.micAllowed && MeetingStageSession.mic && MeetingNativeAudio.available()) {
+          const generation = event.id
+          MeetingNativeAudio.prepareMicrophone(generation, () => MeetingStageSession.id === generation &&
+            MeetingStageSession.foreground && MeetingStageSession.audioOwner === 'web' &&
+            MeetingStageSession.mic && MeetingStageSession.micAllowed)
+        } else if (!restoringMic || !MeetingStageSession.micAllowed) {
+          MeetingNativeAudio.releaseMicrophone(event.id)
+        }
+      }
       // 初始开麦仍走 control：由 ArkTS 先校验发布权限并申请系统麦克风授权，
       // 不让 ArkWeb 直接绕过原生权限链路。清标记后，断线重连不会擅自重开麦。
       if (becameConnected && MeetingStageSession.initialMicOn) {
@@ -778,6 +809,9 @@ export class MeetingStageHost {
   private handoffTimer: number = -1
   private finishHandoff: ((left: boolean) => void) | undefined
   private tasks: Promise<void> = Promise.resolve()
+  private callSessionWork: Promise<void> = Promise.resolve()
+  private callSession: avSession.AVSession | undefined
+  private callSessionMuted: boolean | undefined
   private activeRetryTimer: number = -1
 
   constructor(context: common.UIAbilityContext) {
@@ -816,6 +850,7 @@ export class MeetingStageHost {
   }
 
   dispose(): void {
+    this.closeCallSession()
     if (this.activeRetryTimer >= 0) clearTimeout(this.activeRetryTimer)
     this.activeRetryTimer = -1
     this.ready = false
@@ -827,6 +862,42 @@ export class MeetingStageHost {
 
   acquireBackgroundTask(owner: string, needed: () => boolean): Promise<boolean> {
     return EntryVoipBackgroundTask.acquire(owner, this.context, needed)
+  }
+
+  updateCallSession(id: number, muted: boolean): void {
+    this.callSessionWork = this.callSessionWork.then(async (): Promise<void> => {
+      if (MeetingStageSession.host !== this || MeetingStageSession.id !== id || !MeetingStageSession.isConnected()) return
+      try {
+        if (!this.callSession) {
+          // 保留同一个系统通话会话，覆盖 ArkWeb 离席与原生 RTC 接管之间的空窗。
+          if (!MeetingStageSession.isAppForeground()) return
+          const session = await avSession.createAVSession(this.context, 'nuwax-meeting', 'voice_call')
+          this.callSession = session
+          await session.setAVCallState({ state: avSession.CallState.CALL_STATE_ACTIVE, muted })
+          await session.activate()
+          this.callSessionMuted = muted
+        } else if (this.callSessionMuted !== muted) {
+          await this.callSession.setAVCallState({ state: avSession.CallState.CALL_STATE_ACTIVE, muted })
+          this.callSessionMuted = muted
+        }
+      } catch (_) {
+        if (this.callSessionMuted === undefined) await this.destroyCallSession()
+      }
+    })
+  }
+
+  closeCallSession(): void {
+    this.callSessionWork = this.callSessionWork.then(() => this.destroyCallSession())
+  }
+
+  private async destroyCallSession(): Promise<void> {
+    const session = this.callSession
+    this.callSession = undefined
+    this.callSessionMuted = undefined
+    if (!session) return
+    try {
+      await session.destroy()
+    } catch (_) {}
   }
 
   leave(id: number): Promise<boolean> {

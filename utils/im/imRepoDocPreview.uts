@@ -27,10 +27,31 @@ export class ImRepoDocLink {
   inaccessible: boolean = false;
   // 只用于占位布局；文档内容仍需本次权限确认后才能展示。
   resolving: boolean = false;
+  compactPlaceholder: boolean = false;
 }
 
-/** 请求结束后才解除占位，失败时继续保留原链接的回退行为。 */
-export function applyImRepoDocPreview(link: ImRepoDocLink, preview: ImRepoDocPreview | null): void {
+// 仅保留短摘要。权限、标题、所有者以本次接口为准，不持有消息行或组件。
+class RepoExcerpt {
+  id: string = "";
+  text: string = "";
+  at: number = 0;
+}
+const excerpts = new Map<string, RepoExcerpt>();
+let excerptSession = "";
+
+function recentExcerpt(slug: string, stamp: string): RepoExcerpt | null {
+  if (stamp.length == 0 || stamp != excerptSession) return null;
+  const hit = excerpts.get(slug);
+  if (hit == null || Date.now() - hit.at >= 300000) return null;
+  return hit;
+}
+
+/** 仅在占位结束或可见内容变化时才通知 Android 重建卡片。 */
+export function applyImRepoDocPreview(link: ImRepoDocLink, preview: ImRepoDocPreview | null): boolean {
+  if (!link.resolving && (preview == null || (link.title == preview.title &&
+      link.iconFileName == preview.iconFileName && link.excerpt == preview.excerpt &&
+      link.owner == preview.owner && link.permissionKey == preview.permissionKey &&
+      link.inaccessible == preview.inaccessible))) return false;
   if (preview != null) {
     link.iconFileName = preview.iconFileName;
     link.excerpt = preview.excerpt;
@@ -40,10 +61,11 @@ export function applyImRepoDocPreview(link: ImRepoDocLink, preview: ImRepoDocPre
     link.inaccessible = preview.inaccessible;
   }
   link.resolving = false;
+  return true;
 }
 
 /** 仅收整条都是本站资料链接的消息。保留不同查询参数和锚点指向的原链接。 */
-export function parseImRepoDocLinks(text: string, requestOrigin: string): ImRepoDocLink[] {
+export function parseImRepoDocLinks(text: string, requestOrigin: string, sessionStamp: string = ""): ImRepoDocLink[] {
   const empty: ImRepoDocLink[] = [];
   if (text.indexOf(REPO_DOC_PATH_PREFIX) < 0) return empty;
   const origin = requestOrigin.toLowerCase();
@@ -68,6 +90,8 @@ export function parseImRepoDocLinks(text: string, requestOrigin: string): ImRepo
     link.raw = raw;
     link.slug = slug;
     link.resolving = true;
+    const cached = recentExcerpt(slug, sessionStamp);
+    link.compactPlaceholder = cached != null && cached.text.length > 0 && cached.text.length <= 12;
     links.push(link);
   }
   return links;
@@ -115,7 +139,9 @@ function resultObject(raw: any | null): UTSJSONObject | null {
   return raw as UTSJSONObject;
 }
 
-async function fetchImRepoDocPreview(slug: string): Promise<ImRepoDocPreview | null> {
+type PreviewHandler = (preview: ImRepoDocPreview | null) => void;
+
+async function fetchImRepoDocPreview(slug: string, stamp: string, onCached: PreviewHandler | null): Promise<ImRepoDocPreview | null> {
   const response = await apiRepoPageBySlug(slug, "", true, true);
   if (!isApiSuccess(response)) return null;
   const data = resultObject(apiResData<any>(response));
@@ -147,29 +173,51 @@ async function fetchImRepoDocPreview(slug: string): Promise<ImRepoDocPreview | n
     : access != null && access["commentable"] == true ? "Mobile.ImDocCard.comment"
     : "Mobile.ImDocCard.view";
   preview.iconFileName = iconFileNameFor(pageType, sourceExt);
-  if (pageType.toLowerCase() == "folder") return preview;
+  if (pageType.toLowerCase() == "folder" || stamp != excerptSession) return preview;
+  const cached = recentExcerpt(slug, stamp);
+  if (cached != null && cached.id != id) excerpts.delete(slug);
+  if (cached != null && cached.id == id && onCached != null) {
+    preview.excerpt = cached.text;
+    onCached(preview);
+  }
   try {
     const reply = await apiRepoPageMarkdownPreview(id);
     const body = isApiSuccess(reply) ? resultObject(apiResData<any>(reply)) : null;
     const markdown = body != null ? body["markdown"] : null;
-    if (typeof markdown == "string") preview.excerpt = formatImRepoDocExcerpt(`${markdown}`, title);
+    if (typeof markdown == "string" && stamp == excerptSession) {
+      preview.excerpt = formatImRepoDocExcerpt(`${markdown}`, title);
+      if (stamp.length == 0) return preview;
+      const entry = new RepoExcerpt();
+      entry.id = id;
+      entry.text = preview.excerpt;
+      entry.at = Date.now();
+      if (excerpts.size >= 32 && !excerpts.has(slug)) excerpts.clear();
+      excerpts.set(slug, entry);
+    }
   } catch (_error) {
     // 只读摘要不可用时仍可展示已确认权限的文档标题。
   }
   return preview;
 }
 
-// 只合并在途请求；权限以当前会话为准，摘要不写本地缓存。
+// 同一登录会话合并在途请求，重进仍需校验权限和文档 ID。
 const inFlight = new Map<string, Promise<ImRepoDocPreview | null>>();
 
-export function loadImRepoDocPreview(slug: string, sessionStamp: string): Promise<ImRepoDocPreview | null> {
+export function loadImRepoDocPreview(slug: string, sessionStamp: string, onCached: PreviewHandler | null = null): Promise<ImRepoDocPreview | null> {
+  if (excerptSession != sessionStamp) {
+    excerpts.clear();
+    excerptSession = sessionStamp;
+  }
   const key = sessionStamp + "|" + slug;
   const pending = inFlight.get(key);
   if (pending != null) return pending;
-  const request = fetchImRepoDocPreview(slug).catch((_error: any | null): ImRepoDocPreview | null => null);
+  const request = fetchImRepoDocPreview(slug, sessionStamp, onCached).catch((_error: any | null): ImRepoDocPreview | null => null);
   inFlight.set(key, request);
-  request.then((_result: ImRepoDocPreview | null): void => {
+  request.then((result: ImRepoDocPreview | null): void => {
     inFlight.delete(key);
+    if (sessionStamp == excerptSession && (result == null || result.inaccessible || result.iconFileName.length == 0)) {
+      excerpts.delete(slug);
+    }
   });
   return request;
 }

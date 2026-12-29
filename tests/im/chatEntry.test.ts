@@ -1267,6 +1267,50 @@ it('鸿蒙缓存首帧前按整窗预算挂载末屏，不按未测量放大的 
   expect((end - start) * 56).toBeLessThan(1000);
 });
 
+it('iOS 退场时撤销待测量任务并阻止迟到的重排，若路由取消可恢复测量', () => {
+  vi.useFakeTimers();
+  try {
+    const getElementById = vi.fn(() => null);
+    const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+      ...chatTimelineImports, uni: {...chatTimelineImports.uni, getElementById},
+      createListDiagnosticPerformance: () => ({}), setTimeout, clearTimeout, Date,
+    }, 'APP-IOS');
+    const t = new Timeline({ session: { isChatActive: () => true } });
+    t.scheduleChatWindowMeasure();
+    t.pauseChatWindowForBack();
+    t.scheduleChatWindowMeasure();
+    vi.advanceTimersByTime(350);
+    expect(getElementById).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(200);
+    t.scheduleChatWindowMeasure();
+    vi.advanceTimersByTime(100);
+    expect(getElementById).toHaveBeenCalledWith('im-chat-body');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('鸿蒙缓存长文按已建的行索引减少首批挂载，始终覆盖末屏且不影响下拉和网络进入', () => {
+  function tail(cached: boolean, pull: boolean) {
+    const {timeline: t} = firstPageFixture('APP-HARMONY', 0);
+    t.view.media.harmonyImgOn = {value: false};
+    t.entryFromCache.value = cached;
+    t.view.gestures.pullEntryDialog = pull;
+    t.messages.value = Array.from({length: 40}, (_, i) => Object.assign(new ImMsgRow(), {
+      msgId: String(i + 1), msgType: 'text', bodyText: '项目进展和测试结果'.repeat(28),
+    }));
+    t.putChatAnchorInWindow('chat-bottom');
+    const {start,end} = t.chatRenderWindow.value;
+    expect(end).toBe(40);
+    expect(t.chatRowOffsets.at(end) - t.chatRowOffsets.at(start)).toBeGreaterThanOrEqual(800);
+    return end - start;
+  }
+  const regular = tail(true, false);
+  expect(regular).toBeGreaterThanOrEqual(4);
+  expect(regular).toBeLessThan(tail(true, true));
+  expect(regular).toBeLessThan(tail(false, false));
+});
+
 it('uses the actual list height for text and falls back safely during transitions', () => {
   for (const height of [0, 50, 640]) {
     const { timeline, rows } = firstPageFixture('APP-HARMONY', height);

@@ -92,7 +92,8 @@ it("打开已缓存会话时只提前检查末屏最近一个文档，过期的�
   const latest = Object.assign(new ImMsgRow(), { msgId: "latest", bodyText: "/repo/doc/second" });
   timeline.messages.value = [earlier, latest];
   timeline.prepareCachedEntryRepoDoc();
-  expect(load).toHaveBeenCalledExactlyOnceWith("second", "user-a");
+  expect(load).toHaveBeenCalledExactlyOnceWith("second", "user-a", expect.any(Function));
+  expect(latest.repoDocPending).toBe(false);
   expect(latest.repoDocLinks[0]).toMatchObject({ resolving: true, title: "" });
   expect(earlier.repoDocLinks).toEqual([]);
 
@@ -118,13 +119,59 @@ it("缓存文档预览回包应用后递增卡片版本号，驱动 Android 重�
   const latest = Object.assign(new ImMsgRow(), { msgId: "latest", bodyText: "/repo/doc/second" });
   timeline.messages.value = [latest];
   timeline.prepareCachedEntryRepoDoc();
-  finish({ title: "已授权文档", excerpt: "摘要", owner: "作者", iconFileName: "doc.docx", permissionKey: "Mobile.ImDocCard.view", inaccessible: false });
+  const card = { title: "已授权文档", excerpt: "摘要", owner: "作者", iconFileName: "doc.docx", permissionKey: "Mobile.ImDocCard.view", inaccessible: false };
+  const cached = (load.mock.calls[0] as unknown as [string, string, (card: unknown) => void])[2];
+  cached(card);
+  expect(timeline.repoDocTick.value).toBe(1);
+  finish({ ...card });
   await Promise.resolve();
   expect(latest.repoDocLinks[0]).toMatchObject({ resolving: false, title: "已授权文档", excerpt: "摘要" });
   expect(timeline.repoDocTick.value).toBe(1);
 });
 
 describe("聊天资料库卡片权限", () => {
+  const readable = () => metadata({ viewable: true });
+  const excerpt = (markdown: string) => ({ code: "0000", data: { markdown } });
+
+  it("重进先校验权限，短摘要用于占位，静默更新仅应用变化的内容", async () => {
+    const stamp = "quiet-refresh";
+    request.mockResolvedValueOnce(readable()).mockResolvedValueOnce(excerpt("Sheet 1"));
+    await loadImRepoDocPreview("team_2026", stamp);
+    const item = parseImRepoDocLinks(link, origin, stamp)[0];
+    expect(item).toMatchObject({ compactPlaceholder: true, resolving: true, title: "", excerpt: "" });
+    let finish!: (value: unknown) => void;
+    request.mockResolvedValueOnce(metadata({ viewable: true, editable: true }, { title: "新标题" }))
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const cached = vi.fn(value => applyImRepoDocPreview(item, value));
+    const updated = loadImRepoDocPreview(item.slug, stamp, cached);
+    expect(cached).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(item).toMatchObject({ title: "新标题", excerpt: "Sheet 1", permissionKey: "Mobile.ImDocCard.edit", resolving: false }));
+    finish(excerpt("Sheet 2"));
+    expect(applyImRepoDocPreview(item, await updated)).toBe(true);
+    expect(item.excerpt).toBe("Sheet 2");
+    expect(cached).toHaveBeenCalledOnce();
+  });
+
+  it.each(["拒绝", "未知", "换号", "短链改指", "过期"])("%s时不复用历史摘要", async kind => {
+    const stamp = "isolate-" + kind;
+    request.mockResolvedValueOnce(readable()).mockResolvedValueOnce(excerpt("原摘要"));
+    await loadImRepoDocPreview("team_2026", stamp);
+    const cached = vi.fn();
+    if (kind == "过期") vi.spyOn(Date, "now").mockReturnValue(Date.now() + 300001);
+    try {
+      const access = kind == "拒绝" ? { viewable: false } : kind == "未知" ? {} : { viewable: true };
+      request.mockResolvedValueOnce(metadata(access, kind == "短链改指" ? { id: "4567" } : {}));
+      if (access.viewable) request.mockResolvedValueOnce(excerpt("新摘要"));
+      const result = await loadImRepoDocPreview("team_2026", kind == "换号" ? "another" : stamp, cached);
+      expect(cached).not.toHaveBeenCalled();
+      expect(result?.excerpt).not.toBe("原摘要");
+      expect(parseImRepoDocLinks(link, origin, stamp)[0].excerpt).toBe("");
+      if (!access.viewable) expect(parseImRepoDocLinks(link, origin, stamp)[0].compactPlaceholder).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it("按查看权限走已有只读摘要接口，保留长 ID，后台请求不触发登录或提示", async () => {
     request.mockResolvedValueOnce(metadata({ viewable: true, exportable: false, editable: true }, { creatorName: "冯飞" }));
     request.mockResolvedValueOnce({

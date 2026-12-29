@@ -68,6 +68,24 @@ it.each(["APP-ANDROID", "APP-HARMONY"])("%s 系统返回先收起展开输入框
   expect(closePullEntryDialog).toHaveBeenCalledExactlyOnceWith("system-back");
 });
 
+it("iOS 全屏视频或下拉层消费返回时保留测量，真正退栈时才暂停", () => {
+  const { composer, scope } = setup("APP-IOS");
+  const Session = loadUtsClass(`${runtimeDir}/chat-session.uts`, "ChatSession", {
+    ...scope,
+    getImSessionStamp: () => "account",
+    exitChatVideoFullscreenOnBack: vi.fn().mockReturnValueOnce(true).mockReturnValue(false),
+  }, "APP-IOS");
+  const closePullEntryDialog = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+  const pauseChatWindowForBack = vi.fn();
+  const session = new Session({ composer, gestures: { closePullEntryDialog }, timeline: { pauseChatWindowForBack } });
+  const back = () => session.onPageBackPress({ from: "navigateBack" });
+  expect(back()).toBe(true);
+  expect(back()).toBe(true);
+  expect(pauseChatWindowForBack).not.toHaveBeenCalled();
+  expect(back()).toBe(false);
+  expect(pauseChatWindowForBack).toHaveBeenCalledOnce();
+});
+
 it.each(["APP-ANDROID", "APP-HARMONY"])("%s 系统返回先收起输入坞表情面板", platform => {
   const { composer, scope } = setup(platform);
   composer.expanded.value = false;

@@ -1,4 +1,4 @@
-import { applyImRepoDocPreview, loadImRepoDocPreview, parseImRepoDocLinks } from "@/utils/im/imRepoDocPreview";
+import { ImRepoDocPreview, applyImRepoDocPreview, loadImRepoDocPreview, parseImRepoDocLinks } from "@/utils/im/imRepoDocPreview";
 import { resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
 import { parseImAmapLinks } from "@/utils/im/imLocationCard";
 import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
@@ -128,6 +128,9 @@ export class ChatTimeline {
   private chatWindowCompact = false;
   private chatWindowScrollTimer = 0;
   private chatScrollDirection = 0;
+  // #ifdef APP-IOS
+  private rapidChatScroll = false;
+  // #endif
   readonly resumeScrollTop = ref<number>(0);
   private resumeRowId = "";
   private resumeRowTop = 0;
@@ -821,7 +824,21 @@ export class ChatTimeline {
     if (geometryChanged && this.chatWindowCompact && !this.chatScrolling.value) this.updateChatWindow();
   }
 
+  // #ifdef APP-IOS
+  private windowMeasurePausedUntil = 0;
+
+  pauseChatWindowForBack(): void {
+    // 返回动画中 getElementById 的原生页面可能已经为空。拦住迟到的媒体重排，
+    // 若路由取消，下一次滚动或尺寸变化仍可正常测量。
+    this.windowMeasurePausedUntil = Date.now() + 500;
+    this.cancelChatWindowMeasure();
+  }
+  // #endif
+
   scheduleChatWindowMeasure(): void {
+    // #ifdef APP-IOS
+    if (this.windowMeasurePausedUntil > Date.now()) return;
+    // #endif
     if (this.chatWindowLayoutTimer != 0 || !this.view.session.isChatActive()) return;
     this.chatWindowLayoutTimer = setTimeout((): void => {
       this.chatWindowLayoutTimer = 0;
@@ -875,7 +892,17 @@ export class ChatTimeline {
         else if (row.msgType == "vote" && row.dataCard != null) remaining -= 144;
         else if (row.bodyText.length > 0) {
           // 长文本首屏不用按单行挂载十几条。折叠态只计最多四行，测量后仍可向上补行。
-          remaining -= 56 + Math.min(3, Math.floor(row.bodyText.length / 36)) * 18;
+          let budget = 56 + Math.min(3, Math.floor(row.bodyText.length / 36)) * 18;
+          // #ifdef APP-HARMONY
+          // 缓存长文已按气泡宽度和折叠预览建过索引。只取保守的一部分，避免首帧挂载多屏正文。
+          if (this.entryFromCache.value && !this.view.gestures.pullEntryDialog && row.bodyText.length >= 72 &&
+              (row.msgType == "text" || row.msgType == "rich_text") && row.repoDocLinks.length == 0 &&
+              !row.hasOrderedSegments && row.linkAtts.length == 0) {
+            const estimate = this.chatRowOffsets.at(start + 1) - this.chatRowOffsets.at(start);
+            budget = Math.max(budget, Math.min(220, estimate * 0.75));
+          }
+          // #endif
+          remaining -= budget;
         } else if (row.audioUrl.length > 0 || row.linkAtts.length > 0) remaining -= 56;
       }
     }
@@ -1016,8 +1043,11 @@ export class ChatTimeline {
       start = Math.min(previous.start, this.chatRowOffsets.range(offset, this.chatViewport, compact, direction).start);
     }
     // #endif
-    let movingWindow: ImRowWindow | null = null;
-    let next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction, movingWindow)
+    let guardReversal = false;
+    // #ifdef APP-IOS
+    guardReversal = this.rapidChatScroll && !this.historyLock.value && !anchoring && !this.chatRenderProtected.value;
+    // #endif
+    let next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction, null, guardReversal)
       : new ImRowWindow(start, count, this.chatRowOffsets.at(start), 0);
     // #ifdef APP
     // 短暂停顿也保留相邻图片，避免下一次手势开始时重新解码。跳转、数据变化和内存保护优先。
@@ -1468,8 +1498,15 @@ export class ChatTimeline {
    */
   readonly repoDocTick = ref<number>(0);
 
-  private bumpRepoDocTick(): void {
-    this.repoDocTick.value = this.repoDocTick.value + 1;
+  private loadRepoDocLink(row: ImMsgRow, index: number): void {
+    const links = row.repoDocLinks;
+    const link = links[index];
+    const apply = (preview: ImRepoDocPreview | null): void => {
+      if (!this.view.session.isChatCurrent() || row.revoked || row.status != 1 ||
+          row.repoDocLinks != links || this.messages.value.indexOf(row) < 0 || isWorkCommercialBlockedSync()) return;
+      if (applyImRepoDocPreview(link, preview)) this.repoDocTick.value = this.repoDocTick.value + 1;
+    };
+    loadImRepoDocPreview(link.slug, this.view.session.pageSessionStamp, apply).then(apply);
   }
 
   /** 进页后仅为缓存末屏最近一条文档发起校验，不等待原生布局和滚动探测。 */
@@ -1481,18 +1518,12 @@ export class ChatTimeline {
       const row = rows[i];
       if (row.revoked || row.status != 1 || row.hasOrderedSegments ||
           (row.msgType != "text" && row.msgType != "rich_text") || row.bodyText.indexOf("/repo/doc/") < 0) continue;
-      const links = parseImRepoDocLinks(row.bodyText, resolveRepoRequestOrigin());
+      const links = parseImRepoDocLinks(row.bodyText, resolveRepoRequestOrigin(), this.view.session.pageSessionStamp);
       if (links.length == 0) continue;
       row.repoDocSource = row.bodyText;
       row.repoDocLinks = links;
-      row.repoDocPending = true;
-      const link = links[0];
-      loadImRepoDocPreview(link.slug, this.view.session.pageSessionStamp).then((preview): void => {
-        if (!this.view.session.isChatCurrent() || rows != this.messages.value || rows.indexOf(row) < 0 ||
-            row.revoked || row.repoDocLinks != links || isWorkCommercialBlockedSync()) return;
-        applyImRepoDocPreview(link, preview);
-        this.bumpRepoDocTick();
-      });
+      row.repoDocPending = links.length > 1;
+      this.loadRepoDocLink(row, 0);
       return;
     }
   }
@@ -1509,13 +1540,7 @@ export class ChatTimeline {
       const links = row.repoDocLinks;
       row.repoDocPending = false;
       for (let j = 0; j < links.length; j++) {
-        const link = links[j];
-        loadImRepoDocPreview(link.slug, this.view.session.pageSessionStamp).then((preview): void => {
-          if (this.view.session.isChatCurrent()) {
-            applyImRepoDocPreview(link, !isWorkCommercialBlockedSync() ? preview : null);
-            this.bumpRepoDocTick();
-          }
-        });
+        if (links[j].resolving) this.loadRepoDocLink(row, j);
       }
     }
   }
@@ -2402,6 +2427,10 @@ export class ChatTimeline {
     const now = Date.now();
     const delta = this.chatLastScrollTop - previousTop;
     const elapsed = Math.max(8, now - this.chatLastScrollAt);
+    // #ifdef APP-IOS
+    // 仅当视口约 120ms 就能滑过一屏时扩展折返缓冲。慢拖、贴底和静止都沿用原窗口。
+    this.rapidChatScroll = this.chatScrolling.value && elapsed <= 160 && Math.abs(delta) * 120 >= this.chatViewport * elapsed;
+    // #endif
     // 按实际位移识别快滑，忽略程序化定位及首个没有速度样本的事件。
     if (!this.chatScrolling.value || elapsed > 160) this.chatScrollDirection = 0;
     else if (Math.abs(delta) * 400 >= this.chatViewport * elapsed) this.chatScrollDirection = delta < 0 ? -1 : 1;

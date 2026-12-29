@@ -104,6 +104,35 @@ describe("IM row windows", () => {
     expect(window.end).toBe(3);
   });
 
+  it("keeps the extra conversation buffer bounded across a reversal and drops it under pressure", () => {
+    const count = 500, row = 68, viewport = 800;
+    const extra = Math.ceil(viewport / row * 0.5);
+    for (const first of [0, 50, 210, 199, 173, 495]) {
+      const offset = Math.min(first * row, count * row - viewport);
+      const w = fixedImRowWindow(count, row, viewport, offset, false, extra);
+      expect(w.start * row).toBeLessThanOrEqual(Math.max(0, offset - viewport));
+      expect(w.end * row).toBeGreaterThanOrEqual(Math.min(count * row, offset + 2 * viewport));
+      expect(w.end - w.start).toBeLessThanOrEqual(46);
+      expect(fixedImRowWindow(count, row, viewport, offset, true, extra))
+        .toEqual(fixedImRowWindow(count, row, viewport, offset, true));
+    }
+  });
+
+  it("keeps both sides of fast chat scrolls ready for a one-screen reversal", () => {
+    const rows = new ImRowOffsets();
+    rows.replace(Array.from({length: 200}, (_, n) => [66, 230, 92, 75][n % 4]));
+    const viewport = 700;
+    for (const direction of [-1, 1]) {
+      for (const top of [0, 3600, 4200, 4950, 3700, rows.at(200) - viewport]) {
+        const win = rows.range(top, viewport, false, direction, null, true);
+        expect(rows.at(win.start)).toBeLessThanOrEqual(Math.max(0, top - viewport));
+        expect(rows.at(win.end)).toBeGreaterThanOrEqual(Math.min(rows.at(200), top + 2 * viewport));
+        expect(rows.at(win.end) - rows.at(win.start)).toBeLessThanOrEqual(4.5 * viewport + 460);
+        expect(rows.range(top, viewport, true, direction, null, true)).toEqual(rows.range(top, viewport, true, direction));
+      }
+    }
+  });
+
   it("covers a viewport and distant anchors for 1,000 mixed-height messages", () => {
     const count = 1000;
     const heights = Array.from({ length: count }, (_, i) => [44, 68, 178, 310, 80, 92][i % 6]);

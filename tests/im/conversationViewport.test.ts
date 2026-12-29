@@ -135,14 +135,15 @@ it.each(["APP-ANDROID", "APP-HARMONY", "APP-IOS"])("%s 正反向快滑不漏可�
   const { model, props, unmount, emit } = fixture(platform);
   props.conversations = Array(1000);
   const anchors = new Set<number>();
-  for (const first of [...Array.from({ length: 100 }, (_, i) => i), 980, 501, 500, 37, 0]) {
+  const steps = Array.from({ length: 100 }, (_, i) => i);
+  for (const first of [...steps, ...steps.slice().reverse(), 980, 501, 500, 37, 0]) {
     model.handlePaneScroll({ detail: { scrollTop: first * 68 + 32 } });
     expect(emit).toHaveBeenLastCalledWith("scroll", first);
     if (first < 100) anchors.add(model.avatarFirst.value);
     expect(model.avatarInWindow(first) && model.avatarInWindow(first + 10)).toBe(true);
     expect(model.avatarInWindow(first - 4) || model.avatarInWindow(first + 14)).toBe(false);
   }
-  expect(anchors.size).toBe(platform === "APP-IOS" ? 100 : 50);
+  expect(anchors.size).toBeLessThanOrEqual(25);
   model.updateRowWindow(37 * 68);
   expect(model.avatarFirst.value).toBe(37);
   unmount();

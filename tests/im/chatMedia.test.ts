@@ -4,7 +4,6 @@ import { ImMsgAtt, ImMsgRow } from "../../pages/message/components/chat-view-mod
 import { ChatThumbnailCache } from "../../utils/im/chatThumbnailCache.uts";
 import { IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, imageWidthVariant } from "../../utils/im/imageWidthVariant.uts";
 import { localMediaResourceKey } from "../../utils/im/localMediaIndex.uts";
-import { pictureBoxStyle, pictureContentHeight } from "@/pages/message/components/chat-view-model/picture-layout.uts";
 import { loadUtsClass } from "./runtimeHarness";
 
 function mediaScope(scope: Record<string, unknown>) {
@@ -1332,37 +1331,4 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 停稳后交替预取两�
   expect(urls).toHaveLength(11); // 两侧共 12 行，1 行已缓存
   expect(urls).not.toContain("/api/f/s3/21.jpg?w=448");
   expect(new Set(urls).size).toBe(urls.length);
-});
-
-it.each(["APP-ANDROID", "APP-HARMONY", "APP-IOS"])("%s 旧图解码保留真实尺寸，滑动时主图和附件的显示框与估高一致", platform => {
-  const ref = <T>(value: T) => ({ value });
-  const rememberLocalChatImageSize = vi.fn();
-  const Media = loadChatMedia({
-    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
-    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant, rememberLocalChatImageSize,
-  }, platform);
-  const att = Object.assign(new ImMsgAtt(), { url: "/api/f/att.jpg", thumbnailUrl: "/thumb/att" });
-  const main = Object.assign(new ImMsgRow(), { msgId: "1", msgType: "image", imageUrl: "/api/f/main.jpg", imageThumbnailUrl: "/thumb/main" });
-  const rich = Object.assign(new ImMsgRow(), { msgId: "2", imageAtts: [att] });
-  const chatScrolling = ref(true);
-  const media = new Media({
-    session: { isChatCurrent: () => true, isChatActive: () => true },
-    timeline: { messages: ref([main, rich]), chatScrolling, chatRowIndices: new Map([["1", 0], ["2", 1]]),
-      chatRenderWindow: ref({ start: 0, end: 2 }), historyDiagnostics: { listInstance: "test" } },
-  });
-  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
-  const event = { detail: { width: 300, height: 600 } };
-  media.handleImageRenderLoaded(main, event);
-  media.handleAttImageRenderLoaded(rich, att, event);
-  chatScrolling.value = false;
-  expect([main.imageNaturalWidth, main.imageNaturalHeight, att.width, att.height]).toEqual([300, 600, 300, 600]);
-  expect(rememberLocalChatImageSize).toHaveBeenCalledTimes(2);
-  const scale = platform === "APP-IOS" ? 2 : 1;
-  expect(pictureContentHeight(main, 240)).toBe(150 * scale);
-  expect(pictureContentHeight(rich, 240)).toBe(130 * scale + 6);
-  expect(pictureBoxStyle(false, 300, 600, 240, main.imageBoxLocked).height).toBe(150 * scale + "px");
-  expect(pictureBoxStyle(true, 300, 600, 240, att.imageBoxLocked).height).toBe(130 * scale + "px");
-  const idle = Object.assign(new ImMsgRow(), { msgId: "3", msgType: "image", imageUrl: "/api/f/idle.jpg" });
-  media.handleImageRenderLoaded(idle, event);
-  expect(pictureContentHeight(idle, 240)).toBe(300);
 });

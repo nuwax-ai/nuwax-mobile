@@ -988,32 +988,58 @@ it("ignores a duplicate end event after a completed swipe", () => {
   expect(calls.some((call) => call.name === "open" || call.name === "close")).toBe(false);
 });
 
-it.each(platforms)("%s 隐藏时立即移除透明抽屉的触摸拦截，恢复后可再次正常展开", platform => {
+it.each(platforms)("%s 浮窗取消后隐藏，蒙层纵滑保留浮窗，点击或右滑后彻底隐藏", platform => {
   vi.useFakeTimers();
   const source = forPlatform(readFileSync("components/chat-more-drawer/chat-more-drawer.uvue", "utf8"), platform);
   const drawer = execute(source.slice(source.indexOf("  const rendered = ref"), source.indexOf("  function handleAction(")) + `
-    return { beginOpenDrag, updateOpenDrag, endOpenDrag, dismiss, open, layerActive, maskOpacity };
+    return { beginOpenDrag, updateOpenDrag, endOpenDrag, dismiss, open, handleSwipeStart, handleSwipeMove, handleSwipeEnd, layerActive, maskOpacity, panelOffsetPx };
   `, {
     ref: (value: unknown) => ({ value }), computed: (get: () => unknown) => ({ get value() { return get(); } }),
-    setChatMoreDrawerShown: vi.fn(), uni: { getWindowInfo: () => ({ windowWidth: 390 }) },
+    setChatMoreDrawerShown: vi.fn(), resetChatSwipeClickGuard: vi.fn(),
+    uni: { getWindowInfo: () => ({ windowWidth: 390 }) },
   });
   drawer.beginOpenDrag();
   drawer.updateOpenDrag(30);
   drawer.updateOpenDrag(0);
   expect(Number(drawer.maskOpacity.value)).toBe(0);
   expect(drawer.layerActive.value).toBe(true);
-  drawer.dismiss();
-  drawer.endOpenDrag(false);
+  drawer.endOpenDrag(true);
+  expect(drawer.layerActive.value).toBe(false);
+  expect(drawer.panelOffsetPx.value).toBe(156);
   vi.runAllTimers();
   expect(drawer.layerActive.value).toBe(false);
   drawer.open();
   vi.runAllTimers();
   expect(drawer.maskOpacity.value).toBe("1");
   expect(drawer.layerActive.value).toBe(true);
+
+  const start = finger(100, 200, 1);
+  const vertical = finger(105, 285, 1);
+  drawer.handleSwipeStart({ touches: [start] });
+  drawer.handleSwipeMove({ touches: [vertical], preventDefault() {} });
+  drawer.handleSwipeEnd({ changedTouches: [vertical] }, true, false);
+  vi.runAllTimers();
+  expect(drawer.layerActive.value).toBe(true);
+
+  drawer.handleSwipeStart({ touches: [start] });
+  drawer.handleSwipeEnd({ changedTouches: [start] }, true, false);
+  vi.runAllTimers();
+  expect(drawer.layerActive.value).toBe(false);
+
+  drawer.open();
+  vi.runAllTimers();
+  drawer.handleSwipeStart({ touches: [start] });
+  const right = finger(180, 220, 1);
+  drawer.handleSwipeMove({ touches: [right], preventDefault() {} });
+  drawer.handleSwipeEnd({ changedTouches: [right] }, true, false);
+  vi.runAllTimers();
+  expect(drawer.layerActive.value).toBe(false);
+  expect(drawer.panelOffsetPx.value).toBe(156);
 });
 
 it("iOS 仅列表收到取消事件时结束抽屉跟手，下一次单指仍可翻页", () => {
   const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {
+    chatMoreDrawerShown: { value: false },
     ref: (value: unknown) => ({ value }), resetChatSwipeClickGuard: vi.fn(), startChatVideoBackSwipe: vi.fn(),
     finishChatVideoBackSwipe: vi.fn(), markChatSwipeClickSwallowed: vi.fn(), uni: { hideKeyboard: vi.fn() }, AndroidChatBodyTouchLock: { setLocked: vi.fn(), stopFling: () => false },
   }, "APP-IOS");
@@ -1027,7 +1053,9 @@ it("iOS 仅列表收到取消事件时结束抽屉跟手，下一次单指仍可
   g.handleBodyTouchStart({ touches: [first] });
   g.handlePageTouchMove({ touches: [finger(170, 300, 1)], preventDefault() {} });
   g.handlePageTouchCancel({ touches: [], changedTouches: [first] }, true);
-  expect(drawer).toHaveBeenLastCalledWith("endOpenDrag", false);
+  expect(drawer).toHaveBeenLastCalledWith("endOpenDrag", true);
+  g.handlePageTouchEnd({ touches: [], changedTouches: [finger(110, 300, 1)] });
+  expect(drawer).toHaveBeenLastCalledWith("endOpenDrag", true);
   g.resetPageGestures();
   g.handleBodyTouchEnd({ touches: [], changedTouches: [finger(200, 370, 1)] });
   expect(load).not.toHaveBeenCalled();

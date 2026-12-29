@@ -286,8 +286,8 @@ export function createMeetingMedia(post, render) {
     });
   }
 
-  function stageTap(identity, thumbnail) {
-    if (current) post({ type: 'stageTap', id: current.id, identity, thumbnail });
+  function stageTap(identity, thumbnail, screenShare = false) {
+    if (current) post({ type: 'stageTap', id: current.id, identity, thumbnail, screenShare });
   }
 
   function switchCamera() {
@@ -371,7 +371,6 @@ function mount() {
   const actions = document.querySelector('#capture-actions');
   const tracks = new Map();
   const placeholders = new Map();
-  let fullscreen = false;
   let capture;
   let presentation = {};
   let cameras = [];
@@ -450,7 +449,6 @@ function mount() {
   function render(nextCameras, nextShared, audio, request, remoteAudioMuted = false) {
     cameras = nextCameras;
     shared = nextShared;
-    if (!shared) fullscreen = false;
     capture = request;
     actions.hidden = !request;
     confirm.textContent = request?.label || '';
@@ -483,7 +481,9 @@ function mount() {
           if (cameraSwitch) element.append(cameraSwitch);
           element.append(hand, caption);
           element.addEventListener('click', () => {
-            if (element.parentElement === grid) mediaRoom.stageTap(participant.identity, false);
+            if (element.parentElement === grid) {
+              mediaRoom.stageTap(participant.identity, false, track.source === Track.Source.ScreenShare);
+            }
           });
         }
         track.attach(media);
@@ -502,6 +502,7 @@ function mount() {
   }
 
   function renderLayout() {
+    const fullscreen = !!shared && presentation.shareFullKey === shared.participant.identity;
     const layout = meetingStageLayout(presentation, cameras, shared, fullscreen);
     mainCamera = layout.main;
     sharedVisible = layout.sharedVisible || layout.sharedInGrid;
@@ -636,8 +637,7 @@ function mount() {
   }
 
   share.addEventListener('click', () => {
-    fullscreen = !fullscreen;
-    renderLayout();
+    if (shared) mediaRoom.stageTap(shared.participant.identity, false, true);
   });
   const mediaRoom = createMeetingMedia((event) => window.NuwaxMeeting?.postMessage(JSON.stringify(event)), render);
   function setStagePresentation(raw) {

@@ -81,8 +81,8 @@
       ★在线成员来自 `GET /rtc/rooms/{room}/participants`（5 秒轮询）：这是服务端转查 LiveKit
         的结果，比 SDK 事件简单可靠；`room.events` 的事件流等下一批再接。
     -->
-    <view class="mr-body">
-    <view class="mr-stage" :class="{ 'mr-stage--solo': stageSolo }">
+    <view class="mr-body" :class="{ 'mr-body--harmony-share-full': harmonyShareFullscreen }">
+    <view class="mr-stage" :class="{ 'mr-stage--solo': stageSolo && !harmonyShareFullscreen, 'mr-stage--harmony-share-full': harmonyShareFullscreen }">
       <!-- #ifdef APP-HARMONY -->
       <native-view v-if="mediaSupported && meetingStageEnabled" class="mr-harmony-stage"
         :class="{ 'mr-harmony-stage--hidden': !harmonyMediaVisible }" @init="handleHarmonyStageInit" />
@@ -217,7 +217,7 @@
 
               <!-- 有人在共享：在共享者卡片右上角给一个全屏入口 -->
               <view
-                v-if="tile.keepsShare && tile.hasVideo && !tile.isMe"
+                v-if="tile.hasScreenShareTrack && tile.hasVideo && !tile.isMe"
                 class="mr-tile__fullscreen"
                 :class="{ 'mr-tile__fullscreen--fill': singleCell }"
                 hover-class="mr-stage__switch--active"
@@ -354,11 +354,11 @@
       </view>
       <!-- #ifdef APP-HARMONY -->
       </template>
-      <view v-if="harmonyMediaVisible && gridFull" class="mr-focus-exit"
+      <view v-if="harmonyMediaVisible && gridFull && !harmonyShareFullscreen" class="mr-focus-exit"
         hover-class="mr-stage__switch--active" @click.stop="exitTileFocus">
         <svg-icon class="mr-focus-exit__icon" name="icon-X" size="16" unit="px" color="#ffffff" />
       </view>
-      <view v-if="harmonyMediaVisible && pageCount > 1 && !singleCell" class="mr-pager" :style="pagerPositionStyle">
+      <view v-if="harmonyMediaVisible && pageCount > 1 && !singleCell && !harmonyShareFullscreen" class="mr-pager" :style="pagerPositionStyle">
         <text class="mr-pager__btn" @click="prevPage">‹</text>
         <text class="mr-pager__text">{{ pageLabel }}</text>
         <text class="mr-pager__btn" @click="nextPage">›</text>
@@ -368,6 +368,7 @@
     </view>
     </view>
 
+    <!-- #ifdef APP-ANDROID || APP-IOS -->
     <!-- 共享全屏：点任意处退出；宫格此时已卸载，原生视图重新绑定到这一格 -->
     <view v-if="shareFullKey.length > 0" class="mr-fs" @click="closeShareFullscreen">
       <!-- #ifdef APP-ANDROID || APP-IOS -->
@@ -385,6 +386,8 @@
         </view>
       </view>
     </view>
+
+    <!-- #endif -->
 
     <!-- 固定底栏：麦克风 / 摄像头 / 扬声器 / 参会人 / 更多。
          会中聊天入口已挪到顶部栏（退出按钮左侧，仅图标无文案）。
@@ -752,10 +755,7 @@
   import { NUWAX_SELECTION_COLOR } from "@/constants/ui-colors.uts";
   // ★onUnmounted 是 Vue 的 API；onLoad/onBackPress 是 uni-app 的页面钩子
   import { defaultAvatarInitial } from "@/utils/im/defaultAvatar.uts";
-  import { computed, nextTick, onUnmounted, ref } from "vue";
-  // #ifdef APP-HARMONY
-  import { watch } from "vue";
-  // #endif
+  import { computed, nextTick, onUnmounted, ref, watch } from "vue";
   import { onBackPress, onLoad, onShow, onHide } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import {
@@ -849,7 +849,7 @@
     openContactPicker,
   } from "@/utils/im/contactPicker";
   // #ifdef APP-HARMONY
-  import { bindMeetingStage, releaseMeetingStage, restoreMeetingStage, setMeetingStageLayout, consumeMeetingStageTap } from "@/uni_modules/nuwax-livekit";
+  import { bindMeetingStage, releaseMeetingStage, restoreMeetingStage, setMeetingStageLayout, consumeMeetingStageTap, isRemoteScreenVisible, setMeetingShareOrientation } from "@/uni_modules/nuwax-livekit";
   import { meetingMediaCanCaptureScreen, meetingMediaConsumeDeviceError } from "@/utils/meeting/meetingMedia";
   import { resolveHarmonyMeetingAvatarData } from "@/utils/meeting/harmonyMeetingAvatar";
   // #endif
@@ -898,6 +898,7 @@
     /** 智能体席位（platform=agent）：没有稳定常驻音轨，麦克风操作必须走发布权限。 */
     isAgent: boolean = false;
     keepsShare: boolean = false;
+    hasScreenShareTrack: boolean = false;
     /** 单行操作在途（防连点）。 */
     busy: boolean = false;
     /** 用户真实头像原始地址（成员快照优先，联系人/我的资料兜底）。 */
@@ -2109,6 +2110,71 @@
     return currentRows.value;
   });
 
+  const meetingPageVisible = ref<boolean>(false);
+  const remoteShareActive = ref<boolean>(false);
+  let meetingScreenKeptOn = false;
+
+  function setMeetingScreenKeptOn(keepOn: boolean): void {
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+    if (meetingScreenKeptOn == keepOn) return;
+    meetingScreenKeptOn = keepOn;
+    uni.setKeepScreenOn({ keepScreenOn: keepOn });
+    // #endif
+  }
+
+  const keepMeetingScreenOn = computed((): boolean => {
+    return meetingPageVisible.value && mediaConnected.value &&
+      (remoteShareActive.value || localShareWasOn.value);
+  });
+  watch(keepMeetingScreenOn, (keepOn: boolean): void => {
+    setMeetingScreenKeptOn(keepOn);
+  });
+
+  /** 共享全屏时保留正在观看的 identity。 */
+  const shareFullKey = ref<string>("");
+  const harmonyShareFullscreen = computed((): boolean => {
+    // #ifdef APP-HARMONY
+    return shareFullKey.value.length > 0;
+    // #endif
+    // #ifndef APP-HARMONY
+    return false;
+    // #endif
+  });
+
+  function setShareOrientation(allowRotation: boolean): void {
+    // #ifdef APP-ANDROID || APP-IOS
+    const pages = getCurrentPages();
+    if (pages.length > 0) {
+      const page = pages[pages.length - 1];
+      if (page.route == "subpackages/pages/im-meeting/im-meeting-room") {
+        page.setPageStyle({ pageOrientation: allowRotation ? "auto" : "portrait" });
+      }
+    }
+    // #endif
+    // #ifdef APP-HARMONY
+    setMeetingShareOrientation(allowRotation);
+    // #endif
+  }
+
+  function showShareFullscreen(identity: string): void {
+    if (!meetingPageVisible.value || !mediaConnected.value || identity.length == 0) return;
+    shareFullKey.value = identity;
+    setShareOrientation(true);
+  }
+
+  /** 点全屏区域、系统返回或共享结束时恢复会场布局。 */
+  function closeShareFullscreen(): void {
+    if (shareFullKey.value.length == 0) return;
+    shareFullKey.value = "";
+    setShareOrientation(false);
+  }
+
+  /** 宫格里点共享者的全屏按钮。 */
+  function openShareFullscreen(tile: StageTile): void {
+    if (tile.isMe || !tile.hasScreenShareTrack || !tile.hasVideo) return;
+    showShareFullscreen(tile.key);
+  }
+
   // #ifdef APP-HARMONY
   const harmonyStagePresentation = computed((): string => {
     const members: UTSJSONObject[] = [];
@@ -2137,7 +2203,7 @@
     return JSON.stringify({
       mode: stageLayout.value, main: mainTile.value?.key ?? "", focused: gridFull.value,
       grid, columns: pageCols.value, activeSpeaker: activeSpeakerKey.value,
-      paged: pageCount.value > 1 && !singleCell.value, members,
+      paged: pageCount.value > 1 && !singleCell.value, members, shareFullKey: shareFullKey.value,
     } as UTSJSONObject);
   });
   watch(harmonyStagePresentation, (presentation: string): void => {
@@ -2148,6 +2214,10 @@
   /** 点宫格：没放大就放大这一格；点已放大的那一格则还原（最直观的返回手势）。 */
   function handleTileTap(tile: StageTile): void {
     if (stageSolo.value) {
+      return;
+    }
+    if (tile.hasScreenShareTrack && tile.hasVideo && !tile.isMe) {
+      openShareFullscreen(tile);
       return;
     }
     // 非宫格布局：大图区已经铺满，点它不再进入放大态（否则会与布局语义打架）
@@ -2172,9 +2242,9 @@
     return main != null && main.key == tile.key;
   }
 
-  /** 共享全屏：非空 = 正在全屏看这个 identity（tile.key）。 */
-  const shareFullKey = ref<string>("");
+
   /** 全屏时顶栏显示谁在共享。 */
+  // #ifdef APP-ANDROID || APP-IOS
   const shareFullName = computed((): string => {
     const key = shareFullKey.value;
     if (key.length == 0) {
@@ -2188,6 +2258,7 @@
     }
     return "";
   });
+  // #endif
 
   /** 独自一人且开了摄像头 ⇒ 用原生预览铺满小卡片，替代头像圆。 */
   const showSelfVideo = computed((): boolean => {
@@ -2518,7 +2589,7 @@
     }
     // 共享结束 / 换成别人：全屏看着的那一路已经没了，直接退出
     if (shareFullKey.value.length > 0 && metadata.shareHolder != shareFullKey.value) {
-      shareFullKey.value = "";
+      closeShareFullscreen();
     }
     const nativeShareOn = meetingMediaScreenShareOn();
     const nativeShareError = meetingMediaScreenShareError();
@@ -2651,15 +2722,22 @@
 
   function drainMeetingChat(): void {
     // #ifdef APP-HARMONY
+    const remoteScreenVisible = isRemoteScreenVisible();
+    if (!remoteScreenVisible) closeShareFullscreen();
     const tap = consumeMeetingStageTap(harmonyStageId);
-    if (harmonyMediaVisible.value && tap.length > 0) {
+    if (meetingPageVisible.value && harmonyMediaVisible.value && tap.length > 0) {
       const data = JSON.parseObject(tap);
       if (data != null) {
         const identity = readStr(data, "identity");
-        const tile = tiles.value.find((item: StageTile): boolean => item.key == identity);
-        if (tile != null) {
-          if (data["thumbnail"] === true) stageMainKey.value = tile.key;
-          else handleTileTap(tile);
+        if (data["screenShare"] === true) {
+          if (shareFullKey.value == identity) closeShareFullscreen();
+          else if (remoteScreenVisible) showShareFullscreen(identity);
+        } else {
+          const tile = tiles.value.find((item: StageTile): boolean => item.key == identity);
+          if (tile != null) {
+            if (data["thumbnail"] === true) stageMainKey.value = tile.key;
+            else handleTileTap(tile);
+          }
         }
       }
     }
@@ -3885,7 +3963,10 @@
             if ((source == "CAMERA" || (source.length == 0 && type == "VIDEO")) && !muted) {
               cam = true;
             }
-            if ((source == "SCREEN_SHARE" || source == "SCREEN_SHARE_VIDEO") && !muted) tile.keepsShare = true;
+            if ((source == "SCREEN_SHARE" || source == "SCREEN_SHARE_VIDEO" || source == "3") && !muted) {
+              tile.keepsShare = true;
+              tile.hasScreenShareTrack = true;
+            }
           }
         }
         tile.micOn = mic;
@@ -3953,6 +4034,13 @@
         }
         next.push(tile);
       }
+      remoteShareActive.value = next.some((tile: StageTile): boolean => !tile.isMe && tile.hasScreenShareTrack);
+      // #ifndef APP-HARMONY
+      if (shareFullKey.value.length > 0 && !next.some((tile: StageTile): boolean =>
+        tile.key == shareFullKey.value && tile.hasScreenShareTrack)) {
+        closeShareFullscreen();
+      }
+      // #endif
       inviteParticipantTiles = next.slice(0);
       if (next.length > 0) {
         // 举手的人排最前（按举起时间先来后到），其余保持服务端顺序
@@ -4346,6 +4434,8 @@
       shareHolder.value = "";
       shareHolderName.value = "";
       shareSince.value = 0;
+      remoteShareActive.value = false;
+      closeShareFullscreen();
       localMicPublishAllowed.value = false;
       mutedByRoomPolicy.value = false;
       // 举手时序记录跟着这一场会话走：断开后重连按新的举手时间重新排
@@ -4844,21 +4934,6 @@
   }
   // #endif
 
-  /** 宫格里点共享者的全屏按钮。 */
-  function openShareFullscreen(tile: StageTile): void {
-    // ★只有画面真的到了才允许全屏：拿共享权/系统授权弹窗阶段 keepsShare 已经是 true，
-    //   但此时没有画面，全屏进去只会是黑屏。
-    if (!mediaConnected.value || tile.key.length == 0 || !tile.hasVideo) {
-      return;
-    }
-    shareFullKey.value = tile.key;
-  }
-
-  /** 点全屏区域/关闭按钮退出。 */
-  function closeShareFullscreen(): void {
-    shareFullKey.value = "";
-  }
-
   function handleSpeakerTap(): void {
     if (audioChoice.value != "mute") {
       audioChoice.value = speakerOn.value ? "speaker" : "earpiece";
@@ -5033,6 +5108,9 @@
       } else if (moreActionsVisible.value) {
         closeMoreActions();
         handled = true;
+      } else if (shareFullKey.value.length > 0) {
+        closeShareFullscreen();
+        handled = true;
       } else if (focusedTile.value != null) {
         exitTileFocus();
         handled = true;
@@ -5117,6 +5195,15 @@
 
   onShow(() => {
     if (roomRaw.value.length == 0) return;
+    meetingPageVisible.value = true;
+    // 页面在应用解锁后可能只收到 onShow。重新应用当前页面的显示设置。
+    if (keepMeetingScreenOn.value) {
+      meetingScreenKeptOn = false;
+      setMeetingScreenKeptOn(true);
+    }
+    // #ifdef APP-ANDROID || APP-IOS
+    setShareOrientation(shareFullKey.value.length > 0);
+    // #endif
     if (meetingMediaActiveRoom() != roomRaw.value) {
       // 媒体会话已经不在了（被主持人结束 / 被踢 / 断线后回前台）：不能再像旧实现那样直接
       // return —— 那会把「回到前台才发现会已经散了」永久停在这一页，改成仍核对一次服务端状态。
@@ -5153,12 +5240,18 @@
   });
 
   onHide(() => {
+    meetingPageVisible.value = false;
+    setMeetingScreenKeptOn(false);
+    closeShareFullscreen();
     if (!meetingClosing && meetingMediaActiveRoom() == roomRaw.value) {
       meetingMediaSetPageVisible(false);
     }
   });
 
   onUnmounted(() => {
+    meetingPageVisible.value = false;
+    setMeetingScreenKeptOn(false);
+    closeShareFullscreen();
     pageUnmounted = true;
     clearPendingMic();
     eventBus.off(CONTACT_PICK_RESULT_EVENT, onContactPicked);
@@ -5871,6 +5964,22 @@
     height: 1px;
     opacity: 0;
   }
+  .mr-body--harmony-share-full {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 60;
+    background-color: #000000;
+  }
+
+  .mr-stage--harmony-share-full {
+    margin: 0;
+    min-height: 0;
+    background-color: #000000;
+  }
+
 
   /* #endif */
 

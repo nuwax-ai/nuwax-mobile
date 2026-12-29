@@ -76,6 +76,7 @@ interface BrowserEvent {
   message?: MeetingMessage
   identity?: string
   thumbnail?: boolean
+  screenShare?: boolean
 }
 
 export class MeetingStageSession {

@@ -95,6 +95,19 @@ describe('Harmony LiveKit room', () => {
     expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', message: expect.objectContaining({ self: true }) }));
   });
 
+  it('reports a shared screen tap separately from camera and thumbnail taps', async () => {
+    const { media, post } = connection();
+    await waitForOperations();
+    media.stageTap('test:presenter:web', false, true);
+    expect(post).toHaveBeenLastCalledWith({
+      type: 'stageTap', id: 1, identity: 'test:presenter:web', thumbnail: false, screenShare: true,
+    });
+    media.stageTap('test:presenter:web', true);
+    expect(post).toHaveBeenLastCalledWith({
+      type: 'stageTap', id: 1, identity: 'test:presenter:web', thumbnail: true, screenShare: false,
+    });
+  });
+
   it('checks microphone and camera publication rights before opening local tracks', async () => {
     const { media, room, post } = connection();
     await waitForOperations();

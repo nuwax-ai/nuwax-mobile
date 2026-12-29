@@ -2,6 +2,18 @@ import { describe, expect, it } from "vitest";
 import { LocalMediaEntry, LocalMediaIndex, localMediaResourceKey } from "../../utils/im/localMediaIndex.uts";
 
 describe("local media identity and ownership", () => {
+  it("matches mixed-case server names without widening the media origin or path", () => {
+    const base = "https://TestAgent.example:9443/";
+    const path = "/api/user/avatar/AbC";
+    expect(localMediaResourceKey("https://testagent.example:9443" + path, base)).toBe(path);
+    expect(localMediaResourceKey("https://testagent.example:9443/api/f/s3/c/ABC?w=192&ak=old", base))
+      .toBe("/api/f/s3/c/ABC?w=192");
+    for (const other of ["http://testagent.example:9443", "https://testagent.example", "https://testagent.example:9443.evil", "https://testagent.example:9443@other"]) {
+      expect(localMediaResourceKey(other + path, base)).toBe("");
+    }
+    expect(localMediaResourceKey(base + "API/user/avatar/AbC", base)).toBe("");
+  });
+
   it("shares the same proxy image across signing changes but separates width variants", () => {
     const base = "https://example.test";
     const a = localMediaResourceKey(`${base}/api/f/s3/b/a.jpg?ak=old&w=192`, base);

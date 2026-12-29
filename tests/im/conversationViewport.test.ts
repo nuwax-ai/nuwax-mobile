@@ -27,11 +27,12 @@ function fixture(platform: string, enabled = true) {
     onUnmounted: (cb: () => void) => { unmount = cb; },
     scrollGesture: { scroll: vi.fn() }, CONV_AVATAR_MARGIN, convRowHeight: 68, avatarFirst: { value: 40 }, avatarRows: { value: 11 }, sampleWindow: vi.fn(),
     fixedImRowWindow, viewportHeight: 810, chatForegroundPressure: { value: false },
-    bindIosConversationScroll: vi.fn(), conversationScrollId: "test-conversation",
+    isLocalAvatarPath: loadUtsClass("utils/im/useAvatarFallback.uts", "isLocalAvatarPath", {}, platform), conversationScrollId: "test-conversation",
     iosConversationWindow: loadUtsClass("utils/im/rowWindow.uts", "iosConversationWindow", {}, "APP-IOS"),
   };
   const code = utsForPlatform(source, platform);
-  const active = code.slice(code.indexOf("  function avatarInWindow("), code.indexOf("  const rowWindow ="));
+  const active = code.slice(code.indexOf("  function avatarInWindow("),
+    code.indexOf(platform === "APP-IOS" ? "  function absoluteRow(" : "  const rowWindow ="));
   const update = code.slice(code.indexOf("  function updateRowWindow("), code.indexOf("  const requestedScrollTop"));
   const monitor = code.slice(code.indexOf("  const fillViewport ="), code.indexOf("  function dampPullDistance("));
   const scroll = code.slice(code.indexOf("  function handlePaneScroll("), code.indexOf("  function handlePaneTouchStart("));
@@ -45,6 +46,7 @@ function fixture(platform: string, enabled = true) {
   let offset = 0, height = 660;
   const pane = {
     getBoundingClientRect: () => ({ width: 390, height, top: 90, bottom: 90 + height, left: 0, right: 390 }),
+    get scrollHeight() { return props.conversations.length * 68; },
     get scrollTop() {
       if (platform == "APP-HARMONY") throw Error("unsupported");
       return offset;
@@ -56,7 +58,7 @@ function fixture(platform: string, enabled = true) {
     }),
   };
   model.paneElement.value = pane;
-  model.paneBody.value = { getBoundingClientRect: () => ({ top: 90 - offset, height: props.conversations.length * 68 }) };
+  model.paneBody.value = platform === "APP-IOS" ? null : { getBoundingClientRect: () => ({ top: 90 - offset, height: props.conversations.length * 68 }) };
   mounted();
   return { emit, record, model, props, unmount, pressure: context.chatForegroundPressure, move: (n: number) => { offset = n; }, resize: (n: number) => { height = n; } };
 }
@@ -160,22 +162,34 @@ it.each(["APP-ANDROID", "APP-HARMONY", "APP-IOS"])("%s 快滑只推迟途经行�
   function move(row: number) {
     model.handlePaneScroll({ detail: { scrollTop: row * 68 } });
     expect(emit).toHaveBeenLastCalledWith("scroll", row);
+    if (platform === "APP-IOS") return; // 原生列表只用这个范围控制头像层。
     expect(model.rowWindow.value.start).toBeLessThanOrEqual(row);
     expect(model.rowWindow.value.end).toBeGreaterThan(row + 10);
   }
+  const retained = model.rowWindow.value;
   move(80);
   vi.advanceTimersByTime(60);
   move(140);
+  if (platform === "APP-IOS") expect(model.rowWindow.value).toBe(retained);
+  // 快滑时只允许曾显示过的本地头像越过延迟条件，未命中的地址仍留给队列。
+  expect(model.avatarInWindow(140, true, "unifile://usr/nuwax-media/a.jpg")).toBe(true);
+  expect(model.avatarInWindow(140, false, "unifile://usr/nuwax-media/a.jpg")).toBe(false);
+  expect(model.avatarInWindow(140, true, "https://example.com/avatar.jpg")).toBe(false);
+  expect(model.avatarInWindow(140, true, "")).toBe(false);
   vi.advanceTimersByTime(50);
   expect(model.avatarFirst.value).toBe(40);
   vi.advanceTimersByTime(41);
   expect(model.avatarInWindow(150)).toBe(true);
+  expect(model.rowWindow.value.start).toBeLessThanOrEqual(140);
+  expect(model.rowWindow.value.end).toBeGreaterThan(150);
   move(300);
   vi.advanceTimersByTime(12);
   move(311);
   vi.advanceTimersByTime(80);
   move(312);
   expect(model.avatarInWindow(322)).toBe(true);
+  expect(model.rowWindow.value.start).toBeLessThanOrEqual(312);
+  expect(model.rowWindow.value.end).toBeGreaterThan(322);
   move(800);
   model.updateRowWindow(37 * 68);
   vi.runAllTimers();

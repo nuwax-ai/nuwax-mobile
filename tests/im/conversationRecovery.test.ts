@@ -77,7 +77,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avata
   expect(read({ peerAvatar: invalid + "?new" }, true).avatarFailed).toBe(false);
 });
 
-it.each(["APP-ANDROID", "APP-IOS"])("binds local avatars before the first conversation list commit on %s", platform => {
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("binds local avatars before the first conversation list commit on %s", platform => {
   const url = "/api/f/s3/pic.jpg";
   const cached = "/data/nuwax-media/nuwax-cache-v1-1-1.jpg";
   const rows = [url, "", "/api/user/avatar/2/new", "/api/f/s3/icon.svg"].map(avatarUrl => ({

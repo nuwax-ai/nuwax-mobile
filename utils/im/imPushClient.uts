@@ -9,6 +9,8 @@ import { apiImDeviceRegister } from "@/servers/im";
 import { appEntryStage, isAppEntryMainReady } from "@/utils/appEntryState";
 import { isAppInBackground } from "@/utils/appLifecycle.uts";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiResCode } from "@/utils/apiResponse";
 import { NOTIFY_PERMISSION_ASKED_KEY } from "@/utils/installScopedStorage";
 import { syncAppIconBadge } from "@/utils/appIconBadge";
 // #ifdef APP-IOS
@@ -694,17 +696,26 @@ export function syncImPushClientId(forceReport: boolean = false): void {
   preparePushReceiver();
   // #endif
   // ★ 云打包开关：同 bindImPushClient。
+  const startedAt = Date.now();
   try {
     uni.getPushClientId({
       success: (res: GetPushClientIdSuccess): void => {
+        const previous = getImPushCid();
+        trackDiagnostic("im.push.cid.resolve", {
+          status: res.cid.length > 0 ? 0 : 1,
+          durationMs: Date.now() - startedAt,
+          fields: `cached=${previous.length > 0 ? 1 : 0} changed=${res.cid.length > 0 && res.cid != previous ? 1 : 0} force=${forceReport ? 1 : 0}`,
+        });
         applyPushCid(res.cid, forceReport);
       },
       fail: (err: UniError): void => {
         // 常见原因：基座未含 uni-push 模块 / uni-push 未开通 / 厂商通道未配置 / 通知未授权
+        trackDiagnostic("im.push.cid.resolve", { status: 2, durationMs: Date.now() - startedAt });
         console.error(`[ImPush] getPushClientId fail: ${err.errMsg}`);
       },
     });
   } catch (e) {
+    trackDiagnostic("im.push.cid.resolve", { status: 3, durationMs: Date.now() - startedAt });
     console.error("[ImPush] getPushClientId threw:", e);
   }
 }
@@ -1211,16 +1222,40 @@ export function scheduleImPushAfterLogin(): void {
   }, PUSH_ASK_AFTER_LOGIN_DELAY_MS);
 }
 
-/**
- * 单独上报（设备注册 UPSERT 幂等，重复调无副作用）。
- * 失败不重试：下次 CONNECT_ACK 的设备注册会带缓存 cid 补报。
- */
-async function reportPushCid(cid: string): Promise<void> {
+const PUSH_CID_REPORT_RETRY_DELAY_MS = 2000;
+let pushCidReportRevision = 0;
+
+async function tryReportPushCid(cid: string, attempt: number): Promise<boolean> {
+  const startedAt = Date.now();
+  const fields = `attempt=${attempt} background=${isAppInBackground() ? 1 : 0}`;
+  let status = 2;
   try {
-    await apiImDeviceRegister(cid);
+    const res = await apiImDeviceRegister(cid, true);
+    status = apiResCode(res) == SUCCESS_CODE ? 0 : 1;
   } catch (_e) {
-    // 网络失败：下次 CONNECT_ACK 的设备注册会带缓存 cid 补报
+    // 请求异常和服务端拒绝分别记录，避免把业务失败当成注册成功。
   }
+  trackDiagnostic("im.push.cid.report", { status, fields, durationMs: Date.now() - startedAt });
+  return status == 0;
+}
+
+/** 复用设备注册队列；旧会话、旧域名或已被替代的 CID 不补报。 */
+async function reportPushCid(cid: string): Promise<void> {
+  pushCidReportRevision += 1;
+  const revision = pushCidReportRevision;
+  const stamp = getImSessionStamp();
+  const origin = getApiBaseUrl();
+  if (await tryReportPushCid(cid, 1)) return;
+
+  trackDiagnostic("im.push.cid.retry", { fields: "stage=scheduled" });
+  setTimeout((): void => {
+    if (revision != pushCidReportRevision || stamp != getImSessionStamp()
+      || origin != getApiBaseUrl() || !isLoggedIn() || cid != getImPushCid()) {
+      trackDiagnostic("im.push.cid.retry", { fields: "stage=skipped" });
+      return;
+    }
+    void tryReportPushCid(cid, 2);
+  }, PUSH_CID_REPORT_RETRY_DELAY_MS);
 }
 
 /** 推送 payload 取值统一转字符串（数字 convType 也能转）。 */

@@ -10,6 +10,7 @@ import { apiImUnreadTotal } from "@/servers/im";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import eventBus from "@/utils/eventBus";
 import { isOnLoginPage } from "@/utils/authNavigation";
+import { trackDiagnostic } from "@/utils/diagnostics/index";
 import { syncAppIconBadge } from "@/utils/appIconBadge";
 
 /** 「消息」Tab 序号（各平台均为 0；iOS 不显示应用 Tab）。 */
@@ -206,12 +207,15 @@ export async function refreshImUnreadBadge(silent: boolean = false): Promise<voi
   }
 
   badgeLoading = true;
+  const startedAt = Date.now();
   imUnreadTotalForComparison.value = -1;
   try {
     const response = await apiImUnreadTotal(silent);
     if (stamp != getImSessionStamp() || revision != badgeRevision) return;
     if (apiResCode(response) != SUCCESS_CODE) {
       imUnreadLog(`unread-total 接口非成功码: ${apiResCode(response)}`);
+      trackDiagnostic("im.unread.total", { durationMs: Date.now() - startedAt,
+        fields: `result=rejected recheck=${silent ? 1 : 0} badge=${imUnreadCount.value}` });
       // 静默失败补拉一次（自引用回调同 scheduleShowRefresh 先例）
       if (!silent && badgeRetryTimer == null && !badgeRetryUsed && !isAppInBackground()) {
         badgeRetryUsed = true;
@@ -225,6 +229,8 @@ export async function refreshImUnreadBadge(silent: boolean = false): Promise<voi
     const dataRaw = apiResData<any>(response);
     const data = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
     if (data == null) {
+      trackDiagnostic("im.unread.total", { durationMs: Date.now() - startedAt,
+        fields: `result=missing_data recheck=${silent ? 1 : 0} badge=${imUnreadCount.value}` });
       return;
     }
     const totalRaw = data["total"];
@@ -243,9 +249,16 @@ export async function refreshImUnreadBadge(silent: boolean = false): Promise<voi
         !isNaN(total) && total >= contactUnread && (contactRequestRaw == null || !isNaN(contactRequestCount))) {
       imUnreadTotalForComparison.value = messageCount;
     }
+    trackDiagnostic("im.unread.total", { durationMs: Date.now() - startedAt,
+      fields: `result=ok recheck=${silent ? 1 : 0} total=${serverTotal} contacts=${contactUnread} badge=${messageCount}` +
+        ` degraded=${degraded ? 1 : 0} comparable=${imUnreadTotalForComparison.value >= 0 ? 1 : 0}` });
     // 任一次成功刷新复位补拉预算（新失败周期重新可用；degraded 也是权威结果）
     badgeRetryUsed = false;
   } catch (_error) {
+    if (stamp == getImSessionStamp() && revision == badgeRevision) {
+      trackDiagnostic("im.unread.total", { durationMs: Date.now() - startedAt,
+        fields: `result=request_failed recheck=${silent ? 1 : 0} badge=${imUnreadCount.value}` });
+    }
     // 未读数刷新失败时保留上一次徽标；补拉一次兜瞬态失败（同非成功码分支）
     if (!silent && badgeRetryTimer == null && !badgeRetryUsed && !isAppInBackground()) {
       badgeRetryUsed = true;

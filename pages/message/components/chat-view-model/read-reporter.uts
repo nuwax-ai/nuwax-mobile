@@ -1,6 +1,7 @@
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImReadReport } from "@/servers/im";
-import { apiResCode } from "@/utils/apiResponse";
+import { trackDiagnostic } from "@/utils/diagnostics/index";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
 import { confirmedConvReadSeq, noteConvReadFromReadReport, noteConvViewedLocally } from "@/utils/im/imConvReadLocal";
 import { refreshImUnreadBadge } from "@/utils/imUnreadBadge";
 
@@ -25,17 +26,28 @@ export class ChatReadReporter {
     this.readReportTimer = 0;
   }
 
-  private async runReadReportLoop(): Promise<void> {
+  private async runReadReportLoop(source: string): Promise<void> {
     // 不设页面可见守卫：退页补发（flushReadReportOnLeave）的在途回包与页面离开后的
     // 续轮只写模块级状态（read 标记 / unread-total pull），无页面依赖，离开后照常推进。
     while (this.wantedReadSeq > this.reportedReadSeq) {
       const seq = this.wantedReadSeq;
       const targetConv = this.conversationId();
+      const startedAt = Date.now();
       const res = await apiImReadReport(targetConv, seq);
       // 退页仍可落本账号的已读结果；换账号后的迟到回包必须丢弃。
       if (!this.isSameSession() || targetConv != this.conversationId()) return;
-      if (apiResCode(res) != SUCCESS_CODE) return;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        trackDiagnostic("im.unread.read_report", { durationMs: Date.now() - startedAt,
+          fields: `result=rejected source=${source}` });
+        return;
+      }
       const confirmed = confirmedConvReadSeq(res, seq);
+      const data = apiResData<UTSJSONObject>(res);
+      const rateLimited = data != null && `${data["rateLimited"]}` == "true";
+      const degraded = data != null && `${data["redisDegraded"]}` == "true";
+      const result = confirmed <= 0 ? "unconfirmed" : (confirmed < seq ? "partial" : "ok");
+      trackDiagnostic("im.unread.read_report", { durationMs: Date.now() - startedAt,
+        fields: `result=${result} source=${source} rate_limited=${rateLimited ? 1 : 0} degraded=${degraded ? 1 : 0}` });
       if (confirmed <= 0) return;
       this.reportedReadSeq = confirmed;
       // unreadCleared 回显（来源端收不到自己的 CONV_UNREAD 帧）→ 列表行角标本地清
@@ -49,8 +61,11 @@ export class ChatReadReporter {
     if (!this.isActive() || this.readReportRunning) return;
     this.readReportRunning = true;
     try {
-      await this.runReadReportLoop();
+      await this.runReadReportLoop("active");
     } catch (_e) {
+      if (this.isSameSession()) {
+        trackDiagnostic("im.unread.read_report", { fields: "result=request_failed source=active" });
+      }
       // 失败不推进水位；下一次来消息/回前台会重试同一水位。
     } finally {
       this.readReportRunning = false;
@@ -65,8 +80,11 @@ export class ChatReadReporter {
     if (this.readReportRunning || this.wantedReadSeq <= this.reportedReadSeq) return;
     this.readReportRunning = true;
     try {
-      await this.runReadReportLoop();
+      await this.runReadReportLoop("leave");
     } catch (_e) {
+      if (this.isSameSession()) {
+        trackDiagnostic("im.unread.read_report", { fields: "result=request_failed source=leave" });
+      }
       // 静默：下次进页 onShow 的 reportReadIfNeeded 重试同水位
     } finally {
       this.readReportRunning = false;

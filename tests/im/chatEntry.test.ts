@@ -265,12 +265,105 @@ function entryLayout(platform: string, bottomTop: () => number | null, session: 
     } },
     ...scope,
   }, platform);
-  const timeline = new Timeline({ session: { isChatActive: () => true, allowsHiddenEntrySettle: () => false, ...session } });
+  const timeline = new Timeline({ gestures: { pullEntryDialog: false }, session: { isChatActive: () => true, allowsHiddenEntrySettle: () => false, ...session } });
   timeline.messages.value = [new ImMsgRow()];
   timeline.putChatAnchorInWindow = vi.fn();
   timeline.scheduleJumpLatestCheck = vi.fn();
   return timeline;
 }
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 下拉首屏等待正文高度稳定，松手不重复滚底，晚到的撑高仍补位", async platform => {
+  vi.useFakeTimers();
+  try {
+    let height = 900;
+    let bottom = 698;
+    const body = { get scrollHeight() { return height; }, getBoundingClientRect: () => ({ top: 100, height: 600 }) };
+    const end = { getBoundingClientRect: () => ({ top: bottom, height: 2 }) };
+    const row = { getBoundingClientRect: () => ({ top: bottom - 56, height: 56 }) };
+    const t = entryLayout(platform, () => bottom, { scheduleChatUiTimeout: setTimeout }, undefined, {
+      uni: { ...chatTimelineImports.uni, getElementById: (id: string) =>
+        id === "im-chat-body" ? body : id === "chat-bottom" ? end : id.startsWith("msg-") ? row : null },
+    });
+    t.view.gestures = { pullEntryDialog: true, resetStageSwipe: vi.fn(), pageTouchResetTimer: 0 };
+    t.historyDiagnostics.scroll = vi.fn();
+    t.updateChatWindow = vi.fn();
+    t.historyGaps.prefetchVisible = vi.fn();
+    t.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(20);
+    t.handleChatScroll({ detail: { scrollTop: 300, deltaY: 300 } });
+    expect(t.listSettled.value).toBe(false);
+    height += 100; // 上方长文撑开，原生仍跟随底部，末行位置不变。
+    await vi.advanceTimersByTimeAsync(20);
+    expect(t.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(t.listSettled.value).toBe(true);
+
+    const scroll = vi.spyOn(t, "scrollToBottom");
+    t.preparePullEntryCommit();
+    await vi.advanceTimersByTimeAsync(40);
+    expect(scroll).not.toHaveBeenCalled();
+    t.preparePullEntryCommit();
+    bottom += 50;
+    await vi.advanceTimersByTimeAsync(40);
+    expect(scroll).toHaveBeenCalledExactlyOnceWith(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["APP-ANDROID", "APP-IOS"])("%s 松手沿用预加载的贴底探测，期间高度变化需重新确认", async platform => {
+  vi.useFakeTimers();
+  try {
+    let active = false;
+    let height = 800;
+    const t = entryLayout(platform, () => 698, {
+      isChatActive: () => active, allowsHiddenEntrySettle: () => !active, scheduleChatUiTimeout: setTimeout,
+    }, undefined, {
+      uni: { ...chatTimelineImports.uni, getElementById: (id: string) => id === "im-chat-body"
+        ? { scrollHeight: height, getBoundingClientRect: () => ({ top: 100, height: 600 }) }
+        : { getBoundingClientRect: () => ({ top: 698, height: 2 }) } },
+    });
+    t.view.gestures = { pullEntryDialog: true, resetStageSwipe: vi.fn(), pageTouchResetTimer: 0 };
+    t.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(185);
+    active = true;
+    t.preparePullEntryCommit();
+    height += 100;
+    await vi.advanceTimersByTimeAsync(34);
+    expect(t.listSettled.value).toBe(false);
+    expect(t.putChatAnchorInWindow).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(32);
+    expect(t.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["APP-ANDROID", "APP-IOS"])("%s 预加载消息晚到时在松手前补位，不干扰普通隐藏页和用户上翻", async platform => {
+  vi.useFakeTimers();
+  try {
+    let preloaded = false;
+    const t = entryLayout(platform, () => 800, {
+      isChatActive: () => false, allowsHiddenEntrySettle: () => preloaded,
+    });
+    t.listSettled.value = true;
+    t.scrollAnchor.value = "chat-bottom";
+    t.handleChatContentResize();
+    expect(t.putChatAnchorInWindow).not.toHaveBeenCalled();
+    preloaded = true;
+    t.entryUserTouched = true;
+    t.handleChatContentResize();
+    expect(t.putChatAnchorInWindow).not.toHaveBeenCalled();
+    t.entryUserTouched = false;
+    t.handleChatContentResize();
+    await Promise.resolve();
+    t.handleChatContentResize();
+    expect(t.putChatAnchorInWindow).toHaveBeenCalledExactlyOnceWith("chat-bottom");
+    expect(t.scrollAnchor.value).toBe("chat-bottom");
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('does not move a settled text page on late sync or redundant size notifications on %s', async platform => {
   vi.useFakeTimers();

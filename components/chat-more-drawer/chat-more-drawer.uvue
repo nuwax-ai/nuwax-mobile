@@ -14,26 +14,29 @@
          复用既有 handleSubpageSelect 分发。 -->
   <view
     v-if="rendered"
+    v-show="layerActive"
     class="cmd-layer"
-    :style="layerHitStyle"
-    @click="handleMaskTap"
-    @touchstart="handleSwipeStart($event)"
-    @touchmove="handleSwipeMove($event)"
-    @touchend="handleSwipeEnd($event)"
-    @touchcancel="handleSwipeEnd($event)"
+    @click.stop
+    @touchstart.stop="handleSwipeStart($event)"
+    @touchmove.stop="handleSwipeMove($event)"
+    @touchend.stop="handleSwipeEnd($event, false, false)"
+    @touchcancel.stop="handleSwipeEnd($event, false, true)"
   >
     <!-- 遮罩：与浮窗同层同高（只盖消息内容区），点击关闭。
          不透明度改走 inline：左滑拉出时随面板露出比例实时渐显，开/合动画期走 220ms 过渡 -->
-    <!-- pointer-events 同时落在遮罩与面板：原生端 pointer-events 不保证像 H5 那样继承，
-         关闭态若只关根层，全屏遮罩仍可能拦住消息列表的点击。 -->
     <view
       class="cmd-mask"
-      :style="{ opacity: maskOpacity, transitionDuration: dragging ? '0ms' : '220ms', 'pointer-events': layerActive ? 'auto' : 'none' }"
+      :style="{ opacity: maskOpacity, transitionDuration: dragging ? '0ms' : '220ms' }"
+      @click.stop="handleMaskTap"
+      @touchstart.stop="handleSwipeStart($event)"
+      @touchmove.stop.prevent="handleSwipeMove($event)"
+      @touchend.stop="handleSwipeEnd($event, true, false)"
+      @touchcancel.stop="handleSwipeEnd($event, true, true)"
     />
     <!-- 面板：右侧贴边，40% 屏宽，transform 滑入/滑出（px 位移，uvue 不用百分比 transform） -->
     <view
       class="cmd-panel"
-      :style="{ transform: 'translateX(' + panelOffsetPx + 'px)', transitionDuration: dragging ? '0ms' : '240ms', 'pointer-events': layerActive ? 'auto' : 'none' }"
+      :style="{ transform: 'translateX(' + panelOffsetPx + 'px)', transitionDuration: dragging ? '0ms' : '240ms' }"
       @click.stop
     >
       <scroll-view
@@ -42,8 +45,8 @@
         :show-scrollbar="false"
         @touchstart.stop="handleSwipeStart($event)"
         @touchmove.stop="handleSwipeMove($event)"
-        @touchend.stop="handleSwipeEnd($event)"
-        @touchcancel.stop="handleSwipeEnd($event)"
+        @touchend.stop="handleSwipeEnd($event, false, false)"
+        @touchcancel.stop="handleSwipeEnd($event, false, true)"
       >
         <view
           v-for="row in rows"
@@ -127,12 +130,8 @@
   const rendered = ref<boolean>(false);
   /** 是否处于展开态（= 面板已落位或正在落位；驱动遮罩与手势守卫）。 */
   const shown = ref<boolean>(false);
-  /** 整层是否接收触摸：展开/开合动画期间为 true；关闭态整层 pointer-events:none，
-   *  常驻在旁边也不会挡住消息列表的点击（不卸载子树 = 不再重复渲染浮窗）。 */
+  /** 展开及动画期间显示。关闭后隐藏整层，保留已挂载的内容。 */
   const layerActive = ref<boolean>(false);
-  /** 触摸闸门的内联样式（每次翻转只重算这一个字符串）。 */
-  const layerHitStyle = computed((): string =>
-    layerActive.value == true ? "pointer-events: auto;" : "pointer-events: none;");
   // #ifdef APP-HARMONY
   /** 图标节点放行闸门（见模板内注释）：面板滑入落位后才创建 <image>。
    *  鸿蒙上在离屏 / 动画帧里诞生的图片节点不会补绘，会永久空白；本仓既有口径见
@@ -248,19 +247,50 @@
     // #endif
   }
 
-  /** 关闭：播滑出动画，落位后把整层降为不可触摸（面板与内容常驻缓存，不卸载子树）。 */
-  function close(): void {
-    if (rendered.value != true) return;
+  let swipeTouchId = -1;
+  let swipeStartX = 0;
+  let swipeStartY = 0;
+  let swipeTracking = false;
+  let swipeMoved = false;
+
+  /** 切页或取消未展开的拖动时，立即隐藏整层并复位。 */
+  function dismiss(): void {
+    if (!layerActive.value) return;
     clearTimers();
+    swipeTouchId = -1;
+    swipeTracking = false;
+    swipeMoved = false;
+    swallowClickUntil = 0;
+    layerActive.value = false;
+    dragging.value = false;
     dragOpening = false;
     shown.value = false;
     setChatMoreDrawerShown(false);
     maskOpacity.value = "0";
-    schedulePanelShift(panelWidthPx);
+    panelOffsetPx.value = panelWidthPx;
+  }
+
+  /** 关闭动画结束后隐藏整层，避免原生位移丢帧时面板残留在屏内。 */
+  function close(): void {
+    if (!layerActive.value || closeTimer != 0) return;
+    if (dragOpening || openTimer != 0) {
+      dismiss();
+      return;
+    }
+    clearTimers();
+    swipeTouchId = -1;
+    swipeTracking = false;
+    shown.value = false;
+    maskOpacity.value = "0";
+    dragging.value = false;
     closeTimer = setTimeout((): void => {
-      closeTimer = 0;
-      layerActive.value = false;
-    }, 240 + 16) as number;
+      panelOffsetPx.value = panelWidthPx;
+      closeTimer = setTimeout((): void => {
+        closeTimer = 0;
+        layerActive.value = false;
+        setChatMoreDrawerShown(false);
+      }, 240) as number;
+    }, 16) as number;
   }
 
   /** 打开（供父组件 $callMethod 调用）：先挂载在屏外，落稳后滑入（幂等）。 */
@@ -271,13 +301,14 @@
     if (openTimer != 0) return;
     clearTimers();
     refreshPanelMetrics();
+    const wasActive = layerActive.value;
     layerActive.value = true;
     // 子树常驻后不再靠卸载复位脚本状态：新一次打开不应继承上一轮的「吞点击」窗口，
     // 否则关闭后 300ms 内重开并点第一行会被误吞。
     swallowClickUntil = 0;
     dragOpening = false;
     // 关到一半又被要求打开：不重挂，直接接着滑回。
-    if (rendered.value) {
+    if (wasActive) {
       settleOpen();
       return;
     }
@@ -312,8 +343,8 @@
 
   /** 起手：把面板挂到屏外、不播动画，之后由 updateOpenDrag 逐帧跟手。幂等。 */
   function beginOpenDrag(): void {
-    // 已展开（含按钮打开中）：不接管，页面后续 update/end 由 dragOpening 闸门空放。
-    if (rendered.value && shown.value) return;
+    // 可见时由组件处理关闭手势。
+    if (layerActive.value) return;
     clearTimers();
     refreshPanelMetrics();
     layerActive.value = true;
@@ -321,8 +352,6 @@
     maskOpacity.value = "0";
     rendered.value = true;
     shown.value = true;
-    // 同步模块级展开态：页面在标题头/输入坞的点击里据此判断是否要先收起抽屉
-    setChatMoreDrawerShown(true);
     dragging.value = true;
     dragOpening = true;
     // 鸿蒙图标闸门同样不复位：常驻面板的图标节点已建好，重建只会多一次空白闪烁。
@@ -341,138 +370,102 @@
   /** 松手：面板露出过半即展开，否则滑回；cancelled=true 一律滑回。 */
   function endOpenDrag(cancelled: boolean): void {
     if (dragOpening != true) return;
+    const revealed = panelWidthPx - panelOffsetPx.value;
+    if (cancelled || revealed < panelWidthPx * 0.5) {
+      dismiss();
+      return;
+    }
     dragOpening = false;
     swallowClickUntil = Date.now() + 300;
-    const revealed = panelWidthPx - panelOffsetPx.value;
-    if (!cancelled && revealed >= panelWidthPx * 0.5) {
-      settleOpen();
-    } else {
-      close();
-    }
+    settleOpen();
   }
 
   // ===== 右滑关闭（组件内跟手；左滑拉出由页面根手势负责）=====
 
-  let swipeStartX = 0;
-  let swipeStartY = 0;
-  let swipeTracking = false;
-  let swipeMoved = false;
-
   function handleSwipeStart(eventValue: Any): void {
-    const e = eventValue as UniTouchEvent;
-    if (e.touches.length == 0) {
+    if (dragOpening) {
+      dismiss();
       return;
     }
+    if (!shown.value) return;
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length != 1) return;
     const t = e.touches[0];
-    let x: number = t.screenX;
-    let y: number = t.screenY;
+    swipeTouchId = t.identifier;
+    swipeStartX = t.screenX;
+    swipeStartY = t.screenY;
     // #ifdef H5 || WEB
-    x = t.clientX;
-    y = t.clientY;
+    swipeStartX = t.clientX;
+    swipeStartY = t.clientY;
     // #endif
-    swipeStartX = x;
-    swipeStartY = y;
     swipeTracking = false;
     swipeMoved = false;
-    dragging.value = false;
-    // 新手势起手：清掉上一轮滑动留下的吞击窗，避免紧接着的正常点按被误吞。
-    // 面板内的 scroll-view 起手带 .stop，页面根手势收不到 touchstart，故这里也要
-    // 复位模块级闸门（否则拉出面板后的第一次点按会被吞掉）。
     swallowClickUntil = 0;
     resetChatSwipeClickGuard();
   }
 
   function handleSwipeMove(eventValue: Any): void {
-    if (rendered.value != true || shown.value != true) {
-      return;
-    }
+    if (!shown.value || dragOpening || swipeTouchId < 0) return;
     const e = eventValue as UniTouchEvent;
-    if (e.touches.length == 0) {
-      return;
-    }
+    if (e.touches.length != 1 || e.touches[0].identifier != swipeTouchId) return;
     const t = e.touches[0];
-    let x: number = t.screenX;
-    let y: number = t.screenY;
+    let dx = t.screenX - swipeStartX;
+    let dy = t.screenY - swipeStartY;
     // #ifdef H5 || WEB
-    x = t.clientX;
-    y = t.clientY;
+    dx = t.clientX - swipeStartX;
+    dy = t.clientY - swipeStartY;
     // #endif
-    const dx = x - swipeStartX;
-    const dy = y - swipeStartY;
     if (!swipeTracking) {
-      // 只认明显的右滑（dx>10 且横向占优），纵向滚动列表不受影响
-      if (dx > 10 && dx > Math.abs(dy) * 1.2) {
-        swipeTracking = true;
-        swipeMoved = true;
-        dragging.value = true;
-      } else {
-        return;
-      }
+      if (swipeMoved || Math.max(Math.abs(dx), Math.abs(dy)) <= 10) return;
+      swipeMoved = true;
+      if (dx <= 10 || dx <= Math.abs(dy) * 1.2) return;
+      swipeTracking = true;
+      dragging.value = true;
     }
-    let offset = dx;
-    if (offset < 0) offset = 0;
-    if (offset > panelWidthPx) offset = panelWidthPx;
+    e.preventDefault();
+    const offset = Math.max(0, Math.min(dx, panelWidthPx));
     panelOffsetPx.value = offset;
-    // 遮罩随关闭进度同步变淡
     maskOpacity.value = (1 - offset / panelWidthPx).toFixed(2);
   }
 
-  function handleSwipeEnd(eventValue: Any): void {
-    // ★不依赖 move：Android 原生 scroll-view 可能吞掉 mid-move，用 touchend 的
-    //   最终位移补判（与页面根手势同一口径：右滑 ≥60px 且横向占优即关闭）。
-    const e = eventValue as UniTouchEvent;
-    let endDx: number = 0;
-    let endDy: number = 0;
-    if (e.changedTouches != null && e.changedTouches.length > 0) {
-      const ct = e.changedTouches[0];
-      let x: number = ct.screenX;
-      let y: number = ct.screenY;
-      // #ifdef H5 || WEB
-      x = ct.clientX;
-      y = ct.clientY;
-      // #endif
-      endDx = x - swipeStartX;
-      endDy = y - swipeStartY;
-    }
-    const endRightSwipe = endDx >= 60 && Math.abs(endDx) >= Math.abs(endDy) * 1.2;
-    if (swipeMoved || endRightSwipe) {
-      swallowClickUntil = Date.now() + 300;
-      swipeMoved = false;
-    }
-    if (!swipeTracking) {
-      dragging.value = false;
-      if (endRightSwipe) {
-        close();
-      }
+  function handleSwipeEnd(eventValue: Any, fromMask: boolean, cancelled: boolean): void {
+    // 原生层可能将拉出手势的收手事件改派给刚出现的遮罩。
+    if (dragOpening) {
+      dismiss();
       return;
     }
+    if (swipeTouchId < 0 || !shown.value) return;
+    const e = eventValue as UniTouchEvent;
+    const hasEndPoint = e.changedTouches != null && e.changedTouches.length > 0;
+    let endDx = 0;
+    let endDy = 0;
+    if (hasEndPoint) {
+      const t = e.changedTouches[0];
+      if (t.identifier != swipeTouchId) return;
+      endDx = t.screenX - swipeStartX;
+      endDy = t.screenY - swipeStartY;
+      // #ifdef H5 || WEB
+      endDx = t.clientX - swipeStartX;
+      endDy = t.clientY - swipeStartY;
+      // #endif
+    }
+    swipeTouchId = -1;
+    const tracked = swipeTracking;
     swipeTracking = false;
-    dragging.value = false;
-    // 面板宽的 35%（上限 110px）即关闭，否则回弹
+    const moved = swipeMoved || Math.max(Math.abs(endDx), Math.abs(endDy)) > 10;
+    swipeMoved = false;
+    if (cancelled || moved) swallowClickUntil = Date.now() + 300;
+
     const threshold = Math.min(110, panelWidthPx * 0.35);
-    if (panelOffsetPx.value >= threshold) {
+    const commitDrag = tracked && panelOffsetPx.value >= threshold;
+    // 原生列表可能吞掉中途 move，收手时保留明显右滑的补判。
+    const endRightSwipe = endDx >= 60 && endDx >= Math.abs(endDy) * 1.2;
+    if (!cancelled && (commitDrag || endRightSwipe || (fromMask && hasEndPoint && !moved))) {
       close();
-    } else {
-      // 回弹同样走「先翻时长、下一拍再位移」（见 schedulePanelShift）
+    } else if (tracked) {
       maskOpacity.value = "1";
       schedulePanelShift(0);
     }
-  }
-
-  /** 切页不等待关闭动画。遮罩即使完全透明也要关闭命中。 */
-  function dismiss(): void {
-    if (!layerActive.value) return;
-    swipeTracking = false;
-    swipeMoved = false;
-    swallowClickUntil = 0;
-    clearTimers();
-    layerActive.value = false;
-    dragging.value = false;
-    dragOpening = false;
-    shown.value = false;
-    setChatMoreDrawerShown(false);
-    maskOpacity.value = "0";
-    panelOffsetPx.value = panelWidthPx;
   }
 
   /** 列表 / 工具键点按：立即收起（马上要跳页，不等动画）再交给页面分发。 */
@@ -492,8 +485,7 @@
   }
 
   onUnmounted((): void => {
-    clearTimers();
-    if (shown.value) setChatMoreDrawerShown(false);
+    dismiss();
   });
 
   defineExpose({
@@ -528,6 +520,9 @@
 
   /* 不透明度由脚本 inline 驱动（跟手渐显 / 开合过渡），这里只留基础样式 */
   .cmd-mask {
+    /* #ifdef H5 || WEB */
+    touch-action: none;
+    /* #endif */
     position: absolute;
     top: 0;
     right: 0;

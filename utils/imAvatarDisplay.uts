@@ -5,7 +5,7 @@ import { IMAGE_AVATAR_WIDTH } from "@/utils/im/imageWidthVariant";
 // #ifdef APP
 import { imageWidthVariant } from "@/utils/im/imageWidthVariant";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
-import { getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
+import { getLocalMediaCacheRevision, peekSavedAvatar } from "@/utils/im/localMediaCache";
 // #endif
 import { getApiBaseUrl } from "@/constants/config";
 
@@ -17,7 +17,7 @@ export function resolveImAvatarReference(url: string): string {
 
 // 次级页面只保存展示地址；跳转、提交等业务操作始终使用原始地址。
 // 和消息列表共用底层媒体文件及在途下载。H5 的 blob 由本模块持有，不交给页面释放。
-/** 位图按资源及请求宽度共享，SVG 按页面尺寸保留独立渲染结果。 */
+/** App 同源头像按资源及请求宽度共享，其他 SVG 按渲染尺寸区分。 */
 const resolvedCache = new Map<string, string>();
 /** 短暂失败避免连续请求，恢复网络后再次进页仍能重试。 */
 const retryAfter = new Map<string, number>();
@@ -34,11 +34,10 @@ let cacheRevision = -1;
 
 function avatarCacheKey(url: string, sizeRpx: number, bitmapWidth: number): string {
   // #ifdef APP
-  if (!isRemoteSvgUrl(url)) {
-    const variant = imageWidthVariant(url, bitmapWidth);
-    const resource = localMediaResourceKey(variant, getApiBaseUrl());
-    return `avatar|${resource.length > 0 ? resource : variant}`;
-  }
+  const variant = imageWidthVariant(url, bitmapWidth);
+  const resource = localMediaResourceKey(variant, getApiBaseUrl());
+  if (resource.length > 0) return `avatar|${resource}`;
+  if (!isRemoteSvgUrl(url)) return `avatar|${variant}`;
   // #endif
   return `${sizeRpx}|${url}`;
 }
@@ -86,18 +85,38 @@ function externalAvatar(url: string): boolean {
   return !url.startsWith(getApiBaseUrl().replace(/\/+$/, "") + "/");
 }
 
-/** 未解析的可缓存位图先留空，防止原生 image 抢在磁盘查询之前请求原址。 */
+/** 只读本地文件，不启动下载。联系人换窗和搜索挂载时可在首帧直接使用。 */
+export function cachedImAvatar(url: string, bitmapWidth: number = IMAGE_AVATAR_WIDTH): string {
+  // #ifdef APP
+  if (url.length == 0) return "";
+  const request = imageWidthVariant(url, bitmapWidth);
+  const resource = localMediaResourceKey(request, getApiBaseUrl());
+  if (resource.length == 0) return "";
+  prepareCache();
+  const key = `avatar|${resource}`;
+  const hit = resolvedCache.get(key);
+  if (hit != null) return hit;
+  const path = peekSavedAvatar(request);
+  if (path.length > 0) rememberAvatar(key, path);
+  return path;
+  // #endif
+  // #ifndef APP
+  return "";
+  // #endif
+}
+
+/** 未解析的可缓存头像先留空，防止原生 image 抢在磁盘查询之前请求原址。 */
 export function imAvatarDisplayUrl(url: string, sizeRpx: number, bitmapWidth: number = IMAGE_AVATAR_WIDTH): string {
   if (url.length == 0 || externalAvatar(url)) return url;
   // 包内静态资源（/static/...）：App 原样，H5 补 /m 前缀——首帧就要取到文件，
   // 不能等异步解析后再救（首帧 404 会把行标进字母兜底）
   if (isBundledStaticPath(url)) return resolveBundledStaticUrl(url);
+  // #ifdef APP
+  if (localMediaResourceKey(url, getApiBaseUrl()).length > 0) return cachedImAvatar(url, bitmapWidth);
+  // #endif
   prepareCache();
   const hit = resolvedCache.get(avatarCacheKey(url, sizeRpx, bitmapWidth));
   if (hit != null) return hit;
-  // #ifdef APP
-  if (!isRemoteSvgUrl(url) && localMediaResourceKey(url, getApiBaseUrl()).length > 0) return "";
-  // #endif
   // #ifdef H5 || WEB || APP-HARMONY
   if (isAuthProtectedFileUrl(url)) return "";
   // #endif
@@ -110,23 +129,19 @@ export function initialImAvatarSource(url: string, sizeRpx: number, bitmapWidth:
   return display == url ? resolveImAvatarReference(url) : display;
 }
 
-/** 同一位图只解析一次，换签或不同页面的显示尺寸不会拆分相同请求规格。 */
+/** 同一头像只解析一次，换签或不同页面的显示尺寸不会拆分相同请求规格。 */
 export function resolveImAvatarDisplay(url: string, sizeRpx: number, bitmapWidth: number = IMAGE_AVATAR_WIDTH): Promise<string> {
   // #ifdef H5 || WEB || APP-ANDROID || APP-IOS || APP-HARMONY
   if (url.length == 0 || externalAvatar(url)) return Promise.resolve(url);
   let requestUrl = url;
   let fallback = url;
   // #ifdef APP
-  if (!isRemoteSvgUrl(url)) {
-    requestUrl = imageWidthVariant(url, bitmapWidth);
-    if (localMediaResourceKey(requestUrl, getApiBaseUrl()).length > 0) fallback = "";
-  }
+  const cacheable = localMediaResourceKey(url, getApiBaseUrl()).length > 0;
+  if (cacheable || !isRemoteSvgUrl(url)) requestUrl = imageWidthVariant(url, bitmapWidth);
+  if (cacheable) fallback = "";
   // #endif
   // #ifdef APP-HARMONY
-  // 鸿蒙只解析受保护地址：普通直链位图/远程 svg 直连可用（ArkUI 正确缩放远程
-  // .svg），零请求透传不额外下载。
-  if (isAuthProtectedFileUrl(url) != true &&
-      !localMediaResourceKey(requestUrl, getApiBaseUrl()).startsWith("/api/user/avatar/")) return Promise.resolve(url);
+  if (!cacheable && !isAuthProtectedFileUrl(url)) return Promise.resolve(url);
   // #endif
   prepareCache();
   const key = avatarCacheKey(url, sizeRpx, bitmapWidth);
@@ -134,12 +149,27 @@ export function resolveImAvatarDisplay(url: string, sizeRpx: number, bitmapWidth
   if (hit != null) return Promise.resolve(hit);
   const pending = pendingUrls.get(key);
   if (pending != null) return pending.then((resolved: string): string => resolved == AVATAR_FALLBACK ? fallback : resolved);
+  // 有些页面只调用异步入口。其他页面可能在失败冷却期内已写入文件。
+  // #ifdef APP
+  if (cacheable) {
+    const local = peekSavedAvatar(requestUrl);
+    if (local.length > 0) {
+      rememberAvatar(key, local);
+      return Promise.resolve(local);
+    }
+  }
+  // #endif
   if ((retryAfter.get(key) ?? 0) > Date.now()) return Promise.resolve(fallback);
   const generation = cacheGeneration;
   const task = resolveDisplayImageUrl(requestUrl, sizeRpx, sizeRpx, "avatar")
     .then((resolved: string): string => {
       prepareCache();
       if (generation != cacheGeneration || cacheSession != getImSessionStamp()) return "";
+      // SVG 下载失败时可能回退到补全过的远程地址，不能作为本地命中复用。
+      if (resolved != requestUrl && fallback.length == 0 && (resolved.startsWith("http://") || resolved.startsWith("https://"))) {
+        rememberAvatar(key, "");
+        return resolved;
+      }
       const path = resolved == requestUrl ? "" : resolved;
       rememberAvatar(key, path);
       return path.length == 0 ? AVATAR_FALLBACK : path;

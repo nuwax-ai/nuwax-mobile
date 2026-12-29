@@ -8,8 +8,9 @@ function setup(platform: string) {
   const base = "https://app.test";
   const imageWidthVariant = loadUtsClass("utils/im/imageWidthVariant.uts", "imageWidthVariant", { getApiBaseUrl: () => base }, platform);
   const resolveDisplayImageUrl = vi.fn(async (_url: string) => "/cache/avatar.png");
+  const peekSavedAvatar = vi.fn((_request: string) => "");
   const api = loadUtsClass("utils/imAvatarDisplay.uts", "({ imAvatarDisplayUrl, initialImAvatarSource, resolveImAvatarDisplay })", {
-    resolveDisplayImageUrl, imageWidthVariant, IMAGE_AVATAR_WIDTH: 192, localMediaResourceKey,
+    peekSavedAvatar, resolveDisplayImageUrl, imageWidthVariant, IMAGE_AVATAR_WIDTH: 192, localMediaResourceKey,
     getApiBaseUrl: () => base, getLocalMediaCacheRevision: () => revision,
     getImSessionStamp: () => stamp,
     isBundledStaticPath: (url: string) => url.startsWith("/static/"),
@@ -18,7 +19,7 @@ function setup(platform: string) {
     isAuthProtectedFileUrl: (url: string) => url.includes("/api/f/"),
     resolveAuthProtectedFileFetchUrl: (url: string) => base + url,
   }, platform);
-  return { api, resolveDisplayImageUrl, setStamp: (value: string) => { stamp = value; }, clearCache: () => { revision++; } };
+  return { api, peekSavedAvatar, resolveDisplayImageUrl, setStamp: (value: string) => { stamp = value; }, clearCache: () => { revision++; } };
 }
 
 it.each(["H5", "APP-ANDROID"])("resolves bundled avatars on the first frame on %s", platform => {
@@ -76,12 +77,27 @@ it("resolves dynamic Harmony user avatars through the shared cache", async () =>
   expect(s.resolveDisplayImageUrl).toHaveBeenCalledWith("/api/user/avatar/abc", 96, 96, "avatar");
 });
 
-it.each(["APP-ANDROID", "APP-HARMONY"])("keeps SVG rendering dimensions separate on %s", async platform => {
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 同源 SVG 与消息列表共用文件，跨页面换签不直连", async platform => {
   const s = setup(platform);
-  await s.api.resolveImAvatarDisplay("/api/f/s3/icon.svg", 72);
-  await s.api.resolveImAvatarDisplay("/api/f/s3/icon.svg", 96);
-  expect(s.resolveDisplayImageUrl).toHaveBeenCalledTimes(2);
-  expect(s.resolveDisplayImageUrl.mock.calls[0][0]).toBe("/api/f/s3/icon.svg");
+  const raw = "/api/f/s3/icon.svg";
+  expect(s.api.initialImAvatarSource(raw, 72)).toBe("");
+  s.resolveDisplayImageUrl.mockResolvedValueOnce("/cache/icon.svg");
+  await s.api.resolveImAvatarDisplay(raw, 72);
+  expect(await s.api.resolveImAvatarDisplay(raw + "?ak=new", 96)).toBe("/cache/icon.svg");
+  expect(s.resolveDisplayImageUrl).toHaveBeenCalledExactlyOnceWith(raw + "?w=192", 72, 72, "avatar");
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 头像失败冷却期内其他页面已写入文件，优先命中并在清理后失效", async platform => {
+  const s = setup(platform);
+  const raw = "/api/user/avatar/1/v1";
+  s.resolveDisplayImageUrl.mockRejectedValueOnce(new Error("offline"));
+  expect(await s.api.resolveImAvatarDisplay(raw, 72)).toBe("");
+  s.peekSavedAvatar.mockReturnValueOnce("/cache/1.bin");
+  expect(await s.api.resolveImAvatarDisplay(raw, 92)).toBe("/cache/1.bin");
+  expect(s.api.initialImAvatarSource(raw, 92)).toBe("/cache/1.bin");
+  expect(s.resolveDisplayImageUrl).toHaveBeenCalledTimes(1);
+  s.clearCache();
+  expect(s.api.initialImAvatarSource(raw, 92)).toBe("");
 });
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 可缓存头像首帧不直连，异步失败也不重复请求", async platform => {

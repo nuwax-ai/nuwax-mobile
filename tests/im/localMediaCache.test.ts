@@ -143,6 +143,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   const identity = { origin: "https://app.test", session: "session-a", user: "alice" };
   const refreshIdentity = vi.fn(async () => {});
   const open = (clock: Pick<DateConstructor, "now"> = Date) => loadUtsClass("utils/im/localMediaCache.uts", `({
+    peekSavedAvatar: typeof peekSavedAvatar == "function" ? peekSavedAvatar : null,
     readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
     recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
     peekLocalChatAvatar: typeof peekLocalChatAvatar == 'function' ? peekLocalChatAvatar : null,
@@ -185,6 +186,22 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("同源各格式头像首次�
   expect(paths[0]).toMatch(/\.svg$/);
   cache = h.open();
   const signed = urls.map(url => url + (url.includes("?") ? "&" : "?") + "ak=next");
+  // 全新进程先打开智联录或二级页面，无需消息页预热。
+  const getApiBaseUrl = () => h.identity.origin;
+  const widths = loadUtsClass("utils/im/imageWidthVariant.uts", "({ imageWidthVariant, IMAGE_AVATAR_WIDTH })", { getApiBaseUrl }, platform);
+  const avatars = loadUtsClass("utils/imAvatarDisplay.uts", "({ cachedImAvatar, initialImAvatarSource, resolveImAvatarDisplay })", {
+    ...scope, ...widths, peekSavedAvatar: cache.peekSavedAvatar, getLocalMediaCacheRevision: () => 0,
+    getImSessionStamp: () => h.identity.session, isBundledStaticPath: () => false,
+    isRemoteSvgUrl: (url: string) => url.split("?")[0].endsWith(".svg"), resolveDisplayImageUrl: resolve,
+  }, platform);
+  for (const [index, url] of signed.entries()) {
+    const raw = url.replace("?w=192&", "?");
+    expect(avatars.cachedImAvatar(raw)).toBe(paths[index]);
+    expect(avatars.initialImAvatarSource(raw, 92)).toBe(paths[index]);
+    expect(await avatars.resolveImAvatarDisplay(raw, 120)).toBe(paths[index]);
+  }
+  expect(avatars.cachedImAvatar(urls[0], 448)).toBe("");
+  expect(avatars.cachedImAvatar(urls[0] + "&token=unknown")).toBe("");
   const list = cache.readLocalAvatarPaths(signed, "alice");
   for (const [index, url] of signed.entries()) {
     expect(list.get(url)).toBe(paths[index]);

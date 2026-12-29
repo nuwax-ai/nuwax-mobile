@@ -1,0 +1,192 @@
+import { expect, it, vi } from "vitest";
+import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
+import { loadUtsClass } from "./runtimeHarness";
+import { chatTimelineImports } from "./chatTimelineHarness";
+
+const platforms = ["APP-ANDROID", "APP-IOS", "APP-HARMONY"];
+
+it.each(platforms)("%s 上方媒体增高、缩小只补实际差值，下方变化、重复通知及用户接管不滚动", platform => {
+  const writes: number[] = [];
+  let scroll = 500;
+  let growth = 0;
+  const write = (pos: number) => { scroll = pos; writes.push(pos); };
+  const body = {
+    getBoundingClientRect: () => ({ top: 80, height: 600 }),
+    get scrollTop() { return scroll; }, set scrollTop(pos: number) { write(pos); },
+    scroller: { scrollTo: ({ yOffset }: { yOffset: number }) => write(yOffset) },
+    getAndroidView: () => ({ getScrollY: () => scroll * 3, scrollTo: (_x: number, pos: number) => write(pos / 3) }),
+  };
+  const nodes = new Map<string, unknown>([
+    ["im-chat-body", body],
+    ["chat-window-origin", { getBoundingClientRect: () => ({ top: 80 - scroll }) }],
+    ["msg-image", { getBoundingClientRect: () => ({ top: 80 + 360 - scroll, height: 200 + growth }) }],
+    ["msg-text", { getBoundingClientRect: () => ({ top: 80 + 560 + growth - scroll, height: 88 }) }],
+  ]);
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+    uni: { getElementById: (id: string) => nodes.get(id),
+      getWindowInfo: () => ({ windowWidth: 390, windowHeight: 800, pixelRatio: 3 }) },
+  }, platform);
+  const t = new Timeline({ session: { isChatActive: () => true } });
+  const rows = ["image", "text"].map(msgId => Object.assign(new ImMsgRow(), { msgId }));
+  t.messages.value = rows;
+  t.chatRowOffsets.replace([200, 88]);
+  t.chatRowIndices.set("image", 0);
+  t.chatRowIndices.set("text", 1);
+  t.chatRows = { value: { entries: rows.map((message, index) => ({ index, message })) } };
+  t.chatLastScrollTop = scroll;
+  t.chatWindowCompact = false;
+  t.entryFollowLatest = false;
+  t.listSettled.value = true;
+  t.scheduleChatWindowMeasure = vi.fn();
+  const original = (Number.prototype as any).toInt;
+  try {
+    (Number.prototype as any).toInt = function () { return Math.trunc(this); };
+    t.measureChatWindow();
+    growth = 136;
+    t.handleChatContentResize();
+    t.handleChatContentResize();
+    expect(writes).toEqual([636]);
+    growth = 80;
+    t.handleChatContentResize();
+    expect(scroll).toBe(580);
+    // 原生列表已对齐，不能二次补偿。
+    growth += 60; scroll += 60;
+    t.handleChatContentResize();
+    t.chatScrolling.value = true; growth += 64;
+    t.handleChatContentResize();
+    t.chatScrolling.value = false;
+    t.shouldPullHistoryFromTop();
+    t.handleChatContentResize();
+    expect(writes).toEqual([636, 580]);
+    t.measureChatWindow();
+    t.historyLock.value = true;
+    growth += 50;
+    t.handleChatContentResize();
+    expect(writes).toHaveLength(2);
+  } finally {
+    if (original == null) delete (Number.prototype as any).toInt;
+    else (Number.prototype as any).toInt = original;
+  }
+});
+
+it("重进时只复用同账号、宽度、字体、版本匹配的已加载卡片，替换消息或切换账号不能复用", () => {
+  let owner = "a", font = 16;
+  const disk = new Map<string, unknown>();
+  const Layout = loadUtsClass("pages/message/components/chat-view-runtime/chat-card-layouts.uts", "ChatCardLayouts", {
+    getCurrentLanguage: () => "zh", uni: { getWindowInfo: () => ({ pixelRatio: 2 }) },
+    UTSHarmony: { getUIAbilityContext: () => ({ config: { fontSizeScale: font } }) },
+    getImSessionStamp: () => owner,
+    saveChatSnapshot: (_kind: string, id: string, data: unknown) => disk.set(owner + id, data),
+    readChatSnapshot: (_kind: string, id: string) => disk.get(owner + id),
+  }, "APP-HARMONY");
+  const row = Object.assign(new ImMsgRow(), { msgId: "12", msgType: "vote", dataCard: { dataId: "3" } });
+  const cache = new Layout();
+  cache.prepare("room", 260);
+  cache.record(row, 190); cache.flush();
+  expect(disk.size).toBe(0);
+  row.cardLayoutReady = true;
+  cache.record(row, 314); cache.flush();
+  const restored = (width = 260) => {
+    const fresh = new Layout();
+    fresh.prepare("room", width); fresh.restore(row);
+    return row.cardPlaceholderHeight;
+  };
+  expect(restored()).toBe(314);
+  expect(restored(190)).toBe(0);
+  font = 19; expect(restored()).toBe(0);
+  font = 16; row.revisionAt++; expect(restored()).toBe(0);
+  row.revisionAt--; row.dataCard.dataId = "4"; expect(restored()).toBe(0);
+  row.dataCard.dataId = "3";
+  cache.record(row, 324);
+  owner = "b"; cache.flush();
+  expect(restored()).toBe(0);
+});
+
+it("日程在途预取由挂载组件接管，旧账号或无权响应不能写入展示快照", async () => {
+  let session = "a", resolve!: (r: unknown) => void;
+  const save = vi.fn();
+  const api = vi.fn(() => new Promise(done => { resolve = done; }));
+  const { warmChatCalendar, takeCalendarPrefetch } = loadUtsClass("utils/im/chatCalendarPrefetch.uts",
+    "({ warmChatCalendar, takeCalendarPrefetch })", {
+      getImSessionStamp: () => session, ensureMyUserIdReady: async () => {}, validateImVoteId: () => true,
+      apiCalendarDetail: api, CalendarIdReq: class {}, readChatSnapshot: () => null, saveChatSnapshot: save,
+      apiResData: (res: any) => res.data, isApiSuccess: (res: any) => res.ok,
+    });
+  const response = { ok: true, data: { id: "42" } };
+  const next = () => warmChatCalendar("42", () => true);
+  const first = next(); await Promise.resolve();
+  const claimed = takeCalendarPrefetch("42");
+  resolve(response); await first; expect(await claimed).toBe(response);
+  expect(api).toHaveBeenCalledTimes(1);
+  const second = next(); await Promise.resolve(); session = "b";
+  resolve(response); await second;
+  const third = next(); await Promise.resolve();
+  resolve({ ...response, ok: false }); await third;
+  expect(save).not.toHaveBeenCalled();
+  const fourth = next(); await Promise.resolve();
+  resolve(response); await fourth;
+  expect(save).toHaveBeenCalledWith("calendar", "42", response.data);
+});
+
+it("鸿蒙上翻只给新补入的屏外行临时留位，停稳后按自然高度排版", () => {
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    UTSJSONObject: class {}, setTimeout: vi.fn(() => 1),
+  }, "APP-HARMONY");
+  const t = new Timeline({
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "" },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+  });
+  t.messages.value = Array.from({ length: 120 }, (_, index) =>
+    Object.assign(new ImMsgRow(), { msgId: String(index + 1), bodyText: "内容" }));
+  t.syncChatWindowRows();
+  t.listSettled.value = true;
+  t.entryFollowLatest = false;
+  t.chatLastScrollTop = t.chatRowOffsets.at(70);
+  t.updateChatWindow();
+  const start = t.chatRenderWindow.value.start;
+  t.chatScrolling.value = true;
+  t.chatScrollDirection = -1;
+  t.chatLastScrollTop = t.chatRowOffsets.at(start - 2);
+  t.updateChatWindow();
+  const reserved = () => t.chatRows.value.entries.filter((e: any) => e.message && e.spacerStyle.minHeight);
+  expect(reserved().length).toBeGreaterThan(0);
+  expect(reserved().every((e: any) => e.index < start - 2 && !e.spacerStyle.height)).toBe(true);
+  t.chatScrolling.value = false;
+  expect(reserved()).toEqual([]);
+});
+
+it("三星只保护当前可见视频，在位置变化前装好绘制守卫，下一次触摸立即释放", () => {
+  const release = vi.fn();
+  const pin = vi.fn(() => release);
+  const box = { top: 376, height: 182 };
+  const row = Object.assign(new ImMsgRow(), { msgId: "438" });
+  const body = { getBoundingClientRect: () => ({ top: 100, height: 640 }) };
+  const node = { getBoundingClientRect: () => box };
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), pinChatBottomBeforeDraw: pin,
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => id === "im-chat-body" ? body : node },
+  }, "APP-ANDROID");
+  const t = new Timeline({ session: { isChatActive: () => true } });
+  t.listSettled.value = true;
+  t.chatRowBindingOf = (target: unknown) => target === row ? 1 : 0;
+  t.keepVisibleVideoTop(row);
+  t.entryFollowLatest = false;
+  t.chatScrolling.value = true;
+  t.keepVisibleVideoTop(row);
+  t.chatScrolling.value = false;
+  t.keepVisibleVideoTop(new ImMsgRow());
+  expect(pin).not.toHaveBeenCalled();
+  t.keepVisibleVideoTop(row);
+  t.keepVisibleVideoTop(row);
+  expect(pin).toHaveBeenCalledTimes(1);
+  expect(pin).toHaveBeenCalledWith("im-chat-body", "msg-438", expect.any(Function), expect.any(Function), true, false, 276);
+  t.shouldPullHistoryFromTop();
+  expect(release).toHaveBeenCalledTimes(1);
+  box.top = -50;
+  t.keepVisibleVideoTop(row);
+  expect(pin).toHaveBeenCalledTimes(1);
+});

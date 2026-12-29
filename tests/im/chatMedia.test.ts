@@ -1360,3 +1360,49 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 贴底进入九图消息�
   media.restoreCachedChatWindowRow(row, {start:0, end:1});
   expect(bound().every(Boolean)).toBe(true);
 });
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 向历史方向多预取，边界不重复，停稳才读本地尺寸且不覆盖已有尺寸", platform => {
+  const ref = <T>(value: T) => ({ value });
+  const probe = vi.fn();
+  const save = vi.fn();
+  const Media = loadChatMedia({
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
+    uni: { getImageInfo: probe }, peekLocalChatImage: (url: string) => "/files/nuwax-media/" + url.split("/").pop(),
+    peekLocalChatImageSize: () => null, rememberLocalChatImageSize: save,
+  }, platform);
+  const rows = Array.from({ length: 22 }, (_, i) => Object.assign(new ImMsgRow(), { msgId: String(i) }));
+  rows[8].imageUrl = "/api/f/s3/8.jpg";
+  rows[9].imageAtts = [Object.assign(new ImMsgAtt(), { url: "/api/f/s3/9.jpg" })];
+  rows[7].imageUrl = "/api/f/s3/7.jpg"; rows[7].imageNaturalWidth = 80; rows[7].imageNaturalHeight = 60;
+  const range = { start: 10, end: 12 };
+  const timeline = {
+    historyDiagnostics: { listInstance: "test" }, chatScrolling: ref(true), chatRenderProtected: ref(false),
+    messages: ref(rows), chatRenderWindow: ref(range), mediaDirection: -1,
+    chatRowIndices: new Map(rows.map((r, i) => [r.msgId, i])), refreshOffscreenMediaHeight: vi.fn(),
+  };
+  const media = new Media({ session: { isChatActive: () => true, isChatCurrent: () => true, convId: ref("c") }, timeline });
+  for (const direction of [1, -1]) {
+    timeline.mediaDirection = direction;
+    const order = Array.from({ length: 20 }, (_, i) => media.adjacentMediaIndex(range, 22, i));
+    expect(order.slice(0, 3)).toEqual(direction === -1 ? [9, 8, 12] : [12, 13, 9]);
+    expect(new Set(order)).toEqual(new Set(rows.map((_r, i) => i).filter(i => i < 10 || i >= 12)));
+  }
+  media.measureAdjacentPicture();
+  expect(probe).not.toHaveBeenCalled();
+  timeline.chatScrolling.value = false;
+  media.measureAdjacentPicture();
+  const first = probe.mock.calls[0][0];
+  expect(first.src).toContain("/nuwax-media/9.jpg");
+  first.success({ width: 180, height: 420 }); first.complete();
+  expect(rows[9].imageAtts[0]).toMatchObject({ width: 180, height: 420 });
+  expect(save).toHaveBeenCalledOnce();
+  const second = probe.mock.calls[1][0];
+  const previous = rows[8];
+  rows[8] = new ImMsgRow();
+  second.success({ width: 100, height: 100 }); second.complete();
+  expect(previous.imageNaturalHeight).toBe(0);
+  expect(rows[8].imageNaturalWidth).toBe(0);
+  expect(probe).toHaveBeenCalledTimes(2);
+  expect(timeline.refreshOffscreenMediaHeight).toHaveBeenCalledOnce();
+});

@@ -1017,7 +1017,7 @@ it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('%s 仅为有效待办和日�
   const { timeline } = firstPageFixture(platform);
   for (const msgType of ['todo', 'schedule']) {
     const row = Object.assign(new ImMsgRow(), { msgType, dataCard: { dataId: '123' } });
-    expect(timeline.estimateChatRowHeight(row, 0)).toBe(platform === 'APP-IOS' ? 70 : 148 + 18 + 23 + 34);
+    expect(timeline.estimateChatRowHeight(row, 0)).toBe(148 + 18 + 23 + 34);
     row.revoked = true;
     expect(timeline.estimateChatRowHeight(row, 0)).toBe(70);
     row.revoked = false;
@@ -2655,4 +2655,32 @@ it("鸿蒙缓存进群在 scrollTop 滞后时仍用当前列表实测位置确�
   } finally {
     vi.useRealTimers();
   }
+});
+it('鸿蒙连续上翻两次都保留重叠行的占位，停稳后恢复自然高度', () => {
+  const { timeline: t } = firstPageFixture('APP-HARMONY', 600);
+  t.messages.value = Array.from({ length: 100 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i + 1), msgType: 'text', bodyText: '历史消息', status: 1,
+  }));
+  t.syncChatWindowRows();
+  t.listSettled.value = true;
+  t.entryFollowLatest = false;
+  t.chatViewport = 600;
+  t.chatScrolling.value = true;
+  t.chatScrollDirection = -1;
+  t.chatLastScrollTop = t.chatRowOffsets.at(80);
+  t.updateChatWindow(true);
+  const reserved = () => t.chatRows.value.entries
+    .filter((e: any) => e.message != null && e.spacerStyle.minHeight != null)
+    .map((e: any) => e.message.msgId);
+  const move = () => {
+    t.chatLastScrollTop = t.chatRowOffsets.at(t.chatRenderWindow.value.start);
+    t.updateChatWindow();
+  };
+  move();
+  const first = reserved();
+  expect(first.length).toBeGreaterThan(0);
+  move();
+  expect(reserved()).toContain(first[0]);
+  t.chatScrolling.value = false;
+  expect(reserved()).toEqual([]);
 });

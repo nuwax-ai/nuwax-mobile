@@ -238,3 +238,25 @@ it('不是 Android 时没有原生通道，返回 null', () => {
   const pin = loadUtsClass("utils/im/imPrependAnchor.uts", "pinChatBottomBeforeDraw", {}, 'APP-IOS');
   expect(pin('body', 'end', () => true)).toBeNull();
 });
+
+it("安卓竖屏视频取帧改变父容器位置时，在绘制前恢复任意行顶，触摸后停止", () => {
+  const f = pinFixture(3);
+  f.view.scrollTo(0, 3504);
+  let reading = true;
+  const release = f.pin("body", "end", () => reading, null, true, false, 330);
+  expect(release).not.toBeNull();
+  // 父容器已滚动，原有内容偏移没变。只按屏幕坐标恢复一次。
+  f.view.scrollTo(0, 4014);
+  expect(f.draw()).toBe(false);
+  expect(f.scrollY).toBe(3504);
+  expect(f.draw()).toBe(true);
+  f.reflow(64);
+  expect(f.draw()).toBe(false);
+  expect(f.scrollY).toBe(3696);
+  reading = false;
+  f.reflow(120);
+  expect(f.draw()).toBe(true);
+  expect(f.scrollY).toBe(3696);
+  release?.();
+  expect(f.observer.removeOnPreDrawListener).toHaveBeenCalledTimes(1);
+});

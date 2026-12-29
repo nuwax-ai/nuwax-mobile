@@ -1,6 +1,7 @@
 // #ifdef APP
 import { openChatVideoOverlay } from "@/utils/chatVideoControl.uts";
 // #endif
+import { warmChatCalendar } from "@/utils/im/chatCalendarPrefetch";
 import { acquireImVoteCard, ImVoteCardState } from "@/utils/im/imVoteCardState";
 import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
 import { createImWorkSampler } from "@/utils/diagnostics/imWork";
@@ -40,7 +41,7 @@ import { cacheChatAvatar } from "@/utils/im/androidChatAvatar";
 // #endif
 import { cacheTallChatImage } from "@/utils/im/chatTallImage";
 import { forgetLocalChatPreview, peekLocalChatAvatar, peekLocalChatPreview, rememberLocalChatPreview } from "@/utils/im/localMediaCache";
-import { CHAT_TALL_VARIANT, flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, rememberLocalChatImageSize, peekLocalVideoAspect, peekLocalVideoCover, peekLocalVideoDuration, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
+import { CHAT_TALL_VARIANT, flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalChatImageSize, rememberLocalChatImageSize, peekLocalVideoAspect, peekLocalVideoCover, peekLocalVideoDuration, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { getApiBaseUrl } from "@/constants/config";
@@ -823,6 +824,16 @@ export class ChatMedia {
   private adjacentMediaIndex(range: ImRowWindow, length: number, step: number): number {
     // 一侧到达列表边缘，剩余名额留给另一侧，总数不随方向增加。
     const after = Math.max(0, length - range.end);
+    // 有明确方向时按 2:1 分配，不额外扩窗，任一边耗尽后把余量交给另一边。
+    const direction = this.view.timeline.mediaDirection;
+    if (direction == -1 || direction == 1) {
+      const first = direction < 0 ? range.start : after;
+      const second = direction < 0 ? after : range.start;
+      const used = Math.min(first, Math.max(step - second, step - Math.floor(step / 3)));
+      const prefer = used < first && (step % 3 != 2 || step - used >= second);
+      const distance = prefer ? used : step - used;
+      return prefer == (direction < 0) ? range.start - 1 - distance : range.end + distance;
+    }
     const pairs = Math.min(range.start, after);
     if (step >= pairs * 2) {
       const offset = step - pairs;
@@ -883,6 +894,9 @@ export class ChatMedia {
         // #ifdef APP-IOS
         // 同屏的旧视频可能直到取帧后才有比例。等 JS 收到 resize 再贴底会露出数帧被截的末条。
         if (this.view.timeline.canPinVideoBottom()) preserveVideoBottom("im-chat-body");
+        // #endif
+        // #ifdef APP-ANDROID
+        if (this.view.timeline.entryUserTouched && !this.view.timeline.entryFollowLatest) this.view.timeline.keepVisibleVideoTop(row);
         // #endif
         row.videoAspect = known.aspect;
         changed = true;
@@ -955,6 +969,12 @@ export class ChatMedia {
           }
         }
         this.videoCovers.set(url, cover);
+        if (cover.aspect > 0 && target.videoAspect <= 0 && target.videoUrl == url && !target.revoked &&
+            !this.view.timeline.chatScrolling.value && this.chatMediaRowIsCurrent(target) && !this.chatMediaRowInWindow(target)) {
+          target.videoAspect = cover.aspect;
+          this.videoFrameAspects.set(target.msgId, cover.aspect);
+          this.view.timeline.refreshOffscreenMediaHeight(target);
+        }
         this.pruneTemporaryVideoCovers();
       }
     }).finally((): void => {
@@ -1509,6 +1529,7 @@ export class ChatMedia {
   // 最多持有一个靠近窗口的投票引用，实际挂载时复用详情和在途请求。
   private aheadVote: ImVoteCardState | null = null;
   private aheadVoteId = "";
+  private aheadCalendarId = "";
 
   private warmVote(id: string): void {
     if (this.aheadVoteId == id) return;
@@ -1522,6 +1543,10 @@ export class ChatMedia {
 
   releaseChatImages(): void {
     this.warmVote("");
+    this.aheadCalendarId = "";
+    this.dimensionAttempts.clear();
+    this.pendingDimensions = [];
+    this.chatPicturePrefetchAttempts.clear();
     this.pendingPictureErrors = [];
     this.chatWindowMediaEpoch++;
     this.chatImageGeneration++;
@@ -2107,24 +2132,35 @@ export class ChatMedia {
       if (this.chatImageWorkers == 0) this.prefetchChatPictures(true);
       return;
     }
+    const dimensions = this.pendingDimensions;
+    this.pendingDimensions = [];
+    for (let i = 0; i < dimensions.length; i++) dimensions[i]();
     this.resumePictureErrors();
     const range = this.view.timeline.chatRenderWindow.value;
     const rows = this.view.timeline.messages.value;
     const workerLimit = this.view.timeline.chatRenderProtected.value ? 1 : this.CHAT_IMAGE_WORKERS;
     let voteId = "";
+    let calendarId = "";
     if (!this.view.timeline.chatRenderProtected.value) {
       for (let n = 0; n < this.CHAT_WINDOW_PREFETCH_ROWS; n++) {
         const i = this.adjacentMediaIndex(range, rows.length, n);
         if (i < 0 || i >= rows.length) continue;
         const row = rows[i];
         const card = row.dataCard;
-        if (card != null && card.kind == "vote" && !row.revoked && row.historyReservedHeight <= 0) {
-          voteId = card.dataId;
-          break;
-        }
+        if (card == null || row.revoked || row.historyReservedHeight > 0 || row.local) continue;
+        if (card.kind == "vote" && voteId.length == 0) voteId = card.dataId;
+        if ((row.msgType == "schedule" || row.msgType == "todo") && calendarId.length == 0) calendarId = card.dataId;
+        if (calendarId.length > 0 && voteId.length > 0) break;
       }
     }
     this.warmVote(voteId);
+    if (calendarId != this.aheadCalendarId) {
+      this.aheadCalendarId = calendarId;
+      const generation = this.chatImageGeneration;
+      if (calendarId.length > 0) void warmChatCalendar(calendarId, (): boolean =>
+        generation == this.chatImageGeneration && this.aheadCalendarId == calendarId && this.view.session.isChatActive() &&
+        !this.view.timeline.chatScrolling.value && !this.view.timeline.chatRenderProtected.value);
+    }
     for (let i = range.end - 1; i >= range.start; i--) {
       if (i >= rows.length) continue;
       // A row may already be prepared while its avatar waited for the pressure queue.
@@ -2150,6 +2186,7 @@ export class ChatMedia {
     const range = timeline.chatRenderWindow.value;
     const rows = timeline.messages.value;
     const count = moving ? range.end - range.start : this.CHAT_WINDOW_PREFETCH_ROWS;
+    if (!moving) this.measureAdjacentPicture();
     let pending = "";
     let pendingEdge = 0;
     let targetIndex = -1;
@@ -2192,6 +2229,92 @@ export class ChatMedia {
         this.chatPicturePrefetchBusy = false;
         this.prefetchChatPictures();
       });
+    // #endif
+  }
+
+  private readonly dimensionAttempts = new Set<string>();
+  private dimensionBusy = false;
+  private pendingDimensions: Array<() => void> = [];
+
+  // 手势进行中允许图片显示，但把会改变气泡高度的回填合并到停稳后的媒体刷新。
+  private publishPictureSize(row: ImMsgRow, att: ImMsgAtt | null, width: number, height: number): void {
+    const url = att != null ? att.url : row.imageUrl;
+    const apply = (): void => {
+      if (row.revoked || row.historyReservedHeight > 0) return;
+      if (att == null) {
+        if (url != row.imageUrl || (row.imageNaturalWidth > 0 && row.imageNaturalHeight > 0)) return;
+        row.imageNaturalWidth = width;
+        row.imageNaturalHeight = height;
+      } else {
+        if (url != att.url || (att.width > 0 && att.height > 0)) return;
+        att.width = width;
+        att.height = height;
+      }
+    };
+    // #ifdef APP
+    if (!row.local && this.view.timeline.chatScrolling.value) {
+      if (this.pendingDimensions.length >= 64) this.pendingDimensions.splice(0, 1);
+      this.pendingDimensions.push((): void => {
+        if (this.chatMediaRowIsCurrent(row)) apply();
+      });
+      return;
+    }
+    // #endif
+    apply();
+  }
+
+  // 对已落盘、无尺寸的老图串行取元数据。只读本地正图，不把裁剪预览图当作原始比例。
+  private measureAdjacentPicture(): void {
+    // #ifdef APP
+    const timeline = this.view.timeline;
+    if (this.dimensionBusy || !this.view.session.isChatActive() ||
+        timeline.chatScrolling.value || timeline.chatRenderProtected.value) return;
+    const rows = timeline.messages.value;
+    const range = timeline.chatRenderWindow.value;
+    for (let n = 0; n < this.CHAT_WINDOW_PREFETCH_ROWS; n++) {
+      const index = this.adjacentMediaIndex(range, rows.length, n);
+      if (index < 0 || index >= rows.length) continue;
+      const row = rows[index];
+      if (row.revoked || row.local || row.historyReservedHeight > 0) continue;
+      for (let a = -1; a < row.imageAtts.length; a++) {
+        const att = a < 0 ? null : row.imageAtts[a];
+        if (att != null ? att.width > 0 && att.height > 0 : row.imageNaturalWidth > 0 && row.imageNaturalHeight > 0) continue;
+        const url = att != null ? att.url : row.imageUrl;
+        if (url.length == 0 || isRemoteSvgUrl(url)) continue;
+        const key = imageWidthVariant(url, IMAGE_CHAT_WIDTH);
+        const path = peekLocalChatImage(key, this.view.session.convId.value);
+        if (path.indexOf("/nuwax-media/") < 0 || path.startsWith("http")) continue;
+        const size = peekLocalChatImageSize(key);
+        if (size != null) {
+          this.publishPictureSize(row, att, size[0], size[1]);
+          timeline.refreshOffscreenMediaHeight(row);
+          continue;
+        }
+        if (this.dimensionAttempts.has(key)) continue;
+        if (this.dimensionAttempts.size >= 256) this.dimensionAttempts.clear();
+        this.dimensionAttempts.add(key);
+        this.dimensionBusy = true;
+        const generation = this.chatImageGeneration;
+        const stamp = getImSessionStamp();
+        uni.getImageInfo({
+          src: path,
+          success: (info) => {
+            if (generation != this.chatImageGeneration || stamp != getImSessionStamp() ||
+                !(info.width > 0 && info.height > 0) || !this.chatMediaRowIsCurrent(row) ||
+                peekLocalChatImage(key, this.view.session.convId.value) != path) return;
+            rememberLocalChatImageSize(key, info.width, info.height);
+            if (!this.view.session.isChatActive() || row.revoked || (att != null ? att.url : row.imageUrl) != url) return;
+            this.publishPictureSize(row, att, info.width, info.height);
+            timeline.refreshOffscreenMediaHeight(row);
+          },
+          complete: (_result) => {
+            this.dimensionBusy = false;
+            if (generation == this.chatImageGeneration) this.measureAdjacentPicture();
+          },
+        });
+        return;
+      }
+    }
     // #endif
   }
 
@@ -3096,8 +3219,7 @@ export class ChatMedia {
     const preview = this.chatPreviewPaths.has(shown);
     // #endif
     this.backfillPictureNaturalSize(msg.imageNaturalWidth, msg.imageNaturalHeight, eventValue, (w: number, h: number): void => {
-      msg.imageNaturalWidth = w;
-      msg.imageNaturalHeight = h;
+      this.publishPictureSize(msg, null, w, h);
       // #ifdef APP
       if (!preview && !msg.local && this.view.session.isChatCurrent()) {
         rememberLocalChatImageSize(imageWidthVariant(this.chatMediaOrigins.get(msg.imageUrl) ?? msg.imageUrl, IMAGE_CHAT_WIDTH), w, h);
@@ -3124,8 +3246,7 @@ export class ChatMedia {
     const preview = this.chatPreviewPaths.has(shown);
     // #endif
     this.backfillPictureNaturalSize(att.width, att.height, eventValue, (w: number, h: number): void => {
-      att.width = w;
-      att.height = h;
+      this.publishPictureSize(msg, att, w, h);
       // #ifdef APP
       if (!preview && !msg.local && this.view.session.isChatCurrent()) {
         rememberLocalChatImageSize(imageWidthVariant(this.chatMediaOrigins.get(att.url) ?? att.url, IMAGE_CHAT_WIDTH), w, h);

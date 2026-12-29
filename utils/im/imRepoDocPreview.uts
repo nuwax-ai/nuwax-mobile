@@ -25,47 +25,53 @@ export class ImRepoDocLink {
   owner: string = "";
   permissionKey: string = "";
   inaccessible: boolean = false;
-  // 只用于占位布局；文档内容仍需本次权限确认后才能展示。
+  // 仅无可用预览时显示骨架，后台复核不改变已展示的内容和高度。
   resolving: boolean = false;
   compactPlaceholder: boolean = false;
 }
 
-// 仅保留短摘要。权限、标题、所有者以本次接口为准，不持有消息行或组件。
-class RepoExcerpt {
+// 同一登录会话的展示快照，不落盘、不作为打开文档或执行操作的授权凭据。
+class RepoCardSnapshot {
   id: string = "";
-  text: string = "";
+  editedAt: string = "";
+  modified: string = "";
+  card: ImRepoDocPreview = new ImRepoDocPreview();
   at: number = 0;
 }
-const excerpts = new Map<string, RepoExcerpt>();
-let excerptSession = "";
+const snapshots = new Map<string, RepoCardSnapshot>();
+let snapshotSession = "";
 
-function recentExcerpt(slug: string, stamp: string): RepoExcerpt | null {
-  if (stamp.length == 0 || stamp != excerptSession) return null;
-  const hit = excerpts.get(slug);
-  if (hit == null || Date.now() - hit.at >= 300000) return null;
+function recentCard(slug: string, stamp: string): RepoCardSnapshot | null {
+  if (stamp.length == 0 || stamp != snapshotSession) return null;
+  const hit = snapshots.get(slug);
+  if (hit == null) return null;
+  const age = Date.now() - hit.at;
+  if (age < 0 || age >= 300000) {
+    snapshots.delete(slug);
+    return null;
+  }
   return hit;
 }
 
 /** 仅在占位结束或可见内容变化时才通知 Android 重建卡片。 */
 export function applyImRepoDocPreview(link: ImRepoDocLink, preview: ImRepoDocPreview | null): boolean {
-  if (!link.resolving && (preview == null || (link.title == preview.title &&
-      link.iconFileName == preview.iconFileName && link.excerpt == preview.excerpt &&
-      link.owner == preview.owner && link.permissionKey == preview.permissionKey &&
-      link.inaccessible == preview.inaccessible))) return false;
-  if (preview != null) {
-    link.iconFileName = preview.iconFileName;
-    link.excerpt = preview.excerpt;
-    link.owner = preview.owner;
-    link.permissionKey = preview.permissionKey;
-    link.title = preview.title;
-    link.inaccessible = preview.inaccessible;
-  }
+  // 验权失败也必须撤掉已展示的快照，退回原链接。
+  const next = preview ?? new ImRepoDocPreview();
+  if (!link.resolving && link.title == next.title && link.iconFileName == next.iconFileName &&
+      link.excerpt == next.excerpt && link.owner == next.owner &&
+      link.permissionKey == next.permissionKey && link.inaccessible == next.inaccessible) return false;
+  link.iconFileName = next.iconFileName;
+  link.excerpt = next.excerpt;
+  link.owner = next.owner;
+  link.permissionKey = next.permissionKey;
+  link.title = next.title;
+  link.inaccessible = next.inaccessible;
   link.resolving = false;
   return true;
 }
 
 /** 仅收整条都是本站资料链接的消息。保留不同查询参数和锚点指向的原链接。 */
-export function parseImRepoDocLinks(text: string, requestOrigin: string, sessionStamp: string = ""): ImRepoDocLink[] {
+export function parseImRepoDocLinks(text: string, requestOrigin: string, sessionStamp: string = "", showCached: boolean = false): ImRepoDocLink[] {
   const empty: ImRepoDocLink[] = [];
   if (text.indexOf(REPO_DOC_PATH_PREFIX) < 0) return empty;
   const origin = requestOrigin.toLowerCase();
@@ -90,8 +96,11 @@ export function parseImRepoDocLinks(text: string, requestOrigin: string, session
     link.raw = raw;
     link.slug = slug;
     link.resolving = true;
-    const cached = recentExcerpt(slug, sessionStamp);
-    link.compactPlaceholder = cached != null && cached.text.length > 0 && cached.text.length <= 12;
+    const cached = recentCard(slug, sessionStamp);
+    if (cached != null) {
+      link.compactPlaceholder = cached.card.excerpt.length > 0 && cached.card.excerpt.length <= 12;
+      if (showCached) applyImRepoDocPreview(link, cached.card);
+    }
     links.push(link);
   }
   return links;
@@ -141,7 +150,7 @@ function resultObject(raw: any | null): UTSJSONObject | null {
 
 type PreviewHandler = (preview: ImRepoDocPreview | null) => void;
 
-async function fetchImRepoDocPreview(slug: string, stamp: string, onCached: PreviewHandler | null): Promise<ImRepoDocPreview | null> {
+async function fetchImRepoDocPreview(slug: string, stamp: string, onValidated: PreviewHandler | null): Promise<ImRepoDocPreview | null> {
   const response = await apiRepoPageBySlug(slug, "", true, true);
   if (!isApiSuccess(response)) return null;
   const data = resultObject(apiResData<any>(response));
@@ -173,26 +182,39 @@ async function fetchImRepoDocPreview(slug: string, stamp: string, onCached: Prev
     : access != null && access["commentable"] == true ? "Mobile.ImDocCard.comment"
     : "Mobile.ImDocCard.view";
   preview.iconFileName = iconFileNameFor(pageType, sourceExt);
-  if (pageType.toLowerCase() == "folder" || stamp != excerptSession) return preview;
-  const cached = recentExcerpt(slug, stamp);
-  if (cached != null && cached.id != id) excerpts.delete(slug);
-  if (cached != null && cached.id == id && onCached != null) {
-    preview.excerpt = cached.text;
-    onCached(preview);
+  if (pageType.toLowerCase() == "folder" || stamp != snapshotSession) return preview;
+  const editedAt = typeof data["editedAt"] == "string" ? `${data["editedAt"]}`.trim() : "";
+  const modified = typeof data["modified"] == "string" ? `${data["modified"]}`.trim() : "";
+  const cached = recentCard(slug, stamp);
+  // 短链已改指，立即用新标题替换旧卡，不能等第二个接口返回。
+  if (cached != null && cached.id != id) {
+    snapshots.delete(slug);
+    if (onValidated != null) onValidated(preview);
+  }
+  if (cached != null && cached.id == id) {
+    preview.excerpt = cached.card.excerpt;
+    // 缺少编辑时间时仍静默刷新。复用不延长缓存期限，避免一直读到旧摘要。
+    if (editedAt.length > 0 && cached.editedAt == editedAt && cached.modified == modified && cached.card.title == title) {
+      cached.card = preview;
+      return preview;
+    }
+    if (onValidated != null) onValidated(preview);
   }
   try {
     const reply = await apiRepoPageMarkdownPreview(id);
     const body = isApiSuccess(reply) ? resultObject(apiResData<any>(reply)) : null;
     const markdown = body != null ? body["markdown"] : null;
-    if (typeof markdown == "string" && stamp == excerptSession) {
+    if (typeof markdown == "string" && stamp == snapshotSession) {
       preview.excerpt = formatImRepoDocExcerpt(`${markdown}`, title);
       if (stamp.length == 0) return preview;
-      const entry = new RepoExcerpt();
+      const entry = new RepoCardSnapshot();
       entry.id = id;
-      entry.text = preview.excerpt;
+      entry.editedAt = editedAt;
+      entry.modified = modified;
+      entry.card = preview;
       entry.at = Date.now();
-      if (excerpts.size >= 32 && !excerpts.has(slug)) excerpts.clear();
-      excerpts.set(slug, entry);
+      if (snapshots.size >= 32 && !snapshots.has(slug)) snapshots.clear();
+      snapshots.set(slug, entry);
     }
   } catch (_error) {
     // 只读摘要不可用时仍可展示已确认权限的文档标题。
@@ -200,24 +222,47 @@ async function fetchImRepoDocPreview(slug: string, stamp: string, onCached: Prev
   return preview;
 }
 
-// 同一登录会话合并在途请求，重进仍需校验权限和文档 ID。
-const inFlight = new Map<string, Promise<ImRepoDocPreview | null>>();
+// 同一文档可能出现在多条消息中，所有行都要及时收到改指或权限变化后的预览。
+class PendingRepoDoc {
+  readonly result: Promise<ImRepoDocPreview | null>;
+  private listeners: PreviewHandler[] = [];
+  private validated: ImRepoDocPreview | null = null;
 
-export function loadImRepoDocPreview(slug: string, sessionStamp: string, onCached: PreviewHandler | null = null): Promise<ImRepoDocPreview | null> {
-  if (excerptSession != sessionStamp) {
-    excerpts.clear();
-    excerptSession = sessionStamp;
+  constructor(slug: string, stamp: string) {
+    this.result = fetchImRepoDocPreview(slug, stamp, (card: ImRepoDocPreview | null): void => {
+      this.validated = card;
+      for (let i = 0; i < this.listeners.length; i++) this.listeners[i](card);
+      this.listeners = [];
+    }).catch((_error: any | null): ImRepoDocPreview | null => null);
+  }
+
+  subscribe(handler: PreviewHandler | null): void {
+    if (handler == null) return;
+    if (this.validated != null) handler(this.validated);
+    else this.listeners.push(handler);
+  }
+}
+const inFlight = new Map<string, PendingRepoDoc>();
+
+export function loadImRepoDocPreview(slug: string, sessionStamp: string, onValidated: PreviewHandler | null = null): Promise<ImRepoDocPreview | null> {
+  if (snapshotSession != sessionStamp) {
+    snapshots.clear();
+    snapshotSession = sessionStamp;
   }
   const key = sessionStamp + "|" + slug;
   const pending = inFlight.get(key);
-  if (pending != null) return pending;
-  const request = fetchImRepoDocPreview(slug, sessionStamp, onCached).catch((_error: any | null): ImRepoDocPreview | null => null);
+  if (pending != null) {
+    pending.subscribe(onValidated);
+    return pending.result;
+  }
+  const request = new PendingRepoDoc(slug, sessionStamp);
+  request.subscribe(onValidated);
   inFlight.set(key, request);
-  request.then((result: ImRepoDocPreview | null): void => {
+  request.result.then((result: ImRepoDocPreview | null): void => {
     inFlight.delete(key);
-    if (sessionStamp == excerptSession && (result == null || result.inaccessible || result.iconFileName.length == 0)) {
-      excerpts.delete(slug);
+    if (sessionStamp == snapshotSession && (result == null || result.inaccessible || result.iconFileName.length == 0)) {
+      snapshots.delete(slug);
     }
   });
-  return request;
+  return request.result;
 }

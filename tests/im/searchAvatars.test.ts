@@ -45,7 +45,8 @@ it.each(platforms)("borrows the mounted list's hits and pending work without rel
   expect(s.release).not.toHaveBeenCalled();
   expect(s.download).not.toHaveBeenCalled();
   expect(s.cached).not.toHaveBeenCalled();
-  expect(s.lib.showFirstListAvatar("/user/nuwax-media/image.jpg")).toBe(platform !== "APP-HARMONY");
+  expect(s.lib.showFirstListAvatar("/user/nuwax-media/image.jpg")).toBe(true);
+  expect(s.lib.showFirstListAvatar("https://app.test/api/user/avatar/1/v1")).toBe(false);
   s.list.dispose();
   expect(s.lib.currentListAvatars()).toBeNull();
 });

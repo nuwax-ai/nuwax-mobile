@@ -465,14 +465,17 @@ it("iOS 翻页与窗口同时定位，保留正文屏内偏移，不再二次补
   const uni = { ...chatTimelineImports.uni, getElementById: (id: string) =>
     id === "im-chat-body" ? body : id === "content-msg-10" ? content : null };
   const preserveImPrependAnchor = loadUtsClass("utils/im/imPrependAnchor.uts", "preserveImPrependAnchor", { uni }, "APP-IOS");
+  const preserveIosChatPosition = vi.fn();
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
-    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), preserveImPrependAnchor, uni,
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), preserveImPrependAnchor, preserveIosChatPosition, uni,
   }, "APP-IOS");
   const t = new Timeline({ session: { isChatActive: () => true }, presentation: { dividerTimeOf: () => "" } });
   t.updateChatWindow = vi.fn();
   t.chatRowsOrigin = 42;
+  t.entryUserTouched = true;
   t.historyLock.value = true;
   const after = t.engagePrependAnchor("msg-10");
+  expect(preserveIosChatPosition).toHaveBeenCalledWith(body, content);
   t.chatRowIndices.set("10", 2);
   t.chatRowOffsets.replace([500, 600, 120]);
   after();
@@ -616,4 +619,26 @@ it("鸿蒙前插后连续上滑不取消排版补偿，waitNativeRender 执行�
   boxes.get("content-msg-10")!.top += 400;
   timers[0]();
   expect(t.resumeScrollTop.value).toBe(1084);
+});
+
+it.each([true, false])("iOS 触顶等旧窗口提交后再插入，等待时离页=%s", async hidden => {
+  const { timeline: t, session, preserve } = fixture("APP-IOS", older);
+  t.listSettled.value = true;
+  t.entryUserTouched = true;
+  t.chatScrolling.value = true;
+  const pending = t.handleLoadOlder();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(t.historyLock.value).toBe(true);
+  expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
+  expect(preserve).not.toHaveBeenCalled();
+  if (hidden) {
+    t.suspendHistoryForHide();
+    session.pageVisible = false;
+  }
+  await vi.advanceTimersByTimeAsync(32);
+  await pending;
+  expect(t.messages.value.map(row => row.msgId)).toEqual(hidden ? ["10"] : ["9", "10"]);
+  expect(preserve).toHaveBeenCalledTimes(hidden ? 0 : 1);
+  if (!hidden) preserve.mock.calls[0][2]("stable");
+  expect(t.historyLock.value).toBe(false);
 });

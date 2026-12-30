@@ -10,7 +10,7 @@
 | 会议与通话 | [权限与兼容](engineering/im-meeting-permissions-and-compat.md) · [整屏共享](engineering/meeting-whole-screen-sharing.md) · [邀请响铃](engineering/meeting-invite-offline-ring.md) · [VoIP 生命周期](engineering/voip-call-lifecycle.md) · [真机记录](engineering/voip-acceptance.md) |
 | 智能体会话 | [Agent 组件](integration/agent_integration_guide.md) · [离线 H5](engineering/offline-h5-container.md) · [流式请求](integration/SSE-Implementation-Guide.md) · [OpenUI](integration/openui-mobile-integration.md) · [Markdown 验收](integration/markdown-acceptance.md) |
 | 登录与支付 | [图形验证码](mobile-image-captcha.md) · [H5 统一登录](integration/mobile-h5-idp-login.md) · [原生支付](integration/app-native-pay-integration.md) |
-| 打包发布 | [本地打包](engineering/local-packaging-flow.md) · [基座分发](engineering/custom-base-distribution-s3.md) · [离线 SDK](engineering/offline-sdk-distribution-s3.md) · [APK 发布](engineering/android-apk-distribution-s3.md) · [发版清单](engineering/pre-release-checklist.md) |
+| 打包发布 | [本地打包](engineering/local-packaging-flow.md) · [基座分发](engineering/custom-base-distribution-s3.md) · [离线 SDK](engineering/offline-sdk-distribution-s3.md) · [APK 发布](engineering/android-apk-distribution-s3.md) · [APK 来源与对比](engineering/apk-origin-and-static-compare.md) · [发版清单](engineering/pre-release-checklist.md) |
 | 桌搭配网 | [基座](engineering/esp-provisioning-local-base.md) · [BLE 固件](ble/esp32s3-ble-firmware-handoff.md) · [云端绑定](ble/esp32s3-ble-vox-config-handoff.md) |
 
 `legal/` 含构建输入。`i18n-platform-default-import.csv` 和 `.json` 是 `scripts/i18n-export-defaults.mjs` 的固定导出路径。请保留这些文件的位置。

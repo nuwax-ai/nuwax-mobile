@@ -1,0 +1,154 @@
+import { expect, it, vi } from "vitest";
+import { localMediaResourceKey } from "../../utils/im/localMediaIndex.uts";
+import { loadUtsClass } from "./runtimeHarness";
+
+const platforms = ["APP-ANDROID", "APP-IOS", "APP-HARMONY"];
+const fallback = "/static/assets/avatar.png";
+
+function fixture(platform: string) {
+  let session = "session-a";
+  let base = "https://app.test";
+  let mine: { userId: string; displayName: string; avatar: string } | null = null;
+  const store = new Map<string, string>();
+  const files = new Map<string, string>();
+  const user = (avatar: string) => ({ id: 42, avatar, phone: "private-phone", nickName: "private-name" });
+  const apiUserInfo = vi.fn(async (): Promise<unknown> => null);
+  const download = vi.fn(async (url: string) => {
+    const path = "/data/avatar-" + files.size;
+    files.set(localMediaResourceKey(url, base), path);
+    return path;
+  });
+  function boot() {
+    const getApiBaseUrl = () => base;
+    const imageWidthVariant = loadUtsClass("utils/im/imageWidthVariant.uts", "imageWidthVariant", { getApiBaseUrl }, platform);
+    const cache = {
+      getImSessionStamp: () => "epoch|" + session, getApiBaseUrl, localMediaResourceKey, imageWidthVariant, IMAGE_AVATAR_WIDTH: 192,
+      isBundledStaticPath: (url: string) => url.startsWith("/static/"), resolveBundledStaticUrl: (url: string) => url,
+      peekSavedAvatar: (url: string) => files.get(localMediaResourceKey(url, base)) ?? "",
+      getLocalMediaCacheRevision: () => 0, resolveDisplayImageUrl: download,
+      isRemoteSvgUrl: (url: string) => url.split("?")[0].endsWith(".svg"), isAuthProtectedFileUrl: () => false,
+      resolveAuthProtectedFileFetchUrl: (url: string) => base + url,
+    };
+    const display = loadUtsClass("utils/imAvatarDisplay.uts", "({ initialImAvatarSource, cachedImAvatar, resolveImAvatarDisplay })", cache, platform);
+    return loadUtsClass("hooks/useMyProfile.uts", "useMyProfile", {
+      ...cache, ...display, getPersistentAuthSessionId: () => session,
+      getCachedMyInfo: () => mine,
+      setCachedMyInfo: (userId: string, displayName: string, avatar: string) => { mine = { userId, displayName, avatar }; },
+      readStorageString: (k: string) => store.get(k) ?? "",
+      uni: { setStorageSync: (k: string, v: string) => store.set(k, v), removeStorageSync: (k: string) => store.delete(k) },
+      ref: (value: unknown) => ({ value }), onUnmounted: () => {},
+      UserInfo: class { constructor(data: object) { Object.assign(this, data); } },
+      apiUserInfo, apiResCode: () => 200, apiResData: (res: unknown) => res, SUCCESS_CODE: 200,
+    }, platform);
+  }
+  return { boot, files, store, apiUserInfo, user, download,
+    login: (id: string) => { session = id; mine = null; }, origin: (url: string) => { base = url; },
+    prime: (avatar: string) => { mine = { userId: "42", displayName: "user", avatar }; } };
+}
+
+it.each(platforms)("%s 我的页和账号管理可在重启后的资料请求之前展示本地头像，换签不重下", async platform => {
+  for (const path of ["/api/f/s3/icon/me.svg", "/api/f/s3/me.png", "/api/user/avatar/current"]) {
+    const f = fixture(platform);
+    const initial = f.boot()(fallback);
+    expect(initial.currentAvatar.value).toBe("");
+    f.apiUserInfo.mockResolvedValueOnce(JSON.stringify(f.user("https://app.test" + path + "?ak=secret")));
+    await initial.fetchUserInfo();
+    expect(initial.currentAvatar.value).toBe("/data/avatar-0");
+    expect(f.download).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify([...f.store])).not.toMatch(/secret|private-|https:\/\/app.test\/api/);
+    f.login("session-a");
+    const reentry = f.boot()(fallback);
+    expect(reentry.currentAvatar.value).toBe("/data/avatar-0");
+    expect(reentry.userInfo.value).toBeNull();
+    expect(f.apiUserInfo).toHaveBeenCalledTimes(1);
+    f.apiUserInfo.mockResolvedValueOnce(f.user(path + "?ak=changed"));
+    await reentry.fetchUserInfo();
+    expect(reentry.currentAvatar.value).toBe("/data/avatar-0");
+    expect(f.download).toHaveBeenCalledTimes(1);
+  }
+});
+
+it.each(platforms)("%s 首次打开复用聊天已加载的头像，切服务、切账号和文件丢失不复用旧图", async platform => {
+  const f = fixture(platform);
+  const avatar = "/api/f/s3/me.svg";
+  f.prime(avatar);
+  f.files.set(avatar + "?w=192", "/data/local.svg");
+  const page = f.boot()(fallback);
+  expect(page.currentAvatar.value).toBe("/data/local.svg");
+  f.apiUserInfo.mockResolvedValueOnce(f.user(avatar));
+  await page.fetchUserInfo();
+  f.login("session-a");
+  f.origin("https://other.test");
+  expect(f.boot()(fallback).currentAvatar.value).toBe("");
+  f.origin("https://app.test");
+  f.login("session-b");
+  page.restoreProfile();
+  expect(page.currentAvatar.value).toBe("");
+  expect(page.userInfo.value).toBeNull();
+  expect(f.boot()(fallback).currentAvatar.value).toBe("");
+  f.login("session-a");
+  f.files.clear();
+  expect(f.boot()(fallback).currentAvatar.value).toBe("");
+  expect(f.download).not.toHaveBeenCalled();
+});
+
+it("成功换图后，返回我的页不会被另一个页面的旧资料回包或空回包覆盖", async () => {
+  const f = fixture("APP-HARMONY");
+  const open = f.boot();
+  const mine = open(fallback);
+  const account = open(fallback);
+  let finish!: (value: unknown) => void;
+  f.apiUserInfo.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const pending = mine.fetchUserInfo();
+  await account.handleAvatarUpdated("/api/f/s3/new.png");
+  finish(f.user("/api/f/s3/old.png"));
+  await pending;
+  mine.restoreProfile();
+  await mine.fetchUserInfo();
+  expect(mine.currentAvatar.value).toBe("/data/avatar-0");
+  expect(f.download).toHaveBeenCalledTimes(1);
+  f.apiUserInfo.mockResolvedValueOnce(f.user(""));
+  await mine.fetchUserInfo();
+  expect(mine.currentAvatar.value).toBe(fallback);
+  expect(f.boot()(fallback).currentAvatar.value).not.toBe("/data/avatar-0");
+});
+
+it("换号后丢弃旧会话下载结果，不持久化外站或含未知签名的地址", async () => {
+  const f = fixture("APP-IOS");
+  const page = f.boot()(fallback);
+  let finish!: (value: string) => void;
+  f.download.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const pending = page.handleAvatarUpdated("/api/f/s3/old.png");
+  f.login("session-b");
+  page.restoreProfile();
+  finish("/data/old.png");
+  await pending;
+  expect(page.currentAvatar.value).toBe("");
+  expect(f.boot()(fallback).currentAvatar.value).toBe("");
+  await page.handleAvatarUpdated("https://other.test/api/f/s3/x.png?ak=secret");
+  await page.handleAvatarUpdated("/api/f/s3/x.png?token=secret");
+  expect(JSON.stringify([...f.store])).not.toMatch(/secret|other.test|x.png/);
+});
+
+it("切换账号时丢弃进行中的资料请求，不用旧头像刷新新账号的索引", async () => {
+  const f = fixture("APP-ANDROID");
+  const page = f.boot()(fallback);
+  f.apiUserInfo.mockResolvedValueOnce(f.user("/api/f/s3/prior.svg"));
+  const pending = page.fetchUserInfo();
+  f.login("session-new");
+  await pending;
+  expect(page.userInfo.value).toBeNull();
+  expect(f.store.size).toBe(0);
+  expect(f.download).not.toHaveBeenCalled();
+});
+
+it("换图后不再使用已删除的头像，内置头像重启后直接展示", async () => {
+  const f = fixture("APP-HARMONY");
+  const page = f.boot()(fallback);
+  await page.handleAvatarUpdated("/api/f/s3/old.png");
+  const asset = "/static/images/bot-avatars/mine.svg";
+  await page.handleAvatarUpdated(asset);
+  expect(f.boot()(fallback).currentAvatar.value).toBe(asset);
+  f.login("");
+  expect(f.boot()(fallback).currentAvatar.value).toBe("");
+});

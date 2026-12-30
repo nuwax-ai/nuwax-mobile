@@ -1,0 +1,156 @@
+import { ref, onUnmounted, type Ref } from "vue";
+import { apiUserInfo } from "@/servers/account";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import { UserInfo } from "@/types/interfaces/login";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+// #ifdef APP
+import { getApiBaseUrl } from "@/constants/config";
+import { getPersistentAuthSessionId } from "@/utils/authSessionIdentity";
+import { readStorageString } from "@/utils/readStorageString";
+import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
+import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+import { peekSavedAvatar } from "@/utils/im/localMediaCache";
+import { imageWidthVariant, IMAGE_AVATAR_WIDTH } from "@/utils/im/imageWidthVariant";
+
+// 只保存本人头像的资源键。文件、有效性与账号隔离仍由消息列表的头像索引负责。
+const MY_AVATAR_KEY = "IM_MY_AVATAR_V1";
+
+function avatarOwner(): string {
+  const id = getPersistentAuthSessionId();
+  if (!id.startsWith("session-") || id.includes("|")) return "";
+  return id + "|" + getApiBaseUrl() + "|";
+}
+
+function avatarResource(raw: string): string {
+  if (raw.startsWith("/static/") && !raw.includes("?") && !raw.includes("#") && !raw.includes("..")) return raw;
+  return localMediaResourceKey(raw, getApiBaseUrl());
+}
+
+function rememberAvatar(raw: string): void {
+  const info = getCachedMyInfo();
+  if (info != null && info.avatar != raw) setCachedMyInfo(info.userId, info.displayName, raw);
+  const owner = avatarOwner();
+  if (owner.length == 0) return;
+  const resource = avatarResource(raw);
+  const previous = readStorageString(MY_AVATAR_KEY);
+  try {
+    if (resource.length == 0) {
+      if (previous.length > 0) uni.removeStorageSync(MY_AVATAR_KEY);
+    } else if (previous != owner + resource) {
+      uni.setStorageSync(MY_AVATAR_KEY, owner + resource);
+    }
+  } catch (_error) { /* 存储不可用不影响本次展示。 */ }
+}
+// #endif
+
+/** 首帧只读本地，不能把去掉签名的索引键当成图片下载地址。 */
+function localAvatar(): string {
+  // #ifdef APP
+  const owner = avatarOwner();
+  if (owner.length == 0) return "";
+  const info = getCachedMyInfo();
+  let raw = "";
+  if (info != null) {
+    raw = info.avatar;
+  } else {
+    const saved = readStorageString(MY_AVATAR_KEY);
+    if (!saved.startsWith(owner)) return "";
+    raw = saved.substring(owner.length);
+  }
+  const resource = avatarResource(raw);
+  if (resource.length == 0 || resource.startsWith("/static/")) return resource;
+  return peekSavedAvatar(imageWidthVariant(resource, IMAGE_AVATAR_WIDTH));
+  // #endif
+  // #ifndef APP
+  return "";
+  // #endif
+}
+
+// 安卓的用户资料可能以 JSON 字符串返回，不能直接强转 UTSJSONObject。
+function readUserInfo(data: any | null): UserInfo | null {
+  if (data == null) return null;
+  const json = typeof data == "string" ? `${data}`.trim() : (JSON.stringify(data) ?? "");
+  if (!json.startsWith("{")) return null;
+  const parsed = JSON.parse<UTSJSONObject>(json);
+  if (parsed == null || parsed["id"] == null) return null;
+  return new UserInfo(parsed);
+}
+
+export type MyProfile = {
+  userInfo: Ref<UserInfo | null>;
+  currentAvatar: Ref<string>;
+  restoreProfile: () => void;
+  clearProfile: () => void;
+  fetchUserInfo: () => Promise<void>;
+  handleAvatarUpdated: (avatar: string) => Promise<void>;
+};
+
+// 两个页面可能同时在栈内。换图成功后，不接受上传前发出的旧资料请求。
+let uploadRevision = 0;
+
+export function useMyProfile(defaultAvatar: string): MyProfile {
+  const userInfo = ref<UserInfo | null>(null);
+  const currentAvatar = ref<string>(localAvatar());
+  let session = getImSessionStamp();
+  let revision = 0;
+
+  function clearProfile(): void {
+    revision++;
+    userInfo.value = null;
+    currentAvatar.value = "";
+    session = getImSessionStamp();
+  }
+
+  function restoreProfile(): void {
+    if (session != getImSessionStamp()) clearProfile();
+    const local = localAvatar();
+    if (local.length > 0) currentAvatar.value = local;
+  }
+
+  async function applyAvatar(raw: string): Promise<void> {
+    const seq = ++revision;
+    const upload = uploadRevision;
+    // #ifdef APP
+    rememberAvatar(raw);
+    // #endif
+    if (raw.length == 0) {
+      currentAvatar.value = defaultAvatar;
+      return;
+    }
+    const resolved = await resolveImAvatarDisplay(raw, 120);
+    if (seq != revision || upload != uploadRevision || session != getImSessionStamp()) return;
+    currentAvatar.value = resolved.length > 0 ? resolved : defaultAvatar;
+  }
+
+  async function handleAvatarUpdated(avatar: string): Promise<void> {
+    if (session != getImSessionStamp()) return;
+    uploadRevision++;
+    const info = userInfo.value;
+    if (info != null) info.avatar = avatar;
+    await applyAvatar(avatar);
+  }
+
+  async function fetchUserInfo(): Promise<void> {
+    if (session != getImSessionStamp()) clearProfile();
+    const seq = ++revision;
+    const upload = uploadRevision;
+    try {
+      const res = await apiUserInfo();
+      if (seq != revision || upload != uploadRevision || session != getImSessionStamp()) return;
+      if (res == null || apiResCode(res) != SUCCESS_CODE) return;
+      const info = readUserInfo(apiResData<any>(res));
+      if (info == null) return;
+      userInfo.value = info;
+      await applyAvatar(info.avatar);
+    } catch (_error) { /* 资料刷新失败时保留当前账号已展示的头像。 */ }
+  }
+
+  onUnmounted((): void => { revision++; });
+  return {
+    userInfo: userInfo, currentAvatar: currentAvatar,
+    restoreProfile: restoreProfile, clearProfile: clearProfile,
+    fetchUserInfo: fetchUserInfo, handleAvatarUpdated: handleAvatarUpdated,
+  };
+}

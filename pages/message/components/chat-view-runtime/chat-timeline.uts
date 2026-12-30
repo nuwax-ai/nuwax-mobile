@@ -33,6 +33,9 @@ import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImMsgDetail } from "@/servers/im";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import { mergeAgentStatusItems, parseAgentStatusDetail } from "@/utils/im/imAgentStatus";
+// #ifdef APP-IOS
+import { preserveIosChatPosition } from "@/uni_modules/nuwax-ios-gestures";
+// #endif
 import { pinChatBottomBeforeDraw, preserveImPrependAnchor, forceScrollToElement } from "@/utils/im/imPrependAnchor";
 import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
 import { noteImLocalSeq } from "@/utils/im/imSeqWatermarks";
@@ -65,6 +68,10 @@ export class ChatWindowEntry {
 }
 
 export class ChatWindowView {
+  // #ifdef APP-IOS
+  leadingGap = 0;
+  trailingGap = 0;
+  // #endif
   count: number = 0;
   entries: ChatWindowEntry[] = [];
 }
@@ -139,6 +146,7 @@ export class ChatTimeline {
   // #ifdef APP-IOS
   private rapidChatScroll = false;
   private tailBuffered = false;
+  entryMediaPending = false;
   // #endif
   readonly resumeScrollTop = ref<number>(0);
   private resumeRowId = "";
@@ -321,6 +329,13 @@ export class ChatTimeline {
     const count = this.historyGaps.renderCount();
     state.count = rows.length;
     const range = this.chatRenderWindow.value;
+    // #ifdef APP-IOS
+    // 使用本次渲染的占位高度，不能用下一次滚动预测的行号。独立播放的离窗视频不扩大连续窗口。
+    if (range.start < range.end && range.end <= count) {
+      state.leadingGap = this.chatRowOffsets.at(range.start);
+      state.trailingGap = this.chatRowOffsets.at(count) - this.chatRowOffsets.at(range.end);
+    }
+    // #endif
     const indices: number[] = [];
     for (let i = range.start; i < Math.min(range.end, count); i++) {
       if (rows[i].historyReservedHeight <= 0) indices.push(i);
@@ -543,6 +558,13 @@ export class ChatTimeline {
     }
     this.listSettled.value = true;
     this.flushEntryRecord();
+    // #ifdef APP-IOS
+    if (this.entryMediaPending) {
+      this.entryMediaPending = false;
+      // 后台预热须让出首屏绘制。若这期间又进入定位，refreshChatWindowMedia 会重新挂起。
+      this.view.session.scheduleChatUiTimeout((): void => { this.view.media.refreshChatWindowMedia(); }, 64);
+    }
+    // #endif
   }
 
   private flushEntryRecord(): void {
@@ -1091,6 +1113,16 @@ export class ChatTimeline {
       const measured = this.chatMeasuredHeights.get(row.msgId);
       if (measured != null) remaining -= measured;
       else if (!row.revoked && row.msgType != "system") {
+        // #ifdef APP-IOS
+        // 混排消息的图片和正文均占高度。只计图片或把折叠长文当成四行会把屏外重行一起挂上。
+        if (row.bodyText.length >= 72 && (row.msgType == "text" || row.msgType == "rich_text") &&
+            row.repoDocLinks.length == 0 && !row.hasOrderedSegments && row.linkAtts.length == 0 &&
+            row.videoUrl.length == 0 && row.dataCard == null) {
+          const estimate = this.chatRowOffsets.at(start + 1) - this.chatRowOffsets.at(start);
+          remaining -= Math.max(110, estimate * 0.82);
+          continue;
+        }
+        // #endif
         // 独立视频复用已按封面比例计算的行高，不再把所有竖屏视频当作最矮的横屏视频。
         if (row.videoUrl.length > 0 && (row.msgType == "video" || row.msgType == "file")) {
           remaining -= this.chatRowOffsets.at(start + 1) - this.chatRowOffsets.at(start);
@@ -1260,8 +1292,13 @@ export class ChatTimeline {
     // #ifdef APP
     // 40 条混合消息可能跨十几屏。用户接管后使用历史页相同的有界窗口，
     // 避免一次快划逐渐挂满整页卡片。小会话、未读和显式定位保留原有规则。
-    if (firstPage && this.heavyChatEntry && this.listSettled.value && this.entryUserTouched &&
-        !anchoring && !this.historyLock.value && !this.unreadViewportRead && !this.unreadLocating &&
+    let limitFirstPage = this.heavyChatEntry && !this.historyLock.value;
+    // #ifdef APP-IOS
+    // 触顶请求会先打开翻页锁。锁内也要沿用滚动窗口，不能把刚卸载的整页重新挂回来。
+    limitFirstPage = this.heavyChatEntry || (this.historyLock.value && count > 20);
+    // #endif
+    if (firstPage && limitFirstPage && this.listSettled.value && this.entryUserTouched &&
+        !anchoring && !this.unreadViewportRead && !this.unreadLocating &&
         !this.jumpLocating && this.pendingJumpId.length == 0) firstPage = false;
     // #endif
     let tail = false;
@@ -1316,6 +1353,9 @@ export class ChatTimeline {
     let guardReversal = false;
     // #ifdef APP-IOS
     guardReversal = this.rapidChatScroll && !this.historyLock.value && !anchoring && !this.chatRenderProtected.value;
+    // 停稳后保留短距离折返所需的相邻行，不马上裁回上下各四分之一屏。
+    if (!firstPage && !anchoring && !this.chatRenderProtected.value && this.entryUserTouched &&
+        !this.historyLock.value && this.listSettled.value) compact = false;
     // #endif
     let next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction, null, guardReversal)
       : new ImRowWindow(start, count, this.chatRowOffsets.at(start), 0);
@@ -1517,6 +1557,15 @@ export class ChatTimeline {
     this.historyGestureUntil = allowScroll && this.listSettled.value && !this.historyLock.value ? Date.now() + this.HISTORY_GESTURE_MS : 0;
     // #endif
     this.chatWindowAnchorUntil = 0;
+    // #ifdef APP-IOS
+    // 确认用户接管后让原生手势控制列表，撤销上一轮贴底目标。搜索、未读和翻页定位保留。
+    if (allowScroll && this.listSettled.value && !this.historyLock.value && !this.unreadLocating &&
+        !this.unreadViewportRead && !this.jumpLocating && this.pendingJumpId.length == 0 &&
+        this.scrollAnchor.value == "chat-bottom") {
+      this.cancelSettle();
+      this.scrollAnchor.value = "";
+    }
+    // #endif
     // #ifdef APP-HARMONY
     // 首屏已经揭开后，用户开始拖动时撤销上一轮原生定位和待执行的二次定位。
     // 只清滚动目标，保留未读分隔线和翻页过程中的正文锚点。
@@ -2638,6 +2687,12 @@ export class ChatTimeline {
     // 上一页的校正回调必须在本次加锁前结束，避免旧回调误解新锁。
     this.releasePrependAnchor();
     this.historyLock.value = true;
+    // #ifdef APP-IOS
+    // 触顶时还可能有上一拍的反向余量。请求返回前先确保顶部有实际消息。
+    if (this.chatLastScrollTop <= this.chatRowsOrigin + 50 && this.chatRenderWindow.value.start > 0) {
+      this.updateChatWindow(true);
+    }
+    // #endif
     if (this.historyLockCapTimer != 0) clearTimeout(this.historyLockCapTimer);
     this.historyLockCapTimer = setTimeout((): void => {
       this.historyLockCapTimer = 0;
@@ -2852,6 +2907,15 @@ export class ChatTimeline {
     // #endif
     // 已消耗到安全余量时当次补行，不再额外等 16ms。普通移动仍合并更新和空洞预取。
     const window = this.chatRenderWindow.value;
+    // #ifdef APP-IOS
+    // 前插时以已核实的锚点为准，原生定位及内容高度异步到达。旧窗口的 scroll
+    // 通知不能在定位完成前把正文换成新页的顶部占位。
+    if (this.historyLock.value && this.cancelPrependAnchor != null && !this.jumpLocating &&
+        !this.unreadLocating && this.chatWindowAnchor.startsWith("msg-")) {
+      if (this.chatScrollIdleTimer == 0) this.waitForChatScrollSettle(160);
+      return;
+    }
+    // #endif
     if (window.end > window.start && !this.chatRowOffsets.coversViewport(window,
         Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin), this.chatViewport,
         this.chatRenderProtected.value ? 0 : this.chatScrollDirection)) {
@@ -3180,12 +3244,16 @@ export class ChatTimeline {
           if (viewport.height > 0 && rect.height > 0 && top < viewport.height && top + rect.height > 0) {
             this.cancelPrependAnchor = preserveImPrependAnchor("im-chat-body", targetId, anchorDone, true);
             if (this.cancelPrependAnchor != null) {
+              // 使用本轮已核对的消息正文，不从复用槽位的顺序推断阅读位置。
+              if (this.entryUserTouched) preserveIosChatPosition(body, target);
               const revision = this.prependRevision;
               return (): void => {
                 const index = this.chatRowIndices.get(anchorId.substring(4));
                 if (revision != this.prependRevision || index == null || !this.historyLock.value) return;
                 const divider = targetId != anchorId && this.view.presentation.dividerTimeOf(index).length > 0 ? 34 : 0;
                 const offset = Math.max(0, this.chatRowsOrigin + this.chatRowOffsets.at(index) + divider - top);
+                // 旧页的滚动通知可能已发出，但新页不能再按旧坐标裁掉正文锚点。
+                this.chatLastScrollTop = offset;
                 this.resumeScrollTop.value = this.resumeScrollTop.value == offset ? offset + 1 : offset;
               };
             }
@@ -3277,8 +3345,18 @@ export class ChatTimeline {
     }
     let recordCount = 0;
     if (dataObj != null) {
-      this.hasMore.value = readBool(dataObj, "hasMore");
       const recordsRaw = dataObj["records"];
+      // #ifdef APP-IOS
+      // 预取可在触顶同一拍命中。让这一拍的顶部消息先提交，否则读到的是前一窗口的空占位。
+      if (beforeSeq > 0 && preserveAnchor.length > 0 && recordsRaw != null && (recordsRaw as UTSJSONObject[]).length > 0 &&
+          this.historyLock.value && this.entryUserTouched && this.chatScrolling.value && !this.jumpLocating && !this.unreadLocating) {
+        await new Promise<void>((resolve, _reject) => {
+          nextTick((): void => { setTimeout((): void => { resolve(); }, 16); });
+        });
+        if (!current()) return;
+      }
+      // #endif
+      this.hasMore.value = readBool(dataObj, "hasMore");
       if (recordsRaw != null) {
         const records = recordsRaw as UTSJSONObject[];
         recordCount = records.length;

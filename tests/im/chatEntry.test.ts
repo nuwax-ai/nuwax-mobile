@@ -2787,3 +2787,86 @@ it('鸿蒙连续上翻两次都保留重叠行的占位，停稳后恢复自然�
   t.chatScrolling.value = false;
   expect(reserved()).toEqual([]);
 });
+
+it.each([true, false])('iOS 长文首屏按实际折行估高，减少屏外挂载并覆盖最后一屏（缓存 %s）', cached => {
+  const { timeline: t, restore } = firstPageFixture('APP-IOS');
+  t.entryFromCache.value = cached;
+  t.messages.value = Array.from({ length: 40 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i), msgType: 'text', bodyText: '范围、日期、验收说明以及长文换行。'.repeat(14),
+  }));
+  t.putChatAnchorInWindow('chat-bottom');
+  const rows = t.chatRows.value;
+  expect(rows.entries.at(-1).message.msgId).toBe('39');
+  expect(t.chatRowOffsets.at(40) - rows.leadingGap).toBeGreaterThanOrEqual(800);
+  expect(restore.mock.calls.length).toBeLessThan(8);
+  expect(rows.trailingGap).toBe(0);
+});
+
+it('iOS 反向滚动时原生边界和本轮实际挂载内容对应，触顶后可继续翻页', () => {
+  const { timeline: t, rows } = firstPageFixture('APP-IOS');
+  t.messages.value = Array.from({ length: 100 }, (_, i) => Object.assign(new ImMsgRow(), rows[i % rows.length], { msgId: String(i) }));
+  t.putChatAnchorInWindow('chat-bottom');
+  t.listSettled.value = true;
+  t.entryUserTouched = true;
+  t.entryFollowLatest = false;
+  t.shouldPullHistoryFromTop();
+  t.chatScrolling.value = true;
+  t.rapidChatScroll = true;
+  for (const pos of [62, 19, 48, 0]) {
+    t.chatScrollDirection = pos === 48 ? 1 : -1;
+    t.chatLastScrollTop = t.chatRowOffsets.at(pos);
+    t.updateChatWindow();
+    const view = t.chatRows.value;
+    const first = view.entries[0], last = view.entries.at(-1);
+    expect(view.leadingGap).toBe(first.message == null ? parseFloat(first.spacerStyle.height) : 0);
+    expect(view.trailingGap).toBe(last.message == null ? parseFloat(last.spacerStyle.height) : 0);
+    expect(view.leadingGap).toBeLessThanOrEqual(t.chatLastScrollTop);
+    expect(t.chatRowOffsets.at(100) - view.trailingGap).toBeGreaterThanOrEqual(t.chatLastScrollTop + 800);
+  }
+  expect(t.shouldPullHistoryFromTop()).toBe(true);
+});
+
+it('iOS 首帧只排一次延后媒体刷新，新定位不会被普通触摸取消', () => {
+  const { timeline: t } = firstPageFixture('APP-IOS');
+  const tasks: (() => void)[] = [];
+  t.view.session.scheduleChatUiTimeout = (cb: () => void) => tasks.push(cb);
+  t.entryMediaPending = true;
+  t.revealChatList('scroll');
+  t.revealChatList('confirm');
+  expect(tasks).toHaveLength(1);
+  expect(t.view.media.refreshChatWindowMedia).not.toHaveBeenCalled();
+  tasks[0]();
+  expect(t.view.media.refreshChatWindowMedia).toHaveBeenCalledTimes(1);
+  t.scrollAnchor.value = 'chat-bottom';
+  t.pendingJumpId = '42';
+  t.shouldPullHistoryFromTop();
+  expect(t.scrollAnchor.value).toBe('chat-bottom');
+  t.pendingJumpId = '';
+  t.shouldPullHistoryFromTop();
+  expect(t.scrollAnchor.value).toBe('');
+});
+
+it('iOS 触顶锁住翻页期间仍保留视口附近的消息，避免重新挂载首批长文和视频', () => {
+  const { timeline: t, rows } = firstPageFixture('APP-IOS');
+  t.messages.value = Array.from({ length: 40 }, (_, i) =>
+    Object.assign(new ImMsgRow(), rows[i % rows.length], { msgId: String(i) }));
+  t.putChatAnchorInWindow('chat-bottom');
+  t.listSettled.value = true;
+  t.entryUserTouched = true;
+  t.entryFollowLatest = false;
+  t.shouldPullHistoryFromTop();
+  t.chatScrolling.value = true;
+  t.chatLastScrollTop = 0;
+  t.engageHistoryLock();
+  try {
+    const head = t.chatRows.value;
+    expect(head.leadingGap).toBe(0);
+    expect(head.entries[0].message.msgId).toBe('0');
+    expect(head.trailingGap).toBeGreaterThan(0);
+    expect(head.entries.filter(e => e.message != null).length).toBeLessThan(16);
+    t.updateChatWindow(true);
+    expect(t.chatRenderWindow.value.end).toBeLessThan(16);
+  } finally {
+    t.releaseHistoryLock('no-anchor');
+  }
+});

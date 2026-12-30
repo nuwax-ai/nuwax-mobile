@@ -161,7 +161,7 @@
   import AddMenuDrawer from "./components/add-menu-drawer.uvue";
   import RowMenuPop from "./components/row-menu-pop.uvue";
   import ImHeaderTabs from "./components/im-header-tabs.uvue";
-  import { ConversationSnapshot, sumConversationBadgeUnread } from "./components/conversation-list-refresh";
+  import { ConversationSnapshot, reconcileConversationRows, sumConversationBadgeUnread } from "./components/conversation-list-refresh";
   import ConvListPane from "./components/conv-list-pane.uvue";
   // #ifdef APP-ANDROID
   import IncomingCallSetupHint from "@/features/voip/components/incoming-call-setup-hint.uvue";
@@ -1687,7 +1687,7 @@
     }, 1500);
   }
 
-  async function refreshLoadedConversationPages(first: RequestResponse<any>, revision: number, silent: boolean = false): Promise<ConversationSnapshot | null> {
+  async function refreshLoadedConversationPages(first: RequestResponse<any>, revision: number, silent: boolean, quiet: boolean): Promise<ConversationSnapshot | null> {
     const snapshot = new ConversationSnapshot();
     let page = first;
     while (true) {
@@ -1700,7 +1700,7 @@
         throw new Error(t("Mobile.Message.loadFailed"));
       }
       if (!snapshot.needsPage(conversationPageDepth, conversations.value, firstVisibleConvIndex)) return snapshot;
-      page = await apiImConversations(snapshot.cursor, CONV_PAGE_SIZE, silent);
+      page = await apiImConversations(snapshot.cursor, CONV_PAGE_SIZE, quiet);
     }
   }
 
@@ -1733,12 +1733,14 @@
       // 「无条件发请求」口径一致；拦了反而会把 Cookie 登录用户踢成登录循环。
     }
     convLoading.value = true;
-    if (!silent) convFailed.value = false;
+    // 已有列表时后台补拉不弹错、不切换失败态。silent 仅控制未读对账的额外限制和重试。
+    const quiet = silent || conversations.value.length > 0;
+    if (!quiet) convFailed.value = false;
     const startedAt = Date.now();
     let refreshResult = "discarded";
     try {
       const dataStartedAt = listDiagnostics.startData();
-      const res = await apiImConversations("", CONV_PAGE_SIZE, silent);
+      const res = await apiImConversations("", CONV_PAGE_SIZE, quiet);
       const dataReceivedAt = listDiagnostics.startData();
       if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
       if (revision != convRevision) {
@@ -1748,26 +1750,28 @@
       if (apiResCode(res) != SUCCESS_CODE) {
         refreshResult = "rejected";
         if (silent) return;
-        convFailed.value = true;
+        if (!quiet) convFailed.value = true;
         scheduleConvLoadRetry();
         scheduleConvSilentRetry();
         return;
       }
       sampleConversationRefresh("commit", conversations.value.length, resolvedIconCache.size, dirtyConvIconRowIds.size);
-      const snapshot = await refreshLoadedConversationPages(res, revision, silent);
+      const snapshot = await refreshLoadedConversationPages(res, revision, silent, quiet);
       if (snapshot == null || messagePageDisposed || messagePageSession != getImSessionStamp()) return;
       if (revision != convRevision) { scheduleConvRefresh(); return; }
-      if ((silent || firstVisibleConvIndex > 0) && !(await waitForConvPageCommitIdle(revision))) {
+      if ((quiet || firstVisibleConvIndex > 0) && !(await waitForConvPageCommitIdle(revision))) {
         if (!silent || revision != convRevision) scheduleConvRefresh();
         return;
       }
       if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
       if (revision != convRevision) { scheduleConvRefresh(); return; }
       const orderedRows = reorderConvRows(mergeDraftConversationRows(snapshot.rows));
-      conversations.value = orderedRows;
+      assignConvFallbacks(orderedRows);
+      if (reconcileConversationRows(conversations.value, orderedRows)) {
+        conversations.value = orderedRows;
+      }
       conversationPageDepth = snapshot.depth;
       nextCursor.value = snapshot.cursor;
-      assignConvFallbacks(conversations.value);
       convHasMore.value = nextCursor.value.length > 0;
       convLoadedBadgeUnread.value = snapshot.hasDuplicateRows ? -1 : sumConversationBadgeUnread(snapshot.rows);
       convLoaded.value = true;
@@ -1784,7 +1788,7 @@
       refreshResult = "refresh_failed";
       if (silent) return;
       convLoading.value = false;
-      convFailed.value = true;
+      if (!quiet) convFailed.value = true;
       scheduleConvLoadRetry();
       scheduleConvSilentRetry();
     } finally {
@@ -1938,9 +1942,11 @@
   /** 「我自己」信息（id/昵称/头像）：myInfoCache 命中零请求（进过聊天页即暖）；
    *  冷启动为空补拉一次 getLoginInfo 并回填缓存。拿到身份后重算会话行标题
    *  （自环会话此前按 peerName 显示平台昵称/兜底「我自己」，需纠正为真实姓名，
-   *  DEV-322 ②；conv-row-item 按对象身份跳过重渲染，必须深克隆换身份）。
+   *  DEV-322 ②；conv-row-item 按对象身份跳过重渲染，只需更换自环行）。
    *  通讯录首行 selfContactRow 已随智联录迁走，这里只保留会话标题口径。 */
   let myInfoEnsureInFlight = false;
+  let lastSelfTitleId = "";
+  let lastSelfTitleName = "";
 
   async function refreshConvTitlesAfterSelfInfo(): Promise<void> {
     if (myInfoEnsureInFlight) return;
@@ -1981,8 +1987,17 @@
         myInfoEnsureInFlight = false;
       }
     }
-    if (userId.length == 0) return;
-    conversations.value = cloneConvRows(conversations.value);
+    if (userId.length == 0 || (userId == lastSelfTitleId && displayName == lastSelfTitleName)) return;
+    lastSelfTitleId = userId;
+    lastSelfTitleName = displayName;
+    const rows = conversations.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].convType != 1 || rows[i].peerUserId != userId) continue;
+      const nextRows = copyConvRows(rows);
+      nextRows[i] = cloneConvRow(rows[i]);
+      conversations.value = nextRows;
+      break;
+    }
   }
 
   /** 群组页大小：服务端 clamp 到 [1,100]，智联录分类单页拉满，免分页 UI（群组数超 100 再补分页）。 */
@@ -4139,6 +4154,45 @@
   /** 300ms 去抖合并 onShow 的异常补拉：正常切 tab 返回时保留已加载会话、分页游标
    *  与已到底状态；仅首拉未完成、失败或列表异常为空时重新请求第一页。 */
   let showRefreshTimer = 0;
+  const SHOW_DEFERRED_TASK_MS = 120;
+  let showDeferredTimer = 0;
+
+  function cancelShowDeferredTasks(): void {
+    if (showDeferredTimer != 0) {
+      clearTimeout(showDeferredTimer);
+      showDeferredTimer = 0;
+    }
+  }
+
+  function scheduleShowDeferredTasks(retryCooledAvatars: boolean): void {
+    cancelShowDeferredTasks();
+    showDeferredTimer = setTimeout((): void => {
+      showDeferredTimer = 0;
+      if (messagePageDisposed || !messagePageVisible.value || isAppInBackground()) return;
+      setCurrentPageNavigationBarTitle();
+      scheduleTabImUnreadBadge();
+      // 重读目标智能体，顺带预取它的会话。ChatView 常驻在 tab-shell 的双屏 Stage。
+      refreshPullEntryAgent();
+      // 通讯录整表刷新只成功一次/会话；失败或上次未登录挡下时，随每次回页重试
+      // 编辑 Bot 后回来需绕过「每会话一次」强制重拉（displayConvName 优先读联系人索引）
+      if (personalAgentContactRefreshOwed) {
+        personalAgentContactRefreshOwed = false;
+        loadContactNames(true);
+      } else {
+        loadContactNames(false);
+      }
+      // 页面隐藏期间收到 IM 事件时，scheduleConvRefresh/refreshConvImmediately 只会
+      // 记下 convRefreshOwed（隐藏页不能改整表），onHide 又会撤掉已武装的 timer。
+      // 回到消息 Tab 后主动消费这笔欠账；快速切走取消定时时欠账仍保留。
+      if (convRefreshOwed) {
+        refreshConvImmediately();
+      }
+      if (retryCooledAvatars) {
+        retryCooledConversationAvatars();
+      }
+      scheduleCurrentConvRowsIcons(conversations.value, convRevision);
+    }, SHOW_DEFERRED_TASK_MS);
+  }
   /** 草稿版本快照（onHide 记录；-1=无快照，回退为现状必重建）。 */
   let draftsVersionAtHide = -1;
   /** 联系人展示名索引版本快照（onHide 记录）：隐藏期间资料页/智联录改备注会
@@ -4212,6 +4266,7 @@
     if (convRefreshTimer != 0) clearTimeout(convRefreshTimer);
     if (iconTableRefreshTimer != 0) clearTimeout(iconTableRefreshTimer);
     if (convIconRowRefreshTimer != 0) clearTimeout(convIconRowRefreshTimer);
+    cancelShowDeferredTasks();
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
     if (locateAnchorTimer != 0) {
       clearTimeout(locateAnchorTimer);
@@ -4251,6 +4306,7 @@
     iconTableRefreshTimer = 0;
     if (convIconRowRefreshTimer != 0) clearTimeout(convIconRowRefreshTimer);
     convIconRowRefreshTimer = 0;
+    cancelShowDeferredTasks();
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
     showRefreshTimer = 0;
     // 手势标记复位（手势不可能跨隐藏期存活；3s 自清之外的兜底）
@@ -4299,31 +4355,12 @@
       }
       conversations.value = cloneConvRows(rows);
     }
-    setCurrentPageNavigationBarTitle();
-    scheduleTabImUnreadBadge();
     // 本端刚读过的会话：read 回包 unreadCleared 本地清行角标（不等 300ms 去抖全量刷新）
     applyPendingConvReadMark();
-    // 重读目标智能体，顺带预取它的会话。ChatView 常驻在 tab-shell 的双屏 Stage。
-    refreshPullEntryAgent();
-    // 通讯录整表刷新只成功一次/会话；失败或上次未登录挡下时，随每次回页重试
-    // 编辑 Bot 后回来需绕过「每会话一次」强制重拉（displayConvName 优先读联系人索引）
-    if (personalAgentContactRefreshOwed) {
-      personalAgentContactRefreshOwed = false;
-      loadContactNames(true);
-    } else {
-      loadContactNames(false);
-    }
-    // 页面隐藏期间收到 IM 事件时，scheduleConvRefresh/refreshConvImmediately 只会
-    // 记下 convRefreshOwed（隐藏页不能改整表），onHide 又会撤掉已武装的 timer。
-    // 回到消息 Tab 后必须主动消费这笔欠账，否则角标已更新但会话列表仍停在旧快照。
-    // 放在首次 onShow 早退之前，覆盖页面首次真正显示前已经收到推送的边界。
-    if (convRefreshOwed) {
-      refreshConvImmediately();
-    }
     if (!hasShownOnce) {
       hasShownOnce = true;
       listDisplayKey = conversationDisplayKey();
-      scheduleCurrentConvRowsIcons(conversations.value, convRevision);
+      scheduleShowDeferredTasks(false);
       // 后台检查更新：不 await，失败也不影响列表加载。只在伙伴页查一次。
       checkPartnerAppUpdate();
       return;
@@ -4350,11 +4387,10 @@
       // 草稿分支已深克隆过（标题同批重求值），这里只补「仅名字变了」的场景
       conversations.value = cloneConvRows(conversations.value);
     }
-    retryCooledConversationAvatars();
     // 头像仍逐行补刷，日期文案在本地日期或语言变更时整表重算。
     scheduleDirtyConvIconRows();
     if (listDisplayKey != conversationDisplayKey()) scheduleIconTableRefresh();
-    scheduleCurrentConvRowsIcons(conversations.value, convRevision);
+    scheduleShowDeferredTasks(true);
     // 失败态也重载：首拉失败（含自动重试耗尽）后切回页面自愈，不必等用户手点
     // 「点击重试」；300ms 去抖合并（快速切走即整组取消，见 scheduleShowRefresh）
     scheduleShowRefresh();

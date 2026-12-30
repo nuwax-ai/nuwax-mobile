@@ -35,7 +35,7 @@
           :groups="myGroups"
           :contacts="contactRowsWithSelf"
           :pinned-user-id="selfContactUserId"
-          :avatar-active="messagePageVisible"
+          :avatar-active="contactAvatarActive"
           :avatar-revision="contactAvatarRevision"
           :friend-count="acceptedContactCount"
           :contact-total="contactTotal"
@@ -242,7 +242,7 @@
     saveImSpacesCache,
   } from "@/utils/im/imListCache";
   // 会话草稿（微信式）：聊天页未发文案，列表摘要行显示「[草稿]xxx」
-  import { chatDraftHasContent, chatDraftRecency, chatDraftsVersion } from "@/utils/im/chatDrafts";
+  import { chatDraftHasContent, chatDraftRecency } from "@/utils/im/chatDrafts";
   import { initImWsClient, stopImWsClient } from "@/utils/im/imWsClient";
   import { isTenantFeatureExplicitlyEnabled } from "@/utils/tenantFeatures";
   import { isWorkCommercialBlockedSync, resolveWorkCommercialBlocked } from "@/utils/workCommercial";
@@ -250,7 +250,7 @@
   import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
   import { isAuthProtectedFileUrl, releaseDisplayImageUrl } from "@/utils/authProtectedFileUrl";
-  import { isAppInBackground } from "@/utils/appLifecycle";
+  import { appBackgroundRevision, appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { CUSTOM_TAB_BAR_ENABLED } from "@/constants/customTabBar.constants";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
@@ -271,6 +271,13 @@
 
   const messagePageSession = getImSessionStamp();
   const messagePageVisible = ref<boolean>(false);
+  // 切 Tab 不翻转每行 avatar-active，避免整屏联系人重渲与 im-buffered-avatar watchEffect 抖动；
+  // 隐藏期不发起新下载与整表替换仍由 messagePageVisible 守卫保证，App 退后台时暂停。
+  const contactAvatarActive = computed<boolean>((): boolean => {
+    const _bg = appBackgroundRevision.value;
+    const _fg = appForegroundRevision.value;
+    return !isAppInBackground() && _bg >= 0 && _fg >= 0;
+  });
   let messagePageDisposed = false;
   let convRevision = 0;
   let convRefreshTimer = 0;
@@ -920,21 +927,19 @@
    * 解析并回填单个头像/图标地址（apply 收可直接绑定给 <image> 的地址）。
    * ★rows 须取自 ref 数组（响应式代理实例），异步写入才会触发渲染刷新（chat.uvue resolveRowMedia 同款）。
    */
-  function resolveIconInto(rawUrl: string, apply: (resolved: string) => void, directoryContact: boolean = false): void {
+  function resolveIconInto(rawUrl: string, apply: (resolved: string) => boolean, directoryContact: boolean = false): void {
     if (rawUrl.length == 0 || failedIconUrls.has(rawUrl)) {
       return;
     }
     const cached = resolvedIconCache.get(rawUrl);
     if (cached != null) {
-      apply(cached);
-      if (directoryContact) markIconBackfill(true);
+      if (apply(cached) && directoryContact) markIconBackfill(true);
       return;
     }
     const local = iconLoadRetryCounts.has(rawUrl) ? "" : cachedImAvatar(rawUrl);
     if (local.length > 0) {
       resolvedIconCache.set(rawUrl, local);
-      apply(local);
-      markIconBackfill(directoryContact);
+      if (apply(local)) markIconBackfill(directoryContact);
       return;
     }
     const requestUrl = imageWidthVariant(rawUrl, IMAGE_AVATAR_WIDTH);
@@ -954,8 +959,7 @@
         }
         if (resolved.length > 0) {
           resolvedIconCache.set(rawUrl, resolved);
-          apply(resolved);
-          markIconBackfill(directoryContact);
+          if (apply(resolved)) markIconBackfill(directoryContact);
         }
       })
       .catch((_e: any | null): void => {
@@ -971,8 +975,10 @@
       if (row.avatarUrl.length == 0 || row.avatarDisplay.length > 0) {
         continue;
       }
-      resolveIconInto(row.avatarUrl, (resolved: string): void => {
+      resolveIconInto(row.avatarUrl, (resolved: string): boolean => {
+        if (row.avatarDisplay == resolved) return false;
         row.avatarDisplay = resolved;
+        return true;
       });
     }
   }
@@ -984,8 +990,10 @@
       if (row.avatarUrl.length == 0 || row.avatarDisplay.length > 0) {
         continue;
       }
-      resolveIconInto(row.avatarUrl, (resolved: string): void => {
+      resolveIconInto(row.avatarUrl, (resolved: string): boolean => {
+        if (row.avatarDisplay == resolved) return false;
         row.avatarDisplay = resolved;
+        return true;
       }, true);
     }
   }
@@ -1030,8 +1038,10 @@
       if (row.icon.length == 0 || row.iconDisplay.length > 0) {
         continue;
       }
-      resolveIconInto(row.icon, (resolved: string): void => {
+      resolveIconInto(row.icon, (resolved: string): boolean => {
+        if (row.iconDisplay == resolved) return false;
         row.iconDisplay = resolved;
+        return true;
       });
     }
   }
@@ -3781,8 +3791,41 @@
    *  数据更新由 WS 驱动：CONTACT_UPDATE → loadContacts；CONV_UPDATE/消息类 →
    *  scheduleConvRefresh；隐藏期只记欠账，回页在这里消费一次。 */
   let showRefreshTimer = 0;
-  /** 草稿版本快照（onHide 记录；-1=无快照，回退为现状必重建）。 */
-  let draftsVersionAtHide = -1;
+  const SHOW_DEFERRED_TASK_MS = 120;
+  let showDeferredTimer = 0;
+
+  function cancelShowDeferredTasks(): void {
+    if (showDeferredTimer != 0) {
+      clearTimeout(showDeferredTimer);
+      showDeferredTimer = 0;
+    }
+  }
+
+  function scheduleShowDeferredTasks(): void {
+    cancelShowDeferredTasks();
+    showDeferredTimer = setTimeout((): void => {
+      showDeferredTimer = 0;
+      if (messagePageDisposed || !messagePageVisible.value || isAppInBackground()) return;
+      const wasPaEnabled = paEnabled.value;
+      paEnabled.value = isTenantFeatureExplicitlyEnabled("paEnabled");
+      if (!wasPaEnabled && paEnabled.value) loadPaBotTotal();
+      resolveVisibleContactIcons();
+      // 从团队列表页返回：静默刷新团队数量（该页可能刚创建了团队）
+      if (spacesEntryOpened) {
+        spacesEntryOpened = false;
+        loadSpaces();
+      }
+      // 从「我的 Bot」页返回：刷新入口数量（该页可能刚删过 Bot）
+      if (botPageOpened) {
+        botPageOpened = false;
+        loadPaBotTotal();
+      }
+      setCurrentPageNavigationBarTitle();
+      scheduleTabImUnreadBadge();
+      // 消费并保持本端已读队列同步（智联录不渲染会话表）
+      applyPendingConvReadMark();
+    }, SHOW_DEFERRED_TASK_MS);
+  }
 
   function scheduleShowRefresh(): void {
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
@@ -3833,6 +3876,7 @@
     if (convRefreshTimer != 0) clearTimeout(convRefreshTimer);
     if (iconTableRefreshTimer != 0) clearTimeout(iconTableRefreshTimer);
     if (contactIconResolveTimer != 0) clearTimeout(contactIconResolveTimer);
+    cancelShowDeferredTasks();
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
     if (locateAnchorTimer != 0) {
       clearTimeout(locateAnchorTimer);
@@ -3858,16 +3902,15 @@
     cancelRowLongPress();
     addDrawerVisible.value = false;
     messagePageVisible.value = false;
-    // 草稿脏标记快照（问题1）：回页时版本号未变则跳过同步整表重建
-    draftsVersionAtHide = chatDraftsVersion();
     if (convRefreshTimer != 0) clearTimeout(convRefreshTimer);
     convRefreshTimer = 0;
-    // 隐藏期不再整表替换（问题1/3）：挂起的图标表与 onShow 去抖刷新 timer 一并
+    // 隐藏期不再整表替换（问题1/3）：挂起的图标表、短延时回页任务与 onShow 去抖刷新 timer 一并
     // 取消，回页 onShow 重新调度兜底（隐藏期解析回填的头像由彼时刷出）
     if (iconTableRefreshTimer != 0) clearTimeout(iconTableRefreshTimer);
     iconTableRefreshTimer = 0;
     if (contactIconResolveTimer != 0) clearTimeout(contactIconResolveTimer);
     contactIconResolveTimer = 0;
+    cancelShowDeferredTasks();
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
     showRefreshTimer = 0;
     // 手势标记复位（手势不可能跨隐藏期存活；3s 自清之外的兜底）
@@ -3883,24 +3926,6 @@
   onShow(() => {
     syncNativeTabBarState();
     messagePageVisible.value = true;
-    const wasPaEnabled = paEnabled.value;
-    paEnabled.value = isTenantFeatureExplicitlyEnabled("paEnabled");
-    if (!wasPaEnabled && paEnabled.value) loadPaBotTotal();
-    resolveVisibleContactIcons();
-    // 从团队列表页返回：静默刷新团队数量（该页可能刚创建了团队）
-    if (spacesEntryOpened) {
-      spacesEntryOpened = false;
-      loadSpaces();
-    }
-    // 从「我的 Bot」页返回：刷新入口数量（该页可能刚删过 Bot）
-    if (botPageOpened) {
-      botPageOpened = false;
-      loadPaBotTotal();
-    }
-    setCurrentPageNavigationBarTitle();
-    scheduleTabImUnreadBadge();
-    // 本端刚读过的会话：read 回包 unreadCleared 本地清行角标（不等 300ms 去抖全量刷新）
-    applyPendingConvReadMark();
     // 闸门缓存复查（同步读，开销可忽略）：登录页/其他 Tab 拉租户配置会写缓存，
     // 授权态翻转就地生效——撤销即停 WS 清角标，恢复即解锁补首拉
     if (isWorkCommercialBlockedSync()) {
@@ -3928,25 +3953,19 @@
       // 解锁也是「进 IM」：blocked 期间从未触发过补建，随首拉一并补上
       pingWhoamiForAgentProvision();
     }
+    // 非首帧工作延后至切换提交后的短延时（并在 onHide 取消），避免抢占切换帧
+    scheduleShowDeferredTasks();
     if (!hasShownOnce) {
       hasShownOnce = true;
       // 后台检查更新：不 await，失败也不影响列表加载。只在伙伴页查一次。
       if (!isContactSurface) checkPartnerAppUpdate();
       return;
     }
-    // 从聊天页返回且草稿确有写入（隐藏前后版本号变化）才同步整表重建：让「[草稿]xxx」
-    // 即时上屏 + 按草稿态本地重排（草稿会话浮到置顶区，免等网络往返才跳动位置，
-    // reorderConvRows 与网络刷新同规则）。隐藏期无草稿写入则跳过——快速切 tab 不再
-    // 每次激活都同步整表重渲染（问题1主因；隐藏期 reorder 输入只可能来自草稿：置顶
-    // 仅本页可改、WS 本地更新本就有隐藏守卫）。版本号无快照（-1）时回退为必重建。
-    if (chatDraftsVersion() != draftsVersionAtHide) {
-      // 深克隆（非浅 copyRows）：草稿是模块态，conv-row-item 读它靠行对象身份变化
-      // 触发重渲染——浅拷只换数组身份，行组件会跳过、草稿不上屏
-      conversations.value = reorderConvRows(cloneConvRows(conversations.value));
+    // 只刷「真有头像/图标异步回填」的情况（iconBackfillDirty/contactAvatarDirty 由回填方置位）：
+    // 无回填时不空转 50ms 定时器，也不再在智联录重建未渲染的 conversations 草稿表。
+    if (iconBackfillDirty || contactAvatarDirty) {
+      scheduleIconTableRefresh();
     }
-    // 只刷「真有头像/图标异步回填」的情况（iconBackfillDirty 由回填方置位）：
-    // 无回填时 runIconTableRefresh 直接返回，不再每次切 tab 整表拷贝六张表。
-    scheduleIconTableRefresh();
     // 补拉只覆盖「首次进入 / 失败态 / 隐藏期收到 WS 变更」三种情况，普通回页不发包；
     // 300ms 去抖合并（快速切走即整组取消，见 scheduleShowRefresh）
     scheduleShowRefresh();

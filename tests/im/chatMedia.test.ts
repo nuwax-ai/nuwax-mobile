@@ -1406,3 +1406,24 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 向历史方向多预取�
   expect(probe).toHaveBeenCalledTimes(2);
   expect(timeline.refreshOffscreenMediaHeight).toHaveBeenCalledOnce();
 });
+
+it('iOS 等待首屏贴底时先复用本地图，展示后才启动预取，用户滚动时不再等待', () => {
+  const ref = <T>(value: T) => ({ value });
+  const Media = loadChatMedia({
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
+  }, 'APP-IOS');
+  const timeline = {
+    historyDiagnostics: { listInstance: 'chat' }, entryFollowLatest: true, entryMediaPending: false,
+    chatScrolling: ref(true), listSettled: ref(false), chatRenderWindow: ref({ start: 15, end: 20 }),
+    enteringLatest: () => true,
+  };
+  const media = new Media({ timeline, gestures: { pullEntryDialog: false }, session: { isChatActive: () => true } });
+  media.prefetchChatPictures = vi.fn();
+  media.refreshChatWindowMedia();
+  expect(timeline.entryMediaPending).toBe(true);
+  expect(media.prefetchChatPictures).not.toHaveBeenCalled();
+  timeline.listSettled.value = true;
+  media.refreshChatWindowMedia();
+  expect(media.prefetchChatPictures).toHaveBeenCalledWith(true);
+});

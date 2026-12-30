@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
-import { ConversationSnapshot, refreshedConversationOffset, sumConversationBadgeUnread } from "@/pages/message/components/conversation-list-refresh.uts";
+import { ImConvRow } from "@/pages/message/components/im-row-models.uts";
+import { ConversationSnapshot, reconcileConversationRows, refreshedConversationOffset, sumConversationBadgeUnread } from "@/pages/message/components/conversation-list-refresh.uts";
 import { CONV_AVATAR_MARGIN } from "@/utils/im/rowWindow.uts";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex.uts";
 import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
@@ -261,13 +262,13 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
   const conversations = { value: old };
   const nextCursor = { value: "old continuation" };
   let failSecond = true;
-  const api = vi.fn(async (cursor: string, size: number) => {
+  const api = vi.fn(async (cursor: string, size: number, _quiet: boolean) => {
     const from = Number(cursor);
     if (failSecond && from === 50) throw new Error("timeout");
     return { rows: remote.slice(from, from + size), next: from + size < remote.length ? String(from + size) : "" };
   });
   const scope = {
-    ConversationSnapshot, sumConversationBadgeUnread, conversations, nextCursor, apiImConversations: api, apiResCode: () => "ok",
+    reconcileConversationRows, convFailed: {value: false}, ConversationSnapshot, sumConversationBadgeUnread, conversations, nextCursor, apiImConversations: api, apiResCode: () => "ok",
     messagePageVisible: { value: true }, isAppInBackground: () => false,
     apiResData: page => ({records: page.rows}), readConvNextCursor: page => page.next, parseConvRecords: page => page.rows,
     hasLoginSession: () => true, getImSessionStamp: () => "session", waitForConvPageCommitIdle: () => true,
@@ -279,7 +280,7 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
   };
   const setup = `
     const messagePageSession = "session", messagePageDisposed = false, convRevision = 1, SUCCESS_CODE = "ok", CONV_PAGE_SIZE = 50;
-    const convLoading = {}, convLoadingMore = {}, convLoaded = {}, convFailed = {}, convHasMore = {};
+    const convLoading = {}, convLoadingMore = {}, convLoaded = {value: true}, convHasMore = {};
     const resolvedIconCache = new Map(), dirtyConvIconRowIds = new Set(), convLoadedBadgeUnread = {value: -1};
     let firstVisibleConvIndex = ${firstIndex}, conversationPageDepth = 3, convRefreshOwed = false, convSilentRetryUsed = false, convLoadRetryCount = 0;
   `;
@@ -293,11 +294,21 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
   expect(api.mock.calls).toEqual([["", 50, true], ["50", 50, true]]);
   expect(conversations.value).toBe(old);
   expect(nextCursor.value).toBe("old continuation");
+  await load();
+  expect(api.mock.calls.slice(-2)).toEqual([["", 50, true], ["50", 50, true]]);
+  expect(scope.convFailed.value).toBe(false);
+  expect(scope.scheduleConvSilentRetry).toHaveBeenCalledOnce();
+  expect(conversations.value).toBe(old);
+  api.mockClear();
   failSecond = false;
   await load();
-  expect(api.mock.calls.map(([cursor]) => cursor)).toEqual(["", "50", "", "50", "100", "150"]);
+  expect(api.mock.calls.map(([cursor]) => cursor)).toEqual(["", "50", "100", "150"]);
   expect(conversations.value).toEqual(remote);
   expect(nextCursor.value).toBe("");
+  expect(api.mock.calls.every(call => call[2] === true)).toBe(true);
+  const visibleList = conversations.value;
+  await load();
+  expect(conversations.value).toBe(visibleList);
 
   const code = transformSync(extract("restoreConversationWindow", false, pane), { loader: "ts" }).code;
   const avatarFirst = { value: 0 };
@@ -470,4 +481,47 @@ it("会话翻页只为新行计算默认头像，纯重复页不替换列表但�
   expect(conversations.value).toBe(first);
   expect(assignConvFallbacks).toHaveBeenCalledExactlyOnceWith([added, first[1001]]);
   expect(scope.convHasMore.value).toBe(false);
+});
+
+it("保留未变行，重排和增删按新快照提交，任一行字段变化都能刷新", () => {
+  const row = (id: string) => Object.assign(new ImConvRow(), {convId: id});
+  const old = [row("a"), row("b")];
+  const same = [row("a"), row("b")];
+  expect(reconcileConversationRows(old, same)).toBe(false);
+  expect(same[0]).toBe(old[0]);
+  const reordered = [row("b"), row("a")];
+  expect(reconcileConversationRows(old, reordered)).toBe(true);
+  expect(reordered[0]).toBe(old[1]);
+  expect(reordered[1]).toBe(old[0]);
+  expect(reconcileConversationRows(old, [row("a")])).toBe(true);
+  expect(reconcileConversationRows(old, [row("a"), row("b"), row("c")])).toBe(true);
+  for (const [key, value] of Object.entries(old[0])) {
+    const next = [row("a"), row("b")];
+    const replacement = typeof value === "boolean" ? !value : typeof value === "number" ? value + 1 : "updated";
+    Object.assign(next[0], { [key]: replacement });
+    expect(reconcileConversationRows(old, next), key).toBe(true);
+    expect(next[0]).not.toBe(old[0]);
+    expect(next[1]).toBe(old[1]);
+  }
+});
+
+it("三端普通返回不为同一个昵称替换列表，昵称变化只刷新自己的单聊行", async () => {
+  const me = {userId: "me", displayName: "A"};
+  const other = {convType: 1, peerUserId: "other"};
+  const conversations = {value: [other, {convType: 1, peerUserId: "me"}]};
+  const scope = { conversations, getCachedMyInfo: () => me, cloneConvRow: row => ({...row}), copyConvRows: rows => rows.slice() };
+  const code = transformSync(extract("refreshConvTitlesAfterSelfInfo", true), {loader: "ts"}).code;
+  const refresh = new Function(...Object.keys(scope), `
+    let myInfoEnsureInFlight = false, lastSelfTitleId = "", lastSelfTitleName = "";
+    ${code}
+    return refreshConvTitlesAfterSelfInfo;
+  `)(...Object.values(scope));
+  await refresh();
+  const first = conversations.value;
+  await refresh();
+  expect(conversations.value).toBe(first);
+  me.displayName = "B";
+  await refresh();
+  expect(conversations.value[0]).toBe(other);
+  expect(conversations.value[1]).not.toBe(first[1]);
 });

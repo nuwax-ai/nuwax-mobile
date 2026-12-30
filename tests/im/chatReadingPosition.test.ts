@@ -444,22 +444,22 @@ it("iOS 前插完成时 scrollTop 仍为旧页顶，按屏内正文所在的窗�
   t.chatWindowAnchor = "msg-367";
   t.chatRenderWindow.value = { start: 76, end: 85 };
   t.chatRowOffsets.replace(Array(360).fill(300));
-  t.readingResumeAt = Date.now() + 1000;
+  t.readingResumeAt = Date.now() - 8000;
   t.chatLastScrollTop = 23998;
   t.updateChatWindow = vi.fn();
   t.releaseHistoryLock("stable");
   expect(t.chatLastScrollTop).toBe(24032);
   expect(body.scrollTop).toBe(0);
+  t.listSettled.value = true;
+  t.scheduleJumpLatestCheck = vi.fn();
+  t.reportReadAuto = vi.fn();
+  t.chatScrollIdleTimer = 1;
+  // 停留约九秒才开始第一次反向手势，旧坐标可能到此时才随事件到达。
   t.handleChatScroll({ detail: { scrollTop: 0 } });
   expect(t.chatLastScrollTop).toBe(24032);
   expect(t.chatScrolling.value).toBe(false);
   // 真实位置已经随手势回到顶部，同样的回调必须生效。
   top = 132;
-  t.listSettled.value = true;
-  t.scheduleJumpLatestCheck = vi.fn();
-  t.reportReadAuto = vi.fn();
-  t.chatScrolling.value = true;
-  t.chatScrollIdleTimer = 1;
   t.handleChatScroll({ detail: { scrollTop: 0 } });
   expect(t.chatLastScrollTop).toBe(0);
 });

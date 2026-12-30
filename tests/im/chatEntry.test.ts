@@ -1115,6 +1115,22 @@ it('鸿蒙按实际独占的地图和转发卡片估高，普通文本及混排�
   expect(height()).toBe(84 + 18 + 23);
 });
 
+it('鸿蒙多图气泡按附件、内边距和行距算高度，带正文时才增加文本高度', () => {
+  const { timeline } = firstPageFixture('APP-HARMONY');
+  const row = Object.assign(new ImMsgRow(), {
+    msgType: 'rich_text',
+    imageAtts: ['one', 'two'].map(url => Object.assign(new ImMsgAtt(), { url, width: 200, height: 200 })),
+  });
+  const height = () => timeline.estimateChatRowHeight(row, 1);
+  const galleryHeight = 2 * (130 + 6) + 2 * 12 + 18 + 23;
+  expect(height()).toBe(galleryHeight);
+  row.bodyText = '相册';
+  expect(height()).toBe(galleryHeight + 25);
+  row.bodyText = '';
+  timeline.view.presentation.isMine = () => true;
+  expect(height()).toBe(galleryHeight - 23);
+});
+
 it('鸿蒙按当前列表的消息 ID 测高，跳过占位和离屏节点，换绑后重新取高且不扫描整页', () => {
   const globalLookup = vi.fn(() => null);
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {

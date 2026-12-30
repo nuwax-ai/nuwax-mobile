@@ -219,7 +219,7 @@ iOS 和鸿蒙共用异步文件队列。运行日志按约 4 KiB 或 750 ms 合�
 - 用 `list_instance` 关联 `custom.perf.chat_entry` 和 `custom.perf.list_initial_data`。前者区分首次加载、手动重试和重连补拉，记录用户资料等待 `info_ms` 以及鸿蒙首帧放行等待 `paint_ms`；它在列表揭幕时写出，`source` 分内存、磁盘和网络，`reveal_ms`、`layout_ms`、`indicator_ms` 用来判定命中缓存的重进有没有露出加载过程，判定门槛见[响应性能验收标准](performance-acceptance.md)。后者的总耗时从本次页面初始化开始，可能包含此前失败的尝试。
 - `custom.perf.chat_video` 记录播放、暂停、结束、出错和释放视频服务。对照 `custom.perf.local_media_cache` 的媒体文件写入量、包含待保存视频块的索引提交次数 `video_commits`、最长耗时 `index_max_ms` 和主动保存失败次数 `index_failures`。缓存按时间窗口汇总，多种媒体共用，不能由此推算堆内存。新视频分块最多按 8 块或 8 秒合并保存索引，暂停或关闭时提前保存。进程异常退出可能需要重新拉取最后未提交的块。
 - 原生通话结束可区分正常结束、断开、媒体或系统错误等白名单原因。未知值仍归为 `other`。
-- 鸿蒙崩溃报告中的 `stack_files`、`stack_read`、`stack_failed` 分别是系统附带的文件数、成功读取数、读取失败数。仅检查允许目录内最多 4 个文件，每个读取前 128 KiB。对照 `stack_candidates` 和 `stack_frames` 查看候选和最终保留帧数，能识别时记录信号名。导出仍依赖系统提供有效内容。
+- 鸿蒙崩溃报告订阅 `APP_CRASH`、`APP_FREEZE` 以及 API 20 及以上的 `APP_KILLED`（过滤 `UserRequest`、`Normal`、`AppExit`、`Upgrade`、`Uninstall`、`UserExit` 等正常退出；低版本系统按三级降级回退）。原生侧在 `onReceive` 同步阶段通过临时文件 + `renameSync` 原子落盘核心内容，再异步读取 `external_log` 补全栈帧并覆盖更新。`stack_files`、`stack_read`、`stack_failed` 分别是系统附带的文件数、成功读取数、读取失败数；仅检查 `hiappevent`（`APP_CRASH_`、`APP_FREEZE_`、`APP_KILLED_`）与 `watchdog` 允许目录内最多 4 个文件，每个读取前 128 KiB。对照 `stack_candidates` 和 `stack_frames` 查看候选和最终保留帧数，能识别时记录信号名；系统上报目录满时记录 `log_over_limit=1`，落盘确认成功后主动删除已消费的 `external_log` 防止触及 5 MB 上限。若报告因时间、删除记录、格式异常或写盘失败被丢弃，会记录脱敏的 `custom.diagnostics.crash_drop`（仅含 `reason` 和 `event_type`）。导出仍依赖系统提供有效内容。
 
 ## 自动记录的内容
 
@@ -227,7 +227,7 @@ iOS 和鸿蒙共用异步文件队列。运行日志按约 4 KiB 或 750 ms 合�
 - 请求错误和部分重新登录原因。可结合前后路由、认证事件和数字状态码还原触发过程。
 - 系统可交付的原生崩溃，随独立的崩溃文件保存。业务只处理正常流程，原生崩溃由诊断模块捕获或从系统读取。日志包含设备型号、系统版本、App 版本和构建号，能关联到的崩溃前事件会附在堆栈之后。
 
-Android 的 Java/Kotlin 未捕获异常可在重启后导出，报告包含栈帧、线程类别、Java 堆用量、上限和剩余空间。系统异常说明包含申请字节数时，`OutOfMemoryError` 还会记录 `oom_requested_bytes`。iOS 使用 MetricKit 读取系统后续交付的报告，保留异常类型、异常码和栈帧；定位源码行需要同一次构建中 UUID 匹配的 dSYM。鸿蒙使用 HiAppEvent，保留系统提供的进程内存、系统可用内存、进程存活时长、前后台及构建类型，并合并异常摘要和系统文件中经过筛选的栈帧。无线覆盖安装的时间需对照安装工具日志。强制结束进程等情况可能只有退出前已经写入的时间线。
+Android 的 Java/Kotlin 未捕获异常可在重启后导出，报告包含栈帧、线程类别、Java 堆用量、上限和剩余空间。系统异常说明包含申请字节数时，`OutOfMemoryError` 还会记录 `oom_requested_bytes`。iOS 使用 MetricKit 读取系统后续交付的报告，保留异常类型、异常码和栈帧；定位源码行需要同一次构建中 UUID 匹配的 dSYM。鸿蒙使用 HiAppEvent（`APP_CRASH`、`APP_FREEZE` 和 API 20+ 的 `APP_KILLED` 异常退出），保留系统提供的进程内存、系统可用内存、进程存活时长、前后台、构建类型及退出原因，并在原生侧先行原子落盘后再合并异常摘要与经过筛选的栈帧；落盘完成后自动清理已消费的外部日志并通知诊断页刷新。无线覆盖安装的时间需对照安装工具日志。强制结束进程等情况可能只有退出前已经写入的时间线。
 
 Android 本地崩溃采集针对已安装处理器后发生的 Java/Kotlin 未捕获异常；C/C++ 原生崩溃、ANR、被系统杀进程和开启采集之前的崩溃不能按这条链路保证捕获。iOS/鸿蒙的系统崩溃报告是否交付及交付时间由系统决定，不能把空列表当作没有崩溃的证明。
 

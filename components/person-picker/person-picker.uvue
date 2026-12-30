@@ -1,0 +1,1008 @@
+<template>
+  <!-- 人员选择公共组件：搜索、已选横滑栏/已选列表、自己置顶、字母分组与锚点定位 -->
+  <view class="picker">
+    <view class="picker__search">
+      <view class="picker__search-box">
+        <svg-icon name="icon-Search" size="16" unit="px" color="#9999a3" />
+        <input
+          class="picker__search-input"
+          v-model="query"
+          :placeholder="t('Mobile.Discover.todoAssigneePickSearch')"
+          placeholder-style="color:#b0aebc;font-size:15px;"
+        />
+        <svg-icon
+          v-if="query.length > 0"
+          name="icon-a-Xcircle-fill"
+          customClass="picker__search-clear"
+          size="16"
+          unit="px"
+          @click="clearQuery"
+        />
+      </view>
+    </view>
+
+    <!-- 已选头像横滑 + 底部分隔线；点击整条已选栏（含头像区与箭头）打开已选列表 -->
+    <view v-if="selectedItems.length > 0" class="picker__picked-bar" @click="openPickedList">
+      <scroll-view
+        class="picker__picked"
+        direction="horizontal"
+        :scroll-x="true"
+        :scroll-y="false"
+        :show-scrollbar="false"
+      >
+        <view class="picker__picked-row" :style="pickedRowStyle">
+          <view
+            v-for="person in selectedItems"
+            :key="'p-' + itemKey(person)"
+            class="picker__picked-item"
+          >
+            <im-cached-avatar
+              :owner-key="person.userId"
+              :source="person.avatarRaw"
+              :name="person.name"
+              :size="38"
+              :group="person.group"
+              :ready="props.avatarReady"
+            />
+          </view>
+        </view>
+      </scroll-view>
+      <view class="picker__picked-arrow">
+        <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#c9cdd4" />
+      </view>
+    </view>
+
+    <view v-if="props.loading && candidateCount == 0" class="picker__state">
+      <text class="picker__state-text">{{ t("Mobile.Page.loadingMore") }}</text>
+    </view>
+    <view v-else-if="props.loadFailed && candidateCount == 0" class="picker__state" @click="emitRetry">
+      <text class="picker__state-text">{{ t("Mobile.Message.loadFailed") }}</text>
+    </view>
+    <view v-else-if="!hasVisibleItems" class="picker__state">
+      <text class="picker__state-text">{{ emptyStateText }}</text>
+    </view>
+    <view v-else class="picker__body">
+      <scroll-view
+        class="picker__list"
+        direction="vertical"
+        :show-scrollbar="false"
+        :scroll-into-view="anchor"
+        @scroll="onPickerScroll"
+      >
+        <!-- 自己固定在最上方「联系人」分组，不参与字母分组；右侧索引用「联」定位该分组 -->
+        <view v-if="selfPeople.length > 0" :id="anchorIdOf(CONTACTS_ANCHOR)" class="picker__section">
+          <text class="picker__section-text">{{ t("Mobile.Message.contactsTitle") }}</text>
+        </view>
+        <view
+          v-for="candidate in selfPeople"
+          :key="'self-' + candidate.userId"
+          class="picker__row picker__row--picker"
+          @click="toggleCandidate(candidate)"
+        >
+          <view :class="isSelected(candidate) ? 'picker__check picker__check--on' : 'picker__check'">
+            <svg-icon v-if="isSelected(candidate)" name="icon-Check" size="12" unit="px" color="#ffffff" />
+          </view>
+          <im-cached-avatar
+            :owner-key="candidate.userId"
+            :source="candidate.avatarRaw"
+            :name="candidate.name"
+            :size="38"
+            :ready="props.avatarReady"
+          />
+          <text class="picker__name picker__name--picker text-ellipsis">{{ candidate.name }}</text>
+        </view>
+
+        <!-- 群日程「当前群组」等群入口行；待办无群行时整段不显示 -->
+        <view v-if="groupPeople.length > 0">
+          <view class="picker__section">
+            <text class="picker__section-text">{{ groupSectionTitleText }}</text>
+          </view>
+          <view
+            v-for="(candidate, index) in groupPeople"
+            :key="'grp-' + candidate.userId"
+            class="picker__row picker__row--picker"
+            @click="toggleCandidate(candidate)"
+          >
+            <view :class="isSelected(candidate) ? 'picker__check picker__check--on' : 'picker__check'">
+              <svg-icon v-if="isSelected(candidate)" name="icon-Check" size="12" unit="px" color="#ffffff" />
+            </view>
+            <im-cached-avatar
+              :owner-key="candidate.userId"
+              :source="candidate.avatarRaw"
+              :name="candidate.name"
+              :size="38"
+              :group="candidate.group"
+              :ready="props.avatarReady"
+            />
+            <text class="picker__name picker__name--picker text-ellipsis">{{ candidate.name }}</text>
+            <view v-if="index < groupPeople.length - 1" class="picker__row-divider" />
+          </view>
+        </view>
+
+        <!-- 其余联系人/群成员按姓名首字母分组 -->
+        <view v-for="group in groups" :key="'g-' + group.letter">
+          <view :id="anchorIdOf(group.letter)" class="picker__section">
+            <text class="picker__section-text">{{ group.letter }}</text>
+          </view>
+          <view
+            v-for="(candidate, index) in group.members"
+            :key="'u-' + candidate.userId"
+            class="picker__row picker__row--picker"
+            @click="toggleCandidate(candidate)"
+          >
+            <view :class="isSelected(candidate) ? 'picker__check picker__check--on' : 'picker__check'">
+              <svg-icon v-if="isSelected(candidate)" name="icon-Check" size="12" unit="px" color="#ffffff" />
+            </view>
+            <im-cached-avatar
+              :owner-key="candidate.userId"
+              :source="candidate.avatarRaw"
+              :name="candidate.name"
+              :size="38"
+              :ready="props.avatarReady"
+            />
+            <text class="picker__name picker__name--picker text-ellipsis">{{ candidate.name }}</text>
+            <!-- 与智联录一致：分组末项不画底部分隔线，最后一项也无底边框 -->
+            <view v-if="index < group.members.length - 1" class="picker__row-divider" />
+          </view>
+        </view>
+        <view class="picker__list-pad" />
+      </scroll-view>
+
+      <!-- 右侧字母锚点导航：公共组件，支持点按与按住上下滑动 -->
+      <alphabet-index
+        :letters="letters"
+        :active="letterActive"
+        @select="onLetterSelect"
+        @interaction-change="onLetterInteractionChange"
+      />
+    </view>
+
+    <!-- 已选列表：可逐个删除。鸿蒙隐藏 page-container 里建出的 image 不会补绘，首次打开再挂载，关闭后卸载。 -->
+    <uni-modal-popup
+      ref="pickedListPopupRef"
+      position="bottom"
+      height="100%"
+      :show-header="false"
+      :body-scroll="false"
+      :mask-click="false"
+      :round="false"
+      :close-on-slide-down="false"
+      :z-index="1210"
+      :lazy-mount="true"
+      :unmount-on-close="true"
+      @enter="onPickedListEnter"
+      @afterenter="onPickedListEnter"
+      @afterleave="onPickedListLeave"
+    >
+      <view class="picked-list">
+        <view class="group-pick__head">
+          <safety-zone />
+          <view class="group-pick__bar">
+            <view class="group-pick__side group-pick__side--left">
+              <view class="picked-list__back" hover-class="picked-list__back--hover" @click="closePickedList">
+                <back-chevron :size="20" color="#1f2329" />
+              </view>
+            </view>
+            <view class="group-pick__title">
+              <text class="group-pick__title-name text-ellipsis">{{ t("Mobile.Discover.todoAssigneeSelected") }}</text>
+            </view>
+            <view class="group-pick__side group-pick__side--right">
+              <text class="picker__action" @click="confirmPickedList">{{ pickedConfirmText }}</text>
+            </view>
+          </view>
+        </view>
+        <scroll-view class="picked-list__scroll" direction="vertical" :show-scrollbar="false">
+          <view v-if="pickedDraft.length == 0" class="group-pick__hint">
+            <text class="picker__state-text">{{ t("Mobile.Discover.todoAssigneePickedEmpty") }}</text>
+          </view>
+          <view
+            v-for="(person, index) in pickedDraft"
+            :key="'s-' + itemKey(person)"
+            class="picker__row"
+          >
+            <im-cached-avatar
+              :owner-key="person.userId"
+              :source="person.avatarRaw"
+              :name="person.name"
+              :size="38"
+              :group="person.group"
+              :ready="pickedAvatarImgOn"
+            />
+            <text class="picker__name text-ellipsis">{{ person.name }}</text>
+            <view class="picker__remove" @click="removePicked(person.userId, person.group)">
+              <svg-icon name="icon-X" size="12" unit="px" color="#c9cdd4" />
+            </view>
+            <view class="picker__row-divider picker__row-divider--picked" />
+          </view>
+        </scroll-view>
+      </view>
+    </uni-modal-popup>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
+  import AlphabetIndex from "@/components/alphabet-index/alphabet-index.uvue";
+  import ImCachedAvatar from "@/components/im-cached-avatar/im-cached-avatar.uvue";
+  import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
+  import { cnFirstLetter } from "@/utils/cn-initials";
+  import {
+    PersonPickerItem,
+    copyPersonPickerItem,
+    copyPersonPickerItems,
+    personPickerItemKey,
+    samePersonPickerItem,
+  } from "./person-picker-model.uts";
+
+  const props = withDefaults(defineProps<{
+    candidates: PersonPickerItem[];
+    selected: PersonPickerItem[];
+    loading: boolean;
+    loadFailed: boolean;
+    /** 主列表头像真图闸门：鸿蒙由宿主持 onReady/弹层可见后放行，其余平台恒 true。 */
+    avatarReady: boolean;
+    emptyText: string;
+    noMatchText: string;
+    groupSectionTitle: string;
+  }>(), {
+    candidates: [] as PersonPickerItem[],
+    selected: [] as PersonPickerItem[],
+    loading: false,
+    loadFailed: false,
+    avatarReady: true,
+    emptyText: "",
+    noMatchText: "",
+    groupSectionTitle: "",
+  });
+
+  const emit = defineEmits<{
+    "selection-change": [selected: PersonPickerItem[]];
+    retry: [];
+  }>();
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  /** 列表按姓名首字母分组（A-Z 升序、# 末尾）。 */
+  class PickerGroup {
+    letter: string = "";
+    members: PersonPickerItem[] = [];
+  }
+
+  /**
+   * 鸿蒙：<image> 节点在首帧/隐藏态创建时不会补绘（UniImageElement 建出来即 Hidden）。
+   * 已选列表弹层打开后再放行真图；其余平台恒 true。
+   */
+  function pickedAvatarInitiallyOn(): boolean {
+    // #ifdef APP-HARMONY
+    return false;
+    // #endif
+    // #ifndef APP-HARMONY
+    return true;
+    // #endif
+  }
+
+  const query = ref<string>("");
+  /** 右侧字母锚点滚动目标（scroll-into-view）。 */
+  const anchor = ref<string>("");
+  /** 右侧字母导航当前高亮项。 */
+  const letterActive = ref<string>("");
+  /** 手指是否正按在右侧字母条上：拖动期间滚动事件不覆盖手动选中的高亮。 */
+  let letterTouching = false;
+  /** 主列表当前 scrollTop：用于按滚动位置同步字母高亮。 */
+  let pickerScrollTop = 0;
+  const selectedItems = ref<PersonPickerItem[]>(copyPersonPickerItems(props.selected));
+  const pickedAvatarImgOn = ref<boolean>(pickedAvatarInitiallyOn());
+
+  const pickedListPopupRef = ref<any | null>(null);
+  /** 已选列表弹层的本地草稿：只有点「确定」才写回 selectedItems 并通知宿主。 */
+  const pickedDraft = ref<PersonPickerItem[]>([]);
+
+  const candidateCount = computed((): number => props.candidates.length);
+
+  function itemKey(item: PersonPickerItem): string {
+    return personPickerItemKey(item);
+  }
+
+  function copySelectionOf(list: PersonPickerItem[], picked: boolean): PersonPickerItem[] {
+    const next: PersonPickerItem[] = [];
+    for (let i = 0; i < list.length; i++) {
+      next.push(copyPersonPickerItem(list[i], picked));
+    }
+    return next;
+  }
+
+  /** 宿主回写已选（如目录加载后补全当前用户资料）时同步内部状态，内容一致则跳过避免循环。 */
+  function syncFromProps(list: PersonPickerItem[]): void {
+    if (list.length == selectedItems.value.length) {
+      let same = true;
+      for (let i = 0; i < list.length; i++) {
+        const incoming = list[i];
+        const current = selectedItems.value[i];
+        if (
+          !samePersonPickerItem(incoming, current) ||
+          incoming.name != current.name ||
+          incoming.avatarRaw != current.avatarRaw ||
+          incoming.self != current.self ||
+          incoming.role != current.role
+        ) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        return;
+      }
+    }
+    selectedItems.value = copySelectionOf(list, true);
+  }
+
+  watch((): PersonPickerItem[] => props.selected, (list: PersonPickerItem[]): void => {
+    syncFromProps(list);
+  });
+
+  const hasQuery = computed((): boolean => query.value.trim().length > 0);
+
+  const emptyStateText = computed((): string => {
+    if (hasQuery.value) {
+      return props.noMatchText.length > 0 ? props.noMatchText : t("Mobile.Discover.todoAssigneePickNoMatch");
+    }
+    return props.emptyText.length > 0 ? props.emptyText : t("Mobile.Discover.todoAssigneePickEmpty");
+  });
+
+  const groupSectionTitleText = computed((): string => {
+    return props.groupSectionTitle.length > 0
+      ? props.groupSectionTitle
+      : t("Mobile.Discover.todoAssigneeCurrentGroup");
+  });
+
+  /** 已选列表弹层右上角「确定(N)」：N 为草稿里的人数。 */
+  const pickedConfirmText = computed((): string => {
+    const params = new Map<string, string | number>();
+    params.set("count", pickedDraft.value.length);
+    return translateFn("Mobile.Discover.todoAssigneePickConfirm", toI18nParams(params), "");
+  });
+
+  /**
+   * App/鸿蒙横滑依赖内容区显式宽度；仅靠 flex 撑不出滚动余量。
+   * 单项：头像 38 + 右边距 10；左侧内边距 16（右侧留给箭头）。
+   */
+  const pickedRowStyle = computed((): string => {
+    const count = selectedItems.value.length;
+    if (count == 0) {
+      return "";
+    }
+    const width = count * 48 + 16;
+    return `width: ${width}px;`;
+  });
+
+  function callPickedList(methodName: string): void {
+    const proxy = pickedListPopupRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(methodName);
+  }
+
+  function isSelected(candidate: PersonPickerItem): boolean {
+    const current = selectedItems.value;
+    for (let i = 0; i < current.length; i++) {
+      if (samePersonPickerItem(current[i], candidate)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function emitSelection(): void {
+    emit("selection-change", copyPersonPickerItems(selectedItems.value));
+  }
+
+  function applySelection(next: PersonPickerItem[]): void {
+    selectedItems.value = copySelectionOf(next, true);
+    emitSelection();
+  }
+
+  function emitRetry(): void {
+    emit("retry");
+  }
+
+  /** 勾选/取消：本地已选立即更新并通知宿主；是否提交（点右上角确定/完成）由宿主决定。 */
+  function toggleCandidate(candidate: PersonPickerItem): void {
+    const current = selectedItems.value;
+    const next: PersonPickerItem[] = [];
+    let found = false;
+    for (let i = 0; i < current.length; i++) {
+      if (samePersonPickerItem(current[i], candidate)) {
+        found = true;
+        continue;
+      }
+      next.push(copyPersonPickerItem(current[i], true));
+    }
+    if (!found) {
+      next.push(copyPersonPickerItem(candidate, true));
+    }
+    applySelection(next);
+  }
+
+  /** 打开已选列表：把当前已选复制成草稿，弹层内的删除只改草稿，点「确定」才生效。 */
+  function openPickedList(): void {
+    pickedDraft.value = copySelectionOf(selectedItems.value, true);
+    callPickedList("open");
+  }
+
+  /** 左上角返回图标：直接关闭，丢弃弹层内未确认的删除。 */
+  function closePickedList(): void {
+    pickedDraft.value = [];
+    callPickedList("close");
+  }
+
+  /** 弹层可见即放行已选列表真图；enter 与 afterenter 任一时机先到即可。 */
+  function onPickedListEnter(): void {
+    // #ifdef APP-HARMONY
+    pickedAvatarImgOn.value = true;
+    // #endif
+  }
+
+  /** 弹层关闭后复位闸门；下次打开重新在落位时创建图片节点。 */
+  function onPickedListLeave(): void {
+    // #ifdef APP-HARMONY
+    pickedAvatarImgOn.value = false;
+    // #endif
+  }
+
+  /** 从已选列表草稿删除某人；点「确定」后才真正生效。 */
+  function removePicked(userId: string, group: boolean): void {
+    if (userId.length == 0) {
+      return;
+    }
+    const next: PersonPickerItem[] = [];
+    const current = pickedDraft.value;
+    for (let i = 0; i < current.length; i++) {
+      if (current[i].userId == userId && current[i].group == group) {
+        continue;
+      }
+      next.push(copyPersonPickerItem(current[i], true));
+    }
+    pickedDraft.value = next;
+  }
+
+  /** 已选列表点「确定」：把草稿写回已选并通知宿主。 */
+  function confirmPickedList(): void {
+    const next: PersonPickerItem[] = [];
+    const draft = pickedDraft.value;
+    for (let i = 0; i < draft.length; i++) {
+      next.push(copyPersonPickerItem(draft[i], true));
+    }
+    pickedDraft.value = [];
+    applySelection(next);
+    callPickedList("close");
+  }
+
+  function matchesQuery(item: PersonPickerItem, keyword: string): boolean {
+    if (keyword.length == 0) {
+      return true;
+    }
+    return item.name.indexOf(keyword) >= 0;
+  }
+
+  /** 群入口行（如日程「当前群组」）：保留传入顺序，不参与首字母分组与字母锚点。 */
+  const groupPeople = computed((): PersonPickerItem[] => {
+    const keyword = query.value.trim();
+    const out: PersonPickerItem[] = [];
+    const source = props.candidates;
+    for (let i = 0; i < source.length; i++) {
+      if (source[i].group && matchesQuery(source[i], keyword)) {
+        out.push(source[i]);
+      }
+    }
+    return out;
+  });
+
+  const filteredPeople = computed((): PersonPickerItem[] => {
+    const keyword = query.value.trim();
+    const next: PersonPickerItem[] = [];
+    const source = props.candidates;
+    for (let i = 0; i < source.length; i++) {
+      if (!source[i].group && matchesQuery(source[i], keyword)) {
+        next.push(source[i]);
+      }
+    }
+    return next;
+  });
+
+  /** 自己固定在最上方「联系人」分组，不参与字母分组与锚点排序。 */
+  const selfPeople = computed((): PersonPickerItem[] => {
+    const out: PersonPickerItem[] = [];
+    const list = filteredPeople.value;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].self) {
+        out.push(list[i]);
+        break;
+      }
+    }
+    return out;
+  });
+
+  /** 其余联系人/群成员按姓名首字母分组：A-Z 升序、# 末尾，组内按姓名排序。 */
+  const groups = computed((): PickerGroup[] => {
+    const buckets = new Map<string, PersonPickerItem[]>();
+    const keys: string[] = [];
+    const list = filteredPeople.value;
+    for (let i = 0; i < list.length; i++) {
+      const candidate = list[i];
+      if (candidate.self) {
+        continue;
+      }
+      const letter = cnFirstLetter(candidate.name);
+      let bucket = buckets.get(letter);
+      if (bucket == null) {
+        bucket = [];
+        buckets.set(letter, bucket);
+        keys.push(letter);
+      }
+      bucket.push(candidate);
+    }
+    const sortedKeys: string[] = [];
+    let hasHash = false;
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i] == "#") {
+        hasHash = true;
+      } else {
+        sortedKeys.push(keys[i]);
+      }
+    }
+    sortedKeys.sort((a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0));
+    if (hasHash) {
+      sortedKeys.push("#");
+    }
+    const out: PickerGroup[] = [];
+    for (let i = 0; i < sortedKeys.length; i++) {
+      const bucket = buckets.get(sortedKeys[i]);
+      if (bucket == null) {
+        continue;
+      }
+      bucket.sort((a: PersonPickerItem, b: PersonPickerItem): number => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      const group = new PickerGroup();
+      group.letter = sortedKeys[i];
+      group.members = bucket;
+      out.push(group);
+    }
+    return out;
+  });
+
+  /** 置顶「联系人」分组锚点字母；列表里没有自己时不显示。 */
+  const CONTACTS_ANCHOR = "联";
+
+  /** 右侧字母索引：只展示当前列表实际存在的分组；有「联系人」置顶分组时额外带「联」。 */
+  const letters = computed((): string[] => {
+    const out: string[] = [];
+    if (selfPeople.value.length > 0) {
+      out.push(CONTACTS_ANCHOR);
+    }
+    const list = groups.value;
+    for (let i = 0; i < list.length; i++) {
+      out.push(list[i].letter);
+    }
+    return out;
+  });
+
+  const hasVisibleItems = computed((): boolean => {
+    return groupPeople.value.length > 0 || selfPeople.value.length > 0 || groups.value.length > 0;
+  });
+
+  /** 分组锚点 id（# 不是合法 id 起始字符，换成 hash；「联」固定对应联系人分组头）。 */
+  function anchorIdOf(letter: string): string {
+    if (letter == CONTACTS_ANCHOR) {
+      return "person-picker-anchor-contacts";
+    }
+    return `person-picker-anchor-${letter == "#" ? "hash" : letter}`;
+  }
+
+  /** 点击右侧字母：清空再赋值，保证连续点击同一字母也能重新定位。 */
+  function scrollToLetter(letter: string): void {
+    letterActive.value = letter;
+    const target = anchorIdOf(letter);
+    anchor.value = "";
+    nextTick(() => {
+      anchor.value = target;
+    });
+  }
+
+  /** 当前列表布局下各字母分组锚点在 scroll-view 内容坐标中的偏移（分组头 24、行高 60）。 */
+  function pickerLetterOffsets(): Map<string, number> {
+    const offsets = new Map<string, number>();
+    let offset = 0;
+    if (selfPeople.value.length > 0) {
+      offsets.set(CONTACTS_ANCHOR, 0);
+      offset += 24 + selfPeople.value.length * 60;
+    }
+    if (groupPeople.value.length > 0) {
+      offset += 24 + groupPeople.value.length * 60;
+    }
+    const list = groups.value;
+    for (let i = 0; i < list.length; i++) {
+      offsets.set(list[i].letter, offset);
+      offset += 24 + list[i].members.length * 60;
+    }
+    return offsets;
+  }
+
+  /** 按列表滚动位置刷新字母索引高亮（拖动字母条时由拖动逻辑接管，不在这里覆盖）。 */
+  function syncLetterActiveByScroll(): void {
+    const list = letters.value;
+    if (list.length == 0) {
+      return;
+    }
+    const offsets = pickerLetterOffsets();
+    let active = "";
+    for (let i = 0; i < list.length; i++) {
+      const top = offsets.get(list[i]);
+      if (top == null) {
+        continue;
+      }
+      // 留 2px 容差，避免锚点对齐后因小数取整仍判成上一个字母。
+      if (pickerScrollTop + 2 < top) {
+        break;
+      }
+      active = list[i];
+    }
+    if (letterActive.value != active) {
+      letterActive.value = active;
+    }
+  }
+
+  function onPickerScroll(eventValue: Any): void {
+    const e = eventValue as UniScrollEvent;
+    pickerScrollTop = Math.max(0, e.detail.scrollTop);
+    if (!letterTouching) {
+      syncLetterActiveByScroll();
+    }
+  }
+
+  /** 字母索引组件选中某字母（空串表示按下时先清旧高亮）：滚动到对应分组。 */
+  function onLetterSelect(letter: string): void {
+    if (letter.length == 0) {
+      letterActive.value = "";
+      return;
+    }
+    scrollToLetter(letter);
+  }
+
+  function onLetterInteractionChange(touching: boolean): void {
+    letterTouching = touching;
+  }
+
+  function clearQuery(): void {
+    query.value = "";
+  }
+</script>
+
+<style lang="scss" scoped>
+  .picker {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+  }
+
+  .picker__search {
+    width: 100%;
+    padding: 12px 16px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+    box-sizing: border-box;
+  }
+
+  .picker__search-box {
+    flex: 1;
+    width: 100%;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background-color: #f5f6f8;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    box-sizing: border-box;
+  }
+
+  .picker__search-input {
+    flex: 1;
+    width: 100%;
+    min-width: 0;
+    margin: 0 8px;
+    font-size: 15px;
+    color: #1f2329;
+  }
+
+  .picker__search-clear {
+    font-size: 16px;
+    color: #999999;
+    flex-shrink: 0;
+    /* #ifndef APP */
+    cursor: pointer;
+    /* #endif */
+  }
+
+  .picker__body {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .picker__list {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .picker__list-pad {
+    height: 24px;
+  }
+
+  .picker__picked-bar {
+    width: 100%;
+    height: 60px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+    box-sizing: border-box;
+  }
+
+  .picker__picked {
+    flex: 1;
+    width: 0;
+    height: 60px;
+    min-width: 0;
+  }
+
+  .picker__picked-arrow {
+    width: 40px;
+    height: 60px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .picker__picked-row {
+    height: 60px;
+    padding: 8px 0 8px 16px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: nowrap;
+    box-sizing: border-box;
+  }
+
+  .picker__picked-item {
+    width: 38px;
+    margin-right: 10px;
+    flex-shrink: 0;
+  }
+
+  .picker__section {
+    height: 24px;
+    box-sizing: border-box;
+    padding: 4px 16px;
+    background-color: $nuwax-page-bg;
+  }
+
+  .picker__section-text {
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 400;
+    color: #94929c;
+  }
+
+  .picker__row {
+    position: relative;
+    height: 60px;
+    padding: 0 16px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  /* 选择行：右侧给字母锚点导航留出空间 */
+  .picker__row--picker {
+    padding-right: 34px;
+  }
+
+  /* 行底部分隔线：与智联录一致，从文案起点开始内缩，不铺满整行 */
+  /* #ifndef APP-IOS */
+  .picker__row-divider {
+    position: absolute;
+    left: 100px;
+    right: 0;
+    bottom: 0;
+    height: 0.5px;
+    background-color: #f0eff4;
+  }
+  /* #endif */
+  /* #ifdef APP-IOS */
+  .picker__row-divider {
+    position: absolute;
+    left: 100px;
+    right: 0;
+    bottom: 0;
+    height: 1px;
+    background-color: rgba(240, 239, 244, 0.6);
+  }
+  /* #endif */
+
+  /* 已选列表行没有选择框，分隔线起点与智联录联系人行一致（16 + 38 + 12） */
+  .picker__row-divider--picked {
+    left: 66px;
+  }
+
+  .picker__name {
+    flex: 1;
+    width: 0;
+    min-width: 0;
+    margin-left: 12px;
+    margin-right: 12px;
+    font-size: 16px;
+    line-height: 22px;
+    font-weight: 400;
+    color: #141416;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .picker__name--picker {
+    margin-right: 0;
+  }
+
+  .picker__check {
+    width: 22px;
+    height: 22px;
+    margin-right: 12px;
+    border-radius: 11px;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #c9cdd4;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .picker__check--on {
+    background-color: $nuwax-selection-color;
+    border-color: $nuwax-selection-color;
+  }
+
+  .picker__remove {
+    width: 28px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .picked-list {
+    flex: 1;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+  }
+
+  .picked-list__scroll {
+    flex: 1;
+    height: 0;
+  }
+
+  /* 左上角返回图标：保留 44px 点击区，视觉居中 */
+  .picked-list__back {
+    width: 32px;
+    height: 44px;
+    margin-left: -6px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+  }
+
+  .picked-list__back--hover {
+    opacity: 0.6;
+  }
+
+  .picker__state {
+    flex: 1;
+    height: 0;
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .picker__state-text {
+    font-size: 14px;
+    color: #86909c;
+    text-align: center;
+  }
+
+  .picker__action {
+    font-size: 16px;
+    color: #3370ff;
+    padding: 0 4px;
+  }
+
+  .group-pick__head {
+    flex-shrink: 0;
+    background-color: #ffffff;
+    border-bottom-width: 1px;
+    border-bottom-style: solid;
+    border-bottom-color: #f0f0f0;
+  }
+
+  .group-pick__bar {
+    height: 44px;
+    padding: 0 12px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  /* 左右同宽，避免标题被挤偏 */
+  .group-pick__side {
+    width: 100px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .group-pick__side--left {
+    justify-content: flex-start;
+  }
+
+  .group-pick__side--right {
+    justify-content: flex-end;
+  }
+
+  .group-pick__title {
+    flex: 1;
+    min-width: 0;
+    margin: 0 4px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .group-pick__title-name {
+    flex-shrink: 1;
+    min-width: 0;
+    font-size: 16px;
+    font-weight: 600;
+    color: #15171f;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .group-pick__hint {
+    flex: 1;
+    padding: 24px 16px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+</style>

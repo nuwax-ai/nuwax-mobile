@@ -239,6 +239,56 @@ it.each([["APP-HARMONY", 0], ["APP-HARMONY", 28], ["APP-IOS", 28]] as const)("%s
   expect(nodes.get("msg-long").getBoundingClientRect().top).toBe(-64);
 });
 
+it("iOS 把屏外折叠长文多估的高度转到窗口之前，停稳后两条正文的间距不再改变", () => {
+  let scroll = 1000;
+  const nodes = new Map<string, any>([
+    ["im-chat-body", { getBoundingClientRect: () => ({ top: 0, height: 600 }),
+      get scrollTop() { return scroll; }, set scrollTop(y: number) { scroll = y; } }],
+    ["chat-window-origin", { getBoundingClientRect: () => ({ top: -scroll }) }],
+  ]);
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), UTSJSONObject: class {},
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => nodes.get(id) },
+  }, "APP-IOS");
+  const t = new Timeline({ session: { isChatActive: () => true } });
+  const rows = ["old", "fold", "next", "bottom"].map(msgId => Object.assign(new ImMsgRow(), { msgId }));
+  t.messages.value = rows;
+  rows.forEach((r, i) => t.chatRowIndices.set(r.msgId, i));
+  t.chatRowOffsets.replace([200, 716, 200, 560]);
+  t.chatRenderWindow.value = { start: 1, end: 4 };
+  t.listSettled.value = true;
+  t.entryFollowLatest = false;
+  t.chatScrolling.value = true;
+  t.enteringAboveEnd = 3;
+  const place = (id: string, top: number, height: number) => nodes.set("msg-" + id, {
+    getBoundingClientRect: () => ({ top: top - scroll, height }),
+    parentElement: { getBoundingClientRect: () => ({ height: height }) },
+  });
+  place("fold", 200, 600);
+  place("next", 916, 200);
+  place("bottom", 1116, 560);
+  const oldWindow = { start: 0, end: 3 };
+  t.measureIosEnteringRows(oldWindow);
+  expect(t.chatRows.value.leadingGap).toBe(200);
+  t.measureIosEnteringRows(t.chatRenderWindow.value);
+  t.measureIosEnteringRows(t.chatRenderWindow.value);
+  const moving = t.chatRows.value;
+  expect(moving.leadingGap).toBe(316);
+  expect(moving.entries.slice(0, 2).map((e: any) => e.spacerStyle.height)).toEqual(["116px", "200px"]);
+  expect(moving.entries[2].spacerStyle.minHeight).toBe("600px");
+  expect(moving.leadingGap + 600 - scroll).toBe(-84);
+  expect(scroll).toBe(1000);
+  // 再上翻后，上一条仅露尾端，原来 116px 的多余间距已经在视口外。
+  scroll = 860;
+  place("fold", 316, 600);
+  t.chatScrolling.value = false;
+  t.measureChatWindow();
+  expect(scroll).toBe(744);
+  expect(t.chatRows.value.leadingGap).toBe(200);
+  expect(200 + 600 - scroll).toBe(56);
+  expect(t.chatMeasuredHeights.get("fold")).toBe(600);
+});
+
 it("三星只保护当前可见视频，在位置变化前装好绘制守卫，下一次触摸立即释放", () => {
   const release = vi.fn();
   const pin = vi.fn(() => release);

@@ -141,6 +141,10 @@ export class ChatTimeline {
   // #ifdef APP-HARMONY || APP-IOS
   private enteringAboveEnd = 0;
   // #endif
+  // #ifdef APP-IOS
+  // 临时占位只在这轮滚动中存在，不写入消息实高或历史快照。
+  private readonly iosTopSlack = ref<number>(0);
+  // #endif
   private chatWindowScrollTimer = 0;
   private chatScrollDirection = 0;
   // #ifdef APP-IOS
@@ -309,6 +313,34 @@ export class ChatTimeline {
     this.view.media.refreshChatWindowMedia();
   }
 
+  // #ifdef APP-IOS
+  // 折叠长文的估高可能多出数行。趁它还在视口上方，把差值移到窗口之前，
+  // 保持后续正文的内容坐标不变，也不在手势或惯性期间写 scrollTop。
+  private measureIosEnteringRows(range: ImRowWindow): void {
+    if (this.chatRenderWindow.value !== range || !this.chatScrolling.value || !this.view.session.isChatActive() ||
+        this.historyLock.value || range.start >= this.enteringAboveEnd) return;
+    const list = uni.getElementById("im-chat-body");
+    if (list == null) return;
+    const top = list.getBoundingClientRect().top;
+    const end = Math.min(this.enteringAboveEnd, range.end, this.messages.value.length);
+    let extra = 0;
+    for (let i = range.start; i < end; i++) {
+      const row = this.messages.value[i];
+      if (row.historyReservedHeight > 0 || this.chatRowIndices.get(row.msgId) != i) continue;
+      const node = uni.getElementById("msg-" + row.msgId);
+      if (node == null) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.height <= 0 || rect.top + rect.height > top) continue;
+      const reserved = this.chatRowOffsets.at(i + 1) - this.chatRowOffsets.at(i);
+      const difference = reserved - rect.height;
+      if (!Number.isFinite(difference) || difference < 1) continue;
+      this.chatRowOffsets.setHeight(i, rect.height);
+      extra += difference;
+    }
+    if (extra > 0) this.iosTopSlack.value += extra;
+  }
+  // #endif
+
   private chatSpacerStyle(from: number, to: number): UTSJSONObject {
     return {
       height: (this.chatRowOffsets.at(to) - this.chatRowOffsets.at(from)) + "px",
@@ -341,7 +373,7 @@ export class ChatTimeline {
     // #ifdef APP-IOS
     // 使用本次渲染的占位高度，不能用下一次滚动预测的行号。独立播放的离窗视频不扩大连续窗口。
     if (range.start < range.end && range.end <= count) {
-      state.leadingGap = this.chatRowOffsets.at(range.start);
+      state.leadingGap = this.chatRowOffsets.at(range.start) + this.iosTopSlack.value;
       state.trailingGap = this.chatRowOffsets.at(count) - this.chatRowOffsets.at(range.end);
     }
     // #endif
@@ -356,6 +388,13 @@ export class ChatTimeline {
     }
     indices.sort((a: number, b: number): number => a - b);
     const slots = this.assignChatRowSlots(rows, indices);
+    // #ifdef APP-IOS
+    if (this.iosTopSlack.value > 0) {
+      const gap = new ChatWindowEntry("gap:ios-top", -1);
+      gap.spacerStyle = { height: this.iosTopSlack.value + "px", flexShrink: 0 } as UTSJSONObject;
+      state.entries.push(gap);
+    }
+    // #endif
     let nextIndex = 0;
     for (let i = 0; i < indices.length; i++) {
       const index = indices[i];
@@ -985,6 +1024,10 @@ export class ChatTimeline {
     // 之前的空隙。长文的尾部即使只露出一段，也不能改为固定下一张图片。
     keepFirstVisible = reading && this.enteringAboveEnd > 0;
     let releasedSpace = 0;
+    // #ifdef APP-IOS
+    if (keepFirstVisible) releasedSpace = this.iosTopSlack.value;
+    this.iosTopSlack.value = 0;
+    // #endif
     // #endif
     this.readingId = "";
     let geometryChanged = this.chatViewport != viewport.height || this.chatRowsOrigin != rowOrigin;
@@ -1301,6 +1344,9 @@ export class ChatTimeline {
   updateChatWindow(rebuilt: boolean = false): void {
     const count = this.historyGaps.renderCount();
     let offset = Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin);
+    // #ifdef APP-IOS
+    offset = Math.max(0, offset - this.iosTopSlack.value);
+    // #endif
     let anchoring = Date.now() < this.chatWindowAnchorUntil;
     // #ifdef APP
     let keepTail = this.isInitialChatWindow();
@@ -1427,6 +1473,9 @@ export class ChatTimeline {
         this.historyLock.value || this.jumpLocating || this.unreadLocating ||
         next.start >= previous.end || previous.start >= next.end) {
       this.enteringAboveEnd = 0;
+      // #ifdef APP-IOS
+      this.iosTopSlack.value = 0;
+      // #endif
     } else if (next.start < previous.start) {
       this.enteringAboveEnd = Math.max(this.enteringAboveEnd, Math.min(previous.start, this.chatRowOffsets.indexAt(offset)));
     }
@@ -1455,6 +1504,12 @@ export class ChatTimeline {
     // #endif
     this.retainChatWindow(next, active);
     this.chatRenderWindow.value = next;
+    // #ifdef APP-IOS
+    if (next.start < previous.start && next.start < this.enteringAboveEnd) {
+      const range = this.chatRenderWindow.value;
+      setTimeout((): void => { this.measureIosEnteringRows(range); }, 16);
+    }
+    // #endif
     if (active) this.historyCache.update(next);
     if (preparedAt > 0) this.historyDiagnostics.observeWindowFlush(preparedAt);
     if (!this.chatScrolling.value) this.scheduleChatWindowMeasure();
@@ -2888,6 +2943,9 @@ export class ChatTimeline {
       // #endif
       // #ifdef APP-HARMONY || APP-IOS
       this.enteringAboveEnd = 0;
+      // #ifdef APP-IOS
+      this.iosTopSlack.value = 0;
+      // #endif
       // #endif
       this.historyGaps.prefetchVisible();
       if (this.scrollMemoSaveTimer != 0) clearTimeout(this.scrollMemoSaveTimer);
@@ -2914,6 +2972,9 @@ export class ChatTimeline {
   cancelChatScrollSettle(): void {
     // #ifdef APP-HARMONY || APP-IOS
     this.enteringAboveEnd = 0;
+    // #ifdef APP-IOS
+    this.iosTopSlack.value = 0;
+    // #endif
     // #endif
     this.historyGestureUntil = 0;
     if (this.chatScrollIdleTimer != 0) clearTimeout(this.chatScrollIdleTimer);

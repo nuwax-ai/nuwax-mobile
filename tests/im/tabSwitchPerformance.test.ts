@@ -302,6 +302,7 @@ describe("tab switch performance optimizations", () => {
       const onImMessagesSynced = () => {};
       const onImMessageReceived = () => {};
       const onImMessageRevoked = () => {};
+      const onImMessageReaction = () => {};
       const onImConvUnread = () => {};
       const onImConvUpdated = () => {};
       const onImContactUpdated = () => {};
@@ -468,6 +469,7 @@ describe("tab switch performance optimizations", () => {
       const onImMessagesSynced = () => {};
       const onImMessageReceived = () => {};
       const onImMessageRevoked = () => {};
+      const onImMessageReaction = () => {};
       const onImConvUnread = () => {};
       const onImConvUpdated = () => {};
       const onImContactUpdated = () => {};

@@ -48,6 +48,7 @@ it("rechecks only a complete comparable unread mismatch once until the counts ag
 
 const getApiBaseUrl = () => "https://app.test";
 const imageWidths = loadUtsClass("utils/im/imageWidthVariant.uts", "({ imageWidthVariant, IMAGE_AVATAR_WIDTH })", { getApiBaseUrl });
+const convReaction = loadUtsClass("utils/im/convReaction.uts", "({ parseSummaryReactionEmojis })", {});
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avatar across list refreshes on %s", platform => {
   const resolvedIconCache = new Map();
@@ -58,8 +59,9 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avata
     avatarFailures: { until: (url: string) => blocked.get(url) ?? 0 }, iconRetryAfter: new Map(),
     ImConvRow: class { avatarDisplay = ""; }, isRemoteSvgUrl: () => false,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
-    readString: (item, key) => item[key] ?? "", readNumber: (item, key, fallback) => item[key] ?? fallback,
+    readString: (item, key) => `${item[key] ?? ""}`, readNumber: (item, key, fallback) => item[key] ?? fallback,
     readBool: () => false, unreadAfterLocalView: () => 0, renderedIconUrls: new Set(), failedIconUrls: new Set(),
+    ...convReaction,
   };
   const code = transformSync(extract("readConvRow", false, utsForPlatform(source, platform)), { loader: "ts" }).code;
   const read = new Function(...Object.keys(scope), code + "return readConvRow;")(...Object.values(scope));
@@ -76,6 +78,10 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avata
   blocked.set(invalid, Date.now() + 5000);
   expect(read({ peerAvatar: invalid }, true)).toMatchObject({ avatarFailed: true, avatarDisplay: "" });
   expect(read({ peerAvatar: invalid + "?new" }, true).avatarFailed).toBe(false);
+  expect(read({ lastMsgId: 1001, lastMsgReactionEmojis: ["👍", "👍", "❤️"] }, true)).toMatchObject({
+    lastMsgId: "1001", lastMsgReactionEmojis: ["👍", "❤️"],
+  });
+  expect(read({}, true)).toMatchObject({ lastMsgId: "", lastMsgReactionEmojis: [] });
 });
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("binds disk hits below the fold before cached and network pages appear on %s", platform => {

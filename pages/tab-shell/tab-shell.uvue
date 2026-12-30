@@ -1,5 +1,8 @@
 <template>
   <view class="app-entry">
+    <!-- #ifdef APP-ANDROID -->
+    <template v-if="entryActive">
+    <!-- #endif -->
     <!-- #ifdef APP -->
     <!-- #ifdef APP-ANDROID -->
     <app-privacy-consent v-if="appEntryStage == 'privacy'" @accepted="acceptPrivacy" />
@@ -21,6 +24,9 @@
     <!-- #endif -->
     <!-- 新消息顶部横幅：根页面常驻（覆盖所有 tab 内容）；消息 tab 由模块 gate 收起 -->
     <im-notice-bar />
+    <!-- #ifdef APP-ANDROID -->
+    </template>
+    <!-- #endif -->
   </view>
 </template>
 
@@ -53,6 +59,8 @@ import { scheduleImPushAfterLogin } from "@/utils/im/imPushClient";
 import ReturnToCall from "@/features/voip/components/return-to-call.uvue";
 // #endif
 // #ifdef APP-ANDROID
+import { hasAppEntryOwner, hasDuplicateAppRoots, claimAppRootRepair, resumeAppEntry } from "@/utils/appEntryState";
+import { isAppInBackground } from "@/utils/appLifecycle";
 import AppPrivacyConsent from "@/components/app-privacy-consent/app-privacy-consent.uvue";
 import { schedulePushBackgroundGuideAfterLogin } from "@/utils/push/pushBackgroundGuide";
 // #endif
@@ -64,19 +72,55 @@ const mainContentRef = ref<ComponentPublicInstance | null>(null);
 const deferMainForIncomingShare = ref<boolean>(false);
 let disposed = false;
 // #ifdef APP
+// 登录成功落 token 时会广播会话就绪：趁登录成功提示/回跳前预取引导判定结果，
+// 让首页展示后能立即跳引导（不遮挡首页，不先白屏）。
+function handleImSessionReady(_event: any): void {
+  if (!disposed) prefetchLoginGuideStep();
+}
+
 // 首次渲染就选择有内容的界面，不创建空白中转页，也不等待业务网络请求。
+// #ifdef APP-ANDROID
+// 仅交接时延后挂载重组件，让 SDK 先完成页面替换；冷启动仍直接渲染。
+const entryActive = ref<boolean>(!hasAppEntryOwner());
+let repairTimer = 0;
+let retired = false;
+function cancelRootCheck(): void {
+  if (repairTimer != 0) clearTimeout(repairTimer);
+  repairTimer = 0;
+}
+function retireEntry(): void {
+  retired = true;
+  disposed = true;
+  entryActive.value = false;
+  pageVisible.value = false;
+  cancelRootCheck();
+  eventBus.off(IM_SESSION_READY, handleImSessionReady);
+}
+const entryOwner = attachAppEntry(retireEntry);
+
+function checkRestoredRoot(): void {
+  if (disposed) return;
+  entryActive.value = true;
+  if (!pageReady.value || !pageVisible.value || repairTimer != 0 || !hasDuplicateAppRoots()) return;
+  // 正常重建由 SDK 自行收尾。等页面可见且就绪后再复核，避免打断转场。
+  repairTimer = setTimeout((): void => {
+    repairTimer = 0;
+    if (disposed || !pageVisible.value || isAppInBackground() || deferMainForIncomingShare.value ||
+        hasPendingIncomingShare() || isIncomingShareOpening() || !claimAppRootRepair(entryOwner)) return;
+    recordMessageNavigation("repair_roots", entryOwner);
+    uni.reLaunch({ url: "/pages/tab-shell/tab-shell" });
+  }, 1500);
+}
+// #endif
+// #ifndef APP-ANDROID
 const entryOwner = attachAppEntry();
+// #endif
 provide(MESSAGE_SHELL_OWNER, entryOwner);
 // 冷启动时若收件箱已有第三方分享，先不挂载消息主界面，进入分享处理流程，避免消息页闪一下。
 deferMainForIncomingShare.value = hasPendingIncomingShare();
 let coldStartPending = true;
 let pushScheduled = false;
 
-// 登录成功落 token 时会广播会话就绪：趁登录成功提示/回跳前预取引导判定结果，
-// 让首页展示后能立即跳引导（不遮挡首页，不先白屏）。
-function handleImSessionReady(_event: any): void {
-  prefetchLoginGuideStep();
-}
 eventBus.on(IM_SESSION_READY, handleImSessionReady);
 
 function openPendingShareAndReleaseHold(): void {
@@ -159,6 +203,7 @@ function acceptPrivacy(): void {
 // #endif
 
 onLoad((options: OnLoadOptions) => {
+  if (disposed) return;
   const tab = options["tab"];
   // #ifdef APP
   recordMessageNavigation(tab != null ? "load_tab" : "load", entryOwner);
@@ -179,7 +224,19 @@ onLoad((options: OnLoadOptions) => {
   // #endif
 });
 onShow(() => {
+  // #ifdef APP-ANDROID
+  if (retired && resumeAppEntry(entryOwner, retireEntry)) {
+    retired = false;
+    disposed = false;
+    eventBus.on(IM_SESSION_READY, handleImSessionReady);
+    if (pageReady.value) markAppEntryReady(entryOwner);
+  }
+  // #endif
+  if (disposed) return;
   pageVisible.value = true;
+  // #ifdef APP-ANDROID
+  checkRestoredRoot();
+  // #endif
   // 从二级页返回根页面且当前停在「消息」tab：收起尚未过期的横幅。
   syncImNoticeRouteVisibility();
   // #ifdef APP
@@ -198,6 +255,10 @@ onShow(() => {
   // #endif
 });
 onHide(() => {
+  if (disposed) return;
+  // #ifdef APP-ANDROID
+  cancelRootCheck();
+  // #endif
   pageVisible.value = false;
   // #ifdef APP
   recordMessageNavigation("hide", entryOwner);
@@ -207,7 +268,7 @@ onHide(() => {
 // 若页面栈顶仍是主容器则强制恢复，避免 mainTabPageVisible 卡在 false 让整页点击失效。
 // 自定义底栏切 Tab 不走页面路由：切到「消息」tab 时收起正在显示的横幅。
 watch((): string => mainTabActivePath.value, (path: string): void => {
-  if (path == "/pages/message/message") hideImNoticeBar();
+  if (!disposed && path == "/pages/message/message") hideImNoticeBar();
 });
 watch((): number => appForegroundRevision.value, (): void => {
   if (disposed) return;
@@ -218,19 +279,36 @@ watch((): number => appForegroundRevision.value, (): void => {
   if (pages.length == 0) return;
   if (`${pages[pages.length - 1].route}` != "pages/tab-shell/tab-shell") return;
   if (!pageVisible.value) pageVisible.value = true;
+  // #ifdef APP-ANDROID
+  checkRestoredRoot();
+  // #endif
 });
 onReady(() => {
+  if (disposed) return;
   pageReady.value = true;
+  // #ifdef APP-ANDROID
+  checkRestoredRoot();
+  // #endif
   // #ifdef APP
   markAppEntryReady(entryOwner);
   continueEntry();
   // #endif
 });
 onUnload(() => {
-  disposed = true;
-  pageVisible.value = false;
+  // #ifdef APP-ANDROID
+  retired = false;
+  // #endif
+  if (!disposed) {
+    disposed = true;
+    pageVisible.value = false;
+    // #ifdef APP-ANDROID
+    cancelRootCheck();
+    // #endif
+    // #ifdef APP
+    eventBus.off(IM_SESSION_READY, handleImSessionReady);
+    // #endif
+  }
   // #ifdef APP
-  eventBus.off(IM_SESSION_READY, handleImSessionReady);
   recordMessageNavigation("unload", entryOwner);
   detachAppEntry(entryOwner);
   // #endif

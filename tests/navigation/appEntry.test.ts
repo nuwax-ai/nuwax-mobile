@@ -26,8 +26,12 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
   let accepted = consent;
   let routes = ['pages/tab-shell/tab-shell'];
   const ticks: (() => void)[] = [];
+  let nextTimer = 0;
+  const timers = new Map<number, () => void>();
   const storage: Record<string, unknown> = { token: initialToken };
   const context: any = {
+    setTimeout: (task: () => void) => { timers.set(++nextTimer, task); return nextTimer; },
+    clearTimeout: (id: number) => timers.delete(id),
     ref: (value: unknown) => ({ value }),
     provide: vi.fn(), MESSAGE_SHELL_OWNER: 'nuwaxMessageShellOwner', recordMessageNavigation: vi.fn(),
     ACCESS_TOKEN: 'token', hasAppPrivacyConsent: () => accepted,
@@ -63,6 +67,8 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
     step == 1 ? '/pages/login-guide/login-guide?step=1&assistant=0' : '';
   Object.assign(context, evaluate(readFileSync('utils/appEntryState.uts', 'utf8'), [
     'appEntryStage', 'appEntryLoginReturn', 'attachAppEntry', 'detachAppEntry',
+    ...(platforms == null || platforms.includes('APP-ANDROID')
+      ? ['hasAppEntryOwner', 'resumeAppEntry', 'isReplacedAppEntry', 'hasDuplicateAppRoots', 'claimAppRootRepair'] : []),
     'resolveAppEntryStage', 'activateAppEntryMain', 'hasAppEntryToken',
     'isAppEntryLogin', 'showAppEntryLogin', 'takeAppEntryColdStart', 'markAppEntryReady', 'isAppEntryMainReady',
   ], context, platforms));
@@ -87,6 +93,11 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
     setToken: (value: string) => { storage.token = value; },
     consent: () => { accepted = true; },
     setRoutes: (value: string[]) => { routes = value; },
+    flush: () => {
+      const pending = [...timers.values()];
+      timers.clear();
+      pending.forEach(task => task());
+    },
     settle: () => { while (ticks.length > 0) ticks.shift()!(); },
   };
 }
@@ -99,6 +110,16 @@ describe('固定根页面的鉴权门禁与导航', () => {
     api.activateAppEntryMain();
     expect(api.appEntryStage.value).toBe('privacy');
     expect(api.showAppEntryLogin('/pages/message/message')).toBe(false);
+  });
+  it.each(['APP-IOS', 'APP-HARMONY'])('%s 继续由原有生命周期卸载根页', platform => {
+    const { api } = setup(true, 'token', ['APP', platform]);
+    const retire = vi.fn();
+    const old = api.attachAppEntry(retire);
+    const current = api.attachAppEntry();
+    api.markAppEntryReady(current);
+    api.detachAppEntry(old);
+    expect(retire).not.toHaveBeenCalled();
+    expect(api.isAppEntryMainReady()).toBe(true);
   });
   it('根页面附着时只有缺少本地登录态才记录进入登录页的诊断', () => {
     const anonymous = setup(true, '');
@@ -123,8 +144,8 @@ describe('固定根页面的鉴权门禁与导航', () => {
 });
 
 describe('根页面冷启动生命周期', () => {
-  function root(consent: boolean, token: string) {
-    const f = setup(consent, token); const { api } = f;
+  function root(consent: boolean, token: string, f = setup(consent, token)) {
+    const { api } = f;
     const hooks: Record<string, (...args: any[]) => any> = {};
     const callbacks: ((accepted: boolean) => void)[] = [];
     for (const name of ['onLoad', 'onShow', 'onHide', 'onReady', 'onUnload', 'onBackPress', 'onResize']) {
@@ -136,9 +157,77 @@ describe('根页面冷启动生命周期', () => {
     api.scheduleImPushAfterLogin = vi.fn();
     api.schedulePushBackgroundGuideAfterLogin = vi.fn();
     const shell = readFileSync('pages/tab-shell/tab-shell.uvue', 'utf8').split('<script setup lang="uts">')[1].split('</script>')[0];
-    const page = evaluate(shell, ['acceptPrivacy', 'pageVisible'], api);
+    const { page } = evaluate(`var page = (() => {
+${shell}
+return { acceptPrivacy, pageVisible, entryActive, entryOwner }; })();`, ['page'], api);
     return { ...f, hooks, callbacks, page };
   }
+  const shell = 'pages/tab-shell/tab-shell';
+  function replace() {
+    const old = root(true, 'token');
+    old.hooks.onLoad({}); old.hooks.onShow(); old.hooks.onReady();
+    old.setRoutes([shell, shell]);
+    const current = root(true, 'token', old);
+    current.hooks.onLoad({});
+    return { old, current, api: current.api };
+  }
+  it('重建先停旧页，再挂新主界面，迟到的旧回调不能覆盖新页显隐或触发导航', () => {
+    const { old, current, api } = replace();
+    expect(old.page.entryActive.value).toBe(false);
+    expect(current.page.entryActive.value).toBe(false);
+    expect(api.isReplacedAppEntry(old.page.entryOwner)).toBe(true);
+    current.hooks.onShow(); current.hooks.onReady();
+    old.hooks.onHide(); old.hooks.onReady(); old.hooks.onUnload(); old.callbacks[0](true);
+    expect(current.page.entryActive.value).toBe(true);
+    expect(current.page.pageVisible.value).toBe(true);
+    expect(api.isAppEntryMainReady()).toBe(true);
+    current.hooks.onHide(); old.hooks.onShow();
+    expect(current.page.pageVisible.value).toBe(false);
+    expect(api.eventBus.off).toHaveBeenCalledTimes(1);
+    current.setRoutes([shell]); current.hooks.onShow(); current.flush();
+    expect(api.uni.reLaunch).not.toHaveBeenCalled();
+  });
+  it('等待收尾时按返回，只有唯一留下的旧根页能恢复接管，序号不会被复用', () => {
+    const { old, current, api } = replace();
+    current.hooks.onShow(); current.hooks.onReady();
+    old.hooks.onShow();
+    expect(old.page.entryActive.value).toBe(false);
+    current.hooks.onUnload(); current.setRoutes([shell]);
+    old.hooks.onShow(); current.flush();
+    expect(old.page.entryActive.value).toBe(true);
+    expect(api.isAppEntryMainReady()).toBe(true);
+    expect(api.uni.reLaunch).not.toHaveBeenCalled();
+    expect(api.attachAppEntry()).toBeGreaterThan(current.page.entryOwner);
+    expect(old.page.entryActive.value).toBe(false);
+  });
+  it.each(['已关闭旧页', '聊天打开', '退后台', '收到分享', '切到登录', '新页隐藏', '又一次重建'])('等待清理时%s，保留已有页面', change => {
+    const { current, api } = replace();
+    current.hooks.onReady(); current.hooks.onShow();
+    if (change === '已关闭旧页') current.setRoutes([shell]);
+    if (change === '聊天打开') current.setRoutes([shell, shell, 'pages/message/chat']);
+    if (change === '退后台') api.isAppInBackground = () => true;
+    if (change === '收到分享') api.hasPendingIncomingShare.mockReturnValue(true);
+    if (change === '切到登录') api.showAppEntryLogin('');
+    if (change === '新页隐藏') current.hooks.onHide();
+    if (change === '又一次重建') api.attachAppEntry();
+    current.flush();
+    expect(api.uni.reLaunch).not.toHaveBeenCalled();
+  });
+  it('仅残留的纯主页面栈可恢复一次，直到单页重新稳定，夹有聊天时不清栈', () => {
+    const { current, api } = replace();
+    current.setRoutes([shell, 'pages/message/chat', shell]);
+    current.hooks.onShow(); current.hooks.onReady(); current.flush();
+    expect(api.uni.reLaunch).not.toHaveBeenCalled();
+    current.setRoutes([shell, '/' + shell]);
+    current.hooks.onShow(); current.flush();
+    expect(api.uni.reLaunch).toHaveBeenCalledExactlyOnceWith({ url: '/' + shell });
+    const next = root(true, 'token', current);
+    next.hooks.onShow(); next.hooks.onReady(); next.flush();
+    expect(api.uni.reLaunch).toHaveBeenCalledTimes(1);
+    next.setRoutes([shell]); next.hooks.onShow();
+    next.setRoutes([shell, shell]); next.hooks.onShow(); next.flush();
+    expect(api.uni.reLaunch).toHaveBeenCalledTimes(2);
+  });
   it('推送只在当前根页实际就绪且已经进入主界面时放行', () => {
     const f = root(true, 'token');
     f.hooks.onLoad({}); f.hooks.onShow();

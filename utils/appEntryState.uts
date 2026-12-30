@@ -7,6 +7,7 @@ import { trackDiagnostic } from "@/utils/diagnostics/index";
 export const appEntryStage = ref<string>("privacy");
 export const appEntryLoginReturn = ref<string>("");
 let rootAttached = false;
+let nextRootOwner = 0;
 let rootOwner = 0;
 let rootReady = false;
 
@@ -20,8 +21,60 @@ export function resolveAppEntryStage(): string {
   return hasAppEntryToken() ? "main" : "login";
 }
 
-export function attachAppEntry(): number {
-  rootOwner += 1;
+// #ifdef APP-ANDROID
+// Android 在原进程恢复已回收的 Activity 时先创建新根页，成功后才卸载旧页。
+let retireRoot: (() => void) | null = null;
+let repairAttempted = false;
+
+export function hasAppEntryOwner(): boolean {
+  return rootAttached;
+}
+
+export function isReplacedAppEntry(owner: number): boolean {
+  return owner > 0 && owner != rootOwner;
+}
+
+/** 用户在 SDK 收尾前快速返回，原页重新成为唯一根页时复用它自己的序号。 */
+export function resumeAppEntry(owner: number, onReplaced: () => void): boolean {
+  if (rootAttached) return false;
+  const pages = getCurrentPages();
+  if (pages.length != 1) return false;
+  const route = pages[0].route;
+  if (route != "pages/tab-shell/tab-shell" && route != "/pages/tab-shell/tab-shell") return false;
+  rootOwner = owner;
+  retireRoot = onReplaced;
+  rootAttached = true;
+  rootReady = false;
+  return true;
+}
+
+/** 只处理全部为根页的残留栈，不清掉聊天、登录回跳或其它业务页。 */
+export function hasDuplicateAppRoots(): boolean {
+  const pages = getCurrentPages();
+  for (let i = 0; i < pages.length; i++) {
+    const route = pages[i].route;
+    if (route != "pages/tab-shell/tab-shell" && route != "/pages/tab-shell/tab-shell") return false;
+  }
+  if (pages.length == 1) repairAttempted = false;
+  return pages.length > 1 && !repairAttempted;
+}
+
+export function claimAppRootRepair(owner: number): boolean {
+  if (owner != rootOwner || !isAppEntryMainReady() || !hasDuplicateAppRoots()) return false;
+  // reLaunch 也会创建根页。恢复到单页之前不重复发起。
+  repairAttempted = true;
+  return true;
+}
+// #endif
+
+export function attachAppEntry(onReplaced: (() => void) | null = null): number {
+  // #ifdef APP-ANDROID
+  const retire = retireRoot;
+  if (retire != null) retire();
+  retireRoot = onReplaced;
+  // #endif
+  nextRootOwner += 1;
+  rootOwner = nextRootOwner;
   rootReady = false;
   rootAttached = true;
   appEntryLoginReturn.value = "";
@@ -42,6 +95,9 @@ export function isAppEntryMainReady(): boolean {
 export function detachAppEntry(owner: number): void {
   if (owner != rootOwner) return;
   rootAttached = false;
+  // #ifdef APP-ANDROID
+  retireRoot = null;
+  // #endif
 }
 
 export function activateAppEntryMain(): void {

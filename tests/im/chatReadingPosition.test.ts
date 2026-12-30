@@ -173,11 +173,37 @@ it("鸿蒙上翻只给新补入的屏外行临时留位，停稳后按自然高�
   expect(t.chatRenderWindow.value.start).toBe(first);
 });
 
-it("鸿蒙解除临时行高时只回收首条可见长文上方的空隙，后续尺寸通知不重复滚动", () => {
+it("鸿蒙上翻后立即折返，行离开窗口时保留槽位总高，实测缓存仍用正文高度", () => {
+  const node = {
+    getBoundingClientRect: () => ({ height: 200 }),
+    parentElement: { getBoundingClientRect: () => ({ height: 228 }) },
+  };
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => id == "msg-top" ? node : null },
+  }, "APP-HARMONY");
+  const t = new Timeline({
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { restoreCachedChatWindowRow: vi.fn(), releaseChatWindowRow: vi.fn() },
+  });
+  const rows = ["top", "visible"].map(msgId => Object.assign(new ImMsgRow(), { msgId }));
+  t.messages.value = rows;
+  rows.forEach((r, index) => t.chatRowIndices.set(r.msgId, index));
+  t.chatRowOffsets.replace([228, 120]);
+  t.retainChatWindow({ start: 0, end: 2 }, true);
+  t.enteringAboveEnd = 1;
+  t.chatScrolling.value = true;
+  t.retainChatWindow({ start: 1, end: 2 }, true);
+  expect(t.chatRowOffsets.at(1)).toBe(228);
+  expect(t.chatMeasuredHeights.get("top")).toBe(200);
+});
+
+it.each([0, 28])("鸿蒙解除临时行高时按原生位置回收长文上方空隙，滚动事件偏差 %i，后续不重复补偿", lag => {
   let scroll = 500, space = 36;
   const scrollTo = vi.fn(({ yOffset }) => { scroll = yOffset; });
   const nodes = new Map<string, any>([
-    ["im-chat-body", { getBoundingClientRect: () => ({ top: 0, height: 600 }), scroller: { scrollTo } }],
+    ["im-chat-body", { getBoundingClientRect: () => ({ top: 0, height: 600 }),
+      scroller: { scrollTo, currentOffset: () => ({ yOffset: scroll }) } }],
     ["chat-window-origin", { getBoundingClientRect: () => ({ top: -scroll }) }],
   ]);
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
@@ -197,7 +223,7 @@ it("鸿蒙解除临时行高时只回收首条可见长文上方的空隙，后�
       parentElement: { getBoundingClientRect: () => ({ height: height + [space, 30, 10][index] }) },
     });
   });
-  t.chatLastScrollTop = scroll;
+  t.chatLastScrollTop = scroll + lag;
   t.entryFollowLatest = false;
   t.listSettled.value = true;
   t.enteringAboveEnd = 3;

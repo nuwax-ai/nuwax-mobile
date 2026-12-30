@@ -157,6 +157,13 @@ export class ChatTimeline {
   private resumeRowTop = 0;
   private resumeRevision = 0;
   private prependRevision = 0;
+  // #ifdef APP-HARMONY
+  private harmonyPrependRevision = -1;
+
+  private waitingHarmonyPrepend(): boolean {
+    return this.harmonyPrependRevision == this.prependRevision && Date.now() < this.chatWindowAnchorUntil;
+  }
+  // #endif
   private chatPressureTimer = 0;
   readonly chatRenderProtected = chatForegroundPressure;
 
@@ -1661,6 +1668,13 @@ export class ChatTimeline {
     this.resumeRevision++;
     this.historyGestureUntil = allowScroll && this.listSettled.value && !this.historyLock.value ? Date.now() + this.HISTORY_GESTURE_MS : 0;
     // #endif
+    // #ifdef APP-HARMONY
+    // 连续手势可早于新一页的原生布局。此时 0 仍是旧页顶部，不能用它换到新页首行。
+    if (this.waitingHarmonyPrepend()) {
+      this.historyGestureUntil = 0;
+      return false;
+    }
+    // #endif
     this.chatWindowAnchorUntil = 0;
     // #ifdef APP-IOS
     // 确认用户接管后让原生手势控制列表，撤销上一轮贴底目标。搜索、未读和翻页定位保留。
@@ -3035,6 +3049,13 @@ export class ChatTimeline {
       }
     }
     // #endif
+    // #ifdef APP-HARMONY
+    // 继续采样原生滚动，延后换窗和到顶判断，直到正文位置与这一页匹配。
+    if (this.waitingHarmonyPrepend()) {
+      if (this.chatScrollIdleTimer == 0) this.waitForChatScrollSettle(160);
+      return;
+    }
+    // #endif
     // 已消耗到安全余量时当次补行，不再额外等 16ms。普通移动仍合并更新和空洞预取。
     const window = this.chatRenderWindow.value;
     // #ifdef APP-IOS
@@ -3260,8 +3281,7 @@ export class ChatTimeline {
   }
 
   // #ifdef APP-HARMONY
-  // 鸿蒙不能通过元素 scrollTop 同步写位置。前插与 scroll-top 同批提交，避免
-  // 新的顶部占位先显示一整屏，再由 scroll-into-view 把正文顶到行首。
+  // 只在前插这一帧保护旧页的正文，首个新布局确认后立即交还给手势。
   private captureHarmonyPrepend(anchorId: string, targetId: string, nodes: Map<string, UniElement> | null): (() => void) | null {
     const body = nodes != null ? nodes.get("im-chat-body") : uni.getElementById("im-chat-body");
     const target = nodes != null ? nodes.get(targetId) : uni.getElementById(targetId);
@@ -3275,10 +3295,12 @@ export class ChatTimeline {
     const oldOrigin = nodes != null ? nodes.get("chat-window-origin") : uni.getElementById("chat-window-origin");
     const oldOffset = oldOrigin != null ? row.top - oldOrigin.getBoundingClientRect().top : -1;
     let alignedOffset = -1;
+    let nativeLayout = false;
     const revision = ++this.prependRevision;
+    const currentPage = (): boolean => revision == this.prependRevision && this.view.session.isChatActive() &&
+      !this.jumpLocating && !this.unreadLocating && this.pendingJumpId.length == 0;
     const correct = (): void => {
-      if (revision != this.prependRevision || !this.view.session.isChatActive() ||
-          this.jumpLocating || this.unreadLocating || this.pendingJumpId.length > 0) return;
+      if (!currentPage()) return;
       // 换窗可能复用了行槽。按新树重新取正文，不让其它预载会话的同名节点参与校正。
       const current = this.readChatWindowNodes(true, anchorId);
       if (nodes != null && (current == null || current.get("im-chat-body") !== body)) return;
@@ -3295,6 +3317,12 @@ export class ChatTimeline {
       // waitNativeRender 可能仍读到前插前的树。不能将它当作已对齐，
       // 否则下一次测量会把整页高度当成新增的布局差再滚动一次。
       if (alignedOffset < 0 && oldOffset >= 0 && Math.abs(contentOffset - oldOffset) < 1) return;
+      if (this.harmonyPrependRevision == revision) {
+        this.harmonyPrependRevision = -1;
+        if (this.chatWindowAnchor == anchorId) this.chatWindowAnchorUntil = 0;
+        this.chatLastScrollTop = Math.max(0, this.chatRowsOrigin + bodyTop - originTop);
+        this.chatScrollDirection = 0;
+      }
       if (Math.abs(drift) < 2) {
         alignedOffset = contentOffset;
         return;
@@ -3315,8 +3343,8 @@ export class ChatTimeline {
           if (scroller != null && typeof scroller.scrollTo == "function") {
             scroller.scrollTo({ xOffset: 0, yOffset: offset, animation: false });
           }
-        } catch (_e) {}
-        this.resumeScrollTop.value = this.resumeScrollTop.value == offset ? offset + 1 : offset;
+        } catch (_e) { nativeLayout = false; }
+        if (!nativeLayout) this.resumeScrollTop.value = this.resumeScrollTop.value == offset ? offset + 1 : offset;
         this.chatLastScrollTop = offset;
         this.chatScrollDirection = 0;
       }
@@ -3326,11 +3354,39 @@ export class ChatTimeline {
       if (index == null || revision != this.prependRevision) return;
       const divider = targetId != anchorId && this.view.presentation.dividerTimeOf(index).length > 0 ? 34 : 0;
       const target = Math.max(0, this.chatRowsOrigin + this.chatRowOffsets.at(index) + divider - top);
-      this.resumeScrollTop.value = this.resumeScrollTop.value == target ? target + 1 : target;
-      try {
-        const doc = (body as any)?.page?.document;
-        if (doc != null && typeof doc.waitNativeRender == "function") doc.waitNativeRender(correct);
-      } catch (_e) {}
+      this.harmonyPrependRevision = revision;
+      const doc = (body as any)?.page?.document;
+      const scroller = (body as any)?.scroller;
+      const checkRendered = (): void => {
+        try {
+          if (doc != null && typeof doc.waitNativeRender == "function") doc.waitNativeRender(correct);
+        } catch (_e) { /* 定时复核仍会执行 */ }
+      };
+      const fallback = (): void => {
+        nativeLayout = false;
+        this.resumeScrollTop.value = this.resumeScrollTop.value == target ? target + 1 : target;
+      };
+      // 运行时 scroll-top 即使关闭动画也会走一次短动画，旧坐标可能先露出整页占位。
+      // 在本次排版提交时直接定位一次，帧末只补实测差，不再经属性重复发起滚动。
+      if (doc != null && typeof doc.requestRenderQueue == "function" &&
+          scroller != null && typeof scroller.scrollTo == "function") {
+        nativeLayout = true;
+        nextTick((): void => {
+          if (!currentPage() || alignedOffset >= 0) return;
+          try {
+            doc.requestRenderQueue((): void => {
+              if (!currentPage() || alignedOffset >= 0 || !this.waitingHarmonyPrepend()) return;
+              try {
+                scroller.scrollTo({ xOffset: 0, yOffset: target, animation: false });
+              } catch (_e) { fallback(); }
+            });
+          } catch (_e) { fallback(); }
+          checkRendered();
+        });
+      } else {
+        fallback();
+        checkRendered();
+      }
       this.view.session.scheduleChatUiTimeout(correct, 32);
       this.view.session.scheduleChatUiTimeout(correct, 220);
     };
@@ -3482,6 +3538,26 @@ export class ChatTimeline {
     let recordCount = 0;
     if (dataObj != null) {
       const recordsRaw = dataObj["records"];
+      // #ifdef APP-HARMONY
+      // 快速触顶时旧页的首行可能还没排好。命中预取也要先让这一轮换窗提交，
+      // 再选可见正文，否则会用空占位作锚点，退回到跨整页的 scroll-into-view。
+      if (beforeSeq > 0 && preserveAnchor.length > 0 && recordsRaw != null && (recordsRaw as UTSJSONObject[]).length > 0 &&
+          this.entryUserTouched && this.chatScrolling.value && !this.jumpLocating && !this.unreadLocating) {
+        const body = this.chatListElement?.parentElement;
+        const doc = (body as any)?.page?.document;
+        if (doc != null && typeof doc.waitNativeRender == "function") {
+          await new Promise<void>((resolve, _reject) => {
+            nextTick((): void => {
+              // 离页后原生回调可能不再到达，不能让翻页请求一直挂起。
+              const timer = setTimeout((): void => { resolve(); }, 96);
+              const finish = (): void => { clearTimeout(timer); resolve(); };
+              try { doc.waitNativeRender(finish); } catch (_e) { finish(); }
+            });
+          });
+          if (!current()) return;
+        }
+      }
+      // #endif
       // #ifdef APP-IOS
       // 预取可在触顶同一拍命中。让这一拍的顶部消息先提交，否则读到的是前一窗口的空占位。
       if (beforeSeq > 0 && preserveAnchor.length > 0 && recordsRaw != null && (recordsRaw as UTSJSONObject[]).length > 0 &&
@@ -3548,6 +3624,9 @@ export class ChatTimeline {
     if (fromScroll && !this.view.session.isChatActive()) return;
     // #ifdef APP
     if (fromScroll && (!this.listSettled.value || Date.now() >= this.historyGestureUntil)) return;
+    // #ifdef APP-HARMONY
+    if (fromScroll && this.waitingHarmonyPrepend()) return;
+    // #endif
     // #endif
     // 未读定位翻页中：用户未触摸（遮蔽定位窗内 scrolltoupper 是定位滚动误触发）
     if (this.unreadLocating) return;

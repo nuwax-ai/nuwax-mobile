@@ -646,3 +646,99 @@ it.each([true, false])("iOS 触顶等旧窗口提交后再插入，等待时离�
   if (!hidden) preserve.mock.calls[0][2]("stable");
   expect(t.historyLock.value).toBe(false);
 });
+
+it.each(["正常布局", "范围截断", "已切走"])("鸿蒙前插 80 条，第二个手势和旧滚动回调不能把 #0447 换成 #0367（%s）", mode => {
+  const layout: (() => void)[] = [], rendered: (() => void)[] = [], timers: (() => void)[] = [];
+  const scrollTo = vi.fn();
+  const body = {
+    getBoundingClientRect: () => ({ top: 100, height: 640 }), scroller: { scrollTo },
+    page: { document: {
+      requestRenderQueue: (fn: () => void) => layout.push(fn),
+      waitNativeRender: (fn: () => void) => rendered.push(fn),
+    } },
+  };
+  let offset = 0, addedHeight = 0;
+  const nodes = new Map<string, unknown>([
+    ["im-chat-body", body],
+    ["chat-window-origin", { getBoundingClientRect: () => ({ top: 142 - offset, height: 0 }) }],
+    ["content-msg-447", { getBoundingClientRect: () => ({ top: 142 + addedHeight - offset, height: 120 }) }],
+  ]);
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, preserveImPrependAnchor: () => null,
+    createListDiagnosticPerformance: () => ({ scroll: vi.fn(), observeWindowFlush: vi.fn() }),
+    nextTick: (fn: () => void) => fn(),
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => nodes.get(id) ?? null },
+  }, "APP-HARMONY");
+  const t = new Timeline({
+    session: { isChatActive: () => true, scheduleChatUiTimeout: (fn: () => void) => timers.push(fn) },
+    presentation: { dividerTimeOf: () => "" }, gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+  });
+  t.chatRowsOrigin = 42;
+  t.chatViewport = 640;
+  t.listSettled.value = t.chatScrolling.value = t.entryUserTouched = true;
+  t.loadingOlder.value = true;
+  t.entryFollowLatest = false;
+  const rows = Array.from({ length: 100 }, (_, i) => Object.assign(new ImMsgRow(), { msgId: String(i + 367), seq: i + 367 }));
+  t.messages.value = rows.slice(80);
+  const after = t.engagePrependAnchor("msg-447");
+  t.messages.value = rows;
+  rows.forEach(row => t.chatMeasuredHeights.set(row.msgId, 120));
+  t.putChatAnchorInWindow("msg-447");
+  after();
+  t.loadingOlder.value = false;
+  // 下一次触摸先于上一帧布局，原生还在旧页的顶部。
+  t.shouldPullHistoryFromTop();
+  t.handleChatScroll({ detail: { scrollTop: 0, deltaY: 0 } });
+  t.updateChatWindow();
+  expect(t.isChatRowDetailed("447")).toBe(true);
+  expect(t.isChatRowDetailed("367")).toBe(false);
+  expect(scrollTo).not.toHaveBeenCalled();
+  expect(t.resumeScrollTop.value).toBe(0);
+  if (mode == "已切走") t.releasePrependAnchor();
+  expect(layout).toHaveLength(1);
+  layout[0]();
+  if (mode == "已切走") {
+    expect(scrollTo).not.toHaveBeenCalled();
+    return;
+  }
+  addedHeight = 80 * 120;
+  offset = mode == "范围截断" ? 5000 : addedHeight;
+  expect(scrollTo).toHaveBeenCalledWith({ xOffset: 0, yOffset: addedHeight, animation: false });
+  rendered.forEach(fn => fn());
+  offset = addedHeight;
+  timers.forEach(fn => fn());
+  expect(scrollTo).toHaveBeenCalledTimes(mode == "范围截断" ? 2 : 1);
+  expect(scrollTo).toHaveBeenLastCalledWith({ xOffset: 0, yOffset: offset, animation: false });
+  expect(t.resumeScrollTop.value).toBe(0);
+  expect(t.chatLastScrollTop).toBe(offset);
+  // 已经对齐，不再锁住新手势的换窗。
+  t.handleChatScroll({ detail: { scrollTop: offset - 3000, deltaY: 3000 } });
+  expect(t.isChatRowDetailed("422")).toBe(true);
+});
+
+it.each(["正常", "离页", "回调缺失"])("鸿蒙预取命中先等旧页排版，再按当前正文前插（%s）", async mode => {
+  const { timeline: t, session, preserve } = fixture("APP-HARMONY", older);
+  const callbacks: (() => void)[] = [];
+  const body = {
+    getAttribute: () => "im-chat-body", getBoundingClientRect: () => ({ top: 0, height: 640 }),
+    page: { document: { waitNativeRender: (fn: () => void) => callbacks.push(fn) } },
+    children: [],
+  };
+  t.chatListElement = { isConnected: true, children: [], parentElement: body };
+  t.listSettled.value = t.entryUserTouched = t.chatScrolling.value = true;
+  const pending = t.handleLoadOlder();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
+  expect(callbacks).toHaveLength(1);
+  if (mode == "离页") {
+    t.suspendHistoryForHide();
+    session.pageVisible = false;
+  }
+  if (mode == "回调缺失") await vi.advanceTimersByTimeAsync(150);
+  else callbacks[0]();
+  await pending;
+  expect(t.messages.value.map(row => row.msgId)).toEqual(mode == "离页" ? ["10"] : ["9", "10"]);
+  expect(preserve).toHaveBeenCalledTimes(mode == "离页" ? 0 : 1);
+  expect(t.loadingOlder.value).toBe(false);
+});

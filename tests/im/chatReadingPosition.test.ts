@@ -129,11 +129,11 @@ it("日程在途预取由挂载组件接管，旧账号或无权响应不能写�
   expect(save).toHaveBeenCalledWith("calendar", "42", response.data);
 });
 
-it("鸿蒙上翻只给新补入的屏外行临时留位，停稳后按自然高度排版", () => {
+it.each(["APP-HARMONY", "APP-IOS"])("%s 上翻只给新补入的屏外行临时留位，停稳后按自然高度排版", platform => {
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports, createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
     UTSJSONObject: class {}, setTimeout: vi.fn(() => 1),
-  }, "APP-HARMONY");
+  }, platform);
   const t = new Timeline({
     session: { isChatActive: () => true, isGroupLike: { value: false } },
     presentation: { dividerTimeOf: () => "" },
@@ -161,6 +161,7 @@ it("鸿蒙上翻只给新补入的屏外行临时留位，停稳后按自然高�
   expect(reserved().map((e: any) => e.message.msgId)).toEqual(before);
   t.chatScrolling.value = false;
   expect(reserved()).toEqual([]);
+  if (platform !== "APP-HARMONY") return;
   // 屏外预取完成不能挪动整段历史的起点，也不能因媒体回填删除已挂载的头几行。
   const first = t.chatRenderWindow.value.start;
   const top = t.chatRowOffsets.at(first);
@@ -173,7 +174,7 @@ it("鸿蒙上翻只给新补入的屏外行临时留位，停稳后按自然高�
   expect(t.chatRenderWindow.value.start).toBe(first);
 });
 
-it("鸿蒙上翻后立即折返，行离开窗口时保留槽位总高，实测缓存仍用正文高度", () => {
+it.each(["APP-HARMONY", "APP-IOS"])("%s 上翻后立即折返，行离开窗口时保留槽位总高，实测缓存仍用正文高度", platform => {
   const node = {
     getBoundingClientRect: () => ({ height: 200 }),
     parentElement: { getBoundingClientRect: () => ({ height: 228 }) },
@@ -181,7 +182,7 @@ it("鸿蒙上翻后立即折返，行离开窗口时保留槽位总高，实测�
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
     uni: { ...chatTimelineImports.uni, getElementById: (id: string) => id == "msg-top" ? node : null },
-  }, "APP-HARMONY");
+  }, platform);
   const t = new Timeline({
     gestures: { cancelChatRowPress: vi.fn() },
     media: { restoreCachedChatWindowRow: vi.fn(), releaseChatWindowRow: vi.fn() },
@@ -198,18 +199,19 @@ it("鸿蒙上翻后立即折返，行离开窗口时保留槽位总高，实测�
   expect(t.chatMeasuredHeights.get("top")).toBe(200);
 });
 
-it.each([0, 28])("鸿蒙解除临时行高时按原生位置回收长文上方空隙，滚动事件偏差 %i，后续不重复补偿", lag => {
+it.each([["APP-HARMONY", 0], ["APP-HARMONY", 28], ["APP-IOS", 28]] as const)("%s 解除临时行高时只回收长文上方空隙，滚动事件偏差 %i，后续不重复补偿", (platform, lag) => {
   let scroll = 500, space = 36;
   const scrollTo = vi.fn(({ yOffset }) => { scroll = yOffset; });
   const nodes = new Map<string, any>([
     ["im-chat-body", { getBoundingClientRect: () => ({ top: 0, height: 600 }),
+      get scrollTop() { return scroll; }, set scrollTop(yOffset: number) { scrollTo({ yOffset }); },
       scroller: { scrollTo, currentOffset: () => ({ yOffset: scroll }) } }],
     ["chat-window-origin", { getBoundingClientRect: () => ({ top: -scroll }) }],
   ]);
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
     uni: { getElementById: (id: string) => nodes.get(id), getWindowInfo: () => ({ windowWidth: 390, windowHeight: 800 }) },
-  }, "APP-HARMONY");
+  }, platform);
   const t = new Timeline({ session: { isChatActive: () => true } });
   const rows = ["above", "long", "photo"].map(msgId => Object.assign(new ImMsgRow(), { msgId }));
   t.messages.value = rows;
@@ -229,6 +231,7 @@ it.each([0, 28])("鸿蒙解除临时行高时按原生位置回收长文上方�
   t.enteringAboveEnd = 3;
   t.scheduleChatWindowMeasure = vi.fn();
   t.measureChatWindow();
+  expect(t.readingId).toBe("long");
   space = 0;
   t.enteringAboveEnd = 0;
   t.handleChatContentResize();

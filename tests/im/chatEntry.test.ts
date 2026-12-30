@@ -1077,7 +1077,7 @@ it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('%s 仅为有效待办和日�
     const row = Object.assign(new ImMsgRow(), { msgType, dataCard: { dataId: '123' } });
     expect(timeline.estimateChatRowHeight(row, 0)).toBe(148 + 18 + 23 + 34);
     row.revoked = true;
-    expect(timeline.estimateChatRowHeight(row, 0)).toBe(70);
+    expect(timeline.estimateChatRowHeight(row, 0)).toBe(platform === 'APP-IOS' ? 30 + 34 : 70);
     row.revoked = false;
     row.dataCard.dataId = '';
     expect(timeline.estimateChatRowHeight(row, 0)).toBe(70);

@@ -320,3 +320,76 @@ it("三星只保护当前可见视频，在位置变化前装好绘制守卫，�
   t.keepVisibleVideoTop(row);
   expect(pin).toHaveBeenCalledTimes(1);
 });
+
+it("iOS 撤回提示按单行和日期条估高，不预留原来的聊天气泡", () => {
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+  }, "APP-IOS");
+  const t = new Timeline({ presentation: { dividerTimeOf: (i: number) => i === 0 ? "昨天" : "" } });
+  const row = Object.assign(new ImMsgRow(), { revoked: true, digest: "撤回" });
+  expect(t.estimateChatRowHeight(row, 1)).toBe(30);
+  expect(t.estimateChatRowHeight(row, 0)).toBe(64);
+});
+
+it("iOS 只露出上一条底部行距时，回收多余高度应固定下一条可读正文", () => {
+  let y = 390;
+  const nodes = new Map<string, any>([
+    ["im-chat-body", { getBoundingClientRect: () => ({ top: 0, height: 620 }),
+      get scrollTop() { return y; }, set scrollTop(v: number) { y = v; } }],
+    ["chat-window-origin", { getBoundingClientRect: () => ({ top: -y }) }],
+    ["msg-before", { getBoundingClientRect: () => ({ top: -y, height: 400 }),
+      parentElement: { getBoundingClientRect: () => ({ height: 427 }) } }],
+    ["msg-revoked", { getBoundingClientRect: () => ({ top: 427 - y, height: 30 }) }],
+    ["msg-470", { getBoundingClientRect: () => ({ top: 457 - y, height: 610 }) }],
+  ]);
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => nodes.get(id) },
+  }, "APP-IOS");
+  const t = new Timeline({ session: { isChatActive: () => true } });
+  const rows = ["before", "revoked", "470"].map(msgId => Object.assign(new ImMsgRow(), { msgId, revoked: msgId === "revoked" }));
+  t.messages.value = rows;
+  t.chatRows = { value: { entries: rows.map((message, index) => ({ message, index })) } };
+  rows.forEach((r, i) => t.chatRowIndices.set(r.msgId, i));
+  t.chatRowOffsets.replace([427, 30, 610]);
+  t.enteringAboveEnd = 2;
+  t.entryFollowLatest = false;
+  t.listSettled.value = true;
+  t.measureChatWindow();
+  expect(t.readingId).toBe("revoked");
+  expect(400 + 30 - y).toBe(67);
+});
+
+it("iOS 前插后按同一消息的新正文节点校正，解锁时不再强制换窗", () => {
+  vi.useFakeTimers();
+  try {
+    let scroll = 0;
+    const body = {
+      scrollHeight: 900, getBoundingClientRect: () => ({ top: 0, height: 600 }),
+      get scrollTop() { return scroll; }, set scrollTop(y: number) { scroll = y; },
+    };
+    let node = { getBoundingClientRect: () => ({ top: 82, height: 360 }) };
+    const uni = { ...chatTimelineImports.uni, getElementById: (id: string) =>
+      id === "im-chat-body" ? body : id === "content-msg-1" ? node : null };
+    const preserveImPrependAnchor = loadUtsClass("utils/im/imPrependAnchor.uts", "preserveImPrependAnchor", { uni }, "APP-IOS");
+    const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+      ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), uni, preserveImPrependAnchor,
+    }, "APP-IOS");
+    const t = new Timeline({ session: { isChatActive: () => true }, presentation: { dividerTimeOf: () => "" } });
+    t.updateChatWindow = vi.fn();
+    t.historyLock.value = true;
+    const restore = t.engagePrependAnchor("msg-1");
+    t.chatRowIndices.set("1", 1);
+    t.chatRowOffsets.replace([1082, 360]);
+    restore();
+    scroll = t.resumeScrollTop.value;
+    body.scrollHeight += 1282;
+    node = { getBoundingClientRect: () => ({ top: 1364 - scroll, height: 360 }) };
+    vi.advanceTimersByTime(160);
+    expect(node.getBoundingClientRect().top).toBe(82);
+    expect(t.historyLock.value).toBe(false);
+    expect(t.updateChatWindow).not.toHaveBeenCalledWith(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});

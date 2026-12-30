@@ -538,7 +538,7 @@ it.each([false, true])("鸿蒙前插先补位，正文实测后修正，再次�
   if (bound) expect(lookup).not.toHaveBeenCalled();
 });
 
-it("鸿蒙前插后连续上滑不取消排版补偿，waitNativeRender 执行后零动画瞬移并同步滚动坐标", () => {
+it.each([false, true])("鸿蒙前插只修正新布局的差值，提前收到旧布局回调 %s，连续上翻不被旧坐标拉回", early => {
   const boxes = new Map([
     ["im-chat-body", { top: 100, height: 640 }],
     ["content-msg-10", { top: 176, height: 120 }],
@@ -587,6 +587,10 @@ it("鸿蒙前插后连续上滑不取消排版补偿，waitNativeRender 执行�
   expect(t.resumeScrollTop.value).toBe(1066);
   expect(t.chatLastScrollTop).toBe(20);
   expect(renderCallbacks).toHaveLength(1);
+  if (early) {
+    renderCallbacks[0]();
+    expect(nativeScrollTo).not.toHaveBeenCalled();
+  }
   // 连续上滑的 touchstart 不应取消正在进行的翻页补偿。
   t.shouldPullHistoryFromTop();
   boxes.get("chat-window-origin")!.top = 142 - 1066;
@@ -604,7 +608,7 @@ it("鸿蒙前插后连续上滑不取消排版补偿，waitNativeRender 执行�
   // 原生已经完成对齐。延时复核时手指又上翻了 22px，正文和原点一起移动。
   boxes.get("chat-window-origin")!.top = 142 - 1096;
   boxes.get("content-msg-10")!.top = 176;
-  timers[0]();
+  if (!early) timers[0]();
   boxes.get("chat-window-origin")!.top += 22;
   boxes.get("content-msg-10")!.top += 22;
   timers[1]();

@@ -1356,14 +1356,13 @@ export class ChatTimeline {
     }
     // #endif
     let compact = tail || (!anchoring && !this.chatScrolling.value && !this.historyLock.value);
-    let direction = !anchoring && this.chatScrolling.value && !this.chatRenderProtected.value ? this.chatScrollDirection : 0;
+    const direction = !anchoring && this.chatScrolling.value && !this.chatRenderProtected.value ? this.chatScrollDirection : 0;
     // #ifdef APP-HARMONY
-    // 连续上翻时，原生滚动可能先于前插定位的下一次回调。只留四分之一屏会
-    // 在长文边界露出顶部占位。锚定期间沿用上翻余量，静止或内存保护时仍紧凑挂载。
-    if (anchoring && this.chatWindowAnchor.startsWith("msg-") && (this.loadingOlder.value || this.historyLock.value) &&
+    let extendPrepend = false;
+    if (anchoring && this.chatWindowAnchor.startsWith("msg-") && this.loadingOlder.value &&
         !this.jumpLocating && !this.unreadLocating && this.pendingJumpId.length == 0) {
-      compact = !this.chatScrolling.value || this.chatRenderProtected.value || !this.entryUserTouched;
-      if (!compact) direction = -1;
+      compact = true;
+      extendPrepend = this.chatScrolling.value && !this.chatRenderProtected.value && this.entryUserTouched;
     }
     // #endif
     if (!rebuilt && (!compact || this.chatWindowCompact) &&
@@ -1400,6 +1399,16 @@ export class ChatTimeline {
     // #endif
     let next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction, null, guardReversal)
       : new ImRowWindow(start, count, this.chatRowOffsets.at(start), 0);
+    // #ifdef APP-HARMONY
+    // 前插先交付锚点和原屏。连续上翻最多再补两行，给长文留出一屏，
+    // 避免在短消息密集处同时挂载两侧十几行，拖慢原生定位。
+    if (extendPrepend && next.start > 0) {
+      const first = Math.max(next.start - 2, this.chatRowOffsets.indexAt(Math.max(0, offset - this.chatViewport)));
+      if (first < next.start) {
+        next = new ImRowWindow(first, next.end, this.chatRowOffsets.at(first), this.chatRowOffsets.at(count) - this.chatRowOffsets.at(next.end));
+      }
+    }
+    // #endif
     // #ifdef APP
     // 短暂停顿也保留相邻图片，避免下一次手势开始时重新解码。跳转、数据变化和内存保护优先。
     if (!firstPage && !rebuilt && !anchoring && !this.historyLock.value && !this.chatRenderProtected.value) {
@@ -3202,6 +3211,8 @@ export class ChatTimeline {
     if (viewport.height <= 0 || row.height <= 0 || top >= viewport.height || top + row.height <= 0) return null;
     // 原生首次完成锚定后，只追踪正文在内容中的位置。后面的定时复核
     // 仍能补图片或卡片的高度差，但不能把手势和惯性拉回翻页前的屏幕坐标。
+    const oldOrigin = nodes != null ? nodes.get("chat-window-origin") : uni.getElementById("chat-window-origin");
+    const oldOffset = oldOrigin != null ? row.top - oldOrigin.getBoundingClientRect().top : -1;
     let alignedOffset = -1;
     const revision = ++this.prependRevision;
     const correct = (): void => {
@@ -3220,6 +3231,9 @@ export class ChatTimeline {
       const contentOffset = rect.top - originTop;
       const drift = rect.top - bodyTop - top;
       if (!Number.isFinite(contentOffset) || !Number.isFinite(drift)) return;
+      // waitNativeRender 可能仍读到前插前的树。不能将它当作已对齐，
+      // 否则下一次测量会把整页高度当成新增的布局差再滚动一次。
+      if (alignedOffset < 0 && oldOffset >= 0 && Math.abs(contentOffset - oldOffset) < 1) return;
       if (Math.abs(drift) < 2) {
         alignedOffset = contentOffset;
         return;
@@ -3228,12 +3242,13 @@ export class ChatTimeline {
       if (alignedOffset >= 0) {
         const change = contentOffset - alignedOffset;
         if (Math.abs(change) < 2) return;
-        alignedOffset = contentOffset;
         correction = change;
       }
       // 首次排版仍可能被旧的滚动范围截断。按实际列表原点计算原生位置。
       const offset = this.chatRowsOrigin + bodyTop - originTop + correction;
       if (Number.isFinite(offset) && offset >= 0) {
+        // 首次补偿后手指可能继续移动，不等待下一拍出现零漂移才记录基准。
+        alignedOffset = contentOffset;
         try {
           const scroller = (body as any)?.scroller;
           if (scroller != null && typeof scroller.scrollTo == "function") {

@@ -2063,10 +2063,12 @@ it.each([[true, false], [false, false], [true, true]])("鸿蒙历史前插保留
   const initial = t.chatRenderWindow.value;
   expect(t.isChatRowDetailed("80")).toBe(true);
   expect(t.chatRowOffsets.coversViewport(initial, anchor, viewport)).toBe(true);
+  const compact = t.chatRowOffsets.range(anchor, viewport, true);
+  expect(initial.end).toBe(compact.end);
   if (moving && !protectedWindow) {
-    expect(t.chatRowOffsets.coversViewport(initial, anchor, viewport, -1)).toBe(true);
-    expect(anchor - t.chatRowOffsets.at(initial.start + 1)).toBeLessThanOrEqual(viewport * 2);
+    expect(initial.start).toBe(compact.start - 2);
   } else {
+    expect(initial.start).toBe(compact.start);
     expect(anchor - t.chatRowOffsets.at(initial.start)).toBeLessThan(viewport / 2);
   }
   t.loadingOlder.value = false;
@@ -2077,6 +2079,15 @@ it.each([[true, false], [false, false], [true, true]])("鸿蒙历史前插保留
   t.updateChatWindow();
   expect(t.chatRowOffsets.coversViewport(t.chatRenderWindow.value, anchor - 100, viewport, -1)).toBe(true);
   expect(t.isChatRowDetailed("80")).toBe(true);
+  if (moving && !protectedWindow) {
+    // 上方紧邻一张图片和一条超过一屏的长文，挂上这两条就能盖住上翻路程。
+    t.chatRowOffsets.setHeight(79, viewport / 2);
+    t.chatRowOffsets.setHeight(78, viewport * 2);
+    t.loadingOlder.value = true;
+    t.putChatAnchorInWindow("msg-80");
+    expect(t.chatRenderWindow.value.start).toBe(78);
+    expect(t.chatRowOffsets.coversViewport(t.chatRenderWindow.value, t.chatRowOffsets.at(80), viewport, -1)).toBe(true);
+  }
 });
 
 it("鸿蒙长文首屏翻到历史入口时只保留附近正文，折返可重新显示末条", () => {

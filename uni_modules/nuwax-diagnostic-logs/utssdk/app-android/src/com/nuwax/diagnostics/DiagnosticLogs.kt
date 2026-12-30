@@ -31,7 +31,8 @@ object DiagnosticLogs {
     private const val MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000L
     private const val MAX_CRASHES = 20
     private const val MAX_RUNTIME_FILES = 14
-    private const val RUNTIME_FILE_BYTES = 32 * 1024
+    // 同一天同一构建保留当前段与上一段，避免密集点击后去设置导出时已覆盖现场。
+    private const val RUNTIME_FILE_BYTES = 1024 * 1024
     private const val MAX_EXPORT_BYTES = 8 * 1024 * 1024L
     private const val MAX_CAUSES = 6
     private const val MAX_FRAMES = 80

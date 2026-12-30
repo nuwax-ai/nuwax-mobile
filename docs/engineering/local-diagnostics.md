@@ -100,7 +100,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `custom.perf.ios_gesture_resume` | iOS 同一场景从后台返回时，`pan` 记录尝试复位的 uni 列表拖动识别器数，`touch` 记录仍带旧触点的 uni 点击和长按识别器复位数，`remaining` 记录操作后立即检查仍符合条件的数量。只处理已启用且处于失败或取消状态的识别器。次数不代表故障或修复成功，需对照首个纵拖的 `events` 和原生偏移。 |
 | `custom.perf.ios_scroll_gesture` | iOS 消息列表、聊天正文与智联录在纵拖或取消时记录。方向为手指移动方向，`locks` 为起止时页面是否禁止纵滚，`events` 是手势期间的滚动回调数。按下、约 120ms、结束时向主线程异步请求 `before`、`during`、`after`，各值按下划线分隔，依次为原生滚动开关、拖动识别器开关、识别器状态值、纵向偏移和最大纵向偏移（点）。短手势无中段为 `short`，非数字状态不可推断开关。每个列表记录后间隔 600ms，回前台重置。请在列表中间分别上下拖动，避免把边界、自动定位或取消当成滚动失效。无需记录触点坐标。 |
 | `custom.perf.pull_gesture` | 消息列表下拉智能体。用 `interaction` 串联 `start`（开始时是否已挂载、已初始化）、`wait` / `ready`（等待和就绪）、`commit`（开始展开）和 `entered`（展开结束且列表仍在前台）。`generation` 对应 `chat_lifecycle` 的预热组件代数。`rejected` / `aborted` 的 `reason` 说明入口拒绝或退出原因。`fallback` 记录回退原因，`fallback_opened` / `fallback_failed` 记录独立页面的跳转回调。`short`、`retreat`、`cancel` 分别表示距离不足、越线回拉和手势取消。`preview` 表示开始时使用轻量预览，`missing_shell` / `missing_chat` 表示移动期间曾取不到外层或已经请求挂载的背层节点。移动期间只在内存汇总，`moves` 和 `peak_px` 分别为移动事件数和最大位移。节点和动画状态不能证明设备实际绘制了消息内容。 |
-| `custom.perf.message_navigation` | 三端聊天返回、主页面加载、显示、隐藏和卸载。按 `owner` 识别同进程内的根页面，`depth` 是页面栈深度，`shells` 是栈中主页面数，`top` 只记页面类别。 |
+| `custom.perf.message_navigation` | 三端聊天返回、主页面加载、显示、隐藏和卸载。按 `owner` 识别同进程内的根页面，`depth` 是页面栈深度，`shells` 是栈中主页面数，`top` 只记页面类别。`stack` 按从下到上的顺序记录最后 8 层，s 为主页面，c 为聊天，o 为其他页面。例如 scs 表示聊天之上又出现主页面。 |
 | `custom.perf.conversation_viewport` | 消息列表挂载、显隐、卸载、视口测量及 Android 下拉挂载结果。按 `owner`、`list_instance` 和 `foreground` 对照会话行数、渲染窗口、实测位置与裁剪情况。 |
 | `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
 | `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
@@ -117,7 +117,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `app_memory_warning` | 系统交付的 App 内存告警。平台提供告警级别时用 `status` 记录。 |
 | `custom.perf.app_memory` | 三端前台页面显示、回前台，以及 Android 与 iOS 聊天窗口活动共用 15 秒节流，内存告警可立即采样。按路由、`trigger` 和时间关联已有事件。Android 记录 Java 堆用量和上限、原生堆分配量及可用时的 PSS，iOS 记录 footprint 和 RSS，鸿蒙复用上述 VM、原生堆和进程指标。单位为 KiB，不同口径不能相加。 |
 | `custom.perf.tab_response` | 记录已提交的底栏切换或双击定位未读。`from` 为来源路由，`queue_ms` 为合并密集点击时的等待，`handler_ms` 为切换处理时间，`ui_commit_ms` 为被采样输入到 Vue 更新提交的总时间，`coalesced` 为本次切换合并的其他待处理输入数。 |
-| `custom.perf.conversation_list_tap` | 消息会话行的按下、抬手、取消、后备点击、激活与拦截。抬手的 `pressed=1` 表示已触发行点击态，`reason` 说明手势判定或拦截原因。用本地 `interaction` 序号关联后续跳转。日志不包含会话 ID、触摸坐标或聊天内容。 |
+| `custom.perf.conversation_list_tap` | 消息会话行的按下、抬手、取消、后备点击、激活与拦截。抬手的 `pressed=1` 表示已触发行点击态，`reason` 说明手势判定或拦截原因。用本地 `interaction` 序号关联后续跳转。`blocked` 和 `navigation_guard` 附带与 `message_navigation` 同口径的来源主页面和栈快照，后者结合 `visible`、`disposed`、`background`、`session_current`、`shell_visible` 和 `tab_active` 判断拦截时的页面状态。日志不包含会话 ID、触摸坐标或聊天内容。 |
 | `custom.perf.conversation_navigation` | `entry` 区分会话、群组、联系人和团队。`stage` 区分发起跳转、拦截重复操作、重试、跳转成功、失败和取消。成功回调 `opened` 即释放请求锁，上屏另看聊天页显示记录。`chat_on_top` 表示聊天已在栈顶，拦截列表重复进页。`complete_without_result` 表示仅收到完成回调。活跃列表再次点按时，`stage=recovered` 记录被释放的超时操作，区分尚未发起跳转（`prepare_timeout`）与未收到任何回调（`route_timeout`）。旧版本还可能记录等待来源页隐藏超时（`hide_timeout`）。消息会话行通过 `interaction` 关联点击日志。`duration_ms` 从接收操作起算。日志不包含会话 ID 或目标 URL。 |
 | `custom.diagnostics.export.finished` | `status=1` 保存成功，`2` 用户取消，`3` 保存失败。`files` 为选中的原日志数量。 |
 
@@ -238,7 +238,7 @@ Android 本地崩溃采集针对已安装处理器后发生的 Java/Kotlin 未�
 3. 解压后打开 UTF-8 的 `nuwax-diagnostics.log`。每段以原文件名作为标题，保留完整原文和崩溃前事件。核对机型、版本及发生时间，再按事件名或 `list_instance` 查找对应的操作和耗时。
 4. 要验收崩溃，在验证包复现一次后重启 App，导出对应崩溃文件。采集和导出都在手机上完成。检查异常类型、可读堆栈、文件行号或待符号化帧，以及崩溃前的时间线。
 
-日志最长保留 7 天。列表可以手动删除所选文件。关闭本地诊断后会停止采集，并清除 App 内保存的诊断日志。已经导出到系统文件目录的副本由用户在该目录管理。
+日志最长保留 7 天。Android 同一天同一构建的运行日志写满 1 MiB 后在下一条记录时轮转，仅保留当前和上一段，所有日期及构建合计最多保留 14 段运行日志。密集操作仍可能提前覆盖，复现后请及时导出当天两段。列表可以手动删除所选文件。关闭本地诊断后会停止采集，并清除 App 内保存的诊断日志。已经导出到系统文件目录的副本由用户在该目录管理。
 
 切 tab、滚动和进群首屏的响应速度按 [响应性能验收标准](performance-acceptance.md) 判定：`pnpm perf:accept <导出的 zip 或 log>` 直接读日志并逐项给出通过与否，`--baseline` 指定上一个包的日志做同机型对比。
 

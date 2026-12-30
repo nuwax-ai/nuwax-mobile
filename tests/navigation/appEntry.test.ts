@@ -132,6 +132,7 @@ describe('根页面冷启动生命周期', () => {
     }
     api.prepareAppPrivacyConsent = (done: (accepted: boolean) => void) => callbacks.push(done);
     api.routeIncomingQrLogin = vi.fn(() => false);
+    api.syncImNoticeRouteVisibility = vi.fn();
     api.scheduleImPushAfterLogin = vi.fn();
     api.schedulePushBackgroundGuideAfterLogin = vi.fn();
     const shell = readFileSync('pages/tab-shell/tab-shell.uvue', 'utf8').split('<script setup lang="uts">')[1].split('</script>')[0];

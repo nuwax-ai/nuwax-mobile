@@ -143,7 +143,23 @@ it("主壳交接只记录栈形态和实例序号，页面参数不入日志", (
     appForegroundRevision: { value: 56 },
   }, "APP-IOS");
   log("show", 4);
-  expect(record).toHaveBeenCalledExactlyOnceWith("message_navigation", "", "stage=show owner=4 foreground=56 depth=3 shells=2 top=shell");
+  expect(record).toHaveBeenCalledExactlyOnceWith("message_navigation", "", "stage=show owner=4 foreground=56 depth=3 shells=2 top=shell stack=sos");
+});
+
+it("会话拦截只在诊断开启时取栈，完整统计主页面并限制输出长度", () => {
+  let enabled = false;
+  const shell = {route: "pages/tab-shell/tab-shell"};
+  const chat = {route: "/pages/message/chat"};
+  const pages = vi.fn(() => [shell, ...Array(6).fill({route: "private?token=test"}), shell, chat, shell]);
+  const snapshot = loadUtsClass("utils/diagnostics/messageNavigation.uts", "messageNavigationSnapshot", {
+    canRecordLocalDiagnosticLogs: () => enabled, getCurrentPages: pages, appForegroundRevision: { value: 68 },
+  }, "APP-ANDROID");
+  expect(snapshot(46)).toBe("");
+  expect(pages).not.toHaveBeenCalled();
+  enabled = true;
+  expect(snapshot(46)).toBe("owner=46 foreground=68 depth=10 shells=3 top=shell stack=oooooscs");
+  pages.mockImplementationOnce(() => { throw new Error("private"); });
+  expect(snapshot(46)).toBe("owner=46 top=unknown");
 });
 
 it.each(["APP-ANDROID", "APP-HARMONY", "APP-IOS"])("%s 正反向慢滑不漏可见头像，跳转仍恢复到准确行", platform => {

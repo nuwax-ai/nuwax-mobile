@@ -224,6 +224,8 @@
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { imTabBadgeCount, imUnreadTotalForComparison, refreshImUnreadBadge, scheduleTabImUnreadBadge } from "@/utils/imUnreadBadge";
   import { consumeConvReadMark, IM_CONV_READ_LOCAL, unreadAfterConvRead, unreadAfterLocalView } from "@/utils/im/imConvReadLocal";
+  // 会话列表预览行「末条消息表情回应」：摘要字段解析 + WS 3008 快照去重投影（对齐 PC）
+  import { distinctReactionEmojis, parseSummaryReactionEmojis, reactionEmojisEqual } from "@/utils/im/convReaction.uts";
   import { PERSONAL_AGENT_UPDATED_EVENT } from "@/utils/im/personalAgentEvents";
   // 伙伴页列表缓存（SWR）：进页先水合缓存秒出，网络回包整表替换后回写
   import {
@@ -1186,6 +1188,7 @@
     // unreadCount：服务端没算时键整个不存在（非 0），整表刷新下只能按 0 展示。
     row.unreadCount = readNumber(obj, "unreadCount", 0);
     row.lastMsgSeq = readNumber(obj, "lastMsgSeq", 0);
+    row.lastMsgId = readString(obj, "lastMsgId");
     row.unreadCount = unreadAfterLocalView(row.convId, row.unreadCount, row.lastMsgSeq);
     row.lastMsgAt = readNumber(obj, "lastMsgAt", 0);
     // memberCount：群聊行在智联录「我的群组」里展示
@@ -1193,6 +1196,8 @@
     // myRole：1=成员 2=管理员 3=群主；仅群聊行有意义（群主徽章）
     row.myRole = readNumber(obj, "myRole", 1);
     row.lastMsgDigest = readString(obj, "lastMsgDigest");
+    // 末条消息的表情回应去重列表（服务端无回应时键缺失/null → 空数组）
+    row.lastMsgReactionEmojis = parseSummaryReactionEmojis(obj["lastMsgReactionEmojis"]);
     row.topFlag = readBool(obj, "topFlag");
     row.dnd = readBool(obj, "dnd");
     row.badgeUnreadCount = row.dnd ? 0 : readNumber(obj, "unreadCount", -1);
@@ -3930,6 +3935,9 @@
       if (rowIndex >= 0) {
         const latestRow = cloneConvRow(previousRow);
         latestRow.lastMsgSeq = receivedSeq;
+        // 新消息成为末条：旧末条的回应 chip 不再属于预览行（新消息回应由 3008 帧投影）
+        latestRow.lastMsgId = msgId;
+        latestRow.lastMsgReactionEmojis = [];
         conversations.value.splice(rowIndex, 1, latestRow);
       }
     }
@@ -3955,6 +3963,8 @@
       const updated = cloneConvRow(existing);
       updated.lastMsgDigest = readString(obj, "digest");
       updated.lastMsgAt = sendTime;
+      updated.lastMsgId = msgId;
+      updated.lastMsgReactionEmojis = [];
       const list = conversations.value;
       const idx = list.indexOf(existing);
       if (idx >= 0) {
@@ -3987,6 +3997,40 @@
     if (existing != null) {
       // 非最新消息被撤回时不能覆盖摘要，由全量刷新给出正确末条。
     }
+  }
+
+  /**
+   * WS 3008 表情回应变更（帧体是 reactions 全量快照）：仅当帧正是该会话当前末条消息时
+   * 投影到列表预览行（更早消息的回应不上列表，与 PC 一致）；等值跳过不换行身份。
+   * 页面不可见时记账并触发去抖刷新（回页 onShow 补拉权威字段）。
+   */
+  function handleImMessageReaction(payload: any): void {
+    if (payload == null || messagePageDisposed) return;
+    const obj = payload as UTSJSONObject;
+    const convId = readString(obj, "convId");
+    const msgId = readString(obj, "msgId");
+    if (convId.length == 0 || msgId.length == 0) return;
+    if (!messagePageVisible.value || isAppInBackground()) {
+      convRevision += 1;
+      scheduleConvRefresh();
+      return;
+    }
+    const existing = findConvRowById(convId);
+    if (existing == null || existing.lastMsgId.length == 0 || existing.lastMsgId != msgId) {
+      return;
+    }
+    const emojis = distinctReactionEmojis(obj["reactions"]);
+    if (reactionEmojisEqual(existing.lastMsgReactionEmojis, emojis)) {
+      return;
+    }
+    const idx = conversations.value.indexOf(existing);
+    if (idx < 0) return;
+    // ★换克隆原位替换：conv-row-item 按对象身份跳过重渲染，原位改数组不刷新
+    const updated = cloneConvRow(existing);
+    updated.lastMsgReactionEmojis = emojis;
+    const rows = conversations.value.slice();
+    rows.splice(idx, 1, updated);
+    conversations.value = rows;
   }
 
   function handleImConvUnread(payload: any): void {
@@ -4140,6 +4184,7 @@
   const onImMessagesSynced = (payload: any): void => { handleImMessagesSynced(payload); };
   const onImMessageReceived = (payload: any): void => { handleImMessageReceived(payload); };
   const onImMessageRevoked = (payload: any): void => { handleImMessageRevoked(payload); };
+  const onImMessageReaction = (payload: any): void => { handleImMessageReaction(payload); };
   const onImConvUnread = (payload: any): void => { handleImConvUnread(payload); };
   const onImConvUpdated = (payload: any): void => { handleImConvUpdated(payload); };
   const onImContactUpdated = (payload: any): void => { handleImContactUpdated(payload); };
@@ -4193,6 +4238,7 @@
     eventBus.on(`${EVENT_TYPE.ImMessagesSynced}`, onImMessagesSynced);
     eventBus.on(`${EVENT_TYPE.ImMessageReceived}`, onImMessageReceived);
     eventBus.on(`${EVENT_TYPE.ImMessageRevoked}`, onImMessageRevoked);
+    eventBus.on(`${EVENT_TYPE.ImMessageReaction}`, onImMessageReaction);
     eventBus.on(`${EVENT_TYPE.ImConversationUnread}`, onImConvUnread);
     eventBus.on(`${EVENT_TYPE.ImConversationUpdated}`, onImConvUpdated);
     eventBus.on(`${EVENT_TYPE.ImContactUpdated}`, onImContactUpdated);
@@ -4328,6 +4374,7 @@
     eventBus.off(`${EVENT_TYPE.ImMessagesSynced}`, onImMessagesSynced);
     eventBus.off(`${EVENT_TYPE.ImMessageReceived}`, onImMessageReceived);
     eventBus.off(`${EVENT_TYPE.ImMessageRevoked}`, onImMessageRevoked);
+    eventBus.off(`${EVENT_TYPE.ImMessageReaction}`, onImMessageReaction);
     eventBus.off(`${EVENT_TYPE.ImConversationUnread}`, onImConvUnread);
     eventBus.off(`${EVENT_TYPE.ImConversationUpdated}`, onImConvUpdated);
     eventBus.off(`${EVENT_TYPE.ImContactUpdated}`, onImContactUpdated);

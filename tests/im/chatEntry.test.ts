@@ -2889,3 +2889,32 @@ it('iOS 触顶锁住翻页期间仍保留视口附近的消息，避免重新挂
     t.releaseHistoryLock('no-anchor');
   }
 });
+
+it("鸿蒙前插引用、语音和竖图时，下一条正文之前的占位等于三行实高之和", () => {
+  const { timeline } = firstPageFixture("APP-HARMONY");
+  timeline.view.presentation.quotePreview = (row: ImMsgRow) => row.replyText;
+  const quote = Object.assign(new ImMsgRow(), {
+    msgType: "text", bodyText: "厉害", replyId: "361", replySenderName: "d", replyText: "太好了",
+  });
+  const voice = Object.assign(new ImMsgRow(), { msgType: "audio", audioUrl: "/voice" });
+  const image = Object.assign(new ImMsgRow(), {
+    msgType: "image", imageUrl: "/portrait", imageNaturalWidth: 150, imageNaturalHeight: 320,
+  });
+  const height = (row: ImMsgRow) => timeline.estimateChatRowHeight(row, 1);
+  // 每行含 23px 发送者和 18px 行距。正文单行 25，引用 58，语音条 26。
+  expect(height(quote) + height(voice) + height(image)).toBe(148 + 91 + 361);
+  expect(timeline.estimateChatRowHeight(voice, 0)).toBe(91 + 34);
+  quote.replySenderName = "";
+  expect(height(quote)).toBe(129);
+  quote.replyText = "连续中文".repeat(20);
+  expect(height(quote)).toBe(148);
+  quote.replyText = "第一行\n第二行\n第三行";
+  expect(height(quote)).toBe(148);
+  quote.replyText = "";
+  expect(height(quote)).toBe(90);
+  quote.replyText = "无引用时不占位";
+  quote.replyId = "";
+  expect(height(quote)).toBe(90);
+  timeline.view.presentation.isMine = () => true;
+  expect(height(voice)).toBe(68);
+});

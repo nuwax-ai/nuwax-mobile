@@ -15,6 +15,7 @@
           <image
             v-if="currentAvatar.length > 0"
             class="user-avatar-image"
+            :key="currentAvatar"
             :src="currentAvatar"
             mode="aspectFill"
             :fade-show="false"
@@ -148,16 +149,14 @@
   import { ref, computed, onUnmounted, type ComponentPublicInstance } from "vue";
   import { useMainTabLifecycle } from "@/hooks/useMainTabLifecycle";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { apiUserInfo } from "@/servers/account";
+  import { useMyProfile } from "@/hooks/useMyProfile";
   // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
   import { apiTenantConfig } from "@/servers/account";
   import { isOpenableExternalUrl } from "@/utils/openExternalUrl";
   import { setPendingAppStoreUrl } from "@/utils/pendingAppStoreUrl";
   // #endif
   import { apiGetCreditSummary } from "@/subpackages/servers/subscription";
-  import { UserInfo } from "@/types/interfaces/login";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
-  import { resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import defaultAvatar from "@/static/assets/avatar.png";
   import { ACCESS_TOKEN } from "@/constants/home.constants";
   import { syncNativeTabBarState } from "@/utils/commonBusiness";
@@ -211,44 +210,12 @@
   const isLoggedIn = ref<boolean>(localLoggedInAtBoot);
   // 是否已完成登录态判定；未完成前不展示「登录/注册」引导卡
   const authChecked = ref<boolean>(localLoggedInAtBoot);
-  // 用户信息
-  const userInfo = ref<UserInfo | null>(null);
-  // 我的 userId 字符串（★int64 雪花号：UserInfo.id 走 number 丢精度，
-  // 个人名片码须用模板串化口径——同 chat.uvue loadMyInfo）
-  const myUserIdStr = ref<string>("");
-  // 当前头像
-  // 首次解析完成前不给 <image> src（空串）：iOS 端替换 src 会取消上一张在途请求并补发 error，
-  // handleImageError 会把刚解析好的头像误判失败。详见 agent-icon。
-  // 之后 tab 再进入时不要先清空：v-if 卸掉 <image> 会闪一下；原始地址未变则直接复用已展示的 src。
-  const currentAvatar = ref<string>("");
-  const lastRawAvatar = ref<string>("");
-  // onLoad 与 tab onShow 可能连续刷新；旧头像请求不得覆盖较新的用户信息。
-  let avatarResolveSeq = 0;
+  const { userInfo, currentAvatar, restoreProfile, clearProfile, fetchUserInfo } = useMyProfile(defaultAvatar);
+  const myUserIdStr = computed((): string => {
+    const info = userInfo.value;
+    return info != null ? `${info.id}` : "";
+  });
 
-  const resetUserAvatar = (src : string) : void => {
-    avatarResolveSeq++;
-    lastRawAvatar.value = "";
-    currentAvatar.value = src;
-  };
-
-  const applyUserAvatar = async (avatar : string) : Promise<void> => {
-    const raw = avatar.length > 0 ? avatar : defaultAvatar;
-    if (raw == lastRawAvatar.value && currentAvatar.value.length > 0) {
-      return;
-    }
-    const seq = ++avatarResolveSeq;
-    lastRawAvatar.value = raw;
-    try {
-      const resolved = await resolveImAvatarDisplay(raw, 120);
-      if (seq != avatarResolveSeq) return;
-      if (resolved == currentAvatar.value) return;
-      currentAvatar.value = resolved.length > 0 ? resolved : defaultAvatar;
-    } catch (_e) {
-      if (seq == avatarResolveSeq) {
-        currentAvatar.value = defaultAvatar;
-      }
-    }
-  };
   // 积分概览
   const creditsSummary = ref<UTSJSONObject | null>(null);
   const totalCreditDisplay = computed((): string => {
@@ -276,40 +243,6 @@
     // 尚未给出 src（解析中）时收到的 error 一定不属于当前头像，忽略
     if (currentAvatar.value.length == 0) return;
     currentAvatar.value = defaultAvatar;
-  };
-
-  /**
-   * 用户信息 data 在安卓上有时是 JSON 字符串。直接 as UTSJSONObject 会抛
-   * ClassCastException，且不一定能被 try/catch 接住。先收成文本再解析。
-   */
-  function readUserInfo(rawData: any | null): UserInfo | null {
-    if (rawData == null) return null;
-    let jsonText = "";
-    if (typeof rawData == "string") {
-      jsonText = `${rawData}`.trim();
-    } else {
-      const encoded = JSON.stringify(rawData);
-      jsonText = encoded != null ? encoded : "";
-    }
-    if (jsonText.length == 0 || jsonText.charAt(0) != "{") return null;
-    const parsed = JSON.parse(jsonText) as UTSJSONObject | null;
-    if (parsed == null) return null;
-    return new UserInfo(parsed);
-  }
-
-  // 查询当前登录用户信息
-  const fetchUserInfo = async () => {
-    const res = await apiUserInfo();
-    if (res != null && apiResCode(res) == SUCCESS_CODE) {
-      const info = readUserInfo(apiResData<any>(res));
-      userInfo.value = info;
-      myUserIdStr.value = info != null ? `${info.id}` : "";
-      if (info != null) {
-        await applyUserAvatar(info.avatar);
-      } else {
-        resetUserAvatar(defaultAvatar);
-      }
-    }
   };
 
   /** 切到「我的」时的资料刷新去抖。快速切走则取消，停稳后才打用户信息、积分和系统通知未读。 */
@@ -622,9 +555,7 @@
       fetchCreditsSummary();
       refreshSystemMessageBadge();
     } else {
-      userInfo.value = null;
-      myUserIdStr.value = "";
-      resetUserAvatar(defaultAvatar);
+      clearProfile();
       creditsSummary.value = null;
       refreshSystemMessageBadge();
     }
@@ -661,7 +592,8 @@
     // #ifndef APP-IOS
     syncNativeTabBarState();
     // #endif
-    // 进页立刻用本地 token 顶住登录态，不等 300ms 去抖后再判
+    // 头像先从本地恢复，资料与积分继续按原来的 300ms 去抖刷新。
+    restoreProfile();
     if (peekLocalLoggedIn()) {
       isLoggedIn.value = true;
     }

@@ -9,7 +9,7 @@ function setup(platform: string) {
   const imageWidthVariant = loadUtsClass("utils/im/imageWidthVariant.uts", "imageWidthVariant", { getApiBaseUrl: () => base }, platform);
   const resolveDisplayImageUrl = vi.fn(async (_url: string) => "/cache/avatar.png");
   const peekSavedAvatar = vi.fn((_request: string) => "");
-  const api = loadUtsClass("utils/imAvatarDisplay.uts", "({ imAvatarDisplayUrl, initialImAvatarSource, resolveImAvatarDisplay })", {
+  const api = loadUtsClass("utils/imAvatarDisplay.uts", "({ imAvatarDisplayUrl, initialImAvatarSource, resolveImAvatarDisplay, imAvatarDecodeScope })", {
     peekSavedAvatar, resolveDisplayImageUrl, imageWidthVariant, IMAGE_AVATAR_WIDTH: 192, localMediaResourceKey,
     getApiBaseUrl: () => base, getLocalMediaCacheRevision: () => revision,
     getImSessionStamp: () => stamp,
@@ -26,6 +26,18 @@ it.each(["H5", "APP-ANDROID"])("resolves bundled avatars on the first frame on %
   const s = setup(platform);
   expect(s.api.imAvatarDisplayUrl("/static/avatar.png", 72)).toBe(platform === "H5" ? "/m/static/avatar.png" : "/static/avatar.png");
   expect(s.resolveDisplayImageUrl).not.toHaveBeenCalled();
+});
+
+it("iOS 切换列表复用已解码缩略图的作用域，清缓存与切账号均失效", () => {
+  const s = setup("APP-IOS");
+  const initial = s.api.imAvatarDecodeScope();
+  expect(initial).not.toContain("session-a");
+  expect(s.api.imAvatarDecodeScope()).toBe(initial);
+  s.clearCache();
+  const cleared = s.api.imAvatarDecodeScope();
+  expect(cleared).not.toBe(initial);
+  s.setStamp("session-b");
+  expect(s.api.imAvatarDecodeScope()).not.toBe(cleared);
 });
 
 it.each(["APP-ANDROID", "APP-HARMONY"])("shares one bitmap avatar across page sizes and refreshed access keys on %s", async platform => {

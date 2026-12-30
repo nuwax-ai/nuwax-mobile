@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 const page = readFileSync("subpackages/pages/im-group-info/im-group-info.uvue", "utf8");
 const script = page.split('<script setup lang="uts">')[1].split("</script>")[0];
 
-function createGrid(canAdd: boolean, members: string[], expanded = false, memberCount = 0) {
+function createGrid(canAdd: boolean, members: string[], expanded = false, memberCount = 0, reserveAddSlot = false) {
   const constSource = script.slice(script.indexOf("  const GRID_COLS"), script.indexOf("  // ===== 页面态"));
   const computedSource = script.slice(script.indexOf("  /** 收起态显示上限"), script.indexOf("  /** 顶栏标题"));
   const code = transformSync(constSource + "\n" + computedSource, { loader: "ts" }).code;
@@ -16,6 +16,7 @@ function createGrid(canAdd: boolean, members: string[], expanded = false, member
     "members",
     "membersExpanded",
     "memberCount",
+    "reserveAddSlot",
     `${code}; return { gridMembers, hasMoreMembers, skeletonCells, GRID_COLS, GRID_ROWS };`,
   )(
     (fn: () => unknown) => ({ get value() { return fn(); } }),
@@ -23,6 +24,7 @@ function createGrid(canAdd: boolean, members: string[], expanded = false, member
     asRef(members),
     asRef(expanded),
     asRef(memberCount),
+    asRef(reserveAddSlot),
   );
   return result;
 }
@@ -65,7 +67,26 @@ describe("group member grid", () => {
     expect(createGrid(false, []).gridMembers.value).toEqual([]);
   });
 
-  it("renders two rows of skeleton cells while member avatars are loading", () => {
+  it("reserves two rows only when the group size is unknown", () => {
     expect(createGrid(false, []).skeletonCells.value).toHaveLength(10);
+  });
+
+  it.each([
+    [33, true, 20, true],
+    [33, false, 15, true],
+    [19, true, 20, false],
+    [16, false, 15, true],
+    [15, false, 15, false],
+    [5, true, 6, false],
+    [5, false, 5, false],
+  ] as const)("keeps the same rows and more button for %d members (add slot %s)", (count, add, cells, more) => {
+    const records = Array.from({ length: count }, (_, i) => String(i));
+    const initial = createGrid(false, [], false, count, add);
+    const preview = createGrid(false, records.slice(0, 19), false, count, add);
+    const loaded = createGrid(add, records, false, count);
+    expect(initial.skeletonCells.value).toHaveLength(cells);
+    expect(preview.gridMembers.value).toEqual(loaded.gridMembers.value);
+    expect(loaded.gridMembers.value.length + Number(add)).toBe(cells);
+    for (const state of [initial, preview, loaded]) expect(state.hasMoreMembers.value).toBe(more);
   });
 });

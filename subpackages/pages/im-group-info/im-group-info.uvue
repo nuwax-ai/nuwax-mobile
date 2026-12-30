@@ -34,7 +34,7 @@
              最多 4 行，超出走下方「更多群成员」进成员页 -->
         <view class="gi-section gi-section--members">
           <view class="gi-grid">
-            <!-- 头像加载中：成员网格显示 2 行骨架屏（5 列 × 2 行），数据回来后就地替换 -->
+            <!-- 已知人数时骨架与收起网格等高，避免加载完成后挤动下方内容。 -->
             <template v-if="loading && members.length == 0">
               <view v-for="i in skeletonCells" :key="i" class="gi-grid-cell">
                 <view class="gi-skel gi-skel--grid" />
@@ -54,15 +54,15 @@
                 </view>
                 <text class="gi-grid-name"> </text>
               </view>
-              <!-- 成员列表为空且没有添加权限时，仍保留一格高度。 -->
-              <view v-if="gridMembers.length == 0 && !canAdd" class="gi-grid-cell">
+              <!-- 详情返回前只预留格子，不能根据路由参数开放添加权限。 -->
+              <view v-if="!canAdd && (reserveAddSlot || gridMembers.length == 0)" class="gi-grid-cell">
                 <view class="gi-grid-add gi-grid-add--placeholder" />
                 <text class="gi-grid-name"> </text>
               </view>
             </template>
           </view>
           <view
-            v-if="!loading && !membersExpanded && hasMoreMembers"
+            v-if="!membersExpanded && hasMoreMembers"
             class="gi-more"
             hover-class="gi-more--active"
             @click="expandMembers"
@@ -267,6 +267,8 @@
   /** 会话类型：2=IM 自建群 / 4=团队群（由聊天页入参带入，加载期即可判断是否展示二维码行）。 */
   const convType = ref<number>(2);
   const memberCount = ref<number>(0);
+  const reserveAddSlot = ref<boolean>(false);
+  let expandRequested = false;
   /** 我的角色：1=普通成员 2=管理员 3=群主（★对齐服务端 ImConstants；管理权限 = >=2）。 */
   const myRole = ref<number>(1);
   const dndFlag = ref<boolean>(false);
@@ -304,7 +306,7 @@
 
   /** 收起态显示上限：有添加成员入口 19 人，普通成员 15 人。 */
   const collapsedLimit = computed((): number => {
-    return canAdd.value ? COLLAPSED_LIMIT_ADMIN : COLLAPSED_LIMIT_MEMBER;
+    return canAdd.value || reserveAddSlot.value ? COLLAPSED_LIMIT_ADMIN : COLLAPSED_LIMIT_MEMBER;
   });
 
   /** 成员网格展示项：收起时按上限截取（管理员 19 人 + 添加格，普通成员 15 人），展开时显示全部。 */
@@ -321,10 +323,14 @@
     return total > collapsedLimit.value;
   });
 
-  /** 骨架格子占位（v-for 数字迭代端兼容性不稳，出下标数组）：5 列 × 2 行。 */
+  /** 仅未知人数时使用两行骨架。 */
   const skeletonCells = computed((): number[] => {
     const out: number[] = [];
-    for (let i = 0; i < GRID_COLS * 2; i++) {
+    const addCell = canAdd.value || reserveAddSlot.value ? 1 : 0;
+    const cells = memberCount.value > 0
+      ? Math.min(memberCount.value, collapsedLimit.value) + addCell
+      : GRID_COLS * 2;
+    for (let i = 0; i < cells; i++) {
       out.push(i);
     }
     return out;
@@ -417,6 +423,36 @@
     members.value = buildMembers(records);
   }
 
+  /** 展开全部成员：先立即展开当前已加载成员，若还有后续页再全量补拉。 */
+  async function expandMembers(): Promise<void> {
+    if (membersExpanded.value) {
+      return;
+    }
+    // 首屏请求尚未返回时记住点击，避免全量名单和首页响应相互覆盖。
+    if (loading.value) {
+      expandRequested = true;
+      return;
+    }
+    membersExpanded.value = true;
+    if (allMembersLoaded || membersFetching || convId.value.length == 0) {
+      return;
+    }
+    membersFetching = true;
+    try {
+      const records = await apiImConvMembersAll(convId.value);
+      membersFetching = false;
+      if (records == null) {
+        uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+        return;
+      }
+      updateMembers(records);
+      allMembersLoaded = true;
+    } catch (_error) {
+      membersFetching = false;
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    }
+  }
+
   /**
    * 详情 + 成员 + 入群申请角标（管理员专属端点，普通成员不调用）。
    * 首次进页给「加载中」态；onShow 返回刷新走静默——保留旧内容原地更新，
@@ -449,8 +485,9 @@
         noticeText.value = readString(dataObj, "notice");
         groupNo.value = readString(dataObj, "groupNo");
         convType.value = readNumber(dataObj, "convType", 2);
-        memberCount.value = readNumber(dataObj, "memberCount", 0);
+        memberCount.value = readNumber(dataObj, "memberCount", memberCount.value);
         myRole.value = readNumber(dataObj, "myRole", 1);
+        reserveAddSlot.value = false;
         dndFlag.value = readBool(dataObj, "dnd");
         topFlag.value = readBool(dataObj, "topFlag");
         myNick.value = readString(dataObj, "myNickName");
@@ -480,6 +517,12 @@
           }
         }
       }
+      // 成员区可操作后立即响应展开，不等待管理员的入群申请角标。
+      loading.value = false;
+      if (expandRequested) {
+        expandRequested = false;
+        if (hasMoreMembers.value) expandMembers();
+      }
       if (myRole.value >= 2) {
         // 入群申请列表是数组信封（data = JoinRequestDto[]）：列表只回 pending，
         // 长度即角标数；解析失败/为空按 0 处理（角标不阻塞主流程）
@@ -498,7 +541,6 @@
       } else {
         joinPending.value = 0;
       }
-      loading.value = false;
       inited = true;
     } catch (_error) {
       loading.value = false;
@@ -540,31 +582,6 @@
         `/subpackages/pages/im-user-info/im-user-info?userId=${m.userId}` +
         `&name=${encodeURIComponent(m.token)}&avatar=${encodeURIComponent(m.avatarRaw)}`,
     });
-  }
-
-  /** 展开全部成员：先立即展开当前已加载成员，若还有后续页再全量补拉。 */
-  async function expandMembers(): Promise<void> {
-    if (membersExpanded.value) {
-      return;
-    }
-    membersExpanded.value = true;
-    if (allMembersLoaded || membersFetching || convId.value.length == 0) {
-      return;
-    }
-    membersFetching = true;
-    try {
-      const records = await apiImConvMembersAll(convId.value);
-      membersFetching = false;
-      if (records == null) {
-        uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
-        return;
-      }
-      updateMembers(records);
-      allMembersLoaded = true;
-    } catch (_error) {
-      membersFetching = false;
-      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
-    }
   }
 
   /** 收起成员网格：还原 4 行，底部恢复「更多群成员」。 */
@@ -738,6 +755,9 @@
   onLoad((options: any) => {
     convId.value = readOption(options, "convId");
     groupName.value = readOption(options, "name");
+    const count = parseInt(readOption(options, "memberCount"), 10);
+    memberCount.value = count > 0 ? count : 0;
+    reserveAddSlot.value = readOption(options, "reserveAddSlot") == "1";
     members.value = buildMembers(readMemberGridPreview(convId.value, COLLAPSED_LIMIT_ADMIN));
     const convTypeRaw = readOption(options, "convType");
     const parsedType = parseFloat(convTypeRaw);

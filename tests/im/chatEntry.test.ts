@@ -817,6 +817,64 @@ function harmonySlowEntry() {
   return { timeline, body, slot };
 }
 
+it.each(['旧锚点仍在屏内', '锚点已移出屏幕', '用户已上翻'])('鸿蒙连续发送，%s', async scenario => {
+  vi.useFakeTimers();
+  try {
+    const { timeline, body, slot } = harmonySlowEntry();
+    timeline.listSettled.value = true;
+    timeline.entryUserTouched = true;
+    // 走真实的发送入列和渲染窗口更新，只模拟原生布局。
+    delete timeline.putChatAnchorInWindow;
+    timeline.scheduleChatWindowMeasure = vi.fn();
+    timeline.historyDiagnostics.observeWindowFlush = vi.fn();
+    timeline.view.presentation = { isMine: () => true, dividerTimeOf: () => '' };
+    timeline.view.media = { restoreCachedChatWindowRow: vi.fn(), refreshChatWindowMedia: vi.fn() };
+    Object.assign(timeline.view.session, {
+      myUserId: { value: 'self' }, myDisplayName: { value: 'Me' }, myAvatar: { value: '' }, isGroupLike: { value: true },
+    });
+    body.scrollTop = 2000;
+    // 原生列表仍使用发送前的滚动范围，重写同一锚点和绑定 scroll-top 都没有移动。
+    const scrollTo = vi.fn(({ yOffset }) => { body.scrollTop = Math.min(yOffset, body.scrollHeight - 600); });
+    Object.assign(body, { scroller: { scrollTo } });
+    const end = body.children[1];
+    end.getBoundingClientRect = () => ({
+      top: scenario === '旧锚点仍在屏内' ? 698 : body.scrollHeight + 98 - body.scrollTop, height: 2,
+    });
+    for (const id of ['one', 'two']) {
+      const row = Object.assign(new ImMsgRow(), { msgId: id, bodyText: id, local: true });
+      timeline.appendOutgoingMessage(row);
+      timeline.scrollToBottom();
+      expect(timeline.chatRows.value.entries.at(-1).message.msgId).toBe(id);
+      await vi.advanceTimersByTimeAsync(40);
+      timeline.scrollToBottom(true); // 回执
+      // 新行晚于锚点复测才完成原生布局，期间旧锚点仍在屏内。
+      if (scenario === '旧锚点仍在屏内') await vi.advanceTimersByTimeAsync(230);
+      body.scrollHeight += 80;
+      const bottom = body.scrollHeight + 100 - 2;
+      slot.children.push({
+        isConnected: true, getAttribute: () => 'msg-' + id,
+        getBoundingClientRect: () => ({ top: bottom - body.scrollTop - 80, height: 80 }),
+      });
+      if (scenario === '用户已上翻') {
+        await vi.advanceTimersByTimeAsync(200);
+        timeline.entryFollowLatest = false;
+        timeline.shouldPullHistoryFromTop();
+      }
+      await vi.advanceTimersByTimeAsync(500);
+      const last = slot.children.at(-1)!.getBoundingClientRect();
+      if (scenario === '用户已上翻') {
+        expect(scrollTo).not.toHaveBeenCalled();
+        expect(body.scrollTop).toBe(2000);
+      } else {
+        expect(last.top + last.height).toBe(698);
+      }
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('鸿蒙首屏锚点和 scroll-top 落空后按原生内容高度补滚，末行真正出现才揭幕', async () => {
   vi.useFakeTimers();
   try {
@@ -1055,6 +1113,22 @@ it('鸿蒙按实际独占的地图和转发卡片估高，普通文本及混排�
   expect(height()).toBeLessThan(228);
   row.msgType = 'merge_forward';
   expect(height()).toBe(84 + 18 + 23);
+});
+
+it('鸿蒙多图气泡按附件、内边距和行距算高度，带正文时才增加文本高度', () => {
+  const { timeline } = firstPageFixture('APP-HARMONY');
+  const row = Object.assign(new ImMsgRow(), {
+    msgType: 'rich_text',
+    imageAtts: ['one', 'two'].map(url => Object.assign(new ImMsgAtt(), { url, width: 200, height: 200 })),
+  });
+  const height = () => timeline.estimateChatRowHeight(row, 1);
+  const galleryHeight = 2 * (130 + 6) + 2 * 12 + 18 + 23;
+  expect(height()).toBe(galleryHeight);
+  row.bodyText = '相册';
+  expect(height()).toBe(galleryHeight + 25);
+  row.bodyText = '';
+  timeline.view.presentation.isMine = () => true;
+  expect(height()).toBe(galleryHeight - 23);
 });
 
 it('鸿蒙按当前列表的消息 ID 测高，跳过占位和离屏节点，换绑后重新取高且不扫描整页', () => {

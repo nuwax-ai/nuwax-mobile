@@ -164,3 +164,38 @@ it("行复用或组件退出后忽略旧头像回填", async () => {
   await s.api.resolveImAvatarDisplay(raw, 72);
   expect(display.value).toBe("");
 });
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 群信息、分享及选人共用同一头像，主机大小写和签名变化不影响首帧", async platform => {
+  const s = setup(platform);
+  const raw = "https://APP.test/api/f/s3/photo/A.jpg?ak=old";
+  expect(s.api.initialImAvatarSource(raw, 108)).toBe("");
+  const paths = await Promise.all([s.api.resolveImAvatarDisplay(raw, 108),
+    s.api.resolveImAvatarDisplay("/api/f/s3/photo/A.jpg?ak=new", 104)]);
+  expect(paths).toEqual(["/cache/avatar.png", "/cache/avatar.png"]);
+  expect(s.resolveDisplayImageUrl).toHaveBeenCalledExactlyOnceWith(raw + "&w=192", 108, 108, "avatar");
+  expect(s.api.initialImAvatarSource("/api/f/s3/photo/A.jpg", 88)).toBe(paths[0]);
+  expect(s.api.initialImAvatarSource("/api/f/s3/photo/a.jpg", 88)).toBe("");
+  expect(s.api.initialImAvatarSource("https://APP.test.evil/api/f/s3/photo/A.jpg", 88)).toBe("https://APP.test.evil/api/f/s3/photo/A.jpg");
+});
+
+it("日程与待办按原退避时间重试，同一轮只解析一次，成功后其他页面同步命中", async () => {
+  const s = setup("APP-HARMONY");
+  const raw = "/api/user/avatar/42";
+  s.resolveDisplayImageUrl.mockRejectedValueOnce(new Error("offline"));
+  expect(await s.api.resolveImAvatarDisplay(raw, 56)).toBe("");
+  expect(await s.api.resolveImAvatarDisplay(raw, 88)).toBe("");
+  const retry = (size: number) => s.api.resolveImAvatarDisplay(raw, size, 192, true);
+  expect(await Promise.all([retry(56), retry(72)])).toEqual(["/cache/avatar.png", "/cache/avatar.png"]);
+  expect(s.resolveDisplayImageUrl).toHaveBeenCalledTimes(2);
+  expect(s.api.initialImAvatarSource(raw, 108)).toBe("/cache/avatar.png");
+});
+
+it("H5 相同鉴权位图在不同尺寸间复用，切换登录后重新解析", async () => {
+  const s = setup("H5");
+  const raw = "/api/f/s3/avatar.png";
+  s.resolveDisplayImageUrl.mockResolvedValueOnce("blob:avatar");
+  expect(await s.api.resolveImAvatarDisplay(raw, 108)).toBe("blob:avatar");
+  expect(s.api.initialImAvatarSource(raw, 80)).toBe("blob:avatar");
+  s.setStamp("other");
+  expect(s.api.initialImAvatarSource(raw, 80)).toBe("");
+});

@@ -24,10 +24,15 @@ class ConvMembersEntry {
 
 let cached: Map<string, ConvMembersEntry> | null = null;
 let cacheSession = "";
+// 群信息只拉首页。最近一次网格单独保留，绝不能把截断的名单写进 @ 或权限判断。
+let gridConvId = "";
+let gridPreview: ConvMembersEntry | null = null;
 
 function ensureCacheSession(): void {
   if (cacheSession != getImSessionStamp()) {
     cached = null;
+    gridPreview = null;
+    gridConvId = "";
     cacheSession = getImSessionStamp();
   }
 }
@@ -50,6 +55,7 @@ export function setCachedConvMembers(convId: string, records: UTSJSONObject[]): 
   entry.records = records;
   entry.savedAt = Date.now();
   map.set(convId, entry);
+  if (gridConvId == convId) gridPreview = null;
   // 仅缓存消息行和 @ 面板使用的展示字段。
   const members = records.map((item: UTSJSONObject): UTSJSONObject => {
     return { userId: item["userId"], name: item["name"], nickName: item["nickName"], avatar: item["avatar"] } as UTSJSONObject;
@@ -82,12 +88,37 @@ export function getCachedConvMembers(convId: string): UTSJSONObject[] | null {
   return entry.records;
 }
 
+/** 只留最近一屏的展示字段，不持有权限、展示路径或整页记录。 */
+export function saveMemberGridPreview(convId: string, records: UTSJSONObject[], limit: number, session: string): void {
+  ensureCacheSession();
+  if (session != cacheSession || convId.length == 0) return;
+  const entry = new ConvMembersEntry();
+  entry.records = records.slice(0, limit).map((item: UTSJSONObject): UTSJSONObject => {
+    return { userId: item["userId"], name: item["name"], nickName: item["nickName"], avatar: item["avatar"] } as UTSJSONObject;
+  });
+  entry.savedAt = Date.now();
+  gridConvId = convId;
+  gridPreview = entry;
+}
+
+/** 群信息进页预填，仍按原流程向服务端刷新详情和成员。 */
+export function readMemberGridPreview(convId: string, limit: number): UTSJSONObject[] {
+  ensureCacheSession();
+  const preview = gridPreview;
+  if (preview != null && gridConvId == convId && Date.now() - preview.savedAt <= CONV_MEMBERS_TTL_MS) {
+    return preview.records.slice(0, limit);
+  }
+  const records = getCachedConvMembers(convId);
+  return records == null ? [] : records.slice(0, limit);
+}
+
 /** 失效（成员增删等使快照变脏时调用；取用方下次 miss 自会重拉新数据）。
  *  写入方：群成员页删人成功、群设置页加人成功（本页只拉首页 100 条，无法回写
  *  新的全量快照，只能失效）；群成员页全量到账走 set 回写保鲜，不经此函数。 */
 export function invalidateCachedConvMembers(convId: string): void {
   dropChatSnapshot("members", convId);
   ensureCacheSession();
+  if (gridConvId == convId) gridPreview = null;
   const map = cached;
   if (map == null || convId.length == 0) {
     return;

@@ -177,3 +177,29 @@ it("多种卡片共用内存上限，淘汰后仍能从当前会话的磁盘恢�
     expect(get).toHaveBeenCalledTimes(1);
   } finally { get.mockRestore(); }
 });
+
+it("群信息重进复用最近网格，截断的预览不覆盖全量名单，切账号及失效后不再展示", () => {
+  const api = loadUtsClass("utils/im/convMembersCache.uts",
+    "({ readMemberGridPreview, saveMemberGridPreview, invalidateCachedConvMembers, setCachedConvMembers, getCachedConvMembers })",
+    { ...storage(), getImSessionStamp: () => owner });
+  const records = Array.from({ length: 100 }, (_, i) =>
+    ({ userId: String(i), avatar: "/api/user/avatar/" + i, name: "A", nickName: "B", role: 3 }));
+  api.saveMemberGridPreview("g", records, 19, owner);
+  expect(api.readMemberGridPreview("g", 19)).toHaveLength(19);
+  expect(api.readMemberGridPreview("g", 15)[0]).toEqual({ userId: "0", avatar: "/api/user/avatar/0", name: "A", nickName: "B" });
+  expect(api.getCachedConvMembers("g")).toBeNull();
+  expect(api.readMemberGridPreview("other", 19)).toEqual([]);
+  api.setCachedConvMembers("g", records.slice(1));
+  expect(api.readMemberGridPreview("g", 15)[0].userId).toBe("1");
+  api.saveMemberGridPreview("g", records, 19, owner);
+  expect(api.getCachedConvMembers("g")).toHaveLength(99);
+  api.invalidateCachedConvMembers("g");
+  expect(api.readMemberGridPreview("g", 19)).toEqual([]);
+  api.saveMemberGridPreview("g", records, 19, owner);
+  vi.advanceTimersByTime(300001);
+  expect(api.readMemberGridPreview("g", 19)).toEqual([]);
+  api.saveMemberGridPreview("g", records, 19, owner);
+  owner = "user-b";
+  api.saveMemberGridPreview("g", records, 19, "user-a");
+  expect(api.readMemberGridPreview("g", 19)).toEqual([]);
+});

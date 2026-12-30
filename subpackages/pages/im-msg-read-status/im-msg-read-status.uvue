@@ -62,20 +62,7 @@
               :key="r.userId"
               class="rs-row"
             >
-              <view
-                v-if="r.avatar.length > 0 && r.avatarFailed != true"
-                class="rs-ava rs-ava--clip"
-              >
-                <image
-                  class="rs-ava__img"
-                  :src="r.avatar"
-                  mode="aspectFill"
-                  @error="handleAvatarError(r)"
-                />
-              </view>
-              <view v-else class="rs-ava" :style="{ backgroundImage: avatarGradient(r.name) }">
-                <text class="rs-ava-letter">{{ avatarLetter(r.name) }}</text>
-              </view>
+              <im-cached-avatar :owner-key="r.userId" :source="r.avatarRaw" :name="r.name" :size="38" />
               <text class="rs-name text-ellipsis">{{ r.name }}</text>
               <!-- 行分隔线：与联系人/团队/群组列表同口径，末行不画 -->
               <view v-if="i < readReaders.length - 1" class="rs-row__divider" />
@@ -116,20 +103,7 @@
               :key="r.userId"
               class="rs-row"
             >
-              <view
-                v-if="r.avatar.length > 0 && r.avatarFailed != true"
-                class="rs-ava rs-ava--clip"
-              >
-                <image
-                  class="rs-ava__img"
-                  :src="r.avatar"
-                  mode="aspectFill"
-                  @error="handleAvatarError(r)"
-                />
-              </view>
-              <view v-else class="rs-ava" :style="{ backgroundImage: avatarGradient(r.name) }">
-                <text class="rs-ava-letter">{{ avatarLetter(r.name) }}</text>
-              </view>
+              <im-cached-avatar :owner-key="r.userId" :source="r.avatarRaw" :name="r.name" :size="38" />
               <text class="rs-name text-ellipsis">{{ r.name }}</text>
               <view v-if="i < unreadReaders.length - 1" class="rs-row__divider" />
             </view>
@@ -150,8 +124,8 @@
 </template>
 
 <script setup lang="uts">
+  import ImCachedAvatar from "@/components/im-cached-avatar/im-cached-avatar.uvue";
   import { LIST_PREFETCH_PX } from "@/constants/list";
-  import { defaultAvatarInitial, defaultAvatarToneFill } from "@/utils/im/defaultAvatar.uts";
   import { switchMainTab } from "@/utils/mainTabNavigation";
 
   /*
@@ -170,14 +144,12 @@
   import { computed, ref } from "vue";
   import { onLoad } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { apiImConvMembersAll, apiImMsgReaders } from "@/servers/im";
   import { getCachedContactRemarks } from "@/utils/im/contactRemarkCache";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
-
 
   /** 名单行（ReaderDto 投影；userId int64 已按字符串存用）。name 为最终展示名
    *  （群卡片 > 备注优先口径，见 resolveDisplayName）；apiName 保留 readers 接口名，
@@ -187,8 +159,6 @@
     name: string = "";
     apiName: string = "";
     avatarRaw: string = "";
-    avatar: string = "";
-    avatarFailed: boolean = false;
   }
 
   // ===== 展示名映射：与群成员列表口径保持一致（群卡片 > 备注 > 平台名） =====
@@ -293,20 +263,7 @@
     }
   }
 
-  function avatarLetter(name: string): string {
-    // 与 PC 对齐：显示名首码点、原样（不转大写），空名 `?`（utils/im/defaultAvatar.uts）
-    return defaultAvatarInitial(name);
-  }
-
-  function avatarGradient(name: string): string {
-    // 与 PC 对齐：8 色确定性哈希（同一色首尾渐变 = 纯色，沿用 backgroundImage 绑定）
-    return defaultAvatarToneFill(name);
-  }
-
-  /** App-Android 不追踪 ref 数组内实例属性的原地变更（ba6a72f18 消息列表同款平台
-   * 缺陷）：异步回填 row.avatar / @error 置 avatarFailed 后 v-for 行不重渲，图标
-   * 停在原始地址的空渲染上。写回后去抖合并一次整表重建赋值强制重渲（key 稳定
-   * 元素复用，iOS/H5 无副作用）。 */
+  // 群名片晚到时，合并刷新 Android 上的两组名单。
   let rowsRefreshTimer = 0;
 
   function copyRows(live: RsReader[]): RsReader[] {
@@ -327,39 +284,6 @@
     }, 50);
   }
 
-  /** 图加载失败落字母兜底：avatarFailed 原地写同样不被 Android 追踪（见上），须
-   *  整表重建，否则图标停在失败图的空渲染上（im-group-members 同款缺陷；此前
-   *  只修了 SVG 解析回填路径，位图直连失败没走 schedule）。 */
-  function handleAvatarError(r: RsReader): void {
-    r.avatarFailed = true;
-    scheduleRowsRefresh();
-  }
-
-  /** 批量解析头像展示地址（H5 /api/f/ 受保护被 ORB 拦；App 端远程 SVG 1:1 光栅化
-   *  裁切/渲染失败——女娲助手等 SVG 头像 Android 空白、iOS 落字母底的根因）。
-   * ★须在名单 ref 赋值后调、行取自 ref 数组（响应式代理实例），异步写回才会
-   * 触发渲染刷新——建行期 new 出的裸实例上写回不刷新（message.uvue resolveConvRowsIcons 同款）。
-   * ★跳过条件看「avatar 仍等于原始地址」：App 端未解析时 avatar=raw 透传非空，
-   *   旧 length>0 判断会把 App 端解析整个跳过。 */
-  function resolveRowAvatars(live: RsReader[]): void {
-    for (let i = 0; i < live.length; i++) {
-      const row = live[i];
-      // 空串=H5/鸿蒙未解析的受保护地址（先藏图）、等于原址=App 透传——两种都须解析；
-      // 已解析（非空且≠原址）跳过（旧「!= raw」单条件会跳过藏图空串行）
-      const raw = row.avatarRaw;
-      if (raw.length == 0 || (row.avatar.length > 0 && row.avatar != raw)) {
-        continue;
-      }
-      resolveImAvatarDisplay(raw, 72).then((resolved: string) => {
-        if (resolved != raw && resolved != row.avatar) {
-          row.avatar = resolved;
-          row.avatarFailed = false; // 首帧失败可能已标死字母兜底，解析成功救回
-          scheduleRowsRefresh();
-        }
-      });
-    }
-  }
-
   /** 单个 tab 名单重套展示名（卡片映射晚到按「备注 > 群卡片」重算；行取自 ref 数组
    *  =响应式代理实例，写回可触发刷新）。 */
   function applyMemberCardsToList(live: RsReader[]): boolean {
@@ -376,7 +300,7 @@
   }
 
   /** 映射晚到（与 fetchPage 并行竞速）：两个 tab 名单都重套展示名并整表重建刷新
-   *  （scheduleRowsRefresh，头像回填同款；字母底色取自展示名会一并更新）。
+   *  （scheduleRowsRefresh；字母底色取自展示名会一并更新）。
    *  ★两个列表都要执行后取或——`||` 短路会跳过第二个 tab 的回填。 */
   function applyMemberCardsToRows(): void {
     const changedRead = applyMemberCardsToList(readReaders.value);
@@ -482,7 +406,6 @@
           r.userId = readString(arr[i], "userId");
           r.apiName = readString(arr[i], "name");
           r.avatarRaw = readString(arr[i], "avatar");
-          r.avatar = imAvatarDisplayUrl(r.avatarRaw, 72);
           if (r.userId.length > 0) {
             r.name = resolveDisplayName(r.userId, r.apiName);
             out.push(r);
@@ -490,7 +413,6 @@
         }
       }
       readersRef.value = out;
-      resolveRowAvatars(readersRef.value);
       if (isUnread) {
         unreadPage = nextPage;
       } else {
@@ -720,36 +642,6 @@
     background-color: rgba(240, 239, 244, 0.6);
   }
   /* #endif */
-
-  /* 头像：38px 定值，与联系人/团队/群组行同口径（整数 px + 半径取半） */
-  .rs-ava {
-    width: 38px;
-    height: 38px;
-    border-radius: 19px;
-    flex-shrink: 0;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  /* 真图裁切：App <image> 自身 border-radius 对解析后的 temp/SVG 渲染路径不生效
-     （消息页 chat-item__avatar-clip 同款 overflow 兜底），与消息列表裁圆一致 */
-  .rs-ava--clip {
-    overflow: hidden;
-  }
-
-  .rs-ava__img {
-    width: 100%;
-    height: 100%;
-  }
-
-  .rs-ava-letter {
-    font-size: 15px;
-    line-height: 17px;
-    font-weight: 500;
-    color: #ffffff;
-  }
 
   .rs-name {
     flex: 1;

@@ -1036,7 +1036,12 @@ def relocate_main_activity() -> None:
     template = Path(__file__).with_name("MainActivity.kt").read_text()
     new_root.mkdir(parents=True, exist_ok=True)
     activity_file.write_text(template.replace("package com.nuwax.app\n", f"package {BUNDLE}\n", 1))
+    restore = Path(__file__).with_name("ConversationPageRestore.java").read_text()
+    (new_root / "ConversationPageRestore.java").write_text(
+        restore.replace("package com.nuwax.app;", f"package {BUNDLE};", 1)
+    )
     if old_file.is_file() and old_file != activity_file:
+        (old_file.parent / "ConversationPageRestore.java").unlink(missing_ok=True)
         old_file.unlink()
         old_root = old_file.parent
         while old_root != java_root and not any(old_root.iterdir()):

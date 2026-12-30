@@ -10,6 +10,7 @@ import io.dcloud.uts.UTSAndroid
 class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ConversationPageRestore.install(application)
         if (!resumeExistingPage()) UniAppXSDK.start(null, this)
         finish()
     }

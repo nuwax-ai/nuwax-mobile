@@ -161,7 +161,7 @@
   import AddMenuDrawer from "./components/add-menu-drawer.uvue";
   import RowMenuPop from "./components/row-menu-pop.uvue";
   import ImHeaderTabs from "./components/im-header-tabs.uvue";
-  import { ConversationSnapshot, sumConversationBadgeUnread } from "./components/conversation-list-refresh";
+  import { ConversationSnapshot, reconcileConversationRows, sumConversationBadgeUnread } from "./components/conversation-list-refresh";
   import ConvListPane from "./components/conv-list-pane.uvue";
   // #ifdef APP-ANDROID
   import IncomingCallSetupHint from "@/features/voip/components/incoming-call-setup-hint.uvue";
@@ -1687,7 +1687,7 @@
     }, 1500);
   }
 
-  async function refreshLoadedConversationPages(first: RequestResponse<any>, revision: number, silent: boolean = false): Promise<ConversationSnapshot | null> {
+  async function refreshLoadedConversationPages(first: RequestResponse<any>, revision: number, silent: boolean, quiet: boolean): Promise<ConversationSnapshot | null> {
     const snapshot = new ConversationSnapshot();
     let page = first;
     while (true) {
@@ -1700,7 +1700,7 @@
         throw new Error(t("Mobile.Message.loadFailed"));
       }
       if (!snapshot.needsPage(conversationPageDepth, conversations.value, firstVisibleConvIndex)) return snapshot;
-      page = await apiImConversations(snapshot.cursor, CONV_PAGE_SIZE, silent);
+      page = await apiImConversations(snapshot.cursor, CONV_PAGE_SIZE, quiet);
     }
   }
 
@@ -1733,12 +1733,14 @@
       // 「无条件发请求」口径一致；拦了反而会把 Cookie 登录用户踢成登录循环。
     }
     convLoading.value = true;
-    if (!silent) convFailed.value = false;
+    // 已有列表时后台补拉不弹错、不切换失败态。silent 仅控制未读对账的额外限制和重试。
+    const quiet = silent || conversations.value.length > 0;
+    if (!quiet) convFailed.value = false;
     const startedAt = Date.now();
     let refreshResult = "discarded";
     try {
       const dataStartedAt = listDiagnostics.startData();
-      const res = await apiImConversations("", CONV_PAGE_SIZE, silent);
+      const res = await apiImConversations("", CONV_PAGE_SIZE, quiet);
       const dataReceivedAt = listDiagnostics.startData();
       if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
       if (revision != convRevision) {
@@ -1748,26 +1750,28 @@
       if (apiResCode(res) != SUCCESS_CODE) {
         refreshResult = "rejected";
         if (silent) return;
-        convFailed.value = true;
+        if (!quiet) convFailed.value = true;
         scheduleConvLoadRetry();
         scheduleConvSilentRetry();
         return;
       }
       sampleConversationRefresh("commit", conversations.value.length, resolvedIconCache.size, dirtyConvIconRowIds.size);
-      const snapshot = await refreshLoadedConversationPages(res, revision, silent);
+      const snapshot = await refreshLoadedConversationPages(res, revision, silent, quiet);
       if (snapshot == null || messagePageDisposed || messagePageSession != getImSessionStamp()) return;
       if (revision != convRevision) { scheduleConvRefresh(); return; }
-      if ((silent || firstVisibleConvIndex > 0) && !(await waitForConvPageCommitIdle(revision))) {
+      if ((quiet || firstVisibleConvIndex > 0) && !(await waitForConvPageCommitIdle(revision))) {
         if (!silent || revision != convRevision) scheduleConvRefresh();
         return;
       }
       if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
       if (revision != convRevision) { scheduleConvRefresh(); return; }
       const orderedRows = reorderConvRows(mergeDraftConversationRows(snapshot.rows));
-      conversations.value = orderedRows;
+      assignConvFallbacks(orderedRows);
+      if (reconcileConversationRows(conversations.value, orderedRows)) {
+        conversations.value = orderedRows;
+      }
       conversationPageDepth = snapshot.depth;
       nextCursor.value = snapshot.cursor;
-      assignConvFallbacks(conversations.value);
       convHasMore.value = nextCursor.value.length > 0;
       convLoadedBadgeUnread.value = snapshot.hasDuplicateRows ? -1 : sumConversationBadgeUnread(snapshot.rows);
       convLoaded.value = true;
@@ -1784,7 +1788,7 @@
       refreshResult = "refresh_failed";
       if (silent) return;
       convLoading.value = false;
-      convFailed.value = true;
+      if (!quiet) convFailed.value = true;
       scheduleConvLoadRetry();
       scheduleConvSilentRetry();
     } finally {
@@ -1938,9 +1942,11 @@
   /** 「我自己」信息（id/昵称/头像）：myInfoCache 命中零请求（进过聊天页即暖）；
    *  冷启动为空补拉一次 getLoginInfo 并回填缓存。拿到身份后重算会话行标题
    *  （自环会话此前按 peerName 显示平台昵称/兜底「我自己」，需纠正为真实姓名，
-   *  DEV-322 ②；conv-row-item 按对象身份跳过重渲染，必须深克隆换身份）。
+   *  DEV-322 ②；conv-row-item 按对象身份跳过重渲染，只需更换自环行）。
    *  通讯录首行 selfContactRow 已随智联录迁走，这里只保留会话标题口径。 */
   let myInfoEnsureInFlight = false;
+  let lastSelfTitleId = "";
+  let lastSelfTitleName = "";
 
   async function refreshConvTitlesAfterSelfInfo(): Promise<void> {
     if (myInfoEnsureInFlight) return;
@@ -1981,8 +1987,17 @@
         myInfoEnsureInFlight = false;
       }
     }
-    if (userId.length == 0) return;
-    conversations.value = cloneConvRows(conversations.value);
+    if (userId.length == 0 || (userId == lastSelfTitleId && displayName == lastSelfTitleName)) return;
+    lastSelfTitleId = userId;
+    lastSelfTitleName = displayName;
+    const rows = conversations.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].convType != 1 || rows[i].peerUserId != userId) continue;
+      const nextRows = copyConvRows(rows);
+      nextRows[i] = cloneConvRow(rows[i]);
+      conversations.value = nextRows;
+      break;
+    }
   }
 
   /** 群组页大小：服务端 clamp 到 [1,100]，智联录分类单页拉满，免分页 UI（群组数超 100 再补分页）。 */

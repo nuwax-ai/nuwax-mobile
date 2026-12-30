@@ -5,14 +5,15 @@ import { parkHistoryRow } from "@/pages/message/components/chat-view-model/histo
 import { ImMsgRow } from "@/pages/message/components/chat-view-model/message-types.uts";
 import { loadUtsClass } from "./runtimeHarness";
 
-const Cache = loadUtsClass("pages/message/components/chat-view-runtime/chat-history-cache.uts", "ChatHistoryCache", {
+const loadCache = (platform: string) => loadUtsClass("pages/message/components/chat-view-runtime/chat-history-cache.uts", "ChatHistoryCache", {
   ChatHistoryRange, chatHistoryKeepRange, chatHistoryPageAt, chatHistoryRestoreCursor, ImRowWindow, parkHistoryRow,
   toRaw: (rows: ImMsgRow[]) => rows,
   readString: (row: Record<string, unknown>, key: string) => String(row[key] ?? ""),
   mergeAgentStatusItems: () => null,
-});
+}, platform);
 
-function fixture(interleaved = false) {
+function fixture(interleaved = false, platform = "APP-ANDROID") {
+  const Cache = loadCache(platform);
   vi.useFakeTimers();
   const original = Array.from({ length: 500 }, (_, i) => Object.assign(new ImMsgRow(), {
     msgId: `m${i}`, seq: i * 3 + 10, sendTime: i, bodyText: `body ${i}`, imageUrl: `image-${i}`,
@@ -146,4 +147,43 @@ it("reindexes an in-place cold-row edit and a changed list length", async () => 
   messages.value.pop();
   await move(487);
   expect(messages.value.at(-1)?.msgId).toBe("m498");
+});
+
+it("iOS 折返先恢复当前窗口已缓存的正文，不等另一页请求，也不恢复过期或未入窗的行", async () => {
+  const { cache, move, fetchPage, messages, original, chatScrolling } = fixture(false, "APP-IOS");
+  await move(488);
+  cache.rememberRecords(original.slice(0, 12).map(row => ({ ...row, convId: "conversation" })));
+  let respond!: (value: object) => void;
+  fetchPage.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
+  chatScrolling.value = true;
+  cache.update(new ImRowWindow(240, 252, 0, 0));
+  await vi.advanceTimersByTimeAsync(24);
+  messages.value[3].revoked = true;
+  messages.value[5].revisionAt = 7;
+  messages.value[7].seq++;
+  const next = new ImRowWindow(2, 10, 0, 0);
+  cache.restoreEnteringRows(next);
+  cache.update(next);
+  expect(messages.value[2].bodyText).toBe("body 2");
+  expect(messages.value[9].bodyText).toBe("body 9");
+  for (const index of [1, 3, 5, 7, 10]) expect(messages.value[index].historyReservedHeight).toBeGreaterThan(0);
+  expect(fetchPage).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(24);
+  respond({ records: [] });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(messages.value[2].bodyText).toBe("body 2");
+  cache.reset();
+});
+
+it("iOS 持续上翻提前一页恢复，内存保护仍限于当前页", async () => {
+  const { move, messages, chatScrolling, chatRenderProtected } = fixture(false, "APP-IOS");
+  await move(488);
+  chatScrolling.value = true;
+  await move(217);
+  expect(messages.value[197].bodyText).toBe("body 197");
+  expect(messages.value[179].historyReservedHeight).toBeGreaterThan(0);
+  chatRenderProtected.value = true;
+  await move(57);
+  expect(messages.value[57].bodyText).toBe("body 57");
+  expect(messages.value[37].historyReservedHeight).toBeGreaterThan(0);
 });

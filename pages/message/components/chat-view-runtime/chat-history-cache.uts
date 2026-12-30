@@ -103,9 +103,12 @@ export class ChatHistoryCache {
     return result;
   }
 
-  private applyRestoredRecords(records: UTSJSONObject[], expected: Map<string, number>, convId: string): number {
+  private applyRestoredRecords(records: UTSJSONObject[], expected: Map<string, number>, convId: string,
+    entering: ImRowWindow | null = null): number {
     const timeline = this.view.timeline;
     const live = toRaw<ImMsgRow[]>(timeline.messages.value);
+    const start = entering != null ? entering.start : this.keep.start;
+    const end = entering != null ? entering.end : this.keep.end;
     const changes = new Map<number, ImMsgRow>();
     for (let i = 0; i < records.length; i++) {
       const record = records[i];
@@ -113,7 +116,7 @@ export class ChatHistoryCache {
       const id = readString(record, "msgId");
       const seq = expected.get(id);
       const index = timeline.chatRowIndices.get(id);
-      if (seq == null || index == null || index < this.keep.start || index >= this.keep.end || index >= live.length) continue;
+      if (seq == null || index == null || index < start || index >= end || index >= live.length) continue;
       const previous = live[index];
       if (previous.msgId != id || previous.seq != seq || previous.historyReservedHeight <= 0) continue;
       const row = this.view.presentation.readMsgRow(record, true);
@@ -129,10 +132,27 @@ export class ChatHistoryCache {
       this.restored += changes.size;
       changes.forEach((_row: ImMsgRow, index: number): void => { this.residentIndices.push(index); });
       this.resident += changes.size;
-      timeline.applyHistoryRowBodies(changes);
+      timeline.applyHistoryRowBodies(changes, entering != null);
     }
     return changes.size;
   }
+
+  // #ifdef APP-IOS
+  /** 快速折返时，当前窗口可能只剩占位。命中的正文和新窗口一起交给原生列表，
+   * 不等下一拍裁剪，也不排在其他页的网络请求后。只解析窗口内已经回收的行。 */
+  restoreEnteringRows(window: ImRowWindow): void {
+    if (this.evicted == 0 || this.records.size == 0 || !this.view.session.isChatActive()) return;
+    const rows = toRaw<ImMsgRow[]>(this.view.timeline.messages.value);
+    const end = Math.min(window.end, rows.length);
+    const expected = new Map<string, number>();
+    for (let i = window.start; i < end; i++) {
+      const row = rows[i];
+      if (row.historyReservedHeight > 0 && row.seq > 0 && this.records.has(row.msgId)) expected.set(row.msgId, row.seq);
+    }
+    if (expected.size == 0) return;
+    this.applyRestoredRecords(this.cachedRecords(expected), expected, this.view.session.convId.value, window);
+  }
+  // #endif
 
   private prune(rows: ImMsgRow[], range: ChatHistoryRange, reindex: boolean): void {
     const timeline = this.view.timeline;
@@ -179,7 +199,11 @@ export class ChatHistoryCache {
     // 只看半页以内的空行，停稳后再补齐两侧。内存保护时优先当前窗口。
     if (this.view.timeline.chatScrolling.value) {
       if (this.view.timeline.chatRenderProtected.value) return -1;
-      const ahead = Math.ceil(this.pageSize / 2);
+      let ahead = Math.ceil(this.pageSize / 2);
+      // #ifdef APP-IOS
+      // 一次惯性滑动能越过半页。仍只补前进方向一页，保留单请求和既有驻留上限。
+      ahead = this.pageSize;
+      // #endif
       return this.newer
         ? this.firstCold(rows, end, Math.min(rows.length, end + ahead), true)
         : this.firstCold(rows, Math.max(0, start - ahead), start, false);

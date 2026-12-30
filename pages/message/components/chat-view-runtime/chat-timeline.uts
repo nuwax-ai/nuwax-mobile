@@ -22,7 +22,7 @@ import { videoBoxHeight } from "../chat-view-model/video-layout";
 import { AndroidChatBodyTouchLock } from "@/utils/androidChatBodyTouchLock.uts";
 // #endif
 import { chatBubbleMaxWidth, pictureContentHeight, bubbleContentWidth } from "../chat-view-model/picture-layout";
-// #ifdef APP-ANDROID || APP-HARMONY
+// #ifdef APP
 import { estimateChatTextHeight } from "../chat-view-model/message-rich-text";
 // #endif
 // #ifdef APP
@@ -274,7 +274,7 @@ export class ChatTimeline {
   }
 
   /** Cached pages replace bodies at the same indices and retain the measured geometry. */
-  applyHistoryRowBodies(changes: Map<number, ImMsgRow>): void {
+  applyHistoryRowBodies(changes: Map<number, ImMsgRow>, entering: boolean = false): void {
     const rows = this.messages.value;
     const window = this.chatRenderWindow.value;
     let visibleChanged = false;
@@ -284,7 +284,8 @@ export class ChatTimeline {
       rows[index] = row;
       if (index >= window.start && index < window.end) visibleChanged = true;
     });
-    if (!visibleChanged || !this.view.session.isChatActive()) return;
+    // 即将换窗时调用方会一次性绑定新行，不能在这里再刷一次旧窗口。
+    if (entering || !visibleChanged || !this.view.session.isChatActive()) return;
     this.retainChatWindow(window, true);
     this.historyDiagnostics.observeWindowFlush(startedAt);
     if (!this.chatScrolling.value) this.scheduleChatWindowMeasure();
@@ -645,7 +646,7 @@ export class ChatTimeline {
         this.cardLayouts.restore(row);
       }
       let needsWidth = row.dataCard != null || row.imageUrl.length > 0 || row.imageAtts.length > 0;
-      // #ifdef APP-ANDROID || APP-HARMONY
+      // #ifdef APP
       if (row.bodyText.length > 0 && !row.revoked && row.historyReservedHeight <= 0) needsWidth = true;
       // #endif
       if (!needsWidth) continue;
@@ -701,7 +702,7 @@ export class ChatTimeline {
     }
     // #endif
     if (cardHeight > 0) return cardHeight + this.cardInsets(row, index);
-    // #ifdef APP-ANDROID || APP-HARMONY
+    // #ifdef APP
     if (row.bodyText.length > 0 && (row.msgType == "text" || row.msgType == "rich_text")) {
       textHeight = estimateChatTextHeight(row, bubbleContentWidth(this.bubbleWidth.value));
       if (this.view.session.isGroupLike.value && !this.view.presentation.isMine(row)) textHeight += 23;
@@ -711,7 +712,7 @@ export class ChatTimeline {
     // #endif
     const standalone = row.msgType == "image" && row.imageUrl.length > 0;
     const photos = pictureContentHeight(row, this.bubbleWidth.value);
-    // #ifdef APP-HARMONY
+    // #ifdef APP
     // 纯图片附件没有正文行。图片间距已计入 photos，气泡只再占上下各 12px。
     // 套用空文本估值会在松手时撤掉多出的 28px，带动下一条消息往上跳。
     if (!standalone && photos > 0 && row.bodyText.length == 0 && row.videoUrl.length == 0 &&
@@ -1209,8 +1210,8 @@ export class ChatTimeline {
   }
   // #endif
 
-  // #ifdef APP-HARMONY
-  refreshHarmonyMediaWindow(): void {
+  // #ifdef APP
+  refreshMountedMediaWindow(): void {
     const range = this.chatRenderWindow.value;
     if (!this.entryUserTouched || this.entryFollowLatest || !this.listSettled.value ||
         this.historyLock.value || this.jumpLocating || this.unreadLocating ||
@@ -1348,12 +1349,19 @@ export class ChatTimeline {
     if (active && !rebuilt && !anchoring && this.listSettled.value && this.entryUserTouched &&
         !this.historyLock.value && !this.jumpLocating && !this.unreadLocating &&
         next.start < previous.start && previous.start < Math.min(previous.end, next.end)) {
-      const row = this.messages.value[previous.start];
+      // 用重叠区里最靠近视口上缘的行。旧窗口的第一行可能在屏外，
+      // 它自身及其下方长文的换行、视频封面补高都不会改变它的行顶。
+      const overlapEnd = Math.min(previous.end, next.end);
+      const index = Math.max(previous.start, Math.min(this.chatRowOffsets.indexAt(offset), overlapEnd - 1));
+      const row = this.messages.value[index];
       if (row.historyReservedHeight <= 0 && this.chatRowBindingOf(row) > 0) {
         this.cancelWindowExpansion = preserveImPrependAnchor("im-chat-body", "msg-" + row.msgId,
           (_reason: string): void => { this.cancelWindowExpansion = null; });
       }
     }
+    // #endif
+    // #ifdef APP-IOS
+    if (active) this.historyCache.restoreEnteringRows(next);
     // #endif
     this.retainChatWindow(next, active);
     this.chatRenderWindow.value = next;
@@ -2610,6 +2618,8 @@ export class ChatTimeline {
     if (this.historyLock.value != true) return;
     this.historyLock.value = false;
     // #ifdef APP-IOS
+    // 超时放行新手势时，同步撤下仍在等待桥接的屏内位置校正。
+    if (reason == "cap") this.releasePrependAnchor();
     // 未安装守卫时原生布局还没更新，不能用旧 scrollTop 覆盖刚设置的回退锚点。
     if (reason == "no-anchor") return;
     // 程序化锚点补偿可能不派发 scroll；解锁时同步实际位置和消息窗口。
@@ -3132,6 +3142,13 @@ export class ChatTimeline {
    * loadHistory，prepend 永不执行——beforeSeq 原地踏步、页面无新增行）；降级 scroll-into-view。 */
   private engagePrependAnchor(anchorId: string): (() => void) | null {
     this.releasePrependAnchor();
+    // #ifdef APP-ANDROID
+    // 已抵达旧页顶，旧惯性的终点仍是 0。插入新页后若继续写回该终点，
+    // 会覆盖绘制前的补偿，直接越过整页。回包时已离开页顶则保留用户的滑动。
+    if (this.chatScrolling.value && this.chatLastScrollTop <= this.chatRowsOrigin) {
+      AndroidChatBodyTouchLock.stopFling();
+    }
+    // #endif
     // 前插守卫独占首次补偿。保护期过后仍要重新采样，覆盖更晚才就绪的媒体。
     this.readingResumeAt = Date.now() + 1000;
     // #ifdef APP-HARMONY
@@ -3150,6 +3167,32 @@ export class ChatTimeline {
       const nodes = this.readChatWindowNodes(true, anchorId);
       const content = nodes != null ? nodes.get(contentId) : uni.getElementById(contentId);
       const targetId = content != null ? contentId : anchorId;
+      // #ifdef APP-IOS
+      // 前插后旧 scrollTop 仍指向新页上方的占位区。将新位置与行窗口同批提交，
+      // 有交互锁时仅按原正文在屏幕上的位置校正实测误差，避免整页再补一次。
+      if (this.historyLock.value && !this.jumpLocating && !this.unreadLocating) {
+        const body = nodes != null ? nodes.get("im-chat-body") : uni.getElementById("im-chat-body");
+        const target = nodes != null ? nodes.get(targetId) : uni.getElementById(targetId);
+        if (body != null && target != null) {
+          const viewport = body.getBoundingClientRect();
+          const rect = target.getBoundingClientRect();
+          const top = rect.top - viewport.top;
+          if (viewport.height > 0 && rect.height > 0 && top < viewport.height && top + rect.height > 0) {
+            this.cancelPrependAnchor = preserveImPrependAnchor("im-chat-body", targetId, anchorDone, true);
+            if (this.cancelPrependAnchor != null) {
+              const revision = this.prependRevision;
+              return (): void => {
+                const index = this.chatRowIndices.get(anchorId.substring(4));
+                if (revision != this.prependRevision || index == null || !this.historyLock.value) return;
+                const divider = targetId != anchorId && this.view.presentation.dividerTimeOf(index).length > 0 ? 34 : 0;
+                const offset = Math.max(0, this.chatRowsOrigin + this.chatRowOffsets.at(index) + divider - top);
+                this.resumeScrollTop.value = this.resumeScrollTop.value == offset ? offset + 1 : offset;
+              };
+            }
+          }
+        }
+      }
+      // #endif
       this.cancelPrependAnchor = preserveImPrependAnchor("im-chat-body", targetId, anchorDone);
       // #ifdef APP-HARMONY
       if (this.cancelPrependAnchor == null) {

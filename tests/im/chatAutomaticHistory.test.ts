@@ -8,11 +8,13 @@ afterEach(() => { vi.useRealTimers(); });
 
 function fixture(platform: string, reply: unknown = { code: 503 }, contentId = "") {
   const apiImMessages = vi.fn(async () => reply);
+  const stopFling = vi.fn(() => true);
   let deleteVersion = 0;
   const preserve = vi.fn((_body: string, _row: string, done: ((reason: string) => void) | null): (() => void) | null =>
     () => done?.("cancel"));
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports,
+    AndroidChatBodyTouchLock: { stopFling },
     uni: { ...chatTimelineImports.uni, getElementById: (id: string) => id === contentId ? {} : null },
     nextTick: (fn: () => void) => Promise.resolve().then(fn),
     apiImMessages, preserveImPrependAnchor: preserve, canRecordLocalDiagnosticLogs: () => false,
@@ -35,7 +37,7 @@ function fixture(platform: string, reply: unknown = { code: 503 }, contentId = "
   timeline.reportReadAuto = vi.fn();
   timeline.putChatAnchorInWindow = vi.fn();
   timeline.bindOlderLoader();
-  return { timeline, apiImMessages, preserve, session, setDeleteVersion: (version: number) => { deleteVersion = version; } };
+  return { timeline, apiImMessages, preserve, session, stopFling, setDeleteVersion: (version: number) => { deleteVersion = version; } };
 }
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 退出后触顶不翻页，重新进场的滚底让位给用户手势和新定位", async platform => {
@@ -326,6 +328,18 @@ it("iOS 真实前插保留交互锁至锚点稳定，下一次翻页失败可立
   expect(apiImMessages).toHaveBeenLastCalledWith("test", 9, 80);
 });
 
+it("iOS 交互锁超时同时取消等待中的位置校正，交还触摸控制权", async () => {
+  const { timeline: t, preserve } = fixture("APP-IOS", older);
+  const cancel = vi.fn();
+  preserve.mockReturnValueOnce(cancel);
+  t.listSettled.value = true;
+  await t.handleLoadOlder();
+  expect(t.historyLock.value).toBe(true);
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(t.historyLock.value).toBe(false);
+  expect(cancel).toHaveBeenCalledTimes(1);
+});
+
 it("iOS 锚点节点不可用时退回普通定位，保留新增消息且不阻挡手势", async () => {
   const { timeline: t, preserve } = fixture("APP-IOS", older);
   t.scrollToAnchorWithSettle = vi.fn();
@@ -390,6 +404,16 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 恢复时只补偿原行�
   expect(t.resumeScrollTop.value).toBe(1102);
 });
 
+it.each([0, 600])("安卓前插前只终止仍在旧页顶的惯性，滚动距离 %i", async top => {
+  const { timeline: t, stopFling } = fixture("APP-ANDROID", older);
+  t.listSettled.value = true;
+  t.chatScrolling.value = true;
+  t.chatLastScrollTop = top;
+  await t.handleLoadOlder();
+  expect(t.messages.value[0].msgId).toBe("9");
+  expect(stopFling).toHaveBeenCalledTimes(top === 0 ? 1 : 0);
+});
+
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 翻页中反向滚动，按回包时的首条可见消息安装守卫和渲染窗口", async platform => {
   const { timeline: t, apiImMessages, preserve } = fixture(platform, older, "content-msg-11");
   const second = Object.assign(new ImMsgRow(), { msgId: "11", seq: 11 });
@@ -424,6 +448,46 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 主动返回最新以后�
   expect(t.messages.value.map(r => r.msgId)).toEqual(["10"]);
   expect(t.scrollAnchor.value).toBe("chat-bottom");
   expect(t.historyLock.value).toBe(false);
+});
+
+it("iOS 翻页与窗口同时定位，保留正文屏内偏移，不再二次补一整页", async () => {
+  let y = 0;
+  let height = 900;
+  let contentOffset = 76;
+  const writes: number[] = [];
+  const body = {
+    getBoundingClientRect: () => ({ top: 100, height: 640 }),
+    get scrollHeight() { return height; },
+    get scrollTop() { return y; },
+    set scrollTop(value: number) { writes.push(value); y = value; },
+  };
+  const content = { getBoundingClientRect: () => ({ top: 100 + contentOffset - y, height: 120 }) };
+  const uni = { ...chatTimelineImports.uni, getElementById: (id: string) =>
+    id === "im-chat-body" ? body : id === "content-msg-10" ? content : null };
+  const preserveImPrependAnchor = loadUtsClass("utils/im/imPrependAnchor.uts", "preserveImPrependAnchor", { uni }, "APP-IOS");
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), preserveImPrependAnchor, uni,
+  }, "APP-IOS");
+  const t = new Timeline({ session: { isChatActive: () => true }, presentation: { dividerTimeOf: () => "" } });
+  t.updateChatWindow = vi.fn();
+  t.chatRowsOrigin = 42;
+  t.historyLock.value = true;
+  const after = t.engagePrependAnchor("msg-10");
+  t.chatRowIndices.set("10", 2);
+  t.chatRowOffsets.replace([500, 600, 120]);
+  after();
+  expect(t.resumeScrollTop.value).toBe(1066);
+  y = t.resumeScrollTop.value;
+  height += 1066;
+  contentOffset += 1066;
+  await vi.advanceTimersByTimeAsync(16);
+  expect(writes).toEqual([]);
+  contentOffset += 30;
+  height += 30;
+  await vi.advanceTimersByTimeAsync(128);
+  expect(writes).toEqual([1096]);
+  expect(t.historyLock.value).toBe(false);
+  expect(t.chatLastScrollTop).toBe(1096);
 });
 
 it.each([false, true])("鸿蒙前插先补位，正文实测后修正，再次触摸取消剩余补偿（列表已绑定 %s）", bound => {

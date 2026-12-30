@@ -2045,7 +2045,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 首批 40 条视频快速
   expect(t.shouldPullHistoryFromTop()).toBe(true);
 });
 
-it("鸿蒙历史前插保留正文锚点和安全余量，继续上滑时恢复向前一屏", () => {
+it.each([[true, false], [false, false], [true, true]])("鸿蒙历史前插保留正文锚点，按拖动 %s 和内存保护 %s 预留上一屏", (moving, protectedWindow) => {
   const { timeline: t } = firstPageFixture("APP-HARMONY");
   t.messages.value = Array.from({ length: 120 }, (_, i) => Object.assign(new ImMsgRow(), {
     msgId: String(i), msgType: "text", bodyText: "短消息", status: 1,
@@ -2053,7 +2053,8 @@ it("鸿蒙历史前插保留正文锚点和安全余量，继续上滑时恢复�
   t.listSettled.value = true;
   t.entryUserTouched = true;
   t.entryFollowLatest = false;
-  t.chatScrolling.value = true;
+  t.chatScrolling.value = moving;
+  t.chatRenderProtected.value = protectedWindow;
   t.loadingOlder.value = true;
   t.chatScrollDirection = -1;
   t.putChatAnchorInWindow("msg-80");
@@ -2062,8 +2063,15 @@ it("鸿蒙历史前插保留正文锚点和安全余量，继续上滑时恢复�
   const initial = t.chatRenderWindow.value;
   expect(t.isChatRowDetailed("80")).toBe(true);
   expect(t.chatRowOffsets.coversViewport(initial, anchor, viewport)).toBe(true);
-  expect(anchor - t.chatRowOffsets.at(initial.start)).toBeLessThan(viewport / 2);
+  if (moving && !protectedWindow) {
+    expect(t.chatRowOffsets.coversViewport(initial, anchor, viewport, -1)).toBe(true);
+    expect(anchor - t.chatRowOffsets.at(initial.start + 1)).toBeLessThanOrEqual(viewport * 2);
+  } else {
+    expect(anchor - t.chatRowOffsets.at(initial.start)).toBeLessThan(viewport / 2);
+  }
   t.loadingOlder.value = false;
+  t.chatRenderProtected.value = false;
+  t.chatScrolling.value = true;
   t.shouldPullHistoryFromTop();
   t.chatLastScrollTop = anchor - 100;
   t.updateChatWindow();

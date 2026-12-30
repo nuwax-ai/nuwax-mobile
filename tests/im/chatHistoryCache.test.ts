@@ -187,3 +187,23 @@ it("iOS 持续上翻提前一页恢复，内存保护仍限于当前页", async 
   expect(messages.value[57].bodyText).toBe("body 57");
   expect(messages.value[37].historyReservedHeight).toBeGreaterThan(0);
 });
+
+it("iOS 上翻先恢复靠近视口的缓存，折返时取消原方向剩余预取", async () => {
+  const { cache, move, fetchPage, messages, original, chatScrolling, chatRenderProtected } = fixture(false, "APP-IOS");
+  await move(488);
+  chatScrolling.value = true;
+  chatRenderProtected.value = true;
+  await move(240);
+  cache.rememberRecords(original.slice(220, 240).map(row => ({ ...row, convId: "conversation" })));
+  fetchPage.mockClear();
+  chatRenderProtected.value = false;
+  cache.update(new ImRowWindow(240, 252, 0, 0));
+  await vi.advanceTimersByTimeAsync(24);
+  expect(messages.value[239].bodyText).toBe("body 239");
+  expect(messages.value[220].historyReservedHeight).toBeGreaterThan(0);
+  expect(fetchPage).not.toHaveBeenCalled();
+  cache.update(new ImRowWindow(241, 253, 0, 0));
+  await vi.advanceTimersByTimeAsync(48);
+  expect(messages.value[220].historyReservedHeight).toBeGreaterThan(0);
+  cache.reset();
+});

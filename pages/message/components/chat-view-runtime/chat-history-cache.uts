@@ -196,7 +196,7 @@ export class ChatHistoryCache {
     const visible = this.firstCold(rows, start, end, this.newer);
     if (visible >= 0) return visible;
     // 连续滑动只提前恢复前进方向的相邻正文，避免反向预取抢占唯一的请求槽。
-    // 只看半页以内的空行，停稳后再补齐两侧。内存保护时优先当前窗口。
+    // 停稳后再补齐两侧。内存保护时优先当前窗口。
     if (this.view.timeline.chatScrolling.value) {
       if (this.view.timeline.chatRenderProtected.value) return -1;
       let ahead = Math.ceil(this.pageSize / 2);
@@ -215,6 +215,25 @@ export class ChatHistoryCache {
 
   private async restore(rows: ImMsgRow[], at: number): Promise<void> {
     const page = chatHistoryPageAt(at, rows.length, this.pageSize);
+    // #ifdef APP-IOS
+    // 高速折返会经过多页。屏外预取每轮只解析最近的几行，下一轮按最新方向
+    // 继续。缓存不全时仍使用下方的原分页游标，不把一次网络请求拆成多次。
+    if (this.view.timeline.chatScrolling.value && (at < this.window.start || at >= this.window.end)) {
+      const batch = new Map<string, number>();
+      const step = at < this.window.start ? -1 : 1;
+      for (let i = at; i >= page.start && i < page.end && batch.size < 8; i += step) {
+        const row = rows[i];
+        if (row.historyReservedHeight <= 0 || row.seq <= 0) continue;
+        if (!this.records.has(row.msgId)) break;
+        batch.set(row.msgId, row.seq);
+      }
+      if (batch.size > 0 && this.applyRestoredRecords(this.cachedRecords(batch), batch,
+          this.view.session.convId.value) > 0) {
+        this.update(this.window);
+        return;
+      }
+    }
+    // #endif
     // 同一显示页可能跨号段，按待恢复行的最大 seq 取页，不能直接用末行。
     const expected = new Map<string, number>();
     let highest = 0;

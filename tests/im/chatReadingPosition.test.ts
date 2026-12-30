@@ -157,7 +157,7 @@ it("鸿蒙上翻只给新补入的屏外行临时留位，停稳后按自然高�
   expect(reserved().every((e: any) => e.index < start - 2 && !e.spacerStyle.height)).toBe(true);
   const before = reserved().map((e: any) => e.message.msgId);
   t.entryUserTouched = true;
-  t.refreshHarmonyMediaWindow();
+  t.refreshMountedMediaWindow();
   expect(reserved().map((e: any) => e.message.msgId)).toEqual(before);
   t.chatScrolling.value = false;
   expect(reserved()).toEqual([]);
@@ -168,7 +168,7 @@ it("鸿蒙上翻只给新补入的屏外行临时留位，停稳后按自然高�
   t.readingId = t.messages.value[first].msgId;
   t.estimateChatRowHeight = () => 1000;
   t.refreshOffscreenMediaHeight(above);
-  t.refreshHarmonyMediaWindow();
+  t.refreshMountedMediaWindow();
   expect(t.chatRowOffsets.at(first)).toBe(top);
   expect(t.chatRenderWindow.value.start).toBe(first);
 });

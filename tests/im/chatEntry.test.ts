@@ -1115,8 +1115,8 @@ it('鸿蒙按实际独占的地图和转发卡片估高，普通文本及混排�
   expect(height()).toBe(84 + 18 + 23);
 });
 
-it('鸿蒙多图气泡按附件、内边距和行距算高度，带正文时才增加文本高度', () => {
-  const { timeline } = firstPageFixture('APP-HARMONY');
+it.each(['APP-IOS', 'APP-ANDROID', 'APP-HARMONY'])('%s 多图气泡按附件、内边距和行距算高度，带正文时才增加文本高度', platform => {
+  const { timeline } = firstPageFixture(platform);
   const row = Object.assign(new ImMsgRow(), {
     msgType: 'rich_text',
     imageAtts: ['one', 'two'].map(url => Object.assign(new ImMsgAtt(), { url, width: 200, height: 200 })),
@@ -1261,6 +1261,34 @@ it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('keeps the visible tail after
   timeline.chatScrolling.value = true;
   timeline.updateChatWindow();
   expect(timeline.chatRenderWindow.value.start).toBe(0);
+});
+
+it('三星前插时保护靠近可视区的长文，视频封面刷新不撤掉绘制前补偿', () => {
+  const stop = vi.fn();
+  const preserve = vi.fn(() => stop);
+  const { timeline: t } = firstPageFixture('APP-ANDROID', 640, 0, preserve);
+  t.messages.value = Array.from({ length: 100 }, (_, index) => Object.assign(new ImMsgRow(), {
+    msgId: String(index), msgType: 'text', bodyText: '正文', status: 1,
+  }));
+  t.syncChatWindowRows();
+  t.entryFollowLatest = false;
+  t.entryUserTouched = true;
+  t.listSettled.value = true;
+  t.chatViewport = 640;
+  t.chatLastScrollTop = t.chatRowOffsets.at(52);
+  t.updateChatWindow();
+  const start = t.chatRenderWindow.value.start;
+  t.chatScrolling.value = true;
+  t.chatScrollDirection = -1;
+  t.chatLastScrollTop = t.chatRowOffsets.at(start + 1);
+  t.updateChatWindow();
+  expect(preserve).toHaveBeenCalledWith('im-chat-body', 'msg-' + (start + 1), expect.any(Function));
+  const range = { ...t.chatRenderWindow.value };
+  t.refreshMountedMediaWindow();
+  expect(t.chatRenderWindow.value).toMatchObject(range);
+  expect(stop).not.toHaveBeenCalled();
+  t.putChatAnchorInWindow('chat-bottom');
+  expect(stop).toHaveBeenCalledTimes(1);
 });
 
 it('Android 首次上翻用新旧窗口共有的消息补偿顶部占位与实高之差，跳转前撤销', () => {
@@ -1684,12 +1712,13 @@ it("refreshes the iOS history window from the actual offset when pagination unlo
   const body = { scrollTop: 3500 };
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports,
-    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getElementById: (id: string) => id === "im-chat-body" ? body : null },
+    uni: { getWindowInfo: () => ({ windowWidth: 390, windowHeight: 800 }), getElementById: (id: string) => id === "im-chat-body" ? body : null },
     createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
     setTimeout: vi.fn(() => 1),
   }, "APP-IOS");
   const timeline = new Timeline({
-    session: { isChatActive: () => true },
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "" },
     gestures: { cancelChatRowPress: vi.fn() },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
   });

@@ -31,6 +31,7 @@ export const chatTimelineImports = {
     readBool: (record, key) => record[key] === true,
   }),
   ChatHistoryCache: class {
+    restoreEnteringRows() {}
     update() {}
     reset() {}
     rememberRecords() {}

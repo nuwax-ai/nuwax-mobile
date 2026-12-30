@@ -59,6 +59,27 @@ it('releases an unchanged or abandoned layout without retaining its views', () =
   expect(hidden.body.scrollTop).toBe(35);
 });
 
+it('前插后滚动范围延后一拍时只补足截短的距离，保留期间的手势', () => {
+  const f = fixture(3);
+  f.prepend(32000);
+  const scroll = f.view.scrollTo;
+  f.view.scrollTo = (x, y) => scroll(x, Math.min(y, 500));
+  expect(f.draw()).toBe(false);
+  expect(f.body.scrollTop).toBe(500);
+  f.body.scrollTop -= 120;
+  f.view.scrollTo = scroll;
+  expect(f.draw()).toBe(false);
+  expect(f.body.scrollTop).toBe(31915);
+  expect(f.draw()).toBe(true);
+});
+
+it('原生边界一直不可达也能恢复绘制', () => {
+  const f = fixture();
+  f.prepend(32000);
+  f.view.scrollTo = () => {};
+  expect([f.draw(), f.draw(), f.draw(), f.draw()]).toEqual([false, false, true, true]);
+});
+
 it('红米 450dpi 下前插只补偿一次物理高度，惯性滑动不触发二次补偿', () => {
   const f = fixture(450 / 160);
   f.prepend(18743);

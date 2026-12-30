@@ -15,7 +15,7 @@ import { computed, nextTick, ref, toRaw, watch } from "vue";
 import { ChatCardLayouts } from "./chat-card-layouts";
 import { ImMsgRow } from "../chat-view-model/message-types";
 // #ifdef APP
-import { peekLocalVideoAspect } from "@/utils/im/localMediaCache";
+import { noteLocalMediaScroll, peekLocalVideoAspect } from "@/utils/im/localMediaCache";
 import { videoBoxHeight } from "../chat-view-model/video-layout";
 // #endif
 // #ifdef APP-ANDROID
@@ -741,6 +741,14 @@ export class ChatTimeline {
         this.chatScrolling.value || !this.view.session.isChatActive() || this.loadingOlder.value ||
         this.historyLock.value || this.chatRenderProtected.value || (index >= range.start && index < range.end) ||
         (index < range.start && (this.readingId.length == 0 || !this.canKeepReading()))) return;
+    // #ifdef APP-HARMONY
+    // 屏外预取已将尺寸写回消息。鸿蒙的滚动器不能和前置空白高度同步更新，
+    // 等该行入窗用真实尺寸渲染再实测，避免在阅读期间改写整个窗口的起点。
+    if (index < range.start) {
+      this.chatMeasuredHeights.delete(row.msgId);
+      return;
+    }
+    // #endif
     const estimate = this.estimateChatRowHeight(row, index);
     this.chatMeasuredHeights.delete(row.msgId);
     this.chatRowOffsets.setHeight(index, estimate);
@@ -911,6 +919,13 @@ export class ChatTimeline {
     const originTop = origin.getBoundingClientRect().top;
     const rowOrigin = Math.max(0, this.chatLastScrollTop + originTop - viewport.top);
     const reading = this.canKeepReading();
+    let keepFirstVisible = false;
+    // #ifdef APP-HARMONY
+    // 解除上翻时的最小高度前，原生节点还在旧布局中。只扣掉首条可见正文
+    // 之前的空隙。长文的尾部即使只露出一段，也不能改为固定下一张图片。
+    keepFirstVisible = reading && this.enteringAboveEnd > 0;
+    let releasedSpace = 0;
+    // #endif
     this.readingId = "";
     let geometryChanged = this.chatViewport != viewport.height || this.chatRowsOrigin != rowOrigin;
     this.chatViewport = viewport.height;
@@ -932,8 +947,15 @@ export class ChatTimeline {
       }
       // 优先选择顶部完整露出的正文。上一行只露尾巴时，图片撑高不应挤走这条正文。
       const top = rect.top - viewport.top;
+      // #ifdef APP-HARMONY
+      if (keepFirstVisible && this.readingId.length == 0 && entry.index < this.enteringAboveEnd &&
+          height > 0 && top + height <= 0) {
+        const slot = node.parentElement;
+        if (slot != null) releasedSpace += Math.max(0, slot.getBoundingClientRect().height - height);
+      }
+      // #endif
       if (reading && height > 0 && top < viewport.height && top + height > 0 &&
-          (this.readingId.length == 0 || (top >= 0 && (this.readingTop < 0 || top < this.readingTop)))) {
+          (this.readingId.length == 0 || (!keepFirstVisible && top >= 0 && (this.readingTop < 0 || top < this.readingTop)))) {
         this.readingId = msgId;
         this.readingIndex = entry.index;
         this.readingOffset = rect.top - originTop;
@@ -947,6 +969,18 @@ export class ChatTimeline {
         geometryChanged = true;
       }
     }
+    // #ifdef APP-HARMONY
+    if (this.readingId.length > 0 && releasedSpace >= 1 && Number.isFinite(releasedSpace)) {
+      const target = Math.max(0, this.chatLastScrollTop - releasedSpace);
+      const scroller = (list as any)?.scroller;
+      if (scroller != null && typeof scroller.scrollTo == "function") {
+        this.readingOffset -= releasedSpace;
+        this.readingTarget = target;
+        this.chatLastScrollTop = target;
+        scroller.scrollTo({ xOffset: 0, yOffset: target, animation: false });
+      }
+    }
+    // #endif
     this.cardLayouts.flush();
     // Shorter measured rows can shrink a compact window below the actual viewport.
     // #ifdef APP-IOS
@@ -1164,6 +1198,24 @@ export class ChatTimeline {
     const cancel = this.cancelWindowExpansion;
     this.cancelWindowExpansion = null;
     if (cancel != null) cancel();
+  }
+  // #endif
+
+  // #ifdef APP-HARMONY
+  refreshHarmonyMediaWindow(): void {
+    const range = this.chatRenderWindow.value;
+    if (!this.entryUserTouched || this.entryFollowLatest || !this.listSettled.value ||
+        this.historyLock.value || this.jumpLocating || this.unreadLocating ||
+        this.messages.value !== this.indexedChatRows || this.messages.value.length != this.indexedChatRowCount ||
+        range.end <= range.start || range.end > this.historyGaps.renderCount()) {
+      this.updateChatWindow(true);
+      return;
+    }
+    // 补回图片、视频封面只刷新当前挂载的行。此时按估高重新裁窗会在同一轮
+    // 手势中移除上方的占位，或者在停稳数秒后因预取完成突然改变首行。
+    this.chatRenderWindow.value = new ImRowWindow(range.start, range.end, this.chatRowOffsets.at(range.start),
+      Math.max(0, this.chatRowOffsets.at(this.historyGaps.renderCount()) - this.chatRowOffsets.at(range.end)));
+    if (!this.chatScrolling.value) this.scheduleChatWindowMeasure();
   }
   // #endif
 
@@ -1440,6 +1492,7 @@ export class ChatTimeline {
     this.readingId = "";
     this.readingTarget = -1;
     // #ifdef APP-ANDROID
+    if (allowScroll) noteLocalMediaScroll();
     this.releaseVideoReading();
     // #endif
     // #ifdef APP
@@ -2672,7 +2725,12 @@ export class ChatTimeline {
   private waitForChatScrollSettle(delay: number): void {
     this.chatScrollIdleTimer = setTimeout((): void => {
       this.chatScrollIdleTimer = 0;
-      const remaining = 160 - (Date.now() - this.chatLastScrollAt);
+      let settleMs = 160;
+      // #ifdef APP-HARMONY
+      // 换窗期间原生滚动事件偶尔间隔超过 160ms，不在惯性中途拆掉行占位。
+      if (this.enteringAboveEnd > 0) settleMs = 240;
+      // #endif
+      const remaining = settleMs - (Date.now() - this.chatLastScrollAt);
       if (remaining > 0) {
         this.waitForChatScrollSettle(remaining);
         return;
@@ -2681,13 +2739,13 @@ export class ChatTimeline {
       // 停稳时由阅读锚点接管，避免两个守卫对同一次增高各补一次。
       this.releaseWindowExpansion();
       // #endif
-      // #ifdef APP-HARMONY
-      this.enteringAboveEnd = 0;
-      // #endif
       this.chatScrolling.value = false;
       // 停稳后先记录位置，再允许挂载中的卡片详情和图片尺寸改变布局。
       // #ifdef APP
       if (this.canKeepReading()) this.measureChatWindow();
+      // #endif
+      // #ifdef APP-HARMONY
+      this.enteringAboveEnd = 0;
       // #endif
       this.historyGaps.prefetchVisible();
       if (this.scrollMemoSaveTimer != 0) clearTimeout(this.scrollMemoSaveTimer);
@@ -2732,6 +2790,9 @@ export class ChatTimeline {
     this.chatLastScrollTop = Math.max(0, e.detail.scrollTop);
     const now = Date.now();
     const delta = this.chatLastScrollTop - previousTop;
+    // #ifdef APP-ANDROID
+    if (delta != 0 && this.entryUserTouched) noteLocalMediaScroll();
+    // #endif
     if (this.readingTarget >= 0 && Math.abs(this.chatLastScrollTop - this.readingTarget) < 2) {
       this.readingTarget = -1;
       return;
@@ -2997,6 +3058,9 @@ export class ChatTimeline {
     const row = target.getBoundingClientRect();
     const top = row.top - viewport.top;
     if (viewport.height <= 0 || row.height <= 0 || top >= viewport.height || top + row.height <= 0) return null;
+    // 原生首次完成锚定后，只追踪正文在内容中的位置。后面的定时复核
+    // 仍能补图片或卡片的高度差，但不能把手势和惯性拉回翻页前的屏幕坐标。
+    let alignedOffset = -1;
     const revision = ++this.prependRevision;
     const correct = (): void => {
       if (revision != this.prependRevision || !this.view.session.isChatActive() ||
@@ -3008,9 +3072,25 @@ export class ChatTimeline {
       const origin = current != null ? current.get("chat-window-origin") : uni.getElementById("chat-window-origin");
       if (node == null || origin == null) return;
       const rect = node.getBoundingClientRect();
-      if (rect.height <= 0 || Math.abs(rect.top - body.getBoundingClientRect().top - top) < 2) return;
-      // 排版更新完 wrapper 高度后再用原生 Scroller 零动画瞬移，避免 pre-layout 截断造成白屏。
-      const offset = this.chatRowsOrigin + rect.top - origin.getBoundingClientRect().top - top;
+      if (rect.height <= 0) return;
+      const bodyTop = body.getBoundingClientRect().top;
+      const originTop = origin.getBoundingClientRect().top;
+      const contentOffset = rect.top - originTop;
+      const drift = rect.top - bodyTop - top;
+      if (!Number.isFinite(contentOffset) || !Number.isFinite(drift)) return;
+      if (Math.abs(drift) < 2) {
+        alignedOffset = contentOffset;
+        return;
+      }
+      let correction = drift;
+      if (alignedOffset >= 0) {
+        const change = contentOffset - alignedOffset;
+        if (Math.abs(change) < 2) return;
+        alignedOffset = contentOffset;
+        correction = change;
+      }
+      // 首次排版仍可能被旧的滚动范围截断。按实际列表原点计算原生位置。
+      const offset = this.chatRowsOrigin + bodyTop - originTop + correction;
       if (Number.isFinite(offset) && offset >= 0) {
         try {
           const scroller = (body as any)?.scroller;

@@ -1281,3 +1281,49 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the first bubble downl
   missing.getLocalMediaSummary();
   expect(missing.peekLocalChatImage(url, "chat", "", true)).toBe(source);
 });
+
+it("Android 连续上翻时新图、封面和视频分块可立即复用，停稳后一次写入并能重启恢复", async () => {
+  vi.setTimerTickMode("manual");
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, "APP-ANDROID");
+  const api = h.open();
+  api.getLocalMediaSummary();
+  const write = vi.spyOn(h.fs, "writeFileSync");
+  const video = "/api/f/s3/b/video.mp4";
+  const image = "/api/f/s3/b/picture.jpg";
+  const load = async () => "/tmp/source";
+  api.noteLocalMediaScroll();
+  const path = await api.resolveLocalMediaFile(image, "image", "chat", load);
+  const cover = await api.resolveLocalMediaFile(video, "video", "chat", load, "video-cover-v1");
+  api.rememberLocalVideoMetadata(video, "chat", cover, 9 / 16, 8);
+  for (let i = 0; i < 9; i++) {
+    await api.resolveLocalMediaFile(video, "video", "chat", load, "video-block-v1-" + i);
+  }
+  expect(await api.lookupLocalMediaFile(image, "image", "other")).toBe(path);
+  expect(api.peekLocalVideoAspect(video, "chat")).toBe(9 / 16);
+  await vi.advanceTimersByTimeAsync(250);
+  api.noteLocalMediaScroll();
+  await vi.advanceTimersByTimeAsync(299);
+  expect(write).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(2);
+  expect(write).toHaveBeenCalledTimes(1);
+  const next = h.open();
+  expect(await next.lookupLocalMediaFile(image, "image", "other")).toBe(path);
+  expect(next.peekLocalVideoAspect(video, "chat")).toBe(9 / 16);
+  expect(await next.lookupLocalMediaFile(video, "video", "chat", "video-block-v1-8")).toMatch(/\.blk$/);
+});
+
+it("Android 滑动时视频分块满八秒也等停稳，显式关闭仍能立即提交", async () => {
+  vi.setTimerTickMode("manual");
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, "APP-ANDROID");
+  const api = h.open();
+  api.getLocalMediaSummary();
+  const write = vi.spyOn(h.fs, "writeFileSync");
+  await api.resolveLocalMediaFile("/api/f/s3/b/v.mp4", "video", "chat", async () => "/tmp/source", "video-block-v1-0");
+  await vi.advanceTimersByTimeAsync(7900);
+  api.noteLocalMediaScroll();
+  await vi.advanceTimersByTimeAsync(200);
+  expect(write).not.toHaveBeenCalled();
+  api.flushVideoBlockIndex();
+  await vi.advanceTimersByTimeAsync(500);
+  expect(write).toHaveBeenCalledTimes(1);
+});

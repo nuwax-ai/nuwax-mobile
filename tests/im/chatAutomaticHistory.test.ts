@@ -534,9 +534,22 @@ it("鸿蒙前插后连续上滑不取消排版补偿，waitNativeRender 执行�
   const win = t.chatRenderWindow.value;
   expect(win.start).toBeLessThanOrEqual(2);
   expect(win.end).toBeGreaterThan(2);
+  // 原生已经完成对齐。延时复核时手指又上翻了 22px，正文和原点一起移动。
+  boxes.get("chat-window-origin")!.top = 142 - 1096;
+  boxes.get("content-msg-10")!.top = 176;
+  timers[0]();
+  boxes.get("chat-window-origin")!.top += 22;
+  boxes.get("content-msg-10")!.top += 22;
+  timers[1]();
+  expect(nativeScrollTo).toHaveBeenCalledTimes(1);
+  // 同时有 10px 的内容增高，只补差值，保留手指的 22px。
+  boxes.get("content-msg-10")!.top += 10;
+  timers[1]();
+  expect(nativeScrollTo).toHaveBeenLastCalledWith({ xOffset: 0, yOffset: 1084, animation: false });
+  expect(t.resumeScrollTop.value).toBe(1084);
   // 主动回到最新会取消剩余补偿。
   t.scrollToBottom();
   boxes.get("content-msg-10")!.top += 400;
   timers[0]();
-  expect(t.resumeScrollTop.value).toBe(1096);
+  expect(t.resumeScrollTop.value).toBe(1084);
 });

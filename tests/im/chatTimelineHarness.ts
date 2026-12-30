@@ -39,6 +39,7 @@ export const chatTimelineImports = {
   chatForegroundPressure: { value: false },
   chatBubbleMaxWidth, pictureContentHeight, bubbleContentWidth, estimateChatTextHeight, parseImAmapLinks,
   videoBoxHeight,
+  noteLocalMediaScroll: () => {},
   peekLocalVideoAspect: () => 0,
   isFileCardAtt: (name: string, _url: string) => name.length > 0,
   // IM sync 水位线（真实实现在 utils/im/imSeqWatermarks.uts，页面合并后推进）

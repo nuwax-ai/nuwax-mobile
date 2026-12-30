@@ -57,7 +57,7 @@ let videoIndexCommits = 0;
 let videoIndexMaxMs = 0;
 let videoIndexFailures = 0;
 
-// 新视频块可重新拉取。内存索引立即可读，最多积攒 8 块或 8 秒。
+// 新视频块可重新拉取。内存索引立即可读，8 块或 8 秒触发，安卓滚动期间等停稳。
 // 异常退出后，双槽校验会清理尚未入索引的自有临时缓存。
 function resetVideoBatch(): void {
   if (videoIndexTimer != 0) clearTimeout(videoIndexTimer);
@@ -75,15 +75,26 @@ export function flushVideoBlockIndex(): void {
   scheduleReport();
 }
 
+function commitVideoBlocksWhenIdle(): void {
+  if (videoIndexTimer != 0) clearTimeout(videoIndexTimer);
+  videoIndexTimer = 0;
+  // #ifdef APP-ANDROID
+  const delay = mediaScrollRemaining();
+  // 图片或头像批次会同时写入视频块并取消本定时器，不能在同一帧抢先写第二遍。
+  if (delay > 0 || batchedIndexTimer != 0) {
+    videoIndexTimer = setTimeout((): void => { commitVideoBlocksWhenIdle(); }, delay > 0 ? delay : 100);
+    return;
+  }
+  // #endif
+  flushVideoBlockIndex();
+}
+
 function queueVideoBlockIndex(): void {
   dirtyVideoBlocks++;
-  if (dirtyVideoBlocks >= 8) {
-    flushVideoBlockIndex();
+  if (dirtyVideoBlocks == 8) {
+    commitVideoBlocksWhenIdle();
   } else if (videoIndexTimer == 0) {
-    videoIndexTimer = setTimeout((): void => {
-      videoIndexTimer = 0;
-      flushVideoBlockIndex();
-    }, 8000);
+    videoIndexTimer = setTimeout((): void => { commitVideoBlocksWhenIdle(); }, 8000);
   }
 }
 
@@ -427,9 +438,15 @@ function saveIndex(refreshAvatars: boolean = false, includePendingAvatars: boole
 /** Keep synchronous index work out of an actively scrolling list. */
 export function noteLocalMediaScroll(): void { lastMediaScrollAt = Date.now(); }
 
+function mediaScrollRemaining(): number {
+  const elapsed = Date.now() - lastMediaScrollAt;
+  if (lastMediaScrollAt == 0 || elapsed < 0) return 0;
+  return Math.max(0, MEDIA_SCROLL_IDLE_MS - elapsed);
+}
+
 function flushBatchedIndex(): void {
   batchedIndexTimer = 0;
-  const remaining = MEDIA_SCROLL_IDLE_MS - (Date.now() - lastMediaScrollAt);
+  const remaining = mediaScrollRemaining();
   if (remaining > 0) {
     batchedIndexTimer = setTimeout((): void => { flushBatchedIndex(); }, remaining);
     return;
@@ -453,6 +470,22 @@ function commitIndexSoon(guard: () => void): Promise<boolean> {
     batchedIndexGuards.push(guard);
     if (batchedIndexTimer == 0) batchedIndexTimer = setTimeout((): void => { flushBatchedIndex(); }, 100);
   });
+}
+
+// 只延后可重新生成的缓存记录。文件已落盘，同一进程立即可读。头像、替换、
+// 失效和用户清理仍按原来的提交边界执行，避免未校验的路径提前对外可见。
+function deferChatMediaIndex(): boolean {
+  // #ifdef APP-ANDROID
+  if (mediaScrollRemaining() > 0 && indexWritable && indexAvailable) {
+    if (batchedIndexTimer == 0) {
+      commitIndexSoon((): void => {}).then((ok: boolean): void => {
+        if (!ok) indexAvailable = false;
+      });
+    }
+    return true;
+  }
+  // #endif
+  return false;
 }
 
 /** A cache hit is keyed by resource; references only govern selective cleanup. */
@@ -938,7 +971,7 @@ export function rememberLocalVideoMetadata(url: string, conversation: string, pa
   if (updateDuration) entry.videoDuration = duration;
   // Preserve the hint even when no other media is written before process exit.
   // A read-only or damaged index stays read-only; the in-memory hint still works.
-  if (indexWritable) saveIndex();
+  if (indexWritable && !deferChatMediaIndex()) saveIndex();
 }
 
 // 存量消息缺尺寸时复用当前账号、当前 w 规格的解码结果。与缓存文件一起淘汰。
@@ -1096,7 +1129,7 @@ export async function lookupLocalMediaFile(url: string, kind: string, conversati
   if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
   const oldLength = entry.conversations.length + entry.uses.length;
   index.addReference(entry, conversation, kind);
-  if (oldLength != entry.conversations.length + entry.uses.length) saveIndex(kind == "avatar");
+  if (oldLength != entry.conversations.length + entry.uses.length && (kind == "avatar" || !deferChatMediaIndex())) saveIndex(kind == "avatar");
   // 升级首启若本地没有可确认的身份，首次异步命中时补建，避免以后的冷启动继续等接口。
   if (kind == "avatar" && (avatarPathsScope != scope || avatarPathsSession != getPersistentAuthSessionId())) {
     saveAvatarPaths(avatarFileNames(index.entries, scope), scope);
@@ -1149,7 +1182,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
       if (shared != null && shared.path == result) {
         const oldLength = shared.conversations.length + shared.uses.length;
         index.addReference(shared, conversation, kind);
-        if (oldLength != shared.conversations.length + shared.uses.length) saveIndex(kind == "avatar");
+        if (oldLength != shared.conversations.length + shared.uses.length && (kind == "avatar" || !deferChatMediaIndex())) saveIndex(kind == "avatar");
       }
     }
     return (invalidationVersions.get(key) ?? 0) == version ? result : "";
@@ -1202,6 +1235,8 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     else if (kind == "video" && entry == null && variant.startsWith("video-block-v1-")) {
       queueVideoBlockIndex();
       committed = indexAvailable;
+    } else if (entry == null && (kind == "image" || variant == "video-cover-v1") && deferChatMediaIndex()) {
+      committed = true;
     } else committed = saveIndex(entry != null);
     if (kind == "avatar") pendingAvatarPaths.delete(path);
     if (!committed) {

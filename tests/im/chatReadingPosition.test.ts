@@ -155,8 +155,59 @@ it("鸿蒙上翻只给新补入的屏外行临时留位，停稳后按自然高�
   const reserved = () => t.chatRows.value.entries.filter((e: any) => e.message && e.spacerStyle.minHeight);
   expect(reserved().length).toBeGreaterThan(0);
   expect(reserved().every((e: any) => e.index < start - 2 && !e.spacerStyle.height)).toBe(true);
+  const before = reserved().map((e: any) => e.message.msgId);
+  t.entryUserTouched = true;
+  t.refreshHarmonyMediaWindow();
+  expect(reserved().map((e: any) => e.message.msgId)).toEqual(before);
   t.chatScrolling.value = false;
   expect(reserved()).toEqual([]);
+  // 屏外预取完成不能挪动整段历史的起点，也不能因媒体回填删除已挂载的头几行。
+  const first = t.chatRenderWindow.value.start;
+  const top = t.chatRowOffsets.at(first);
+  const above = t.messages.value[first - 1];
+  t.readingId = t.messages.value[first].msgId;
+  t.estimateChatRowHeight = () => 1000;
+  t.refreshOffscreenMediaHeight(above);
+  t.refreshHarmonyMediaWindow();
+  expect(t.chatRowOffsets.at(first)).toBe(top);
+  expect(t.chatRenderWindow.value.start).toBe(first);
+});
+
+it("鸿蒙解除临时行高时只回收首条可见长文上方的空隙，后续尺寸通知不重复滚动", () => {
+  let scroll = 500, space = 36;
+  const scrollTo = vi.fn(({ yOffset }) => { scroll = yOffset; });
+  const nodes = new Map<string, any>([
+    ["im-chat-body", { getBoundingClientRect: () => ({ top: 0, height: 600 }), scroller: { scrollTo } }],
+    ["chat-window-origin", { getBoundingClientRect: () => ({ top: -scroll }) }],
+  ]);
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
+    uni: { getElementById: (id: string) => nodes.get(id), getWindowInfo: () => ({ windowWidth: 390, windowHeight: 800 }) },
+  }, "APP-HARMONY");
+  const t = new Timeline({ session: { isChatActive: () => true } });
+  const rows = ["above", "long", "photo"].map(msgId => Object.assign(new ImMsgRow(), { msgId }));
+  t.messages.value = rows;
+  t.chatRowOffsets.replace([436, 450, 210]);
+  t.chatRows = { value: { entries: rows.map((message, index) => ({ index, message })) } };
+  rows.forEach(({ msgId }, index) => {
+    t.chatRowIndices.set(msgId, index);
+    const height = [400, 420, 200][index];
+    nodes.set("msg-" + msgId, {
+      getBoundingClientRect: () => ({ top: [0, 400 + space, 820 + space][index] - scroll, height }),
+      parentElement: { getBoundingClientRect: () => ({ height: height + [space, 30, 10][index] }) },
+    });
+  });
+  t.chatLastScrollTop = scroll;
+  t.entryFollowLatest = false;
+  t.listSettled.value = true;
+  t.enteringAboveEnd = 3;
+  t.scheduleChatWindowMeasure = vi.fn();
+  t.measureChatWindow();
+  space = 0;
+  t.enteringAboveEnd = 0;
+  t.handleChatContentResize();
+  expect(scrollTo).toHaveBeenCalledTimes(1);
+  expect(nodes.get("msg-long").getBoundingClientRect().top).toBe(-64);
 });
 
 it("三星只保护当前可见视频，在位置变化前装好绘制守卫，下一次触摸立即释放", () => {

@@ -1035,16 +1035,16 @@ public class MeetingRoomBridge: NSObject {
 
   /// 为某个远端成员创建渲染视图（页面每格一个 native-view）。
   /// ★同上：创建搬回主线程。
-  public static func createRemoteVideoView(_ identity: String) -> UIView? {
+  public static func createRemoteVideoView(_ identity: String, _ zoomEnabled: Bool) -> UIView? {
     let callerMain = Thread.isMainThread
-    let view = makeOnMain { makeRemoteView(identity) }
+    let view = makeOnMain { makeRemoteView(identity, zoomEnabled: zoomEnabled) }
     bridgeLog("createRemoteVideoView \(identity) callerMain=\(callerMain ? 1 : 0) ok=\(view != nil ? 1 : 0)")
     return view
   }
 
   /// 主线程专用：每次 native-view init 都新建视图，防止把同一个 UIView
   /// 重复绑定到已经卸载或正在卸载的页面元素。
-  private static func makeRemoteView(_ identity: String) -> UIView? {
+  private static func makeRemoteView(_ identity: String, zoomEnabled: Bool) -> UIView? {
     guard let room = room else {
       return nil
     }
@@ -1070,6 +1070,7 @@ public class MeetingRoomBridge: NSObject {
       remoteTrackIDs.removeValue(forKey: identity)
     }
     remoteViews[identity] = view
+    if zoomEnabled { return MeetingShareZoomView(videoView: view) }
     return view
   }
 

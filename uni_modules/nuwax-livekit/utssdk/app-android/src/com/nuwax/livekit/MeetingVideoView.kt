@@ -2,6 +2,9 @@ package com.nuwax.livekit
 
 import android.content.Context
 import android.graphics.Color
+import android.os.Build
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.widget.FrameLayout
 import io.livekit.android.renderer.TextureViewRenderer
@@ -18,6 +21,30 @@ internal class MeetingVideoView(context: Context) : FrameLayout(context) {
   private var fit = false
   private var frameWidth = 0
   private var frameHeight = 0
+  private var zoomEnabled = false
+  private var zoom = 1f
+  private var lastX = 0f
+  private var lastY = 0f
+
+  private val pinchDetector by lazy {
+    ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+      override fun onScale(detector: ScaleGestureDetector): Boolean {
+        val nextZoom = (zoom * detector.scaleFactor).coerceIn(1f, 4f)
+        val ratio = nextZoom / zoom
+        val focusX = detector.focusX - width / 2f
+        val focusY = detector.focusY - height / 2f
+        zoom = nextZoom
+        applyZoom(
+          focusX + (renderer.translationX - focusX) * ratio,
+          focusY + (renderer.translationY - focusY) * ratio,
+        )
+        return true
+      }
+    }).apply {
+      setQuickScaleEnabled(false)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) setStylusScaleEnabled(false)
+    }
+  }
 
   val renderer: TextureViewRenderer = object : TextureViewRenderer(context) {
     override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {
@@ -46,6 +73,50 @@ internal class MeetingVideoView(context: Context) : FrameLayout(context) {
     requestLayout()
   }
 
+  fun setZoomEnabled(enabled: Boolean) {
+    if (!zoomEnabled && !enabled) return
+    zoomEnabled = enabled
+    clipToOutline = enabled
+    // 远端宫格与全屏共用渲染器，每次重新绑定都从完整画面开始。
+    zoom = 1f
+    applyZoom(0f, 0f)
+  }
+
+  override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
+    zoomEnabled || super.onInterceptTouchEvent(event)
+
+  override fun onTouchEvent(event: MotionEvent): Boolean {
+    if (!zoomEnabled) return super.onTouchEvent(event)
+    pinchDetector.onTouchEvent(event)
+    when (event.actionMasked) {
+      MotionEvent.ACTION_DOWN -> {
+        parent?.requestDisallowInterceptTouchEvent(true)
+        lastX = event.x
+        lastY = event.y
+      }
+      MotionEvent.ACTION_POINTER_UP -> if (event.pointerCount == 2) {
+        val remaining = 1 - event.actionIndex
+        lastX = event.getX(remaining)
+        lastY = event.getY(remaining)
+      }
+      MotionEvent.ACTION_MOVE -> if (event.pointerCount == 1 && zoom > 1f) {
+        applyZoom(renderer.translationX + event.x - lastX, renderer.translationY + event.y - lastY)
+        lastX = event.x
+        lastY = event.y
+      }
+    }
+    return true
+  }
+
+  private fun applyZoom(x: Float, y: Float) {
+    val maxX = ((renderer.width * zoom - width) / 2f).coerceAtLeast(0f)
+    val maxY = ((renderer.height * zoom - height) / 2f).coerceAtLeast(0f)
+    renderer.scaleX = zoom
+    renderer.scaleY = zoom
+    renderer.translationX = x.coerceIn(-maxX, maxX)
+    renderer.translationY = y.coerceIn(-maxY, maxY)
+  }
+
   override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
     super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     var videoWidth = measuredWidth
@@ -66,5 +137,6 @@ internal class MeetingVideoView(context: Context) : FrameLayout(context) {
     val x = (right - left - renderer.measuredWidth) / 2
     val y = (bottom - top - renderer.measuredHeight) / 2
     renderer.layout(x, y, x + renderer.measuredWidth, y + renderer.measuredHeight)
+    if (zoomEnabled) applyZoom(renderer.translationX, renderer.translationY)
   }
 }

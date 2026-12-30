@@ -54,58 +54,28 @@
       <text class="cp-link" hover-class="cp-link--active" @click="handleClearAll">{{ t("Mobile.Common.clearSelection") }}</text>
     </view>
 
-    <scroll-view
-      class="cp-list"
-      direction="vertical"
-      :show-scrollbar="false"
-      @scroll="handlePickerScroll"
-    >
-      <view v-if="listState == 'loading'" class="cp-state">
-        <text class="cp-state__text">{{ t("Mobile.Common.loading") }}</text>
-      </view>
-      <view v-else-if="listState == 'failed'" class="cp-state" @click="handleRetry">
-        <text class="cp-state__text">{{ t("Mobile.ContactPick.loadFailed") }}</text>
-      </view>
-      <view v-else-if="listState == 'empty'" class="cp-state">
-        <text class="cp-state__text">{{ hasKeyword ? t("Mobile.ContactPick.empty") : t("Mobile.ContactPick.noContacts") }}</text>
-      </view>
-      <view v-else class="cp-rows">
-        <view :style="pickerRange.beforeStyle" />
-        <view
-          v-for="row in visibleRows"
-          :key="row.userId"
-          class="cp-row"
-          hover-class="cp-row--active"
-          @click="handleRowTap(row)"
-        >
-          <view v-if="isMulti" class="cp-check" :class="isSelected(row) ? 'cp-check--on' : ''">
-            <svg-icon v-if="isSelected(row)" name="icon-Check" size="11" unit="px" color="#ffffff" />
-          </view>
-          <im-cached-avatar :owner-key="row.userId" :source="row.avatarRaw" :name="row.displayName" :size="44" />
-          <view class="cp-body">
-            <view class="cp-name-line">
-              <text class="cp-name text-ellipsis">{{ row.displayName }}</text>
-              <text v-if="row.tag.length > 0" class="cp-tag">{{ row.tag }}</text>
-            </view>
-          </view>
-          <view v-if="!isMulti" class="cp-radio" :class="isSelected(row) ? 'cp-radio--on' : ''" />
-        </view>
-
-        <view :style="pickerRange.afterStyle" />
-        <view v-if="displayRows.length > 12" class="cp-more">
-          <text class="cp-more__text">{{ t("Mobile.Common.noMoreData") }}</text>
-        </view>
-
-        <!-- 服务端撞到联系人上限（500）时如实提示，避免「我加了 600 只看到 500」 -->
-        <view v-if="truncated" class="cp-truncated">
-          <text class="cp-truncated__text">{{ truncatedText }}</text>
-        </view>
-      </view>
-      <view class="cp-tail" :style="{ height: tailHeightPx + 'px' }" />
-    </scroll-view>
+    <!-- 参会人列表：复用新建待办责任人抽取的公共人员选择组件；搜索、远程补位与回传仍由本页负责 -->
+    <view class="cp-picker" :style="{ paddingBottom: isMulti ? footerHeightPx + 'px' : '0px' }">
+      <person-picker
+        :candidates="pickerCandidates"
+        :selected="pickerSelected"
+        :loading="pickerLoading"
+        :load-failed="pickerLoadFailed"
+        :avatar-ready="avatarImgOn"
+        :show-search="false"
+        :loading-text="t('Mobile.Common.loading')"
+        :empty-text="pickerEmptyText"
+        :no-match-text="t('Mobile.ContactPick.empty')"
+        :group-section-title="t('Mobile.ContactPick.groupMember')"
+        :foot-note="pickerFootNote"
+        @selection-change="onPickerSelectionChange"
+        @item-tap="onPickerItemTap"
+        @retry="handleRetry"
+      />
+    </view>
 
     <!-- 多选确定：固定底部（与发起会议页同款原因——scroll-view 的 flex:1 在
-         Android 上会把同级 footer 压扁），列表尾部留白由 cp-tail 补 -->
+         Android 上会把同级 footer 压扁），列表尾部留白由公共组件底部 padding 补 -->
     <view v-if="isMulti" class="cp-footer" :style="{ paddingBottom: footerPadPx + 'px' }">
       <view class="cp-confirm" hover-class="cp-confirm--active" @click="handleConfirm">
         <text class="cp-confirm__text">{{ t("Mobile.ContactPick.confirm") }}</text>
@@ -120,8 +90,8 @@
 </template>
 
 <script setup lang="uts">
-  import ImCachedAvatar from "@/components/im-cached-avatar/im-cached-avatar.uvue";
-  import { useImListWindow } from "@/hooks/useImListWindow";
+  import PersonPicker from "@/components/person-picker/person-picker.uvue";
+  import { PersonPickerItem } from "@/components/person-picker/person-picker-model.uts";
   import { computed, onUnmounted, ref, watch } from "vue";
   import { onLoad, onReady } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -148,6 +118,19 @@
   /** 带插值的词条（如「已选 {count} 人」）。 */
   function tOf(key: string, params: Map<string, string | number>): string {
     return translateFn(key, toI18nParams(params), "");
+  }
+
+  /**
+   * 鸿蒙：<image> 节点在首帧/隐藏态创建时不会补绘（UniImageElement 建出来即 Hidden）。
+   * 等页面 onReady 后再放行公共组件里的头像真图；其余平台恒 true。
+   */
+  function avatarImgInitiallyOn(): boolean {
+    // #ifdef APP-HARMONY
+    return false;
+    // #endif
+    // #ifndef APP-HARMONY
+    return true;
+    // #endif
   }
 
   /** 行视图模型：比 ContactPickEntry 多出搜索键和副标题。 */
@@ -202,6 +185,7 @@
   let searchSeq = 0;
 
   const safeBottomPx = ref<number>(getSafeAreaBottom());
+  const avatarImgOn = ref<boolean>(avatarImgInitiallyOn());
   const FOOTER_MIN_SAFE_BOTTOM_PX = 16;
 
   function makeCountParams(count: number): Map<string, string | number> {
@@ -222,10 +206,11 @@
   });
 
   const footerPadPx = computed((): number => {
-    return 8 + Math.max(safeBottomPx.value, FOOTER_MIN_SAFE_BOTTOM_PX);
+    return Math.max(safeBottomPx.value, FOOTER_MIN_SAFE_BOTTOM_PX);
   });
-  const tailHeightPx = computed((): number => {
-    return (isMulti.value ? 46 + footerPadPx.value : 0) + 24;
+  /** 固定底栏占用的高度（上内边距 8 + 按钮 48 + 底部安全距），列表区留出同等底部空间。 */
+  const footerHeightPx = computed((): number => {
+    return 56 + footerPadPx.value;
   });
 
   // ===== 入参读取 =====
@@ -782,33 +767,84 @@
     return out;
   });
 
-  const pickerWindow = useImListWindow((): number => displayRows.value.length, 65);
-  const pickerRange = pickerWindow.range;
-  const visibleRows = computed((): PickRow[] => displayRows.value.slice(pickerRange.value.start, pickerRange.value.end));
+  /** 公共组件展示项：保持原有展示名、头像与行尾标签。 */
+  function toPickerItem(row: PickRow): PersonPickerItem {
+    const item = new PersonPickerItem();
+    item.userId = row.userId;
+    item.name = row.displayName;
+    item.avatarRaw = row.avatarRaw;
+    item.tag = row.tag;
+    return item;
+  }
 
-  const listState = computed((): string => {
-    if (!hasKeyword.value) {
-      if (loading.value) {
-        return "loading";
+  function findRowByUserId(list: PickRow[], userId: string): PickRow | null {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].userId == userId) {
+        return list[i];
       }
-      if (failed.value) {
-        return "failed";
-      }
-      return pool.value.length == 0 ? "empty" : "ready";
     }
-    if (displayRows.value.length > 0) {
-      return "ready";
+    return null;
+  }
+
+  /** 公共组件回传项 → 本页行模型；按 userId 回查完整字段（备注、账号、是否智能体等）。 */
+  function rowFromPickerItem(item: PersonPickerItem): PickRow | null {
+    const inSelected = findRowByUserId(selected.value, item.userId);
+    if (inSelected != null) {
+      return inSelected;
     }
-    if (remoteState.value == "loading" || remoteState.value == "idle") {
-      return "loading";
+    const inPool = findRowByUserId(pool.value, item.userId);
+    if (inPool != null) {
+      return inPool;
     }
-    if (remoteState.value == "failed") {
-      return "failed";
+    const inRemote = findRowByUserId(remote.value, item.userId);
+    if (inRemote != null) {
+      return inRemote;
     }
-    return "empty";
+    return findRowByUserId(displayRows.value, item.userId);
+  }
+
+  const pickerCandidates = computed((): PersonPickerItem[] => {
+    const rows = displayRows.value;
+    const out: PersonPickerItem[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      out.push(toPickerItem(rows[i]));
+    }
+    return out;
   });
 
-  function handlePickerScroll(e: UniScrollEvent): void { pickerWindow.update(e.detail.scrollTop); }
+  const pickerSelected = computed((): PersonPickerItem[] => {
+    const rows = selected.value;
+    const out: PersonPickerItem[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      out.push(toPickerItem(rows[i]));
+    }
+    return out;
+  });
+
+  const pickerLoading = computed((): boolean => {
+    if (!hasKeyword.value) {
+      return loading.value;
+    }
+    if (displayRows.value.length > 0) {
+      return false;
+    }
+    return remoteState.value == "loading" || remoteState.value == "idle";
+  });
+
+  const pickerLoadFailed = computed((): boolean => {
+    if (!hasKeyword.value) {
+      return failed.value;
+    }
+    return remoteState.value == "failed" && displayRows.value.length == 0;
+  });
+
+  const pickerEmptyText = computed((): string => {
+    return hasKeyword.value ? t("Mobile.ContactPick.empty") : t("Mobile.ContactPick.noContacts");
+  });
+
+  const pickerFootNote = computed((): string => {
+    return truncated.value ? truncatedText.value : "";
+  });
 
   function hideKeyboard(): void {
     uni.hideKeyboard({ complete: () => {} });
@@ -843,35 +879,44 @@
 
   // ===== 选择 =====
 
-  function indexOfSelected(userId: string): number {
-    const list = selected.value;
+  /** 公共组件勾选变化：多选写回已选快照，并按人数上限兜底拦截。 */
+  function onPickerSelectionChange(items: PersonPickerItem[]): void {
+    if (!isMulti.value) {
+      return;
+    }
+    let list = items;
+    if (maxCount.value > 0 && items.length > maxCount.value) {
+      uni.showToast({ title: tOf("Mobile.ContactPick.limit", makeCountParams(maxCount.value)), icon: "none" });
+      list = items.slice(0, maxCount.value);
+    }
+    const next: PickRow[] = [];
     for (let i = 0; i < list.length; i++) {
-      if (list[i].userId == userId) {
-        return i;
+      const row = rowFromPickerItem(list[i]);
+      if (row != null) {
+        next.push(row);
       }
     }
-    return -1;
+    selected.value = next;
   }
 
-  function isSelected(row: PickRow): boolean {
-    return indexOfSelected(row.userId) >= 0;
-  }
-
-  function handleRowTap(row: PickRow): void {
-    if (!isMulti.value) {
+  /** 单选模式点行即回传（保持旧交互，不走多选工具栏与确认按钮）。 */
+  function onPickerItemTap(item: PersonPickerItem): void {
+    if (isMulti.value) {
+      return;
+    }
+    const row = rowFromPickerItem(item);
+    if (row != null) {
       handleConfirmWith([row]);
-      return;
     }
-    const at = indexOfSelected(row.userId);
-    if (at >= 0) {
-      selected.value.splice(at, 1);
-      return;
+  }
+
+  function containsUserId(list: PickRow[], userId: string): boolean {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].userId == userId) {
+        return true;
+      }
     }
-    if (maxCount.value > 0 && selected.value.length >= maxCount.value) {
-      uni.showToast({ title: tOf("Mobile.ContactPick.limit", makeCountParams(maxCount.value)), icon: "none" });
-      return;
-    }
-    selected.value.push(row);
+    return false;
   }
 
   function handleSelectAll(): void {
@@ -880,7 +925,7 @@
     let hitLimit = false;
     for (let i = 0; i < list.length; i++) {
       const row = list[i];
-      if (indexOfSelected(row.userId) >= 0) {
+      if (containsUserId(next, row.userId)) {
         continue;
       }
       if (maxCount.value > 0 && next.length >= maxCount.value) {
@@ -977,6 +1022,7 @@
 
   onReady((): void => {
     safeBottomPx.value = getSafeAreaBottom();
+    avatarImgOn.value = true;
   });
 
   onUnmounted((): void => {
@@ -992,6 +1038,7 @@
 <style lang="scss" scoped>
   .cp-page {
     flex: 1;
+    height: 100%;
     display: flex;
     flex-direction: column;
     background-color: #ffffff;
@@ -1036,6 +1083,18 @@
 
   .cp-search {
     padding: 4px 16px 8px;
+    background-color: #ffffff;
+  }
+
+  /* 必须给公共人员选择组件一个有界高度：否则列表按内容撑开，
+     已选栏与右侧字母锚点（按可视区垂直居中）都会错位/看不见。 */
+  .cp-picker {
+    flex: 1;
+    height: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
     background-color: #ffffff;
   }
 
@@ -1106,148 +1165,20 @@
     opacity: 0.5;
   }
 
-  .cp-list {
-    flex: 1;
-    min-height: 0;
-    background-color: #ffffff;
-  }
-
-  .cp-rows {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .cp-row {
-    box-sizing: border-box;
-    height: 65px;
-    padding: 10px 16px;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    border-bottom: 1px solid #f4f3f7;
-  }
-
-  .cp-row--active {
-    background-color: #f5f6fa;
-  }
-
-  .cp-check {
-    width: 20px;
-    height: 20px;
-    margin-right: 12px;
-    border-radius: 10px;
-    border: 1px solid #d3d4dc;
-    background-color: #ffffff;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-
-  .cp-check--on {
-    border-color: $nuwax-selection-color;
-    background-color: $nuwax-selection-color;
-  }
-
-  .cp-body {
-    flex: 1;
-    min-width: 0;
-    margin-left: 12px;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .cp-name-line {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-  }
-
-  .cp-name {
-    flex-shrink: 1;
-    font-size: 15px;
-    line-height: 21px;
-    color: #22212a;
-  }
-
-  .cp-tag {
-    margin-left: 8px;
-    padding: 1px 6px;
-    border-radius: 4px;
-    background-color: #efedff;
-    font-size: 10px;
-    line-height: 15px;
-    color: $nuwax-selection-color;
-    flex-shrink: 0;
-  }
-
-  .cp-radio {
-    width: 20px;
-    height: 20px;
-    margin-left: 12px;
-    border-radius: 10px;
-    border: 1px solid #d3d4dc;
-    background-color: #ffffff;
-    flex-shrink: 0;
-  }
-
-  .cp-radio--on {
-    border-width: 6px;
-    border-color: $nuwax-selection-color;
-  }
-
-  .cp-state {
-    padding: 80px 24px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-  }
-
-  .cp-state__text {
-    font-size: 14px;
-    line-height: 20px;
-    color: #9a98a5;
-  }
-
-  .cp-more {
-    padding: 14px 0;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .cp-more__text {
-    font-size: 12px;
-    line-height: 17px;
-    color: #b0aebc;
-  }
-
-  .cp-truncated {
-    padding: 8px 16px 4px;
-  }
-
-  .cp-truncated__text {
-    font-size: 11px;
-    line-height: 16px;
-    color: #b0aebc;
-  }
-
-  /* 固定底部：scroll-view 的 flex:1 在 Android 上会压扁同级 footer（发起会议页同款） */
+  /* 固定底部：按钮规格对齐新建待办（48px 高、12px 圆角、#2a2a2e 深底） */
   .cp-footer {
     position: fixed;
     left: 0;
     right: 0;
     bottom: 0;
-    padding: 8px 12px 8px 12px;
+    padding: 8px 16px 16px;
     background-color: #ffffff;
   }
 
   .cp-confirm {
-    height: 46px;
-    border-radius: 23px;
-    background-color: #111111;
+    height: 48px;
+    border-radius: 12px;
+    background-color: #2a2a2e;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -1255,12 +1186,12 @@
   }
 
   .cp-confirm--active {
-    opacity: 0.85;
+    background-color: #3a3a3a;
   }
 
   .cp-confirm__text {
-    font-size: 15px;
-    line-height: 21px;
+    font-size: 16px;
+    line-height: 22px;
     font-weight: 600;
     color: #ffffff;
   }

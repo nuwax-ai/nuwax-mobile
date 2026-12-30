@@ -2,13 +2,15 @@ import { describe, expect, it } from "vitest";
 import { resolveTodoListCompleted, resolveTodoMyPartCompleted } from "@/utils/todoListStatus.uts";
 
 describe("待办列表完成态", () => {
-  it("我要办的按自己的 myStatus 判定完成", () => {
+  it("我要办的优先看整体状态，整体未完成再看个人 myStatus", () => {
+    expect(resolveTodoListCompleted("COMPLETED", "ACTIVE", 0)).toBe(true);
+    expect(resolveTodoListCompleted("COMPLETED", "PENDING", 0)).toBe(true);
     expect(resolveTodoListCompleted("PENDING", "COMPLETED", 0)).toBe(true);
-    expect(resolveTodoListCompleted("COMPLETED", "ACTIVE", 0)).toBe(false);
     expect(resolveTodoListCompleted("PENDING", "PENDING", 0)).toBe(false);
+    expect(resolveTodoListCompleted("ACTIVE", "ACTIVE", 0)).toBe(false);
   });
 
-  it("我要办的在 myStatus 缺失时回退整体状态", () => {
+  it("我要办的在 myStatus 缺失时只按整体状态", () => {
     expect(resolveTodoListCompleted("COMPLETED", "", 0)).toBe(true);
     expect(resolveTodoListCompleted("PENDING", "", 0)).toBe(false);
   });

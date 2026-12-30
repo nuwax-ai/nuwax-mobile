@@ -75,11 +75,11 @@ assemble 入口先执行准备，再用 DevEco 自带的工具编译 HAP。准�
 
 鸿蒙会议前台仍由 ArkWeb LiveKit 承载视频、共享、数据消息和音频；应用进入系统后台时，ArkWeb 麦克风会被系统静音，因此会议采用同一参会 identity 的串行接力：ArkWeb 确认离开席位后，`HarmonyMeetingAudio` 使用原生 `AudioCapturer` / `AudioRenderer` 和 Pion/LiveKit 音频传输接管；回前台则等原生席位与音频资源释放后再重连 ArkWeb。两端不得同时连接同一个 token，否则会互相顶替。
 
-HBuilderX 的鸿蒙标准调试运行和发行打包都会启用会议原生音频。若 `out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so` 不存在，构建会按 [harmony-rtc.lock.json](../../harmony-rtc.lock.json) 自动从对象存储获取并校验，然后安装本地类型依赖；日志可查看 `[meeting] 已装入鸿蒙会议原生音频库`。获取失败、文件或源码与锁不一致时构建会终止，不能静默产出缺少后台音频的包。该流程需要可访问分发服务、`bash`、`curl` 和 Node.js。
+HBuilderX 的鸿蒙标准调试运行和发行打包都会启用会议原生音频。构建默认使用仓库中的 `native-libs/harmony/arm64-v8a/libnuwax_harmony_rtc.so`，并按 [harmony-rtc.lock.json](../../harmony-rtc.lock.json) 校验库和源码；有效的本地调试库及显式指定的库仍按各自规则优先，自动选用的调试库过期时回退到锁定库。仓库库不存在时，构建会按锁文件从对象存储获取并校验，然后安装本地类型依赖；日志可查看 `[meeting] 已装入鸿蒙会议原生音频库`。获取失败、文件或源码与锁不一致时构建会终止，不能静默产出缺少后台音频的包。自动获取需要可访问分发服务、`bash`、`curl` 和 Node.js。
 
 也可提前手动执行 `pnpm meeting:harmony:audio:fetch`；`out/` 不入库。显式设置 `NUWAX_HARMONY_RTC_LIBRARY` 时使用指定文件，缺失或校验失败会报错，不自动覆盖。
 
-语音通话使用的 RTC 库必须支持远端参与者状态（导出 `NwRemotePresenceContractV1`）。原生库和 `HarmonyNativeVoice.ets` 需要一起更新；旧库只提供本机发送帧数，不能据此判断对方接听。鸿蒙打包会校验库文件哈希及原生库源码指纹，不匹配时中止。更新原生库时须重新构建和验证，发布新版本并同步锁文件的版本、文件哈希、字节数及源码指纹，供各机器按锁定版本获取。
+语音通话使用的 RTC 库必须支持远端参与者状态（导出 `NwRemotePresenceContractV1`）。原生库和 `HarmonyNativeVoice.ets` 需要一起更新；旧库只提供本机发送帧数，不能据此判断对方接听。鸿蒙打包会校验库文件哈希及原生库源码指纹，不匹配时中止。更新原生库时须重新构建和验证，发布新版本并同步仓库库文件及锁文件的版本、文件哈希、字节数及源码指纹，供各机器使用或按锁定版本获取。1.0.2 已通过源码、库完整性与 release 包安装校验，会议真机功能验收尚未完成。
 
 只有需要重建库本身时才运行 `pnpm meeting:harmony:audio:build`（需要 OpenHarmony SIG Go 1.24 工具链与 DevEco NDK）。维护者重建并验证真机后：
 

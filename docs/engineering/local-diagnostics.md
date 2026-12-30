@@ -171,6 +171,12 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 - `presentation`：应用页面显示或隐藏，不等于系统全屏界面已关闭。`session.end` 记录原生本地结束或会议断开请求；会议断开可能由业务主动退出或连接校准触发。
 - `native`：独立原生诊断缓冲记录的信令匹配、控制连接生命周期、来电入口、过期观测、业务队列溢出／清空以及部分平台界面事件；`action` 为已知通话控制类型，`background` 是原生观测时的状态（`-1` 为未知），`duration_ms` 是原生观测到 JS 取出的延迟，`value` 是按阶段解释的数字值（毫秒、重试间隔或状态码）。`stage=diagnostic_queue result=overflow` 的 `count` 表示诊断缓冲自身丢弃的记录数；`stage=queue result=overflow` 的 `category` 是被丢弃原生事件的白名单类别，`other` 表示不在白名单。`reset_requested` 表示应用请求重置，并不证明原生队列已清空；`reset` 表示原生层观察到非空队列被重置。Android 的 `presentation visible/hidden` 是原生 Activity 显隐，鸿蒙的 `requested/failed` 是拉起原生界面的请求／失败，不代表页面已显示或关闭。
 
+Android 单人通话单向无声时，按时间查找 `custom.media.native stage=microphone`，再用 `native_attempt` 聚合同一次原生通话。该序号在进程内递增，独立于 JS 的 `attempt`，仅供本机排查。开麦、掉轨和重连会各自记录触发原因。按 `try=1/2/3` 依次核对。
+
+- `permission_denied` 表示应用无录音权限。 `foreground_ready/timeout/denied/failed` 分别对应麦克风前台服务就绪、超时、被系统拒绝和其他失败。
+- `sdk_enabled/denied/device_missing/failed` 表示调用 LiveKit 开麦的结果。 `track_published` 或 `track_present` 表示本机观察到未静音的发布轨道，实际对端收声仍需结合媒体统计核对。
+- `track_lost` 表示此前就绪的本地麦克风轨道被撤下。 `ready/unavailable` 表示本轮恢复成功或失败。导出包含固定状态和数字。
+
 单人通话跨端停铃排查新增以下 `custom.media.native` 观测（当前 Android 原生会记录；其他平台的已有阶段见上文）：
 
 - `stage=control`：原生独立控制连接的生命周期。`opened` 已建立 WebSocket、`authenticated` 已通过 1001 鉴权、`rejected` 被 1002/9000 拒连（`value` 为 opcode）、`failed`/`closed` 连接失败或关闭（`closed` 的 `value` 为关闭码）、`heartbeat_timeout` 心跳超时主动断开、`retry` 即将按 `value` 毫秒退避重连。对照 `app_background`/`app_foreground`、`presentation` 可判断 PC 接听前后原生控制连接是否在线或正在重连；控制日志缺失或断连不代表服务端一定发送过 `voip:answered`，仍需结合后端日志。

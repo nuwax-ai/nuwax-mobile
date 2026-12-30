@@ -43,6 +43,8 @@ vi.mock('libnuwax_harmony_rtc.so', () => ({ default: {
   writePcm: mocks.rtcWrite,
 } }));
 
+vi.mock('@kit.ArkUI', () => ({ display: { getDefaultDisplaySync: () => ({ width: 1080, height: 2400 }) } }));
+
 import { HarmonyMeetingAudio } from '../../scripts/meeting-native/harmony-audio/HarmonyMeetingAudio.ets';
 
 function audioResource() {

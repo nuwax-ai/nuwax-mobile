@@ -23,11 +23,15 @@ function nativeStage() {
   const nativeAudio = {
     enabled: false,
     available: vi.fn(() => nativeAudio.enabled),
+    screenAvailable: vi.fn(() => false),
+    nativeStartScreen: vi.fn(() => true),
+    nativeScreenStatus: vi.fn(() => 1),
+    nativeStopScreen: vi.fn(),
     start: vi.fn(async (_generation: number, _url: string, _token: string, _mic: boolean,
       _event: (generation: number, event: string) => void) => {}),
     stop: vi.fn(async () => {}),
     mute: vi.fn((_muted: boolean) => {}),
-    prepareMicrophone: vi.fn((_generation: number, _needed: () => boolean) => {}),
+    prepareMicrophone: vi.fn((_generation: number, _needed: () => boolean, _requestPermission?: boolean) => {}),
     releaseMicrophone: vi.fn((_generation: number) => {}),
     setRemoteAudioMuted: vi.fn((_muted: boolean) => {}),
   };
@@ -107,6 +111,11 @@ function nativeStage() {
       return nextTimer;
     },
     clearTimeout(id: number) { timers.delete(id); },
+    setInterval(callback: () => void, delay: number) {
+      timers.set(++nextTimer, { callback, delay });
+      return nextTimer;
+    },
+    clearInterval(id: number) { timers.delete(id); },
   });
   const session = vm.runInContext(stripTypeScriptTypes(hostSource) + '\nMeetingStageSession;', context);
   return { session, stages, request, destroy, timers, task, nativeAudio, permissions, routing, audioSession,
@@ -293,6 +302,77 @@ describe('Harmony meeting background lifecycle', () => {
     await settle();
     expect(callSession.destroy).toHaveBeenCalledOnce();
     expect(nativeAudio.releaseMicrophone).toHaveBeenCalledWith(id);
+  });
+
+  it('keeps the same native room and active screen across both lifecycle transitions', async () => {
+    const { session, nativeAudio, request, timers } = connectedStage();
+    const { host, id } = session;
+    nativeAudio.enabled = true;
+    nativeAudio.screenAvailable.mockReturnValue(true);
+    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
+
+    const takeover = session.prepareNativeShareAudio();
+    await settle();
+    expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"handoff"');
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    expect(await takeover).toBe(true);
+    expect(nativeAudio.start).toHaveBeenCalledWith(id, 'wss://room.test', 'seat-token', true, expect.any(Function));
+    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'release-seat-token')).toBe(true);
+    timers.forEach(({ callback, delay }) => { if (delay === 150) callback(); });
+    expect(session.sharing).toBe(true);
+    host.controller.runJavaScript.mockClear();
+    nativeAudio.stop.mockClear();
+
+    session.setAppForeground(false);
+    session.setAppForeground(true);
+    await settle();
+    expect(session.sharing).toBe(true);
+    expect(nativeAudio.start).toHaveBeenCalledOnce();
+    expect(nativeAudio.stop).not.toHaveBeenCalled();
+    expect(host.controller.runJavaScript).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+
+    nativeAudio.prepareMicrophone.mockClear();
+    session.control('mic', false);
+    expect(nativeAudio.releaseMicrophone).toHaveBeenLastCalledWith(id);
+    session.control('mic', true);
+    expect(nativeAudio.prepareMicrophone).toHaveBeenCalledOnce();
+    expect(nativeAudio.prepareMicrophone).toHaveBeenCalledWith(id, expect.any(Function), true);
+    expect(nativeAudio.prepareMicrophone.mock.lastCall?.[1]()).toBe(true);
+    expect(nativeAudio.mute).toHaveBeenLastCalledWith(false);
+    expect(session.sharing).toBe(true);
+    expect(nativeAudio.stop).not.toHaveBeenCalled();
+
+    session.stopShare();
+    await settle();
+    expect(nativeAudio.nativeStopScreen).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledOnce();
+    expect(nativeAudio.stop).toHaveBeenCalledOnce();
+    expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"connect"');
+  });
+
+  it('releases an active ArkWeb screen share on an audio-only build before native handoff', async () => {
+    const { session, nativeAudio, request } = connectedStage();
+    const { host, id } = session;
+    nativeAudio.enabled = true;
+    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'release-seat-token')).toBe(true);
+    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true,
+      shareId: 1, sharing: true });
+    expect(session.sharing).toBe(true);
+
+    session.setAppForeground(false);
+    await settle();
+    expect(session.sharing).toBe(false);
+    expect(request).toHaveBeenCalledOnce();
+    expect(request.mock.lastCall?.[0]).toBe(releaseURL);
+    expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"handoff"');
+    expect(request.mock.invocationCallOrder[0]).toBeLessThan(host.controller.runJavaScript.mock.invocationCallOrder.at(-1));
+    expect(nativeAudio.start).not.toHaveBeenCalled();
+
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    await settle();
+    expect(nativeAudio.start).toHaveBeenCalledWith(id, 'wss://room.test', 'seat-token', true, expect.any(Function));
+    expect(session.isConnected()).toBe(true);
   });
 
   it('hands the same meeting seat to native audio in background and restores ArkWeb in foreground', async () => {

@@ -8,6 +8,8 @@ const sourceFiles = [
   'scripts/voip-native/harmony-voice-qa/transport/go.sum',
   'scripts/voip-native/harmony-voice-qa/transport/napi.c',
   'scripts/voip-native/harmony-voice-qa/transport/rtc.go',
+  'scripts/voip-native/harmony-voice-qa/transport/screen_capture.c',
+  'scripts/voip-native/harmony-voice-qa/transport/screen_share.go',
 ];
 
 export async function rtcSourceHash(root) {
@@ -22,6 +24,15 @@ export async function rtcSourceHash(root) {
 
 export async function verifyRtcLibrary(root, library) {
   const lock = JSON.parse(await readFile(resolve(root, 'harmony-rtc.lock.json'), 'utf8'));
+  await verifyRtcBuild(root, library, lock);
+}
+
+export async function verifyLocalRtcBuild(root, library) {
+  const manifest = JSON.parse(await readFile(library + '.build.json', 'utf8'));
+  await verifyRtcBuild(root, library, manifest);
+}
+
+async function verifyRtcBuild(root, library, lock) {
   const sourceHash = await rtcSourceHash(root);
   if (!lock.sourceSha256 || sourceHash !== lock.sourceSha256) {
     throw new Error('[meeting] 鸿蒙 RTC 源码与锁文件不一致，请重新构建、验证并更新 RTC 库和锁文件。');

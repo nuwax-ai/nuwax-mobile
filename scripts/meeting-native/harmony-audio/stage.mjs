@@ -2,7 +2,7 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import JSON5 from 'json5';
-import { verifyRtcLibrary } from './rtc-integrity.mjs';
+import { verifyLocalRtcBuild, verifyRtcLibrary } from './rtc-integrity.mjs';
 
 const libraryName = 'libnuwax_harmony_rtc.so';
 const source = new URL('./', import.meta.url);
@@ -17,16 +17,24 @@ const baseHooks = [
   '    VoipBridge.nativeVoiceStop = HarmonyNativeVoice.stop',
   '    VoipBridge.nativeVoiceMute = HarmonyNativeVoice.mute',
 ].join('\n');
-const hooks = [
+const audioHooks = [
   baseHooks,
   '    MeetingNativeAudio.nativePrepareMicrophone = HarmonyMeetingAudio.prepareMicrophone',
   '    MeetingNativeAudio.nativeReleaseMicrophone = HarmonyMeetingAudio.releaseMicrophone',
 ].join('\n');
 
-export async function stageMeetingNativeAudio(project, library, entryAbility, abilitySource) {
+const hooks = [audioHooks,
+  '    MeetingNativeAudio.nativeStartScreen = HarmonyMeetingAudio.startScreen',
+  '    MeetingNativeAudio.nativeScreenStatus = HarmonyMeetingAudio.screenStatus',
+  '    MeetingNativeAudio.nativeStopScreen = HarmonyMeetingAudio.stopScreen',
+].join('\n');
+
+export async function stageMeetingNativeAudio(project, library, entryAbility, abilitySource, localBuild = false) {
   // Do not package an older shared RTC library with the new voice host: older
   // libraries cannot distinguish local audio from a remote participant.
-  await verifyRtcLibrary(fileURLToPath(new URL('../../../', import.meta.url)), library);
+  const root = fileURLToPath(new URL('../../../', import.meta.url));
+  if (localBuild) await verifyLocalRtcBuild(root, library);
+  else await verifyRtcLibrary(root, library);
   const entry = `${project}/entry`;
   const nativeLibrary = `${entry}/libs/arm64-v8a/${libraryName}`;
   const types = `${entry}/src/main/cpp/types/libnuwax_harmony_rtc`;
@@ -52,6 +60,7 @@ export async function stageMeetingNativeAudio(project, library, entryAbility, ab
     .replace(voiceImport, '')
     .replace(bridgeImport, '')
     .replace('\n' + hooks, '')
+    .replace('\n' + audioHooks, '')
     .replace('\n' + baseHooks, '');
   const prepared = marker + '\n' + bridgeImport + hostImport + voiceImport + unhooked.replace(anchor, anchor + '\n' + hooks);
   await mkdir(dirname(nativeLibrary), { recursive: true });

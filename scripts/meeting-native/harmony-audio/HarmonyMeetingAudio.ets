@@ -2,6 +2,7 @@ import { abilityAccessCtrl, common } from '@kit.AbilityKit'
 import { audio } from '@kit.AudioKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { EntryVoipBackgroundTask } from '@uni_modules/nuwax-livekit'
+import { display } from '@kit.ArkUI'
 import rtc from 'libnuwax_harmony_rtc.so'
 
 type MeetingNativeAudioEvent = (generation: number, event: string) => void
@@ -25,6 +26,7 @@ class MeetingAudioSession {
   taskOwned: boolean = false
   connected: boolean = false
   microphoneRequested: boolean = false
+  microphoneRequest: number = 0
   readonly generation: number
   readonly handle: number
   readonly event: MeetingNativeAudioEvent
@@ -94,14 +96,15 @@ export class HarmonyMeetingAudio {
     }
   }
 
-  static prepareMicrophone(context: common.UIAbilityContext, generation: number, needed: () => boolean): void {
+  static prepareMicrophone(context: common.UIAbilityContext, generation: number, needed: () => boolean,
+    requestPermission: boolean = false): void {
     if (!needed() || HarmonyMeetingAudio.microphone?.generation === generation) return
     const previous = HarmonyMeetingAudio.microphone
     if (previous) HarmonyMeetingAudio.releaseMicrophone(previous.generation)
     const microphone = new MeetingMicrophone(generation)
     HarmonyMeetingAudio.microphone = microphone
     microphone.ready = HarmonyMeetingAudio.microphoneCleanup.then(() => {
-      return HarmonyMeetingAudio.openMicrophone(context, microphone, needed)
+      return HarmonyMeetingAudio.openMicrophone(context, microphone, needed, requestPermission)
     }).then((ready) => {
       if (!ready && HarmonyMeetingAudio.microphone === microphone) HarmonyMeetingAudio.microphone = undefined
       return ready
@@ -119,11 +122,15 @@ export class HarmonyMeetingAudio {
   }
 
   private static async openMicrophone(context: common.UIAbilityContext, microphone: MeetingMicrophone,
-    needed: () => boolean): Promise<boolean> {
+    needed: () => boolean, requestPermission: boolean): Promise<boolean> {
     if (HarmonyMeetingAudio.microphone !== microphone || !needed()) return false
     try {
       const manager = abilityAccessCtrl.createAtManager()
-      if (manager.checkAccessTokenSync(context.applicationInfo.accessTokenId, 'ohos.permission.MICROPHONE') !== 0) return false
+      if (manager.checkAccessTokenSync(context.applicationInfo.accessTokenId, 'ohos.permission.MICROPHONE') !== 0) {
+        if (!requestPermission) return false
+        const result = await manager.requestPermissionsFromUser(context, ['ohos.permission.MICROPHONE'])
+        if (result.authResults[0] !== 0 || HarmonyMeetingAudio.microphone !== microphone || !needed()) return false
+      }
       const capturer = await audio.createAudioCapturer({
         streamInfo: HarmonyMeetingAudio.streamInfo(audio.AudioChannel.CHANNEL_1),
         capturerInfo: { source: audio.SourceType.SOURCE_TYPE_VOICE_COMMUNICATION, capturerFlags: 0 },
@@ -153,13 +160,14 @@ export class HarmonyMeetingAudio {
 
   private static async setMicrophone(session: MeetingAudioSession, enabled: boolean): Promise<void> {
     session.microphoneRequested = enabled
+    const request = ++session.microphoneRequest
     if (!enabled) {
       rtc.mute(session.handle, true)
       return
     }
     const microphone = HarmonyMeetingAudio.microphone
     const ready = microphone?.generation === session.generation && await microphone.ready
-    if (HarmonyMeetingAudio.current !== session || !session.microphoneRequested) return
+    if (HarmonyMeetingAudio.current !== session || request !== session.microphoneRequest) return
     if (ready && HarmonyMeetingAudio.microphone === microphone) {
       rtc.mute(session.handle, false)
       return
@@ -224,6 +232,32 @@ export class HarmonyMeetingAudio {
     if (rtc.status(session.handle, 0) >= 0) return
     session.event(session.generation, 'disconnected')
     void HarmonyMeetingAudio.stop()
+  }
+
+  static startScreen(): boolean {
+    const session = HarmonyMeetingAudio.current
+    if (!session || !session.connected) return false
+    try {
+      const screen = display.getDefaultDisplaySync()
+      // Keep the 30 fps target while reducing the screen capture and encoder pixel load.
+      const scale = Math.min(1, 1080 / Math.max(screen.width, screen.height),
+        608 / Math.min(screen.width, screen.height))
+      const width = Math.floor(screen.width * scale / 2) * 2
+      const height = Math.floor(screen.height * scale / 2) * 2
+      return rtc.startScreen(session.handle, width, height) === 0
+    } catch (_) {
+      return false
+    }
+  }
+
+  static screenStatus(): number {
+    const session = HarmonyMeetingAudio.current
+    return session ? rtc.screenStatus(session.handle) : -1
+  }
+
+  static stopScreen(): void {
+    const session = HarmonyMeetingAudio.current
+    if (session) rtc.stopScreen(session.handle)
   }
 
   static mute(muted: boolean): void {

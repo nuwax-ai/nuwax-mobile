@@ -745,3 +745,21 @@ it.each(["正常", "离页", "回调缺失"])("鸿蒙预取命中先等旧页排
   expect(preserve).toHaveBeenCalledTimes(mode == "离页" ? 0 : 1);
   expect(t.loadingOlder.value).toBe(false);
 });
+
+it("iOS 滚到第一条消息时扣除顶部临时留白，反向和已消费的手势不再触发翻页", () => {
+  const { timeline: t } = fixture("APP-IOS");
+  t.listSettled.value = true;
+  t.chatRowsOrigin = 66;
+  t.iosTopSlack.value = 143;
+  t.chatLastScrollTop = 260;
+  t.prefetchOlderHistory = vi.fn();
+  const load = vi.spyOn(t, "loadOlderPage").mockResolvedValue(undefined);
+  expect(t.shouldPullHistoryFromTop()).toBe(false);
+  t.handleChatScroll({ detail: { scrollTop: 262, deltaY: 2 } });
+  expect(load).not.toHaveBeenCalled();
+  t.handleChatScroll({ detail: { scrollTop: 209, deltaY: -53 } });
+  expect(load).toHaveBeenCalledOnce();
+  t.handleChatScroll({ detail: { scrollTop: 206, deltaY: -3 } });
+  expect(load).toHaveBeenCalledOnce();
+  expect(t.shouldPullHistoryFromTop()).toBe(true);
+});

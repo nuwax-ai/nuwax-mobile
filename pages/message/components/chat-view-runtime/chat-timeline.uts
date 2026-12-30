@@ -77,6 +77,10 @@ export class ChatWindowView {
 }
 
 class ChatWindowBinding {
+  // #ifdef APP-IOS
+  // 两条正文同时可见时固定间距。随本次挂载释放，不写进消息缓存。
+  readonly visibleMinimum = ref<number>(0);
+  // #endif
   readonly row: ImMsgRow;
   readonly revision: number;
 
@@ -278,6 +282,9 @@ export class ChatTimeline {
           if (height > 0) {
             this.chatMeasuredHeights.set(id, height);
             let occupied = height;
+            // #ifdef APP-IOS
+            occupied = Math.max(occupied, binding.visibleMinimum.value);
+            // #endif
             // #ifdef APP-HARMONY || APP-IOS
             // 折返时上方刚挂载的行可能仍带最小高度。替换为占位时保留它实际占的
             // 空间，否则整段正文会在反向手势中突然上移。长期缓存只记正文实高。
@@ -338,6 +345,8 @@ export class ChatTimeline {
       if (node == null) continue;
       const rect = node.getBoundingClientRect();
       if (rect.height <= 0 || rect.top + rect.height > top) continue;
+      const binding = this.chatWindowMembers.get(row.msgId);
+      if (binding != null && binding.visibleMinimum.value > 0) continue;
       const reserved = this.chatRowOffsets.at(i + 1) - this.chatRowOffsets.at(i);
       const difference = reserved - rect.height;
       if (!Number.isFinite(difference) || difference < 1) continue;
@@ -425,6 +434,12 @@ export class ChatTimeline {
       if (index < this.enteringAboveEnd && this.chatScrolling.value) {
         const height = this.chatRowOffsets.at(index + 1) - this.chatRowOffsets.at(index);
         if (height > 0) entry.spacerStyle = { minHeight: height + "px" } as UTSJSONObject;
+      }
+      // #endif
+      // #ifdef APP-IOS
+      const binding = this.chatWindowMembers.get(row.msgId);
+      if (binding != null && binding.row === row && binding.visibleMinimum.value > 0) {
+        entry.spacerStyle = { minHeight: binding.visibleMinimum.value + "px" } as UTSJSONObject;
       }
       // #endif
       entry.message = row;
@@ -708,6 +723,9 @@ export class ChatTimeline {
     const next = chatBubbleMaxWidth(width);
     if (next == this.bubbleWidth.value) return;
     this.bubbleWidth.value = next;
+    // #ifdef APP-IOS
+    this.chatWindowMembers.forEach((binding: ChatWindowBinding): void => { binding.visibleMinimum.value = 0; });
+    // #endif
     this.readingId = "";
     const rows = this.indexedChatRows;
     if (rows == null || rows !== this.messages.value || rows.length != this.indexedChatRowCount) return;
@@ -1069,11 +1087,24 @@ export class ChatTimeline {
       if (keepFirstVisible) {
         const margin = message.revoked || message.msgType == "system" ? 14 : 18;
         if (height > margin) visibleBottom -= margin;
+        // 上一条正文的尾部和下一条都在屏内，此时收短槽位会让下一条单独跳动。
+        if (entry.index < this.enteringAboveEnd && height > 0 && visibleBottom > 0 && top + height < viewport.height) {
+          const slot = node.parentElement;
+          const binding = this.chatWindowMembers.get(msgId);
+          if (slot != null && binding != null && binding.row === message) {
+            const occupied = slot.getBoundingClientRect().height;
+            if (occupied >= height + 1 && top + occupied < viewport.height) binding.visibleMinimum.value = occupied;
+          }
+        }
       }
       // #endif
       // #ifdef APP-HARMONY || APP-IOS
       if (keepFirstVisible && this.readingId.length == 0 && entry.index < this.enteringAboveEnd &&
           height > 0 && visibleBottom <= 0) {
+        // #ifdef APP-IOS
+        const held = this.chatWindowMembers.get(msgId);
+        if (held != null) held.visibleMinimum.value = 0;
+        // #endif
         const slot = node.parentElement;
         if (slot != null) releasedSpace += Math.max(0, slot.getBoundingClientRect().height - height);
       }
@@ -1712,8 +1743,16 @@ export class ChatTimeline {
       this.scrollAnchor.value = "";
     }
     // #endif
-    return this.listSettled.value && this.chatRenderWindow.value.start == 0 &&
-      this.chatLastScrollTop <= this.chatRowsOrigin + 50;
+    return this.listSettled.value && this.chatRenderWindow.value.start == 0 && this.atHistoryHead();
+  }
+
+  private atHistoryHead(): boolean {
+    let head = this.chatRowsOrigin;
+    // #ifdef APP-IOS
+    // 首行之前可能还有折叠长文转移出的临时高度。触摸与滚动应使用同一正文起点。
+    if (this.chatRenderWindow.value.start == 0) head += this.iosTopSlack.value;
+    // #endif
+    return this.chatLastScrollTop <= head + 50;
   }
 
 
@@ -2953,6 +2992,13 @@ export class ChatTimeline {
         this.waitForChatScrollSettle(remaining);
         return;
       }
+      // #ifdef APP-IOS
+      // 回包前仍显示原来的行。不能先拆掉这些行上方的留白，再让翻页守卫定位一次。
+      if (this.historyLock.value && this.iosTopSlack.value > 0) {
+        this.waitForChatScrollSettle(48);
+        return;
+      }
+      // #endif
       // #ifdef APP-HARMONY
       // 快滑中 JS 可能长时间收不到 scroll，原生仍在减速。先追上真实位置，
       // 等下一次检查确认静止后再测量，不把桥接延迟当成用户已松手停稳。
@@ -3123,13 +3169,13 @@ export class ChatTimeline {
     if (towardTop && this.chatLastScrollAt < this.historyGestureUntil) {
       this.historyGestureUntil = this.chatLastScrollAt + this.HISTORY_GESTURE_MS;
       // 上翻开始即取一页，给慢网络更多时间；滑动途中不改变行或滚动位置。
-      if (this.chatLastScrollTop > this.chatRowsOrigin + 50) this.prefetchOlderHistory();
+      if (!this.atHistoryHead()) this.prefetchOlderHistory();
     }
     // #endif
     // #ifdef APP-HARMONY
     if (this.chatLastScrollAt >= this.historyGestureUntil) return;
     // #endif
-    if (this.listSettled.value && !this.historyLock.value && this.chatLastScrollTop <= this.chatRowsOrigin + 50 && towardTop) {
+    if (this.listSettled.value && !this.historyLock.value && this.atHistoryHead() && towardTop) {
       const trigger = this.loadOlderHook;
       if (trigger != null) trigger();
     }

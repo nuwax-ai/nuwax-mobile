@@ -81,14 +81,15 @@ private final class ChatScrollWindow: NSObject {
     // 数据已经到达，旧页的消息仍在屏内。只在这次前插的布局与定位分帧提交时
     // 保留滚动区上一帧，不遮挡标题和输入栏，不持久化，也不延长手势锁。
     private func holdViewport(_ view: UIScrollView) {
-        guard locked, previousFrame == nil, let parent = view.superview, !view.bounds.isEmpty,
-              let frame = view.snapshotView(afterScreenUpdates: false) else { return }
+        guard locked, previousFrame == nil, view.window != nil, let parent = view.superview, !view.bounds.isEmpty,
+              let frame = view.snapshotView(afterScreenUpdates: true) else { return }
         frame.frame = view.frame
         frame.isUserInteractionEnabled = false
         frame.accessibilityElementsHidden = true
         parent.insertSubview(frame, aboveSubview: view)
         previousFrame = frame
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak frame] in
+        // 正常路径由页面确认定位稳定后移除。超时只防页面退场丢失解锁通知。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak frame] in
             frame?.removeFromSuperview()
         }
     }
@@ -128,7 +129,8 @@ private final class ChatScrollWindow: NSObject {
         leading = before
         trailing = after
         // 顶部蒙层只挡下一次触摸，已经开始的惯性仍可能覆盖程序化前插。
-        if holding && !locked {
+        let starting = holding && !locked
+        if starting {
             if view.isDragging {
                 view.panGestureRecognizer.isEnabled = false
                 view.panGestureRecognizer.isEnabled = true
@@ -136,6 +138,9 @@ private final class ChatScrollWindow: NSObject {
             NuwaxListMomentum.stop(view)
         }
         locked = holding
+        // 正文节点可能在异步 remember 到达前就被换掉。先固定已停下的滚动区，
+        // 不依赖某条消息是否复用，也不在请求结束后额外等待。
+        if starting { holdViewport(view) }
         if !holding {
             previousFrame?.removeFromSuperview()
             previousFrame = nil

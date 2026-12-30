@@ -3,7 +3,7 @@ import { chatInlineEnd } from "../../pages/message/components/chat-view-model/me
 import { loadUtsClass } from "./runtimeHarness";
 import { IMAGE_AVATAR_WIDTH, imageWidthVariant } from "../../utils/im/imageWidthVariant.uts";
 
-function fixture() {
+function fixture(coldId: string | null = null) {
   let session = "a";
   const readChatSnapshot = vi.fn();
   const resolved = new Map<string, string>();
@@ -15,7 +15,8 @@ function fixture() {
     { getImSessionStamp: () => session, readChatSnapshot }, "APP-HARMONY");
   const preview = loadUtsClass("pages/message/components/pull-chat-preview.uts", "pullChatPreview", {
     chatInlineEnd, peekPullChatRecords: cache.peekPullChatRecords,
-    getCachedMyInfo: () => me,
+    getCachedMyInfo: () => coldId == null ? me : null,
+    getMyUserIdSync: () => coldId ?? "",
     currentListAvatars: () => ({ resolved }), peekLocalChatAvatar, imageWidthVariant, IMAGE_AVATAR_WIDTH,
     isLocalAvatarPath: loadUtsClass("utils/im/useAvatarFallback.uts", "isLocalAvatarPath", {}),
     isBundledStaticPath: (url: string) => url.startsWith("/static/"), isRemoteSvgUrl: (url: string) => url.endsWith(".svg"),
@@ -108,4 +109,13 @@ it("未命中的发送者头像只留位置，不把远程地址或群头像带�
     { avatarPath: "", pendingAvatar: false, initial: "智" },
   ]);
   expect(JSON.stringify(rows)).not.toMatch(/snapshot|remote\.jpg|group\.jpg/);
+});
+
+it("下拉预览在个人资料未加载时用当前登录 ID 对齐正文，空 ID 不归为本人", () => {
+  const f = fixture("self");
+  f.cache.setCachedChatRecords("c", [message(5), message(6)]);
+  expect(f.preview("c", null).map(row => row.mine)).toEqual([false, true]);
+  const unknown = fixture("");
+  unknown.cache.setCachedChatRecords("c", [{ ...message(6), senderId: "" }]);
+  expect(unknown.preview("c", null)[0].mine).toBe(false);
 });

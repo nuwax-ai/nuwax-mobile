@@ -813,18 +813,22 @@ export class ChatSession {
     }
   }
 
-  /** 当前用户信息：区分我方/对方消息 + 我方头像昵称（IM senderId 即平台用户 id）。 */
-  private async loadMyInfo(): Promise<void> {
-    // ★先同步回填上次拉取的用户信息（会话戳失效，不串账号）：首屏消息缓存免网络
-    //   立即渲染，若 myUserId 仍空，我方消息会先按对方侧渲染、接口返回后再翻到
-    //   右侧（约一个网络往返的用户可感闪动）。resolveChatAvatarUrl 幂等可重复调
+  /** 先取当前会话的完整资料。进程重启后，通知模块仍能校验登录凭证并读回本人 ID。 */
+  private restoreMyIdentity(): void {
+    if (this.myUserId.value.length > 0) return;
     const cachedInfo = getCachedMyInfo();
-    if (cachedInfo != null && this.myUserId.value.length == 0) {
-      this.myUserId.value = cachedInfo.userId;
-      this.myDisplayName.value = cachedInfo.displayName;
-      this.myAvatar.value = cachedInfo.avatar;
-      this.view.media.resolveChatAvatarUrl(this.myAvatar.value);
+    if (cachedInfo == null) {
+      this.myUserId.value = getMyUserIdSync();
+      return;
     }
+    this.myUserId.value = cachedInfo.userId;
+    this.myDisplayName.value = cachedInfo.displayName;
+    this.myAvatar.value = cachedInfo.avatar;
+    this.view.media.resolveChatAvatarUrl(this.myAvatar.value);
+  }
+
+  private async loadMyInfo(): Promise<void> {
+    this.restoreMyIdentity();
     try {
       const res = await apiUserInfo();
       if (!this.isChatCurrent()) return;
@@ -832,7 +836,9 @@ export class ChatSession {
         const dataRaw = apiResData<any>(res);
         const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
         if (dataObj != null) {
-          this.myUserId.value = readString(dataObj, "id");
+          const userId = readString(dataObj, "id").trim();
+          if (userId.length == 0) return;
+          this.myUserId.value = userId;
           const nickName = readString(dataObj, "nickName");
           const userName = readString(dataObj, "userName");
           this.myDisplayName.value = nickName.length > 0 ? nickName : userName;
@@ -842,7 +848,10 @@ export class ChatSession {
         }
       }
     } catch (_error) {
-      // 拉取失败时 myUserId 为空：全部按对方侧渲染，不影响收发
+      // 资料刷新失败时保留已确认的身份。
+    } finally {
+      // 消息列表和通知模块也会并行加载身份。首次没有命中时，在历史消息放行前再取一次。
+      if (this.isChatCurrent() && this.myUserId.value.length == 0) this.restoreMyIdentity();
     }
   }
 

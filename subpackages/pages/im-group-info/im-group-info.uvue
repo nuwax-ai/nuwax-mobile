@@ -30,12 +30,12 @@
       </view>
       <view v-else class="gi-list">
 
-        <!-- 群成员：5 列头像网格（方图 + 单行名称），末尾虚线加号添加；
+        <!-- 群成员：5 列头像网格（圆形头像 + 单行名称），末尾虚线加号添加；
              最多 4 行，超出走下方「更多群成员」进成员页 -->
         <view class="gi-section gi-section--members">
           <view class="gi-grid">
             <!-- 头像加载中：成员网格显示 2 行骨架屏（5 列 × 2 行），数据回来后就地替换 -->
-            <template v-if="loading">
+            <template v-if="loading && members.length == 0">
               <view v-for="i in skeletonCells" :key="i" class="gi-grid-cell">
                 <view class="gi-skel gi-skel--grid" />
                 <view class="gi-skel gi-skel--grid-name" />
@@ -43,29 +43,8 @@
             </template>
             <template v-else>
               <view v-for="m in gridMembers" :key="m.userId" class="gi-grid-cell">
-                <!-- 双层头像（message 列表同款）：渐变字母底仅加载期/失败期兜底，
-                     真图 @load 后整层覆盖、@error 回落——reload 重建对象不再闪 -->
-                <view class="gi-grid-ava-wrap" @click="openMemberInfo(m)">
-                  <view
-                    v-if="m.avatarFailed || (!m.avatarLoaded && !showFirstAvatar(m.avatar))"
-                    class="gi-grid-ava"
-                    :style="{ backgroundImage: avatarGradient(m.token) }"
-                  >
-                    <text class="gi-grid-ava-letter">{{ avatarLetter(m.token) }}</text>
-                  </view>
-                  <view
-                    v-if="m.avatar.length > 0 && m.avatarFailed != true"
-                    class="gi-grid-ava-clip"
-                  >
-                    <image
-                      class="gi-grid-ava gi-grid-ava--img"
-                      :src="m.avatar"
-                      mode="aspectFill"
-                      :fade-show="false"
-                      @load="handleMemberAvatarLoaded(m)"
-                      @error="handleMemberAvatarError(m)"
-                    />
-                  </view>
+                <view @click="openMemberInfo(m)">
+                  <im-cached-avatar :owner-key="m.userId" :source="m.avatarRaw" :name="m.token" :size="54" />
                 </view>
                 <text class="gi-grid-name" :lines="1">{{ m.token }}</text>
               </view>
@@ -220,8 +199,8 @@
 </template>
 
 <script setup lang="uts">
+  import ImCachedAvatar from "@/components/im-cached-avatar/im-cached-avatar.uvue";
   import { NUWAX_SELECTION_COLOR } from "@/constants/ui-colors.uts";
-  import { defaultAvatarInitial, defaultAvatarToneFill } from "@/utils/im/defaultAvatar.uts";
   import { switchMainTab } from "@/utils/mainTabNavigation";
   import { jumpComplaintPage } from "@/utils/commonBusiness";
 
@@ -241,14 +220,11 @@
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { getCachedContactRemarks } from "@/utils/im/contactRemarkCache";
   import { invalidateCachedChatRecords } from "@/utils/im/imChatCache";
-  import { invalidateCachedConvMembers } from "@/utils/im/convMembersCache";
-  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
-  import { showFirstListAvatar } from "@/utils/im/listAvatar";
+  import { getImSessionStamp } from "@/utils/im/imSessionScope";
+  import { invalidateCachedConvMembers, readMemberGridPreview, saveMemberGridPreview } from "@/utils/im/convMembersCache";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import ConfirmModal from "@/components/confirm-modal/confirm-modal.uvue";
   import AddBuddySheet from "@/components/add-buddy-sheet/add-buddy-sheet.uvue";
-
-  function showFirstAvatar(path: string): boolean { return showFirstListAvatar(path); }
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   /** 成员网格：5 列 × 最多 4 行。
@@ -274,16 +250,13 @@
     userId: string = "";
     name: string = "";
     nickName: string = "";
-    avatar: string = "";
-    /** 原始头像地址（API 返回值）：解析跳过判定用；勿把展示地址（temp/blob）混进来 */
     avatarRaw: string = "";
     token: string = "";
-    avatarFailed: boolean = false;
-    avatarLoaded: boolean = false;
   }
 
   // ===== 页面入参 =====
   const convId = ref<string>("");
+  const pageSession = getImSessionStamp();
 
   // ===== 群详情（apiImConvDetail：唯一能拿到 notice/myRole/治理开关的端点） =====
   const groupName = ref<string>("");
@@ -409,60 +382,6 @@
     }
   }
 
-  function avatarLetter(name: string): string {
-    // 与 PC 对齐：显示名首码点、原样（不转大写），空名 `?`（utils/im/defaultAvatar.uts）
-    return defaultAvatarInitial(name);
-  }
-
-  function avatarGradient(name: string): string {
-    // 与 PC 对齐：8 色确定性哈希（同一色首尾渐变 = 纯色，沿用 backgroundImage 绑定）
-    return defaultAvatarToneFill(name);
-  }
-
-  // ===== 成员头像正/负缓存（按原始 URL 记忆）：onShow 静默刷新重建行对象后继承
-  // 渲染态——复用的 <image> src 未变不补发 @load，不继承已渲染态则字母底重新叠出；
-  // 失败态不继承则失败头像「图→字母→图」循环闪（message 列表 a5dbc3be8 同款）=====
-  const renderedAvatarUrls = new Set<string>();
-  const failedAvatarUrls = new Set<string>();
-
-  /** App-Android 不追踪 ref 数组内实例属性的原地变更（im-group-members
-   *  scheduleRowsRefresh 同款平台缺陷）：@error 置 avatarFailed / 解析写回 avatar 后
-   *  v-for 行不重渲，写回后去抖合并一次整表重建赋值强制重渲（key 稳定元素复用）。 */
-  let memberRefreshTimer = 0;
-
-  function copyMembers(live: GiMember[]): GiMember[] {
-    const copy: GiMember[] = [];
-    for (let i = 0; i < live.length; i++) {
-      copy.push(live[i]);
-    }
-    return copy;
-  }
-
-  // ★须定义在使用之前：uvue 编 Kotlin 方法间前向引用报 error18「找不到名称」
-  function scheduleMemberRefresh(): void {
-    if (memberRefreshTimer != 0) return;
-    memberRefreshTimer = setTimeout((): void => {
-      memberRefreshTimer = 0;
-      members.value = copyMembers(members.value);
-    }, 50);
-  }
-
-  function handleMemberAvatarLoaded(m: GiMember): void {
-    renderedAvatarUrls.add(m.avatar);
-    m.avatarLoaded = true;
-  }
-
-  function handleMemberAvatarError(m: GiMember): void {
-    failedAvatarUrls.add(m.avatar);
-    m.avatarFailed = true;
-    scheduleMemberRefresh();
-  }
-
-  // ===== 成员头像解析 + 整表重建强制重渲 =====
-  // 成员网格头像原为裸直绑（im-group-members 走共享工具、本页漏接）：鸿蒙 ArkUI <image>
-  // 直连 /api/f/ 不带 Cookie → 200+JSON 错误包 → imageObject Create fail（2026-10-23
-  // 消息列表同因实锤），H5 裸 <img> 亦被 ORB 拦——接入 imAvatarDisplay 共享解析
-  // （受保护地址换 Bearer temp 文件；Android/iOS 直连可用平台内部透传零请求）。
   /** 成员原始记录 → 展示行（详情名优先级：我设的备注 > 群卡片 > 平台昵称）。 */
   function buildMembers(records: UTSJSONObject[]): GiMember[] {
     const out: GiMember[] = [];
@@ -472,7 +391,6 @@
       m.name = readString(records[i], "name");
       m.nickName = readString(records[i], "nickName");
       m.avatarRaw = readString(records[i], "avatar");
-      m.avatar = imAvatarDisplayUrl(m.avatarRaw, 108);
       // 展示名：我设的备注 > 群卡片 > 平台昵称（微信语义；成员接口无备注，
       // 备注取模块缓存——消息页/资料页刷新联系人时会写，本页 onShow 重拉即同步）
       const cachedRemarks = getCachedContactRemarks();
@@ -487,38 +405,16 @@
             ? m.name
             : "";
       if (m.userId.length > 0) {
-        // reload 重建对象：按正/负缓存继承渲染态（见缓存声明处注释），
-        // 失败头像不重走 image 加载、已出图的不重闪字母底
-        m.avatarLoaded = renderedAvatarUrls.has(m.avatar);
-        m.avatarFailed = failedAvatarUrls.has(m.avatar);
         out.push(m);
       }
     }
     return out;
   }
 
-  /** 批量解析成员头像展示地址。★只解析当前网格展示的成员（收起时最多 20 个，
-   *  展开时全部）；★须在 members.value 赋值后调、行取自 computed 切片（行实例
-   *  仍是响应式代理），异步写回才会触发渲染刷新（im-group-members resolveRowAvatars
-   *  同款）。 */
-  function resolveMemberAvatars(): void {
-    const live = gridMembers.value;
-    for (let i = 0; i < live.length; i++) {
-      const row = live[i];
-      // 空串=H5/鸿蒙未解析的受保护地址（先藏图）、等于原址=App 透传——两种都须解析；
-      // 已解析（非空且≠原址）跳过
-      const raw = row.avatarRaw;
-      if (raw.length == 0 || (row.avatar.length > 0 && row.avatar != raw)) {
-        continue;
-      }
-      resolveImAvatarDisplay(raw, 108).then((resolved: string) => {
-        if (resolved != raw && resolved != row.avatar) {
-          row.avatar = resolved;
-          row.avatarFailed = false; // 首帧失败可能已标死字母兜底，解析成功救回
-          scheduleMemberRefresh();
-        }
-      });
-    }
+  function updateMembers(records: UTSJSONObject[]): void {
+    if (pageSession != getImSessionStamp()) return;
+    saveMemberGridPreview(convId.value, records, COLLAPSED_LIMIT_ADMIN, pageSession);
+    members.value = buildMembers(records);
   }
 
   /**
@@ -565,9 +461,8 @@
         if (!membersFetching) {
           const allRecords = await apiImConvMembersAll(convId.value);
           if (allRecords != null) {
-            members.value = buildMembers(allRecords);
+            updateMembers(allRecords);
             allMembersLoaded = true;
-            resolveMemberAvatars();
           }
         }
       } else {
@@ -580,8 +475,7 @@
             if (recordsRaw != null) {
               const nextRaw = mdataObj["nextCursor"];
               allMembersLoaded = nextRaw == null || `${nextRaw}`.length == 0;
-              members.value = buildMembers(recordsRaw as UTSJSONObject[]);
-              resolveMemberAvatars();
+              updateMembers(recordsRaw as UTSJSONObject[]);
             }
           }
         }
@@ -638,7 +532,7 @@
 
   /** 点击成员头像：进入个人信息页（与群成员页一致，带首帧姓名/原始头像）。 */
   function openMemberInfo(m: GiMember): void {
-    if (m.userId.length == 0) {
+    if (loading.value || m.userId.length == 0) {
       return;
     }
     uni.navigateTo({
@@ -654,7 +548,6 @@
       return;
     }
     membersExpanded.value = true;
-    resolveMemberAvatars();
     if (allMembersLoaded || membersFetching || convId.value.length == 0) {
       return;
     }
@@ -666,9 +559,8 @@
         uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
         return;
       }
-      members.value = buildMembers(records);
+      updateMembers(records);
       allMembersLoaded = true;
-      resolveMemberAvatars();
     } catch (_error) {
       membersFetching = false;
       uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
@@ -846,6 +738,7 @@
   onLoad((options: any) => {
     convId.value = readOption(options, "convId");
     groupName.value = readOption(options, "name");
+    members.value = buildMembers(readMemberGridPreview(convId.value, COLLAPSED_LIMIT_ADMIN));
     const convTypeRaw = readOption(options, "convType");
     const parsedType = parseFloat(convTypeRaw);
     convType.value = convTypeRaw.length > 0 && !isNaN(parsedType) ? parsedType : 2;
@@ -955,7 +848,7 @@
   .gi-skel--grid {
     width: 54px;
     height: 54px;
-    border-radius: 8px;
+    border-radius: 27px;
   }
 
   /* 与真实昵称占位同高：margin-top 6 + 10 + margin-bottom 6 = 名称行高 16 + 间距 6 */
@@ -984,7 +877,7 @@
     padding-top: 18px;
   }
 
-  /* ===== 群成员 5 列网格：方图 + 单行名称，末尾虚线加号 ===== */
+  /* ===== 群成员 5 列网格：圆形头像 + 单行名称，末尾虚线加号 ===== */
   .gi-grid {
     padding: 0 16px;
     display: flex;
@@ -1000,49 +893,6 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-  }
-
-  .gi-grid-ava-wrap {
-    position: relative;
-    width: 54px;
-    height: 54px;
-  }
-
-  .gi-grid-ava {
-    width: 54px;
-    height: 54px;
-    border-radius: 8px;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  /* 真图覆盖层：绝对定位压住渐变字母底（双层渲染，见模板注释） */
-  .gi-grid-ava-clip {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 54px;
-    height: 54px;
-    border-radius: 8px;
-    overflow: hidden;
-    z-index: 1;
-  }
-
-  .gi-grid-ava--img {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 54px;
-    height: 54px;
-  }
-
-  .gi-grid-ava-letter {
-    font-size: 20px;
-    line-height: 24px;
-    font-weight: 600;
-    color: #ffffff;
   }
 
   .gi-grid-name {
@@ -1062,7 +912,7 @@
   .gi-grid-add {
     width: 54px;
     height: 54px;
-    border-radius: 8px;
+    border-radius: 27px;
     border: 1px dashed #c9c8d2;
     display: flex;
     flex-direction: row;

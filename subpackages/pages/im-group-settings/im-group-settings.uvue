@@ -81,39 +81,7 @@
             </view>
           </view>
           <view class="gs-avatar-row">
-            <!-- 鸿蒙保留已加载的旧图，候选新图加载成功后才替换；
-                 真图绝对定位盖在上面。★不用负 margin 叠：鸿蒙上负偏移跨平台表现不一，
-                 容器定尺寸 + absolute 是唯一三端都稳的写法 -->
-            <!-- #ifdef APP-HARMONY -->
-            <view class="gs-avatar-wrap gs-avatar-wrap--clip">
-              <im-buffered-avatar :source-key="avatarRaw" :src="avatarDisplay" :failed="avatarFailed" :show-first-image="showFirstAvatar" :delayed-fallback="true" :show-fallback-while-loading="!showFirstAvatar" @avatar-error="handleAvatarError">
-                <view class="gs-avatar gs-avatar--letter" :style="{ backgroundImage: avatarGradient }">
-                  <view class="gs-avatar__texts">
-                    <text class="gs-avatar__letter" :class="avatarLine2.length > 0 ? 'gs-avatar__letter--sm' : ''">{{ avatarLetter }}</text>
-                    <text v-if="avatarLine2.length > 0" class="gs-avatar__letter gs-avatar__letter--sm">{{ avatarLine2 }}</text>
-                  </view>
-                </view>
-              </im-buffered-avatar>
-            </view>
-            <!-- #endif -->
-            <!-- #ifndef APP-HARMONY -->
-            <view class="gs-avatar-wrap">
-              <view v-if="avatarFailed || !showFirstAvatar" class="gs-avatar gs-avatar--letter" :style="{ backgroundImage: avatarGradient }">
-                <view class="gs-avatar__texts">
-                  <text class="gs-avatar__letter" :class="avatarLine2.length > 0 ? 'gs-avatar__letter--sm' : ''">{{ avatarLetter }}</text>
-                  <text v-if="avatarLine2.length > 0" class="gs-avatar__letter gs-avatar__letter--sm">{{ avatarLine2 }}</text>
-                </view>
-              </view>
-              <image
-                v-if="avatarDisplay.length > 0 && avatarFailed != true"
-                class="gs-avatar gs-avatar--img"
-                :src="avatarDisplay"
-                mode="aspectFill"
-                :fade-show="false"
-                @error="handleAvatarError"
-              />
-            </view>
-            <!-- #endif -->
+            <im-cached-avatar :owner-key="convId" :source="avatarRaw" :name="nameDraft" :size="56" :group="true" />
           </view>
           <text class="gs-desc gs-desc--last">
             {{ canGovern ? t("Mobile.Message.groupAvatarDescEditable") : t("Mobile.Message.groupAvatarDescReadonly") }}
@@ -220,12 +188,11 @@
 </template>
 
 <script setup lang="uts">
+  import ImCachedAvatar from "@/components/im-cached-avatar/im-cached-avatar.uvue";
   import { NUWAX_SELECTION_COLOR } from "@/constants/ui-colors.uts";
   import { switchMainTab } from "@/utils/mainTabNavigation";
 
   import { computed, ref, type ComponentPublicInstance } from "vue";
-  import ImBufferedAvatar from "@/components/im-buffered-avatar/im-buffered-avatar.uvue";
-  import { defaultAvatarGroupLines, defaultAvatarToneFill } from "@/utils/im/defaultAvatar.uts";
   import { onLoad } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import {
@@ -242,15 +209,12 @@
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { uploadSingleFile } from "@/utils/fileUploader";
-  import { cachedImAvatar, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
-  import { showFirstListAvatar } from "@/utils/im/listAvatar";
   import ConfirmModal from "@/components/confirm-modal/confirm-modal.uvue";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
   // ===== 页面入参 =====
   const convId = ref<string>("");
-
 
   // ===== 群详情状态 =====
   const nameDraft = ref<string>("");
@@ -281,11 +245,6 @@
 
   /** 群头像原始地址（服务端返回值，未做 /api/f/ 鉴权解析）。 */
   const avatarRaw = ref<string>("");
-  /** 已解析、可直接给 <image> 的地址。 */
-  const avatarDisplay = ref<string>("");
-  const avatarFailed = ref<boolean>(false);
-  const showFirstAvatar = computed((): boolean => showFirstListAvatar(avatarDisplay.value));
-  let avatarResolveVersion = 0;
   const avatarUploading = ref<boolean>(false);
 
   // ===== 页面态 =====
@@ -316,21 +275,6 @@
       return t("Mobile.Message.groupMuteAllDescAdminCanClose");
     }
     return t("Mobile.Message.groupMuteAllDescOwnerOnly");
-  });
-
-  /** 群默认头像取字：前 4 字两行（与 PC 一致，见 utils/im/defaultAvatar.uts）。 */
-  const avatarLetter = computed((): string => {
-    const lines = defaultAvatarGroupLines(nameDraft.value);
-    return lines.length > 0 ? lines[0] : "";
-  });
-  const avatarLine2 = computed((): string => {
-    const lines = defaultAvatarGroupLines(nameDraft.value);
-    return lines.length > 1 ? lines[1] : "";
-  });
-
-  /** 默认头像底色：8 色确定性哈希（同一色首尾渐变 = 纯色），改名跟着换色。 */
-  const avatarGradient = computed((): string => {
-    return defaultAvatarToneFill(nameDraft.value);
   });
 
   function readString(obj: UTSJSONObject, key: string): string {
@@ -370,52 +314,6 @@
     }
   }
 
-  /**
-   * 把服务端返回的头像地址解析成能直接喂给 <image> 的地址。
-   *
-   * ★受保护资源（/api/f/...）在 App 端要带 Bearer，只有 resolveImAvatarDisplay 会做这件事；
-   *   原样塞进 src 在 Android 上是 401 灰图、鸿蒙上干脆不加载。
-   * 鸿蒙由缓冲组件保留旧节点，其余端解析期间不改 src，避免提前触发 error。
-   */
-  function applyAvatar(url: string): void {
-    const version = ++avatarResolveVersion;
-    // #ifdef APP-HARMONY
-    if (url != avatarRaw.value) {
-      // 只清候选地址，组件内旧图继续显示。
-      avatarDisplay.value = "";
-    }
-    // #endif
-    avatarRaw.value = url;
-    avatarFailed.value = false;
-    if (url.length == 0) {
-      avatarDisplay.value = "";
-      return;
-    }
-    const local = cachedImAvatar(url);
-    if (local.length > 0) {
-      avatarDisplay.value = local;
-      return;
-    }
-    resolveImAvatarDisplay(url, 120)
-      .then((resolved: string) => {
-        // 晚归守卫：期间又换过一次头像 ⇒ 丢弃
-        if (avatarRaw.value == url && version == avatarResolveVersion) {
-          avatarDisplay.value = resolved;
-        }
-      })
-      .catch((_e: any | null) => {
-        // 原地址仍可尝试加载；鸿蒙候选图失败时会继续保留旧头像。
-        if (avatarRaw.value == url && version == avatarResolveVersion) {
-          avatarDisplay.value = url;
-        }
-      });
-  }
-
-  /** 鸿蒙加载失败由缓冲组件保留旧图；没有旧图时才回落字母底。 */
-  function handleAvatarError(): void {
-    avatarFailed.value = true;
-  }
-
   /** 详情：groupNo/治理开关只在此端点返回。 */
   async function loadAll(): Promise<void> {
     if (convId.value.length == 0 || loading.value) {
@@ -450,9 +348,7 @@
         // 若误判成 4 会把可编辑的群名锁死，比反过来更糟
         convType.value = readNumber(dataObj, "convType", 2);
         muteAll.value = readBool(dataObj, "muteAll");
-        // ★不 await：/api/f/ 头像要走一次下载落盘，等它等于整页陪着转圈。
-        //   鸿蒙解析期间保留旧图，无旧图用浅色占位；其余端字母底兜底。
-        applyAvatar(readString(dataObj, "avatar"));
+        avatarRaw.value = readString(dataObj, "avatar");
       }
       loading.value = false;
     } catch (_error) {
@@ -656,7 +552,7 @@
         return;
       }
       // 服务端可能把 URL 规范化（加域名前缀等），以写入值为准展示；这里直接用上传返回的地址
-      applyAvatar(url);
+      avatarRaw.value = url;
       uni.showToast({ title: t("Mobile.Profile.saveSuccess"), icon: "none" });
     } catch (_error) {
       uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
@@ -744,7 +640,6 @@
       t("Mobile.Message.dissolveGroupConfirm"),
     );
   }
-
 
   function handleBack(): void {
     const pages = getCurrentPages();
@@ -943,61 +838,6 @@
     display: flex;
     flex-direction: row;
     align-items: center;
-  }
-
-  /* 定尺寸容器：字母底与真图都在里面绝对定位叠放 */
-  .gs-avatar-wrap {
-    position: relative;
-    width: 56px;
-    height: 56px;
-  }
-
-  .gs-avatar {
-    width: 56px;
-    height: 56px;
-    border-radius: 14px;
-  }
-
-  .gs-avatar-wrap--clip {
-    border-radius: 14px;
-    overflow: hidden;
-  }
-
-  /* 字母底：鸿蒙仅无头像/失败时可见，其余端保持原来的加载兜底。 */
-  .gs-avatar--letter {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  /* 群默认头像取字：字号按 PC 比例（36px 圆 14/11 ⇒ 56px 圆 22/17） */
-  .gs-avatar__texts {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    width: 100%;
-    height: 100%;
-  }
-
-  .gs-avatar__letter {
-    font-size: 22px;
-    line-height: 24px;
-    font-weight: 500;
-    color: #ffffff;
-  }
-
-  .gs-avatar__letter--sm {
-    font-size: 17px;
-    line-height: 19px;
-  }
-
-  /* 真图盖在字母底上（后建的节点天然在上，无需 z-index） */
-  .gs-avatar--img {
-    position: absolute;
-    top: 0;
-    left: 0;
   }
 
   /* ===== 说明文案 =====

@@ -127,3 +127,33 @@ it("shows a cached search avatar immediately and ignores the previous row's late
   expect(failed.value).toBe(false);
   expect(resolve).toHaveBeenCalledExactlyOnceWith("rabbit");
 });
+
+it("分享与转发使用同一会话头像，单聊优先对方，群聊绝不借用个人头像", () => {
+  const records = [
+    { convId: "1", convType: 1, peerName: "A", avatar: "generic", peerAvatar: "/api/user/avatar/1", spaceId: "99" },
+    { convId: "2", convType: 2, name: "B", avatar: "", peerAvatar: "wrong" },
+    { convId: "3", convType: 4, name: "C", avatar: "/api/f/s3/team.png", peerAvatar: "wrong" },
+  ];
+  const conversationAvatarUrl = loadUtsClass("utils/im/listAvatar.uts", "conversationAvatarUrl", {});
+  const recents = ref([]);
+  const share = handlers(readFileSync("components/share-sheet/share-sheet.uvue", "utf8"),
+    ["readStr", "readNum", "isDigits", "buildRecents"], {
+      conversationAvatarUrl, recents, hasLoginSession: () => true, readImConvCache: () => ({ records }), ShareRecent: class {},
+    });
+  const forward = handlers(readFileSync("subpackages/pages/im-forward/im-forward.uvue", "utf8"),
+    ["readString", "readNumber", "convRowOf"], { conversationAvatarUrl, FwTarget: class {} });
+  share.buildRecents();
+  const targets = records.map(row => forward.convRowOf(row));
+  expect(targets[0].spaceId).toBe("99");
+  expect(targets.map(row => row.avatarRaw)).toEqual(["/api/user/avatar/1", "", "/api/f/s3/team.png"]);
+  expect(recents.value.map(row => [row.avatarUrl, row.group])).toEqual(targets.map(row => [row.avatarRaw, row.isGroup]));
+});
+
+it("添加伙伴的默认联系人、用户搜索和智能体搜索都保留原地址供展示和跳转", () => {
+  const page = handlers(readFileSync("components/add-buddy-sheet/add-buddy-sheet.uvue", "utf8"),
+    ["readString", "readUserRow", "readAgentRow", "readContactRow"], { SheetBuddy: class {} });
+  const item = { userId: "u", avatar: "/api/f/s3/one.jpg?ak=signed", name: "A", nickName: "A", displayName: "A" };
+  for (const read of [page.readContactRow, page.readUserRow, page.readAgentRow]) {
+    expect(read(item)).toMatchObject({ userId: "u", avatarRaw: item.avatar, displayName: "A" });
+  }
+});

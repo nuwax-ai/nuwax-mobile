@@ -1,19 +1,18 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-const sourceFiles = [
-  'scripts/voip-native/harmony-voice-qa/build-library.sh',
-  'scripts/voip-native/harmony-voice-qa/transport/go.mod',
-  'scripts/voip-native/harmony-voice-qa/transport/go.sum',
-  'scripts/voip-native/harmony-voice-qa/transport/napi.c',
-  'scripts/voip-native/harmony-voice-qa/transport/rtc.go',
-  'scripts/voip-native/harmony-voice-qa/transport/screen_capture.c',
-  'scripts/voip-native/harmony-voice-qa/transport/screen_share.go',
-];
+const transport = 'scripts/voip-native/harmony-voice-qa/transport';
 
 export async function rtcSourceHash(root) {
   const hash = createHash('sha256');
+  const entries = await readdir(resolve(root, transport), { withFileTypes: true });
+  const sourceFiles = [
+    'scripts/voip-native/harmony-voice-qa/build-library.sh',
+    ...entries.filter(entry => entry.isFile() &&
+      (/^go\.(mod|sum)$/.test(entry.name) || /\.(go|c|h|s|S|cc|cpp|cxx|f|F|f90|syso)$/.test(entry.name)))
+      .map(entry => `${transport}/${entry.name}`).sort(),
+  ];
   for (const path of sourceFiles) {
     hash.update(path + '\0');
     hash.update(await readFile(resolve(root, path)));

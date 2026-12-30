@@ -81,15 +81,15 @@ HBuilderX 的鸿蒙标准调试运行和发行打包都会启用会议原生音�
 
 语音通话使用的 RTC 库必须支持远端参与者状态（导出 `NwRemotePresenceContractV1`）。原生库和 `HarmonyNativeVoice.ets` 需要一起更新；旧库只提供本机发送帧数，不能据此判断对方接听。鸿蒙打包会校验库文件哈希及原生库源码指纹，不匹配时中止。更新原生库时须重新构建和验证，发布新版本并同步仓库库文件及锁文件的版本、文件哈希、字节数及源码指纹，供各机器使用或按锁定版本获取。1.0.2 已通过源码、库完整性与 release 包安装校验，会议真机功能验收尚未完成。
 
-只有需要重建库本身时才运行 `pnpm meeting:harmony:audio:build`（需要 OpenHarmony SIG Go 1.24 工具链与 DevEco NDK）。维护者重建并验证真机后：
+需要升级库时，按 [鸿蒙 RTC 原生库升级](harmony-rtc-upgrade.md) 执行；一条命令可重建并同步库和锁（需要 OpenHarmony SIG Go 1.24 工具链与 DevEco NDK）：
 
 ```bash
-NUWAX_HARMONY_RTC_VERSION=1.0.0 pnpm meeting:harmony:audio:publish   # = make meeting-rtc-publish
-# 然后把 harmony-rtc.lock.json 的 version / sha256 更新为该版本并提交
+pnpm meeting:harmony:audio:refresh 1.0.3  # 示例：须使用未占用的新版本
+pnpm meeting:harmony:audio:check
 ```
 
 标准调试包和发行包均自动使用该通道；使用非标准导出目录时，可显式设置 `NUWAX_HARMONY_NATIVE_MEETING_AUDIO=1`。
-从源码构建原生库需要支持 `openharmony/arm64` 的 OpenHarmony SIG Go 1.24 工具链，可用 `NUWAX_OHOS_GO` 指定。构建进程可用 `NUWAX_HARMONY_RTC_LIBRARY` 覆盖默认库路径。会议凭证仅保存在进程内存中并作为 N-API 启动参数传递。
+从源码构建原生库需要支持 `openharmony/arm64` 的 OpenHarmony SIG Go 1.24 工具链，可用 `NUWAX_OHOS_GO` 指定。打包准备过程可用 `NUWAX_HARMONY_RTC_LIBRARY` 覆盖默认库路径。会议凭证仅保存在进程内存中并作为 N-API 启动参数传递。
 
 真机验收必须覆盖：开麦退后台双向通话、静音退后台仍能听到对端、快速前后台切换、后台网络重连、后台直接退会，以及前台恢复后的麦克风/摄像头状态。30 分钟、系统任务回收或锁屏任一未通过时，不得把该构建作为正式后台会议能力交付。
 

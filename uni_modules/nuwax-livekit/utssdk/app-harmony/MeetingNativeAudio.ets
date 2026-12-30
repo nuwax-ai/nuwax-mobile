@@ -5,7 +5,8 @@ type MeetingNativeAudioStart = (context: common.UIAbilityContext, generation: nu
   endpoint: string, token: string, microphone: boolean, event: MeetingNativeAudioEvent) => Promise<void>
 type MeetingNativeAudioStop = () => Promise<void>
 type MeetingNativeAudioMute = (muted: boolean) => void
-type MeetingMicrophonePrepare = (context: common.UIAbilityContext, generation: number, needed: () => boolean) => void
+type MeetingMicrophonePrepare = (context: common.UIAbilityContext, generation: number,
+  needed: () => boolean, requestPermission?: boolean) => void
 type MeetingMicrophoneRelease = (generation: number) => void
 
 /**
@@ -24,6 +25,15 @@ export class MeetingNativeAudio {
   static nativePrepareMicrophone: MeetingMicrophonePrepare | undefined
   static nativeReleaseMicrophone: MeetingMicrophoneRelease | undefined
 
+  static nativeStartScreen: (() => boolean) | undefined
+  static nativeScreenStatus: (() => number) | undefined
+  static nativeStopScreen: (() => void) | undefined
+
+  static screenAvailable(): boolean {
+    return MeetingNativeAudio.available() && MeetingNativeAudio.nativeStartScreen != null &&
+      MeetingNativeAudio.nativeScreenStatus != null && MeetingNativeAudio.nativeStopScreen != null
+  }
+
   static bind(context: common.UIAbilityContext): void {
     MeetingNativeAudio.context = context
   }
@@ -41,9 +51,9 @@ export class MeetingNativeAudio {
     return start(context, generation, endpoint, token, microphone, event)
   }
 
-  static prepareMicrophone(generation: number, needed: () => boolean): void {
+  static prepareMicrophone(generation: number, needed: () => boolean, requestPermission: boolean = false): void {
     const context = MeetingNativeAudio.context
-    if (context) MeetingNativeAudio.nativePrepareMicrophone?.(context, generation, needed)
+    if (context) MeetingNativeAudio.nativePrepareMicrophone?.(context, generation, needed, requestPermission)
   }
 
   static releaseMicrophone(generation: number): void {

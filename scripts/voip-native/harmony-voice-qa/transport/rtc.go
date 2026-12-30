@@ -41,6 +41,7 @@ type remoteFrame struct {
 type session struct {
 	id           uint32
 	room         atomic.Pointer[livekit.Room]
+	screen       atomic.Pointer[screenShare]
 	publication  atomic.Pointer[livekit.LocalTrackPublication]
 	reconnecting atomic.Bool
 	phase        atomic.Int32

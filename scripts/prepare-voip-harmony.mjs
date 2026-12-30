@@ -80,9 +80,19 @@ if (!distribution) {
   }
 }
 const voiceQaLibrary = process.env.NUWAX_HARMONY_VOICE_LIBRARY;
-const meetingAudioLibrary = resolve(root, process.env.NUWAX_HARMONY_RTC_LIBRARY ||
-  'out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so');
-if (!voiceQaLibrary && (distribution || standardDevelopment) && !process.env.NUWAX_HARMONY_RTC_LIBRARY &&
+const requestedRtcLibrary = process.env.NUWAX_HARMONY_RTC_LIBRARY;
+const localRtcLibrary = resolve(root, 'out/harmony-native-audio-rtc/development/libnuwax_harmony_rtc.so');
+const explicitLocalRtcBuild = process.env.NUWAX_HARMONY_LOCAL_RTC_BUILD === '1';
+if (explicitLocalRtcBuild && distribution) {
+  throw new Error('[meeting] 发行工程必须使用通过锁文件校验的鸿蒙 RTC 库。');
+}
+const useDefaultLocalRtc = !voiceQaLibrary && !distribution && !requestedRtcLibrary &&
+  (explicitLocalRtcBuild || (standardDevelopment &&
+    (await stat(localRtcLibrary + '.build.json').catch(() => null))?.isFile()));
+const localRtcBuild = explicitLocalRtcBuild || useDefaultLocalRtc;
+const meetingAudioLibrary = resolve(root, requestedRtcLibrary || (useDefaultLocalRtc ? localRtcLibrary :
+  'out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so'));
+if (!voiceQaLibrary && (distribution || standardDevelopment) && !requestedRtcLibrary && !useDefaultLocalRtc &&
     !(await stat(meetingAudioLibrary).catch(() => null))?.isFile()) {
   console.log('[meeting] 鸿蒙 RTC 库缺失，按锁文件自动获取…');
   const fetch = spawnSync('bash', [resolve(root, 'scripts/fetch-harmony-rtc-s3.sh')], {
@@ -200,7 +210,7 @@ if (voiceQaLibrary) {
 } else await writeFile(abilityPath, preparedAbility);
 if (meetingAudioEnabled) {
   const stagedAbility = await readFile(abilityPath, 'utf8');
-  await stageMeetingNativeAudio(project, meetingAudioLibrary, abilityPath, stagedAbility);
+  await stageMeetingNativeAudio(project, meetingAudioLibrary, abilityPath, stagedAbility, localRtcBuild);
   // HBuilderX can run ohpm before this hook adds the Entry dependency on a clean export.
   if ((distribution || standardDevelopment) && !(await stat(`${project}/entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts`).catch(() => null))?.isFile()) {
     const studio = process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents';

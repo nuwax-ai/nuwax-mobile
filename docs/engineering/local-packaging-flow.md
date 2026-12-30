@@ -267,9 +267,9 @@ pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
 
 同一份 Gitea 提交可以共用一个 Tag，分别打各端支持的包。Tag 指向不同提交或同一产物已经归档时会中止。要补打同一批次的其他包，先确认选中分支仍指向该提交。工作流按指定版本临时生成应用资源，不回写源码。
 
-在「发行版 / Releases」打开对应 Tag，点击 **APK 直接下载** 或 **IPA 直接下载**。验包文件为 `APK.apk` 和 `IPA.ipa`，基座为 `Android-base.apk`、`Android-base-debug.apk` 或 `iOS-base.ipa`。iOS 验包和基座使用开发签名，限描述文件内的真机使用。同名附件不覆盖。
+在「发行版 / Releases」打开对应 Tag，点击 **APK 直接下载** 或 **IPA 直接下载**。附件沿用产物文件名，带版本号和 Build 号，形如 `nuwax-v1.5.0+153-android-release.apk`：验包为 `…-android-release.apk` 和 `…-ios-release.ipa`，基座为 `…-android-base.apk`、`…-android-base-debug-key.apk` 或 `…-ios-base.ipa`。Build 157 及之前的附件仍是固定名（`APK.apk`、`IPA.ipa` 等）。iOS 验包和基座使用开发签名，限描述文件内的真机使用。同名附件不覆盖。
 
-**上架包**单独选择 `ios`、`appstore` 和 `auto`。按 [Apple 的 SDK 最低要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a)，Runner 会校验 Xcode 和 iOS SDK 均至少为 26。分发环境使用独立的 `ios/distribution/`，需准备私有钥匙串、`distribution.cer`、`local-secrets.env`、主应用和三个扩展的分发描述文件、匹配的广播扩展。校验主应用和各扩展的证书、App ID 与调试权限，要求主应用使用生产推送。输出 `AppStore.ipa`，不会调用 App Store Connect。
+**上架包**单独选择 `ios`、`appstore` 和 `auto`。按 [Apple 的 SDK 最低要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a)，Runner 会校验 Xcode 和 iOS SDK 均至少为 26。分发环境使用独立的 `ios/distribution/`，需准备私有钥匙串、`distribution.cer`、`local-secrets.env`、主应用和三个扩展的分发描述文件、匹配的广播扩展。校验主应用和各扩展的证书、App ID 与调试权限，要求主应用使用生产推送。输出 `…-ios-appstore.ipa`，不会调用 App Store Connect。
 
 Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对源码树、提交、分支、SDK、证书指纹和耗时。上传成功后，部署密钥登记 Tag，受限发布账号通过仓外 `keys/release-token` 向本仓库的 Release 添加包。若仅附件同步失败，在打包机加载对应平台的 `environment.sh`，在 `source/` 执行 `python3 scripts/packaging/release.py "$NUWAX_CI_HOME/artifacts/<Tag>/<产物目录>"`，从已核验归档补传。不会自动安装、上架或向其他仓库发布附件。
 
@@ -279,7 +279,7 @@ Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `
 
 在「移动端手动打包」选 `harmony`，证书保持 `auto`。保持运行分支为最新的可信打包分支，版本号和 Build 分开填。两步分别运行。
 
-1. 选 `release`，例如填写 `1.5.0` 和 `153`。成功后在 `v1.5.0+153` 的 Release 下载 `Harmony.hap`，Actions 另存校验清单和构建记录。新包不会改变当前分发目标。
+1. 选 `release`，例如填写 `1.5.0` 和 `153`。成功后在 `v1.5.0+153` 的 Release 下载 `nuwax-v1.5.0+153-harmony-release.hap`，Actions 另存校验清单和构建记录。新包不会改变当前分发目标。
 2. 选 `select`，填要分发的已有版本号和 Build。允许选择较早提交打出的版本。任务校验 Tag、签名、有效期、当前指定设备 Profile、原生版本、资源版本及 Release 下载内容与归档的 SHA-256。通过后原子替换构建机 `~/nuwax-mobile-ci/harmony/distribution/current.json`，失败保留原选择。日志输出目标版本、来源提交和摘要。选版不构建、不创建 Tag、不改动 Release。
 
 **启用固定下载页**

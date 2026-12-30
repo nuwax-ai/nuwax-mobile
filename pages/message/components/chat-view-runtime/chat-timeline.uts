@@ -266,7 +266,16 @@ export class ChatTimeline {
           const height = node.getBoundingClientRect().height;
           if (height > 0) {
             this.chatMeasuredHeights.set(id, height);
-            this.chatRowOffsets.setHeight(index, height);
+            let occupied = height;
+            // #ifdef APP-HARMONY
+            // 折返时上方刚挂载的行可能仍带最小高度。替换为占位时保留它实际占的
+            // 空间，否则整段正文会在反向手势中突然上移。长期缓存只记正文实高。
+            if (this.chatScrolling.value && index < this.enteringAboveEnd) {
+              const slot = node.parentElement;
+              if (slot != null) occupied = Math.max(height, slot.getBoundingClientRect().height);
+            }
+            // #endif
+            this.chatRowOffsets.setHeight(index, occupied);
           }
         }
       }
@@ -938,6 +947,18 @@ export class ChatTimeline {
     this.chatLastScrollTop = target;
   }
 
+  // #ifdef APP-HARMONY
+  // 滚动事件经过桥接可能晚于原生位移。采样和回收占位必须使用同一拍的位置。
+  private harmonyScrollPosition(body: UniElement): number {
+    const scroller = (body as any)?.scroller;
+    if (scroller != null && typeof scroller.currentOffset == "function") {
+      const offset = scroller.currentOffset()?.yOffset;
+      if (typeof offset == "number" && Number.isFinite(offset) && offset >= 0) return offset;
+    }
+    return this.chatLastScrollTop;
+  }
+  // #endif
+
   private measureChatWindow(): void {
     // 惯性滚动时原生位置与上一拍的 scrollTop 不同步，不能用两者的差重算列表原点。
     if (!this.view.session.isChatActive() || this.chatScrolling.value) return;
@@ -948,6 +969,9 @@ export class ChatTimeline {
     const viewport = list.getBoundingClientRect();
     if (viewport.height <= 0) return;
     const originTop = origin.getBoundingClientRect().top;
+    // #ifdef APP-HARMONY
+    if (this.enteringAboveEnd > 0) this.chatLastScrollTop = this.harmonyScrollPosition(list);
+    // #endif
     const rowOrigin = Math.max(0, this.chatLastScrollTop + originTop - viewport.top);
     const reading = this.canKeepReading();
     let keepFirstVisible = false;
@@ -1567,6 +1591,8 @@ export class ChatTimeline {
     }
     // #endif
     // #ifdef APP-HARMONY
+    // 新一轮手势可能先于 scroll 回调。上一轮的停稳计时不能在此时拆掉临时占位。
+    if (this.chatScrolling.value && this.enteringAboveEnd > 0) this.chatLastScrollAt = Date.now();
     // 首屏已经揭开后，用户开始拖动时撤销上一轮原生定位和待执行的二次定位。
     // 只清滚动目标，保留未读分隔线和翻页过程中的正文锚点。
     if (this.listSettled.value && !this.historyLock.value && !this.unreadLocating && !this.jumpLocating &&
@@ -2808,6 +2834,21 @@ export class ChatTimeline {
         this.waitForChatScrollSettle(remaining);
         return;
       }
+      // #ifdef APP-HARMONY
+      // 快滑中 JS 可能长时间收不到 scroll，原生仍在减速。先追上真实位置，
+      // 等下一次检查确认静止后再测量，不把桥接延迟当成用户已松手停稳。
+      if (this.enteringAboveEnd > 0 && this.view.session.isChatActive()) {
+        const body = this.chatListElement?.parentElement;
+        if (body != null && body.getAttribute("id") == "im-chat-body") {
+          const current = this.harmonyScrollPosition(body);
+          if (Math.abs(current - this.chatLastScrollTop) >= 1) {
+            this.chatLastScrollTop = current;
+            this.waitForChatScrollSettle(48);
+            return;
+          }
+        }
+      }
+      // #endif
       // #ifdef APP-ANDROID
       // 停稳时由阅读锚点接管，避免两个守卫对同一次增高各补一次。
       this.releaseWindowExpansion();

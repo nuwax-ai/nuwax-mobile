@@ -647,17 +647,19 @@ it.each([true, false])("iOS 触顶等旧窗口提交后再插入，等待时离�
   expect(t.historyLock.value).toBe(false);
 });
 
-it.each(["正常布局", "范围截断", "已切走"])("鸿蒙前插 80 条，第二个手势和旧滚动回调不能把 #0447 换成 #0367（%s）", mode => {
+it.each(["正常布局", "范围截断", "已切走", "旧帧读数", "布局前继续滑动"])("鸿蒙前插 80 条，第二个手势和旧滚动回调不能把 #0447 换成 #0367（%s）", mode => {
   const layout: (() => void)[] = [], rendered: (() => void)[] = [], timers: (() => void)[] = [];
+  // 旧树还显示最后一次滑动前的位置，原生在本轮提交时已经到顶。
+  let nativeOffset = mode === "布局前继续滑动" ? 80 : 0;
   const scrollTo = vi.fn();
   const body = {
-    getBoundingClientRect: () => ({ top: 100, height: 640 }), scroller: { scrollTo },
+    getBoundingClientRect: () => ({ top: 100, height: 640 }), scroller: { scrollTo, currentOffset: () => ({ yOffset: nativeOffset }) },
     page: { document: {
       requestRenderQueue: (fn: () => void) => layout.push(fn),
       waitNativeRender: (fn: () => void) => rendered.push(fn),
     } },
   };
-  let offset = 0, addedHeight = 0;
+  let offset = mode === "旧帧读数" || mode === "布局前继续滑动" ? 80 : 0, addedHeight = 0;
   const nodes = new Map<string, unknown>([
     ["im-chat-body", body],
     ["chat-window-origin", { getBoundingClientRect: () => ({ top: 142 - offset, height: 0 }) }],
@@ -697,6 +699,7 @@ it.each(["正常布局", "范围截断", "已切走"])("鸿蒙前插 80 条，�
   expect(t.resumeScrollTop.value).toBe(0);
   if (mode == "已切走") t.releasePrependAnchor();
   expect(layout).toHaveLength(1);
+  nativeOffset = 0;
   layout[0]();
   if (mode == "已切走") {
     expect(scrollTo).not.toHaveBeenCalled();

@@ -60,8 +60,9 @@
     <!-- 左右滑动切换两个列表，下拉刷新各自的数据 -->
     <swiper class="todo__swiper" :current="pageIndex" :duration="220" @change="onSwiperChange">
       <!-- 我负责的 -->
-      <swiper-item>
+      <swiper-item class="todo__pager-item">
         <scroll-view
+          id="todo-scroll-mine"
           class="todo__scroll"
           direction="vertical"
           :show-scrollbar="false"
@@ -71,7 +72,8 @@
           @refresherrestore="onMineRefreshEnd"
           @refresherabort="onMineRefreshEnd"
           :lower-threshold="LIST_PREFETCH_PX"
-          @scrolltolower="loadMoreMine"
+          @scroll="onTodoScroll(0, $event)"
+          @scrolltolower="onTodoScrollLower(0)"
         >
           <view v-if="mineLoaded && mineItems.length == 0" class="todo__empty">
             <text class="todo__empty-text">{{ t("Mobile.Discover.todoEmpty") }}</text>
@@ -119,8 +121,9 @@
         </scroll-view>
       </swiper-item>
       <!-- 我创建的 -->
-      <swiper-item>
+      <swiper-item class="todo__pager-item">
         <scroll-view
+          id="todo-scroll-created"
           class="todo__scroll"
           direction="vertical"
           :show-scrollbar="false"
@@ -130,7 +133,8 @@
           @refresherrestore="onCreatedRefreshEnd"
           @refresherabort="onCreatedRefreshEnd"
           :lower-threshold="LIST_PREFETCH_PX"
-          @scrolltolower="loadMoreCreated"
+          @scroll="onTodoScroll(1, $event)"
+          @scrolltolower="onTodoScrollLower(1)"
         >
           <view v-if="createdLoaded && createdItems.length == 0" class="todo__empty">
             <text class="todo__empty-text">{{ t("Mobile.Discover.todoEmpty") }}</text>
@@ -178,8 +182,9 @@
         </scroll-view>
       </swiper-item>
       <!-- 群待办：未完成。list-by-group，状态 ACTIVE -->
-      <swiper-item v-if="groupMode">
+      <swiper-item v-if="groupMode" class="todo__pager-item">
         <scroll-view
+          id="todo-scroll-open"
           class="todo__scroll"
           direction="vertical"
           :show-scrollbar="false"
@@ -189,7 +194,8 @@
           @refresherrestore="onOpenRefreshEnd"
           @refresherabort="onOpenRefreshEnd"
           :lower-threshold="LIST_PREFETCH_PX"
-          @scrolltolower="loadMoreOpen"
+          @scroll="onTodoScroll(2, $event)"
+          @scrolltolower="onTodoScrollLower(2)"
         >
           <view v-if="openLoaded && openItems.length == 0" class="todo__empty">
             <text class="todo__empty-text">{{ t("Mobile.Discover.todoEmpty") }}</text>
@@ -230,8 +236,9 @@
         </scroll-view>
       </swiper-item>
       <!-- 群待办：已完成。list-by-group，状态 COMPLETED -->
-      <swiper-item v-if="groupMode">
+      <swiper-item v-if="groupMode" class="todo__pager-item">
         <scroll-view
+          id="todo-scroll-done"
           class="todo__scroll"
           direction="vertical"
           :show-scrollbar="false"
@@ -241,7 +248,8 @@
           @refresherrestore="onDoneRefreshEnd"
           @refresherabort="onDoneRefreshEnd"
           :lower-threshold="LIST_PREFETCH_PX"
-          @scrolltolower="loadMoreDone"
+          @scroll="onTodoScroll(3, $event)"
+          @scrolltolower="onTodoScrollLower(3)"
         >
           <view v-if="doneLoaded && doneItems.length == 0" class="todo__empty">
             <text class="todo__empty-text">{{ t("Mobile.Discover.todoEmpty") }}</text>
@@ -1207,6 +1215,103 @@
     doneLoadingMore.value = false;
   }
 
+  /** 各列表滚动视口高度 / 最新滚动内容高度与偏移（@scroll 兜底判断是否接近底部）。 */
+  let todoScrollViewports: number[] = [0, 0, 0, 0];
+  let todoScrollHeights: number[] = [0, 0, 0, 0];
+  let todoScrollTops: number[] = [0, 0, 0, 0];
+  let todoScrollQuerying: boolean[] = [false, false, false, false];
+
+  /** 触发指定列表的触底加载（仅当前可见页生效，加载中的重复调用由各 loadMore 自行拦截）。 */
+  function triggerTodoLoadMore(pane: number): void {
+    if (pane != pageIndex.value) {
+      return;
+    }
+    if (pane == 0) {
+      void loadMoreMine();
+    } else if (pane == 1) {
+      void loadMoreCreated();
+    } else if (pane == 2) {
+      void loadMoreOpen();
+    } else if (pane == 3) {
+      void loadMoreDone();
+    }
+  }
+
+  /** scroll-view 原生触底事件入口（仅当前页生效，避免隐藏页补发）。 */
+  function onTodoScrollLower(pane: number): void {
+    triggerTodoLoadMore(pane);
+  }
+
+  /** 按已记录的滚动位置判断是否接近底部；满足阈值时补发一次加载更多。 */
+  function checkTodoScrollBottom(pane: number): void {
+    const viewport = todoScrollViewports[pane];
+    const scrollHeight = todoScrollHeights[pane];
+    const scrollTop = todoScrollTops[pane];
+    if (viewport <= 0 || scrollHeight <= 0) {
+      return;
+    }
+    if (scrollHeight - scrollTop - viewport > LIST_PREFETCH_PX) {
+      return;
+    }
+    triggerTodoLoadMore(pane);
+  }
+
+  /** 首次滚动时量一次列表视口高度，量完后按本次记录的滚动位置判断是否补发加载更多。 */
+  function measureTodoScrollViewport(pane: number): void {
+    if (pageInstance == null || pageInstance.proxy == null || todoScrollQuerying[pane]) {
+      return;
+    }
+    todoScrollQuerying[pane] = true;
+    let selector = "#todo-scroll-mine";
+    if (pane == 1) {
+      selector = "#todo-scroll-created";
+    } else if (pane == 2) {
+      selector = "#todo-scroll-open";
+    } else if (pane == 3) {
+      selector = "#todo-scroll-done";
+    }
+    uni.createSelectorQuery()
+      .in(pageInstance.proxy)
+      .select(selector)
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        todoScrollQuerying[pane] = false;
+        if (results.length == 0 || results[0] == null) {
+          return;
+        }
+        const rect = results[0] as NodeInfo;
+        const height = rect.height != null ? parseFloat(`${rect.height}`) : 0;
+        if (isNaN(height) || height <= 0) {
+          return;
+        }
+        todoScrollViewports[pane] = height;
+        checkTodoScrollBottom(pane);
+      });
+  }
+
+  /**
+   * Android 原生 scroll-view 触底事件可能漏发（列表追加后位置已在底部时不再次越过阈值），
+   * 用滚动事件按「内容高 - 滚动距 - 视口高」补一次触底判断，兜底加载下一页。
+   */
+  function onTodoScroll(pane: number, eventValue: Any): void {
+    if (pane != pageIndex.value) {
+      return;
+    }
+    const e = eventValue as UniScrollEvent;
+    if (e.detail == null) {
+      return;
+    }
+    const scrollTop = e.detail.scrollTop != null ? e.detail.scrollTop : 0;
+    const scrollHeight = e.detail.scrollHeight != null ? e.detail.scrollHeight : 0;
+    todoScrollTops[pane] = Math.max(0, scrollTop);
+    todoScrollHeights[pane] = Math.max(0, scrollHeight);
+    if (todoScrollViewports[pane] <= 0) {
+      measureTodoScrollViewport(pane);
+      return;
+    }
+    checkTodoScrollBottom(pane);
+  }
+
   /** 只拉指定一页。0 我要办的 / 1 我分配的 / 2 群未完成 / 3 群已完成（四个列表均为分页接口）。force 用于下拉刷新和新建成功。 */
   async function loadTab(index: number, force: boolean): Promise<void> {
     if (index == 0) {
@@ -1915,8 +2020,16 @@
     height: 0;
   }
 
-  .todo__scroll {
+  /* swiper-item 显式撑满，滚动区高度链在 Android 才稳定 */
+  .todo__pager-item {
+    width: 100%;
     height: 100%;
+  }
+
+  .todo__scroll {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
   }
 
   .todo__empty {

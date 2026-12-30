@@ -646,3 +646,130 @@ it.each([true, false])("iOS 触顶等旧窗口提交后再插入，等待时离�
   if (!hidden) preserve.mock.calls[0][2]("stable");
   expect(t.historyLock.value).toBe(false);
 });
+
+it.each(["正常布局", "范围截断", "已切走", "旧帧读数", "布局前继续滑动", "排版后拖动", "图片增高并拖动", "反向拖动", "上方缩短"])("鸿蒙前插 80 条，第二个手势和旧滚动回调不能把 #0447 换成 #0367（%s）", mode => {
+  const layout: (() => void)[] = [], rendered: (() => void)[] = [], timers: (() => void)[] = [];
+  // 旧树还显示最后一次滑动前的位置，原生在本轮提交时已经到顶。
+  let nativeOffset = mode === "布局前继续滑动" ? 80 : 0;
+  const scrollTo = vi.fn();
+  const body = {
+    getBoundingClientRect: () => ({ top: 100, height: 640 }), scroller: { scrollTo, currentOffset: () => ({ yOffset: nativeOffset }) },
+    page: { document: {
+      requestRenderQueue: (fn: () => void) => layout.push(fn),
+      waitNativeRender: (fn: () => void) => rendered.push(fn),
+    } },
+  };
+  let offset = mode === "旧帧读数" || mode === "布局前继续滑动" ? 80 : 0, addedHeight = 0;
+  const nodes = new Map<string, unknown>([
+    ["im-chat-body", body],
+    ["chat-window-origin", { getBoundingClientRect: () => ({ top: 142 - offset, height: 0 }) }],
+    ["content-msg-447", { getBoundingClientRect: () => ({ top: 142 + addedHeight - offset, height: 120 }) }],
+  ]);
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, preserveImPrependAnchor: () => null,
+    createListDiagnosticPerformance: () => ({ scroll: vi.fn(), observeWindowFlush: vi.fn() }),
+    nextTick: (fn: () => void) => fn(),
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => nodes.get(id) ?? null },
+  }, "APP-HARMONY");
+  const t = new Timeline({
+    session: { isChatActive: () => true, scheduleChatUiTimeout: (fn: () => void) => timers.push(fn) },
+    presentation: { dividerTimeOf: () => "" }, gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+  });
+  t.chatRowsOrigin = 42;
+  t.chatViewport = 640;
+  t.listSettled.value = t.chatScrolling.value = t.entryUserTouched = true;
+  t.loadingOlder.value = true;
+  t.entryFollowLatest = false;
+  const rows = Array.from({ length: 100 }, (_, i) => Object.assign(new ImMsgRow(), { msgId: String(i + 367), seq: i + 367 }));
+  t.messages.value = rows.slice(80);
+  const after = t.engagePrependAnchor("msg-447");
+  t.messages.value = rows;
+  rows.forEach(row => t.chatMeasuredHeights.set(row.msgId, 120));
+  t.putChatAnchorInWindow("msg-447");
+  after();
+  t.loadingOlder.value = false;
+  // 下一次触摸先于上一帧布局，原生还在旧页的顶部。
+  t.shouldPullHistoryFromTop();
+  t.handleChatScroll({ detail: { scrollTop: 0, deltaY: 0 } });
+  t.updateChatWindow();
+  expect(t.isChatRowDetailed("447")).toBe(true);
+  expect(t.isChatRowDetailed("367")).toBe(false);
+  expect(scrollTo).not.toHaveBeenCalled();
+  expect(t.resumeScrollTop.value).toBe(0);
+  if (mode == "已切走") t.releasePrependAnchor();
+  expect(layout).toHaveLength(1);
+  nativeOffset = 0;
+  layout[0]();
+  if (mode == "已切走") {
+    expect(scrollTo).not.toHaveBeenCalled();
+    return;
+  }
+  // #0367 的位置在原生定位之后、首个新布局回调之前又随手势移动。
+  // 原生比节点坐标多走的 52px 也必须保留。补偿只能包括行高变化。
+  const drag = mode === "排版后拖动" ? 385 : mode === "图片增高并拖动" ? 320 :
+    mode === "反向拖动" ? -60 : mode === "上方缩短" ? 110 : 0;
+  const change = mode === "图片增高并拖动" ? 43 : mode === "上方缩短" ? -38 : 0;
+  const projected = 80 * 120;
+  addedHeight = projected + change;
+  nativeOffset = mode === "范围截断" ? 5000 : projected - drag;
+  offset = nativeOffset + (mode === "图片增高并拖动" ? 52 : 0);
+  expect(scrollTo).toHaveBeenCalledWith({ xOffset: 0, yOffset: projected, animation: false });
+  rendered.forEach(fn => fn());
+  const adjusted = mode === "范围截断" || change !== 0;
+  expect(scrollTo).toHaveBeenCalledTimes(adjusted ? 2 : 1);
+  const expected = addedHeight - drag;
+  if (adjusted) expect(scrollTo).toHaveBeenLastCalledWith({ xOffset: 0, yOffset: expected, animation: false });
+  nativeOffset = offset = expected;
+  timers.forEach(fn => fn());
+  expect(scrollTo).toHaveBeenCalledTimes(adjusted ? 2 : 1);
+  expect(t.resumeScrollTop.value).toBe(0);
+  expect(t.chatLastScrollTop).toBe(expected);
+  // 已经对齐，不再锁住新手势的换窗。
+  t.handleChatScroll({ detail: { scrollTop: offset - 3000, deltaY: 3000 } });
+  expect(t.isChatRowDetailed("422")).toBe(true);
+});
+
+it.each(["正常", "离页", "回调缺失"])("鸿蒙预取命中先等旧页排版，再按当前正文前插（%s）", async mode => {
+  const { timeline: t, session, preserve } = fixture("APP-HARMONY", older);
+  const callbacks: (() => void)[] = [];
+  const body = {
+    getAttribute: () => "im-chat-body", getBoundingClientRect: () => ({ top: 0, height: 640 }),
+    page: { document: { waitNativeRender: (fn: () => void) => callbacks.push(fn) } },
+    children: [],
+  };
+  t.chatListElement = { isConnected: true, children: [], parentElement: body };
+  t.listSettled.value = t.entryUserTouched = t.chatScrolling.value = true;
+  const pending = t.handleLoadOlder();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(t.messages.value.map(row => row.msgId)).toEqual(["10"]);
+  expect(callbacks).toHaveLength(1);
+  if (mode == "离页") {
+    t.suspendHistoryForHide();
+    session.pageVisible = false;
+  }
+  if (mode == "回调缺失") await vi.advanceTimersByTimeAsync(150);
+  else callbacks[0]();
+  await pending;
+  expect(t.messages.value.map(row => row.msgId)).toEqual(mode == "离页" ? ["10"] : ["9", "10"]);
+  expect(preserve).toHaveBeenCalledTimes(mode == "离页" ? 0 : 1);
+  expect(t.loadingOlder.value).toBe(false);
+});
+
+it("iOS 滚到第一条消息时扣除顶部临时留白，反向和已消费的手势不再触发翻页", () => {
+  const { timeline: t } = fixture("APP-IOS");
+  t.listSettled.value = true;
+  t.chatRowsOrigin = 66;
+  t.iosTopSlack.value = 143;
+  t.chatLastScrollTop = 260;
+  t.prefetchOlderHistory = vi.fn();
+  const load = vi.spyOn(t, "loadOlderPage").mockResolvedValue(undefined);
+  expect(t.shouldPullHistoryFromTop()).toBe(false);
+  t.handleChatScroll({ detail: { scrollTop: 262, deltaY: 2 } });
+  expect(load).not.toHaveBeenCalled();
+  t.handleChatScroll({ detail: { scrollTop: 209, deltaY: -53 } });
+  expect(load).toHaveBeenCalledOnce();
+  t.handleChatScroll({ detail: { scrollTop: 206, deltaY: -3 } });
+  expect(load).toHaveBeenCalledOnce();
+  expect(t.shouldPullHistoryFromTop()).toBe(true);
+});

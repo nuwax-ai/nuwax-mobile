@@ -21,11 +21,14 @@ function fixture(platform: string) {
   function boot() {
     const getApiBaseUrl = () => base;
     const imageWidthVariant = loadUtsClass("utils/im/imageWidthVariant.uts", "imageWidthVariant", { getApiBaseUrl }, platform);
+    let revision = 0;
     const cache = {
       getImSessionStamp: () => "epoch|" + session, getApiBaseUrl, localMediaResourceKey, imageWidthVariant, IMAGE_AVATAR_WIDTH: 192,
       isBundledStaticPath: (url: string) => url.startsWith("/static/"), resolveBundledStaticUrl: (url: string) => url,
       peekSavedAvatar: (url: string) => files.get(localMediaResourceKey(url, base)) ?? "",
-      getLocalMediaCacheRevision: () => 0, resolveDisplayImageUrl: download,
+      getLocalMediaCacheRevision: () => revision, resolveDisplayImageUrl: download,
+      ensureMediaCacheIdentity: async () => {},
+      invalidateLocalMediaFile: (request: string) => { revision++; files.delete(localMediaResourceKey(request, base)); },
       isRemoteSvgUrl: (url: string) => url.split("?")[0].endsWith(".svg"), isAuthProtectedFileUrl: () => false,
       resolveAuthProtectedFileFetchUrl: (url: string) => base + url,
     };
@@ -151,4 +154,116 @@ it("换图后不再使用已删除的头像，内置头像重启后直接展示"
   expect(f.boot()(fallback).currentAvatar.value).toBe(asset);
   f.login("");
   expect(f.boot()(fallback).currentAvatar.value).toBe("");
+});
+
+it.each(platforms)("%s 保存后新图还在下载，立即返回我的仍展示所选图片，临时路径不落盘", async platform => {
+  const f = fixture(platform);
+  const open = f.boot();
+  const mine = open(fallback);
+  const account = open(fallback);
+  f.apiUserInfo.mockResolvedValue(f.user("/api/f/s3/old.png"));
+  await mine.fetchUserInfo();
+  await account.fetchUserInfo();
+  f.download.mockRejectedValueOnce(new Error("cdn not ready"));
+  const saving = account.handleAvatarUpdated("/api/f/s3/new.png", "/tmp/selected.jpg");
+  expect(account.currentAvatar.value).toBe("/tmp/selected.jpg");
+  mine.restoreProfile();
+  expect(mine.currentAvatar.value).toBe("/tmp/selected.jpg");
+  await saving;
+  expect(account.currentAvatar.value).toBe("/tmp/selected.jpg");
+  expect(JSON.stringify([...f.store])).not.toContain("/tmp/");
+  f.login("session-b");
+  mine.restoreProfile();
+  expect(mine.currentAvatar.value).toBe("");
+});
+
+it.each(platforms)("%s 换图后新发的资料请求仍返回旧图时，不回滚新头像，也不挡后续跨端更新", async platform => {
+  const f = fixture(platform);
+  const open = f.boot();
+  const account = open(fallback);
+  const old = "/api/f/s3/old.jpg";
+  const next = "/api/f/s3/new.jpg";
+  f.apiUserInfo.mockResolvedValueOnce(f.user(old));
+  await account.fetchUserInfo();
+  await account.handleAvatarUpdated(next, "/tmp/new.jpg");
+  // 其他页面的资料请求也可能在换图之后才把旧地址写回进程内的本人资料。
+  f.prime(old);
+  const mine = open(fallback);
+  expect(mine.currentAvatar.value).toBe("/data/avatar-1");
+  f.apiUserInfo.mockResolvedValueOnce({ ...f.user(old + "?ak=renewed"), nickName: "updated" });
+  await mine.fetchUserInfo();
+  expect(mine.currentAvatar.value).toBe("/data/avatar-1");
+  expect(mine.userInfo.value.nickName).toBe("updated");
+  expect(mine.userInfo.value.avatar).toBe(next);
+  expect(f.boot()(fallback).currentAvatar.value).toBe("/data/avatar-1");
+  f.apiUserInfo.mockResolvedValueOnce(f.user(next + "?ak=confirmed"));
+  await mine.fetchUserInfo();
+  f.apiUserInfo.mockResolvedValueOnce(f.user(old));
+  await mine.fetchUserInfo();
+  expect(mine.currentAvatar.value).toBe("/data/avatar-0");
+});
+
+it("显式换图返回同一个资源键时，只刷新该头像，普通重进继续复用", async () => {
+  const f = fixture("APP-ANDROID");
+  const url = "/api/user/avatar/current";
+  f.prime(url);
+  f.files.set(url, "/data/previous.png");
+  f.files.set("/api/f/s3/someone.png?w=192", "/data/someone.png");
+  f.apiUserInfo.mockResolvedValue(f.user(url));
+  const page = f.boot()(fallback);
+  await page.fetchUserInfo();
+  expect(f.download).not.toHaveBeenCalled();
+  await page.handleAvatarUpdated(url + "?ak=refresh", "/tmp/mine.png");
+  expect(page.currentAvatar.value).not.toBe("/data/previous.png");
+  await page.fetchUserInfo();
+  expect(f.download).toHaveBeenCalledTimes(1);
+  expect(f.files.get("/api/f/s3/someone.png?w=192")).toBe("/data/someone.png");
+  expect(f.boot()(fallback).currentAvatar.value).toBe(page.currentAvatar.value);
+});
+
+it("连续换两次，第一次的图片和换图前的资料都不能覆盖最后一次保存", async () => {
+  const f = fixture("APP-HARMONY");
+  const open = f.boot();
+  const account = open(fallback);
+  f.apiUserInfo.mockResolvedValue(f.user("/api/f/s3/original.png"));
+  await account.fetchUserInfo();
+  let finish!: (path: string) => void;
+  f.download.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const first = account.handleAvatarUpdated("/api/f/s3/first.png", "/tmp/first.png");
+  await account.handleAvatarUpdated("/api/f/s3/second.png", "/tmp/second.png");
+  finish("/data/first.png");
+  await first;
+  expect(account.currentAvatar.value).toBe("/data/avatar-1");
+  const mine = open(fallback);
+  await mine.fetchUserInfo();
+  expect(mine.currentAvatar.value).toBe("/data/avatar-1");
+  expect(f.boot()(fallback).currentAvatar.value).toBe("/data/avatar-1");
+});
+
+it("服务端已确认但新头像暂不可读时，继续使用已保存的本地预览", async () => {
+  const f = fixture("APP-IOS");
+  const open = f.boot();
+  const raw = "/api/f/s3/new.png";
+  f.download.mockRejectedValueOnce(new Error("cdn not ready"));
+  await open(fallback).handleAvatarUpdated(raw, "/tmp/selected.jpg");
+  const mine = open(fallback);
+  f.apiUserInfo.mockResolvedValue(f.user(raw));
+  await mine.fetchUserInfo();
+  expect(mine.currentAvatar.value).toBe("/tmp/selected.jpg");
+  expect(f.boot()(fallback).currentAvatar.value).toBe("");
+});
+
+it("短暂保护期结束后允许服务端重新使用旧头像", async () => {
+  const f = fixture("APP-ANDROID");
+  const page = f.boot()(fallback);
+  f.apiUserInfo.mockResolvedValue(f.user("/api/f/s3/old.png"));
+  await page.fetchUserInfo();
+  await page.handleAvatarUpdated("/api/f/s3/new.png", "/tmp/new.png");
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+  try {
+    await page.fetchUserInfo();
+    expect(page.currentAvatar.value).toBe("/data/avatar-0");
+  } finally {
+    now.mockRestore();
+  }
 });

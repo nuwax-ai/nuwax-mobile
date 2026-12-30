@@ -4,15 +4,16 @@ import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import { UserInfo } from "@/types/interfaces/login";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
-import { resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+import { imageWidthVariant, IMAGE_AVATAR_WIDTH } from "@/utils/im/imageWidthVariant";
+import { cachedImAvatar, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
 // #ifdef APP
 import { getApiBaseUrl } from "@/constants/config";
 import { getPersistentAuthSessionId } from "@/utils/authSessionIdentity";
 import { readStorageString } from "@/utils/readStorageString";
 import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
-import { peekSavedAvatar } from "@/utils/im/localMediaCache";
-import { imageWidthVariant, IMAGE_AVATAR_WIDTH } from "@/utils/im/imageWidthVariant";
+import { ensureMediaCacheIdentity } from "@/utils/im/mediaCacheIdentity";
+import { invalidateLocalMediaFile, peekSavedAvatar } from "@/utils/im/localMediaCache";
 
 // 只保存本人头像的资源键。文件、有效性与账号隔离仍由消息列表的头像索引负责。
 const MY_AVATAR_KEY = "IM_MY_AVATAR_V1";
@@ -46,15 +47,15 @@ function rememberAvatar(raw: string): void {
 // #endif
 
 /** 首帧只读本地，不能把去掉签名的索引键当成图片下载地址。 */
-function localAvatar(): string {
+function localAvatar(updated: string): string {
   // #ifdef APP
   const owner = avatarOwner();
   if (owner.length == 0) return "";
   const info = getCachedMyInfo();
-  let raw = "";
-  if (info != null) {
-    raw = info.avatar;
-  } else {
+  // 其他页面在上传前发出的资料请求也可能迟到，短期内以保存结果为准。
+  let raw = updated;
+  if (raw.length == 0 && info != null) raw = info.avatar;
+  if (raw.length == 0 && info == null) {
     const saved = readStorageString(MY_AVATAR_KEY);
     if (!saved.startsWith(owner)) return "";
     raw = saved.substring(owner.length);
@@ -84,15 +85,47 @@ export type MyProfile = {
   restoreProfile: () => void;
   clearProfile: () => void;
   fetchUserInfo: () => Promise<void>;
-  handleAvatarUpdated: (avatar: string) => Promise<void>;
+  handleAvatarUpdated: (avatar: string, preview: string) => Promise<void>;
 };
 
 // 两个页面可能同时在栈内。换图成功后，不接受上传前发出的旧资料请求。
 let uploadRevision = 0;
 
+// 保存接口成功后，读接口可能短时间仍返回上一个头像。只拦截已知旧值，
+// 一旦读到新值或其他端再次修改，就恢复使用服务端资料。
+const AVATAR_SYNC_WINDOW_MS = 30000;
+class AvatarChange {
+  session: string = "";
+  previous: string[] = [];
+  raw: string = "";
+  preview: string = "";
+  until: number = 0;
+}
+let change: AvatarChange | null = null;
+
+function recentChange(): AvatarChange | null {
+  const latest = change;
+  if (latest != null && (latest.session != getImSessionStamp() || Date.now() >= latest.until)) change = null;
+  return change;
+}
+
+function changeKey(raw: string): string {
+  // #ifdef APP
+  const key = avatarResource(imageWidthVariant(raw, IMAGE_AVATAR_WIDTH));
+  if (key.length > 0) return key;
+  // #endif
+  return raw;
+}
+
+function initialAvatar(): string {
+  const latest = recentChange();
+  if (latest != null && latest.preview.length > 0) return latest.preview;
+  return localAvatar(latest != null ? latest.raw : "");
+}
+
 export function useMyProfile(defaultAvatar: string): MyProfile {
   const userInfo = ref<UserInfo | null>(null);
-  const currentAvatar = ref<string>(localAvatar());
+  const currentAvatar = ref<string>(initialAvatar());
   let session = getImSessionStamp();
   let revision = 0;
 
@@ -105,31 +138,68 @@ export function useMyProfile(defaultAvatar: string): MyProfile {
 
   function restoreProfile(): void {
     if (session != getImSessionStamp()) clearProfile();
-    const local = localAvatar();
+    const local = initialAvatar();
     if (local.length > 0) currentAvatar.value = local;
   }
 
-  async function applyAvatar(raw: string): Promise<void> {
+  async function applyAvatar(raw: string, saved: boolean): Promise<void> {
     const seq = ++revision;
     const upload = uploadRevision;
     // #ifdef APP
+    // 仅显式换图可能替换原文件或与旧图下载重叠。普通资料刷新（含换签）仍复用。
+    const pending = change;
+    if (saved && (cachedImAvatar(raw).length > 0 ||
+        (pending != null && pending.previous.includes(changeKey(raw))))) {
+      if (getCachedMyInfo() == null) await ensureMediaCacheIdentity();
+      if (seq != revision || upload != uploadRevision || session != getImSessionStamp()) return;
+      if (getCachedMyInfo() == null) return;
+      invalidateLocalMediaFile(imageWidthVariant(raw, IMAGE_AVATAR_WIDTH));
+    }
     rememberAvatar(raw);
     // #endif
     if (raw.length == 0) {
       currentAvatar.value = defaultAvatar;
       return;
     }
-    const resolved = await resolveImAvatarDisplay(raw, 120);
+    const resolved = await resolveImAvatarDisplay(raw, 120, IMAGE_AVATAR_WIDTH, saved);
     if (seq != revision || upload != uploadRevision || session != getImSessionStamp()) return;
+    const latest = recentChange();
+    if (latest != null && changeKey(raw) == changeKey(latest.raw)) {
+      if (resolved.length == 0 && latest.preview.length > 0) {
+        currentAvatar.value = latest.preview;
+        return;
+      }
+      if (resolved.length > 0) latest.preview = "";
+    }
     currentAvatar.value = resolved.length > 0 ? resolved : defaultAvatar;
   }
 
-  async function handleAvatarUpdated(avatar: string): Promise<void> {
+  async function handleAvatarUpdated(avatar: string, preview: string = ""): Promise<void> {
     if (session != getImSessionStamp()) return;
     uploadRevision++;
     const info = userInfo.value;
+    const latest = new AvatarChange();
+    latest.session = session;
+    const prior = recentChange();
+    if (prior != null) {
+      latest.previous = prior.previous.slice();
+      latest.previous.push(changeKey(prior.raw));
+    } else if (info != null) {
+      latest.previous.push(changeKey(info.avatar));
+    }
+    // #ifdef APP
+    if (prior == null && info == null) {
+      const cached = getCachedMyInfo();
+      if (cached != null) latest.previous.push(changeKey(cached.avatar));
+    }
+    // #endif
+    latest.raw = avatar;
+    latest.preview = preview;
+    latest.until = Date.now() + AVATAR_SYNC_WINDOW_MS;
+    change = latest;
     if (info != null) info.avatar = avatar;
-    await applyAvatar(avatar);
+    if (preview.length > 0) currentAvatar.value = preview;
+    await applyAvatar(avatar, true);
   }
 
   async function fetchUserInfo(): Promise<void> {
@@ -142,8 +212,19 @@ export function useMyProfile(defaultAvatar: string): MyProfile {
       if (res == null || apiResCode(res) != SUCCESS_CODE) return;
       const info = readUserInfo(apiResData<any>(res));
       if (info == null) return;
+      const latest = recentChange();
+      if (latest != null) {
+        const key = changeKey(info.avatar);
+        if (key == changeKey(latest.raw)) {
+          latest.previous = [];
+        } else if (latest.previous.includes(key)) {
+          info.avatar = latest.raw;
+        } else {
+          change = null;
+        }
+      }
       userInfo.value = info;
-      await applyAvatar(info.avatar);
+      await applyAvatar(info.avatar, false);
     } catch (_error) { /* 资料刷新失败时保留当前账号已展示的头像。 */ }
   }
 

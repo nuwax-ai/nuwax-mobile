@@ -427,3 +427,39 @@ it("iOS 长文尾部和下一条消息都可见时，停稳不收缩行距，换
   t.retainChatWindow(t.chatRenderWindow.value, true);
   expect(t.chatRows.value.entries[0].spacerStyle.minHeight).toBeUndefined();
 });
+
+it("iOS 前插完成时 scrollTop 仍为旧页顶，按屏内正文所在的窗口接续滚动", () => {
+  const body = { scrollTop: 0, getBoundingClientRect: () => ({ top: 100, height: 640 }) };
+  let top = 100 - 24000;
+  const origin = { getBoundingClientRect: () => ({ top }) };
+  const uni = { ...chatTimelineImports.uni, getElementById: (id: string) =>
+    id === "im-chat-body" ? body : id === "chat-window-origin" ? origin : null };
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({ scroll: vi.fn() }), uni,
+  }, "APP-IOS");
+  const t = new Timeline({ session: { isChatActive: () => true } });
+  t.chatRowsOrigin = 32;
+  t.chatViewport = 640;
+  t.historyLock.value = true;
+  t.chatWindowAnchor = "msg-367";
+  t.chatRenderWindow.value = { start: 76, end: 85 };
+  t.chatRowOffsets.replace(Array(360).fill(300));
+  t.readingResumeAt = Date.now() + 1000;
+  t.chatLastScrollTop = 23998;
+  t.updateChatWindow = vi.fn();
+  t.releaseHistoryLock("stable");
+  expect(t.chatLastScrollTop).toBe(24032);
+  expect(body.scrollTop).toBe(0);
+  t.handleChatScroll({ detail: { scrollTop: 0 } });
+  expect(t.chatLastScrollTop).toBe(24032);
+  expect(t.chatScrolling.value).toBe(false);
+  // 真实位置已经随手势回到顶部，同样的回调必须生效。
+  top = 132;
+  t.listSettled.value = true;
+  t.scheduleJumpLatestCheck = vi.fn();
+  t.reportReadAuto = vi.fn();
+  t.chatScrolling.value = true;
+  t.chatScrollIdleTimer = 1;
+  t.handleChatScroll({ detail: { scrollTop: 0 } });
+  expect(t.chatLastScrollTop).toBe(0);
+});

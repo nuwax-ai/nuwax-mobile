@@ -77,15 +77,18 @@ it.each(platforms)("%s 首次打开复用聊天已加载的头像，切服务、
   f.prime(avatar);
   f.files.set(avatar + "?w=192", "/data/local.svg");
   const page = f.boot()(fallback);
+  const owner = page.avatarEpoch.value;
   expect(page.currentAvatar.value).toBe("/data/local.svg");
   f.apiUserInfo.mockResolvedValueOnce(f.user(avatar));
   await page.fetchUserInfo();
+  expect(page.avatarEpoch.value).toBe(owner);
   f.login("session-a");
   f.origin("https://other.test");
   expect(f.boot()(fallback).currentAvatar.value).toBe("");
   f.origin("https://app.test");
   f.login("session-b");
   page.restoreProfile();
+  expect(page.avatarEpoch.value).not.toBe(owner);
   expect(page.currentAvatar.value).toBe("");
   expect(page.userInfo.value).toBeNull();
   expect(f.boot()(fallback).currentAvatar.value).toBe("");
@@ -103,7 +106,7 @@ it("成功换图后，返回我的页不会被另一个页面的旧资料回包�
   let finish!: (value: unknown) => void;
   f.apiUserInfo.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
   const pending = mine.fetchUserInfo();
-  await account.handleAvatarUpdated("/api/f/s3/new.png");
+  await account.handleAvatarUpdated("/api/f/s3/new.png", "");
   finish(f.user("/api/f/s3/old.png"));
   await pending;
   mine.restoreProfile();
@@ -121,15 +124,15 @@ it("换号后丢弃旧会话下载结果，不持久化外站或含未知签名�
   const page = f.boot()(fallback);
   let finish!: (value: string) => void;
   f.download.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-  const pending = page.handleAvatarUpdated("/api/f/s3/old.png");
+  const pending = page.handleAvatarUpdated("/api/f/s3/old.png", "");
   f.login("session-b");
   page.restoreProfile();
   finish("/data/old.png");
   await pending;
   expect(page.currentAvatar.value).toBe("");
   expect(f.boot()(fallback).currentAvatar.value).toBe("");
-  await page.handleAvatarUpdated("https://other.test/api/f/s3/x.png?ak=secret");
-  await page.handleAvatarUpdated("/api/f/s3/x.png?token=secret");
+  await page.handleAvatarUpdated("https://other.test/api/f/s3/x.png?ak=secret", "");
+  await page.handleAvatarUpdated("/api/f/s3/x.png?token=secret", "");
   expect(JSON.stringify([...f.store])).not.toMatch(/secret|other.test|x.png/);
 });
 
@@ -148,9 +151,9 @@ it("切换账号时丢弃进行中的资料请求，不用旧头像刷新新账�
 it("换图后不再使用已删除的头像，内置头像重启后直接展示", async () => {
   const f = fixture("APP-HARMONY");
   const page = f.boot()(fallback);
-  await page.handleAvatarUpdated("/api/f/s3/old.png");
+  await page.handleAvatarUpdated("/api/f/s3/old.png", "");
   const asset = "/static/images/bot-avatars/mine.svg";
-  await page.handleAvatarUpdated(asset);
+  await page.handleAvatarUpdated(asset, "");
   expect(f.boot()(fallback).currentAvatar.value).toBe(asset);
   f.login("");
   expect(f.boot()(fallback).currentAvatar.value).toBe("");
@@ -175,6 +178,33 @@ it.each(platforms)("%s 保存后新图还在下载，立即返回我的仍展示
   f.login("session-b");
   mine.restoreProfile();
   expect(mine.currentAvatar.value).toBe("");
+});
+
+it.each(platforms)("%s 换头像从原图到预览再到缓存文件，每次解码完成前保留已显示的图片", async platform => {
+  const f = fixture(platform);
+  const account = f.boot()(fallback);
+  const State = loadUtsClass("utils/im/bufferedAvatar.uts", "BufferedAvatarState", {}, platform);
+  const images = new State();
+  const owner = account.avatarEpoch.value;
+  function render() {
+    expect(account.avatarEpoch.value).toBe(owner);
+    const src = account.currentAvatar.value;
+    images.update(src, src, false);
+    return images.layers[images.layers.length - 1].id;
+  }
+  f.apiUserInfo.mockResolvedValueOnce(f.user("/api/f/s3/old.png"));
+  await account.fetchUserInfo();
+  images.imageLoaded(render());
+  const saving = account.handleAvatarUpdated("/api/f/s3/new.png", "/tmp/new.jpg");
+  const preview = render();
+  expect(images.layers[0]).toMatchObject({ loaded: true, url: "/data/avatar-0" });
+  images.imageLoaded(preview);
+  await saving;
+  const saved = render();
+  expect(images.layers[0]).toMatchObject({ loaded: true, url: "/tmp/new.jpg" });
+  images.imageLoaded(saved);
+  expect(images.layers).toHaveLength(1);
+  expect(images.layers[0]).toMatchObject({ loaded: true, url: "/data/avatar-1" });
 });
 
 it.each(platforms)("%s 换图后新发的资料请求仍返回旧图时，不回滚新头像，也不挡后续跨端更新", async platform => {

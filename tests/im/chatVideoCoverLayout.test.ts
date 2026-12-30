@@ -106,6 +106,37 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("updates a new video's unknow
   expect(videoBoxStyle(row.videoAspect, false)).toEqual({ width: "200px", height: "112.5px" });
 });
 
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps a history video's measured box through late portrait metadata and recycling on %s", async platform => {
+  const { media, row, read, cached, remember, peek, scrolling } = cachedVideo(platform);
+  const timeline = media.view.timeline;
+  row.msgId = "reading";
+  timeline.entryUserTouched = true;
+  timeline.entryFollowLatest = false;
+  timeline.keepVisibleVideoTop = vi.fn();
+  media.restoreCachedChatWindowRow(row);
+  const box = videoBoxStyle(row.videoAspect, false);
+  media.refreshVideoCovers();
+  await flushPromises();
+  read.mock.calls[0][0].success({ width: 180, height: 320 });
+  await flushPromises();
+  expect([row.videoCoverUrl, row.videoDuration]).toEqual([cached, 12.5]);
+  expect(remember).toHaveBeenCalledWith(row.videoUrl, "g", cached, 9 / 16, 12.5);
+  expect(videoBoxStyle(row.videoAspect, false)).toEqual(box);
+  expect(timeline.keepVisibleVideoTop).not.toHaveBeenCalled();
+  peek.mockReturnValue(9 / 16);
+  media.releaseChatWindowRow(row);
+  scrolling.value = true;
+  const remount = Object.assign(new ImMsgRow(), { msgId: row.msgId, videoUrl: row.videoUrl });
+  media.restoreCachedChatWindowRow(remount);
+  expect(videoBoxStyle(remount.videoAspect, false)).toEqual(box);
+  expect(remount.videoCoverUrl).toBe(cached);
+  const next = cachedVideo(platform, 12.5, true);
+  next.peek.mockReturnValue(9 / 16);
+  next.row.msgId = row.msgId;
+  next.media.restoreCachedChatWindowRow(next.row);
+  expect(videoBoxStyle(next.row.videoAspect, false).height).toBe("320px");
+});
+
 it("keeps the sender's established bubble size when the cached cover has a different ratio", async () => {
   const { media, row, read, cached } = cachedVideo("APP-ANDROID");
   row.videoLocalSource = "/cache/upload.mp4";

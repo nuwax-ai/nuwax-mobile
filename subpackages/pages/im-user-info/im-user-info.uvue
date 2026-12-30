@@ -27,11 +27,18 @@
         <back-chevron :size="20" color="#141416" />
       </view>
       <view class="ui-header__title-wrap">
-        <text class="ui-header__title">{{
-          isAgent ? t("Mobile.Message.buddyTabAgent") : t("Mobile.Mine.personalInfo")
-        }}</text>
+        <text class="ui-header__title">{{ headerTitle }}</text>
       </view>
-      <view class="ui-header__btn ui-header__btn--ghost" />
+      <!-- 四种个人助理/Bot 角色（云助理/本地助理/云Bot/本地Bot）：右上角出设置入口 -->
+      <view
+        v-if="showRoleSettings"
+        class="ui-header__btn"
+        hover-class="ui-header__btn--active"
+        @click="handleRoleSettings"
+      >
+        <svg-icon name="icon-settings" size="20" unit="px" color="#141416" />
+      </view>
+      <view v-else class="ui-header__btn ui-header__btn--ghost" />
     </view>
 
     <scroll-view class="ui-body" direction="vertical" :show-scrollbar="false">
@@ -236,6 +243,7 @@
   import { getCachedMyInfo } from "@/utils/im/myInfoCache";
   import { setCachedContactRemarks } from "@/utils/im/contactRemarkCache";
   import { readImConvCache, saveImContactsCache } from "@/utils/im/imListCache";
+  import { readCloudAssistantInfo } from "@/utils/im/cloudAssistant";
   import { refreshImUnreadBadge } from "@/utils/imUnreadBadge";
   import {
     apiImAddContact,
@@ -295,9 +303,22 @@
     }
   }
 
+  /** 四种个人助理/Bot 角色标签 → 标题文案 i18n key；其余（含 ChatBot/TaskAgent/空串）返回空串。 */
+  function roleTitleKey(tag: string): string {
+    if (tag == "CloudAssistant") return "Mobile.Message.tagCloudAssistant";
+    if (tag == "LocalAssistant") return "Mobile.Message.tagLocalAssistant";
+    if (tag == "CloudBot") return "Mobile.Message.tagCloudBot";
+    if (tag == "LocalBot") return "Mobile.Message.tagLocalBot";
+    return "";
+  }
+
   // ===== 入参（首帧数据源） =====
   let userId = "";
   let fromConvId = "";
+  /** 入口带来的对端身份标签（聊天页 session.peerTag）：首帧即可定角色标题。 */
+  let peerTagParam = "";
+  /** 会话侧解析出的平台智能体 ID（peerAgentId）：设置入口据此定位「我的 Bot」对应行。 */
+  let resolvedAgentId = 0;
   let nameParam = "";
   let avatarParam = "";
 
@@ -317,6 +338,16 @@
    *  gating（加联系人即时生效，im-add-buddy 智能体 tab 同口径）。入参 subject=agent
    *  先定形态，通讯录命中 subjectType!=1 也会置位（双信号取或）。 */
   const isAgent = ref<boolean>(false);
+  /** 对端身份标签（入口 peerTag / 通讯录 tag）：四种个人助理/Bot 角色据此显示各自名称与设置入口 */
+  const identityTag = ref<string>("");
+  /** 记录四角色标签：命中时同步算作智能体形态（简介行 / 通话文案 / 发消息门控与智能体一致）。 */
+  function applyRoleTag(tag: string): void {
+    if (roleTitleKey(tag).length == 0) {
+      return;
+    }
+    identityTag.value = tag;
+    isAgent.value = true;
+  }
   /** 智能体简介（AgentSearchItem.description；人无此概念，仅智能体形态渲染） */
   const description = ref<string>("");
   /** 联系人关系：""=非联系人（通讯录没查到） 1=互为联系人 2=对方申请待我确认 3=我已申请待对方同意 */
@@ -439,6 +470,15 @@
    */
   async function resolvePeer(): Promise<void> {
     let hit: UTSJSONObject | null = null;
+    // 云助理不在通讯录联系人里：本地缓存的个人助理 uid/id 命中即认 CloudAssistant 角色。
+    const cloudAssistant = readCloudAssistantInfo();
+    if (cloudAssistant != null && userId.length > 0) {
+      const cloudUid = cloudAssistant.uid;
+      const cloudId = cloudAssistant.id;
+      if ((cloudUid.length > 0 && cloudUid == userId) || (cloudId > 0 && `${cloudId}` == userId)) {
+        applyRoleTag("CloudAssistant");
+      }
+    }
     try {
       const res = await apiImContacts();
       if (apiResCode(res) == SUCCESS_CODE) {
@@ -487,6 +527,11 @@
       subjectType.value = readNumber(item, "subjectType", 1);
       if (subjectType.value != 1) {
         isAgent.value = true;
+      }
+      // 联系人行身份标签（同智联录胶囊口径）：四种个人助理/Bot 角色显示各自名称
+      const hitTag = readString(item, "tag");
+      if (hitTag.length > 0) {
+        applyRoleTag(hitTag);
       }
       remark.value = readString(item, "remark");
       const display = readString(item, "displayName");
@@ -545,6 +590,26 @@
     }
   }
 
+  /** 从会话行 / 会话详情补齐角色标签与平台智能体 ID（字段：peerTag、peerAgentId，旧版可能叫 agentId）。 */
+  function applyConvRoleInfo(obj: UTSJSONObject): void {
+    const tag = readString(obj, "peerTag");
+    if (tag.length > 0) {
+      applyRoleTag(tag);
+    }
+    if (resolvedAgentId <= 0) {
+      let raw = obj["peerAgentId"];
+      if (raw == null) {
+        raw = obj["agentId"];
+      }
+      if (raw != null) {
+        const parsed = parseInt(`${raw}`);
+        if (parsed == parsed && parsed > 0) {
+          resolvedAgentId = parsed;
+        }
+      }
+    }
+  }
+
   /** 头像点击：解析出展示地址后全屏预览（受保护头像走本地缓存/下载）。 */
   async function handleAvatarPreview(): Promise<void> {
     if (avatarRaw.value.length == 0) {
@@ -580,6 +645,7 @@
           peerConvId.value = readString(cachedRecords[i], "convId");
           dndFlag.value = readBool(cachedRecords[i], "dnd");
           topFlag.value = readBool(cachedRecords[i], "topFlag");
+          applyConvRoleInfo(cachedRecords[i]);
           break;
         }
       }
@@ -599,6 +665,7 @@
               peerConvId.value = fromConvId;
               dndFlag.value = readBool(dataObj, "dnd");
               topFlag.value = readBool(dataObj, "topFlag");
+              applyConvRoleInfo(dataObj);
               return;
             }
           }
@@ -624,6 +691,7 @@
                 peerConvId.value = readString(records[i], "convId");
                 dndFlag.value = readBool(records[i], "dnd");
                 topFlag.value = readBool(records[i], "topFlag");
+                applyConvRoleInfo(records[i]);
                 break;
               }
             }
@@ -662,6 +730,20 @@
     await resolvePeerConvState();
     loading.value = false;
   }
+
+  /** 页头标题：四种个人助理/Bot 显示各自角色名；其余智能体仍显示「智能体」，普通人显示「个人信息」。 */
+  const headerTitle = computed((): string => {
+    const roleKey = roleTitleKey(identityTag.value);
+    if (roleKey.length > 0) {
+      return t(roleKey);
+    }
+    return isAgent.value ? t("Mobile.Message.buddyTabAgent") : t("Mobile.Mine.personalInfo");
+  });
+
+  /** 标题行最右侧设置入口：仅四种个人助理/Bot 角色出。 */
+  const showRoleSettings = computed((): boolean => {
+    return loadFailed.value != true && isSelf.value != true && roleTitleKey(identityTag.value).length > 0;
+  });
 
   // ===== 按钮可见性（互斥：status 2 出同意、3 出灰字、其余按关系出加联系人/发消息） =====
 
@@ -1032,6 +1114,18 @@
     uni.navigateBack({ delta: 1 });
   }
 
+  /** 设置：进「我的 Bot」并定位打开当前角色（云助理/本地助理/云Bot/本地Bot）的配置表单。 */
+  function handleRoleSettings(): void {
+    if (busy.value || userId.length == 0) {
+      return;
+    }
+    let url = `/subpackages/pages/my-bots/my-bots?editUserId=${encodeURIComponent(userId)}`;
+    if (resolvedAgentId > 0) {
+      url += `&editAgentId=${resolvedAgentId}`;
+    }
+    uni.navigateTo({ url });
+  }
+
   /** 修改备注：打开底部弹窗（消息页同款组件，预填现有备注，留空保存=清除）。
    *  弹窗名传 displayName——改完备注展示名随 remark 变化，与服务端 displayName 口径一致。 */
   function handleRemarkTap(): void {
@@ -1106,11 +1200,14 @@
     hasConvContext.value = fromConvId.length > 0;
     nameParam = readOption(options, "name");
     avatarParam = readOption(options, "avatar");
+    peerTagParam = readOption(options, "peerTag");
     // 聊天页对 senderType!=1 的消息带 subject=agent：先定智能体形态（通讯录
     // subjectType!=1 为第二信号，取或——单凭入参即可在通讯录未收录时走智能体回落）
     if (readOption(options, "subject") == "agent") {
       isAgent.value = true;
     }
+    // 入口带对端身份标签（聊天页 session.peerTag）：首帧即定四种角色标题，无需等通讯录
+    applyRoleTag(peerTagParam);
     if (userId.length == 0) {
       loading.value = false;
       loadFailed.value = true;

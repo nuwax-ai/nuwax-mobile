@@ -17,8 +17,8 @@ public final class NuwaxListMomentum {
         if let current = objc_getAssociatedObject(scroll, &windowKey) as? ChatScrollWindow {
             state = current
         } else {
-            // 快速甩动的原生滑行距离要短于一轮补行的安全余量，不改变手指拖动距离。
-            scroll.decelerationRate = .fast
+            // 常规滑动沿用系统列表的自然减速。快速连甩只限制初速度，不能缩短缓动尾段。
+            scroll.decelerationRate = .normal
             // 触顶翻页使用自己的位置补偿，不再叠加橡皮筋回弹。
             scroll.bounces = false
             state = ChatScrollWindow(scroll)
@@ -173,6 +173,8 @@ private final class ChatScrollWindow: NSObject {
     private var velocity: CGFloat = 0
     private var lastFrame: CFTimeInterval = 0
     private var lastY: CGFloat = 0
+    // UIKit 的衰减率按毫秒计，积分得到这帧的位移，保持不同刷新率下的滑行距离一致。
+    private static let decay = -1000 * log(UIScrollView.DecelerationRate.normal.rawValue)
 
     func cancelCoasting() {
         link?.invalidate()
@@ -204,16 +206,17 @@ private final class ChatScrollWindow: NSObject {
         guard !locked, let view = scroll, let list, view.window != nil,
               !view.isTracking, !view.isDragging, !view.isDecelerating, view.isScrollEnabled,
               list.isDescendant(of: view), abs(view.contentOffset.y - lastY) < 1,
-              abs(velocity) > 35 else { cancelCoasting(); return }
+              abs(velocity) > 12 else { cancelCoasting(); return }
         let now = display.targetTimestamp
         let dt = CGFloat(max(0, min(1.0 / 40, now - lastFrame)))
         lastFrame = now
         let frame = list.convert(list.bounds, to: view)
         let start = leading > 0 ? frame.minY + leading : -view.adjustedContentInset.top
         let end = (trailing > 0 ? frame.maxY - trailing : view.contentSize.height + view.adjustedContentInset.bottom) - view.bounds.height
-        let proposed = lastY + velocity * dt
+        let remaining = exp(-Self.decay * dt)
+        let proposed = lastY + velocity * (1 - remaining) / Self.decay
         let y = velocity < 0 ? max(start, proposed) : min(end, proposed)
-        velocity *= exp(-8 * dt)
+        velocity *= remaining
         if (y - lastY) * velocity <= 0 {
             if velocity < 0 ? leading == 0 : trailing == 0 { cancelCoasting() }
             return

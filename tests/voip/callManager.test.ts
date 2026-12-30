@@ -330,6 +330,24 @@ describe('native diagnostics forwarding', () => {
     expect(fields.some(value => value.includes('unknown_stage_value'))).toBe(false);
   });
 
+  it('exports microphone recovery stages and retry numbers only from the current scope', async () => {
+    await bootstrapVoip();
+    const scope = fake.commands.find(c => c.op === 'initialize').scope;
+    const mic = { type: 'nativeDiagnostic', scope, stage: 'microphone', background: true, mediaAttempt: 4 };
+    fake.events.push(
+      { ...mic, result: 'foreground_timeout', value: 1, callId: 'raw-call-id' },
+      { ...mic, result: 'track_published', value: 2 },
+      { ...mic, scope: 'old-scope', result: 'sdk_failed', value: 3 },
+      { ...mic, result: 'raw-sdk-error' },
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    const fields = diagnostics.track.mock.calls.filter(call => call[0] === 'media.native').map(call => call[1]?.fields);
+    expect(fields).toEqual([
+      'stage=microphone result=foreground_timeout background=1 native_attempt=4 try=1',
+      'stage=microphone result=track_published background=1 native_attempt=4 try=2',
+    ]);
+  });
+
   it('exports only recognized call signal comparison values', async () => {
     await bootstrapVoip();
     const scope = fake.commands.find(c => c.op === 'initialize').scope;

@@ -278,6 +278,7 @@ describe("media drafts", () => {
         readDefaultIMAgentId: () => 0,
         readDefaultIMAgentUserId: () => "",
         readCloudAssistantInfo: () => ({ id: 22, uid: "assistant-1", name: "小云" }),
+        readQuickCreateAgent: () => ({ id: 22, uid: "assistant-1", name: "小云", fromDefaultConfig: false }),
         apiImCreateAgentConversation: async () => ({ code: "0000", data: { convId, convType: 1, peerName: "小云", peerUserId: "3001" } }),
         SUCCESS_CODE: "0000", apiResCode: (res: any) => res.code, apiResData: (res: any) => res.data,
         readString: (obj: any, key: string) => obj[key] != null ? String(obj[key]) : "",

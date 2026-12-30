@@ -7,9 +7,17 @@ type DraftCall = [string, string, string[], unknown[], string];
 
 function harness(
   assistant: { id: number; uid: string; name: string } | null,
-  options: { convType?: number; convId?: string; isGroupLike?: boolean; titleName?: string } = {},
+  options: {
+    convType?: number; convId?: string; isGroupLike?: boolean; titleName?: string;
+    fallbackAgent?: { id: number; uid?: string; name?: string } | null;
+  } = {},
 ) {
   const ref = <T>(value: T) => ({ value });
+  const quickCreateAgent = assistant != null
+    ? { id: assistant.id, uid: assistant.uid, name: assistant.name, fromDefaultConfig: false }
+    : options.fallbackAgent != null
+      ? { id: options.fallbackAgent.id, uid: options.fallbackAgent.uid ?? "", name: options.fallbackAgent.name ?? "", fromDefaultConfig: true }
+      : null;
   const computed = (fn: () => unknown) => ({ get value() { return fn(); } });
   const request = vi.fn(async (_agentId: string, _returnUrl: string, _suppressToast: boolean) => ({
     code: "0000",
@@ -31,6 +39,7 @@ function harness(
     readDefaultIMAgentId: () => 0,
     readDefaultIMAgentUserId: () => "",
     readCloudAssistantInfo: () => assistant,
+    readQuickCreateAgent: () => quickCreateAgent,
     apiImCreateAgentConversation: request,
     setChatDraft,
     chatMuteKindOf: () => "none", chatMuteRejectText: () => "muted",
@@ -86,6 +95,17 @@ it("本地无云助理时保持当前群会话不变", async () => {
   expect(h.request).not.toHaveBeenCalled();
   expect(h.setChatDraft).not.toHaveBeenCalled();
   expect(h.navigateTo).not.toHaveBeenCalled();
+  expect(h.showToast).not.toHaveBeenCalled();
+});
+
+it("本地无云助理时使用租户默认智能体兜底，不带云助理身份标签", async () => {
+  const h = harness(null, { fallbackAgent: { id: 33, uid: "303", name: "小夏" } });
+  await h.composer.applyImQuickCreate("schedule", "", true);
+  expect(h.request).toHaveBeenCalledWith("33", "", true);
+  expect(h.setChatDraft).toHaveBeenCalledWith("9001", "Mobile.ImCreate.scheduleLead", [], [], "schedule");
+  const [nav] = h.navigateTo.mock.calls[0];
+  expect(nav.url).toContain("agentId=33");
+  expect(nav.url).not.toContain("peerTag=CloudAssistant");
   expect(h.showToast).not.toHaveBeenCalled();
 });
 

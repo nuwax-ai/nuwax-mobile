@@ -303,6 +303,8 @@
   let convRevision = 0;
   let convRefreshTimer = 0;
   let convRefreshOwed = false;
+  // 只记录本次触底意图。刷新后重新判断窗口，用届时的游标，避免重放旧页。
+  let pendingConvPage: (() => void) | null = null;
   const seenMessageIds = new Set<string>();
   const seenMessageOrder: string[] = [];
 
@@ -1548,20 +1550,6 @@
     firstVisibleConvIndex = firstVisibleIndex;
     queueConvAvatarWindow();
   }
-  function handleListScroll(firstVisibleIndex: number): void {
-    handleWindowRestored(firstVisibleIndex);
-    lastScrollEventAt = Date.now();
-    if (messagePageVisible.value) listDiagnostics.scroll(lastScrollEventAt);
-    // 滚动事件 = 手势已被原生滚动接管：立即清触摸判定态（否则抬手会被误判为
-    // 点击闪灰）。Android 上子视图 touchmove 在 touchslop(≈8px) 拦截后断流，
-    // 位移清除路径走不到（iOS move 持续分发故无此问题），滚动事件是兜底。
-    clearRowTouch();
-    // 滚动即收起长按操作浮层；横滑切 tab 期间 direction 已锁 none 不产生滚动事件，
-    // 不会与切 tab 手势竞争
-    if (rowMenuVisible.value) {
-      rowMenuVisible.value = false;
-    }
-  }
 
   iconResolveRetryRunner = (): void => {
     scheduleCurrentConvRowsIcons(conversations.value, convRevision);
@@ -1799,6 +1787,15 @@
             ` raw_unread=${convLoadedBadgeUnread.value} has_more=${convHasMore.value ? 1 : 0}` });
       }
       if (convRefreshOwed) scheduleConvRefresh();
+      // 等子组件按新快照恢复首行。被推送作废的刷新留给下一次有效刷新处理。
+      if (pendingConvPage != null && revision == convRevision) {
+        nextTick((): void => {
+          if (revision != convRevision) return;
+          const resume = pendingConvPage;
+          pendingConvPage = null;
+          if (resume != null) resume();
+        });
+      }
     }
   }
 
@@ -1848,7 +1845,7 @@
     // scrolltolower，原来会先发请求再被 waitForConvPageCommitIdle 丢弃（白打一发，
     // 且列表一旦被追加就永久变大，之后每次切 tab 的布局成本跟着涨）。
     if (messagePageDisposed || !messagePageVisible.value || isAppInBackground() ||
-        convLoading.value || convHasMore.value != true || convLoadingMore.value) {
+        messagePageSession != getImSessionStamp() || convLoading.value || !convHasMore.value || convLoadingMore.value) {
       return;
     }
     if (nextCursor.value.length == 0) {
@@ -2249,6 +2246,7 @@
   }
 
   watch((): number => appBackgroundRevision.value, (): void => {
+    pendingConvPage = null;
     cancelPullTargetTimer();
     if (pullChatTargetUrl.value.length > 0) pendingPullChatUrl = pullChatTargetUrl.value;
   });
@@ -2557,8 +2555,58 @@
   // 展示辅助纯函数已抽至 im-row-helpers.uts（Stage 1）；随 pane 组件化（Stage 4 起）
   // conv 侧包装已移除，此处仅剩智联录内联行仍用的本地 const 包装。
 
-  function handleConvScrollLower(): void {
-    loadMoreConversations();
+  function nearConversationEnd(first: number): boolean {
+    return conversations.value.length - first <= visibleConvRows * 2;
+  }
+
+  async function handleConvScrollLower(): Promise<void> {
+    if (convLoadingMore.value || !convHasMore.value || messagePageDisposed ||
+        !messagePageVisible.value || isAppInBackground() || messagePageSession != getImSessionStamp()) return;
+    const revision = convRevision;
+    pendingConvPage = null;
+    // 去重后可能没有新行，列表不变高就不会再次越过阈值。单次触底最多取三页。
+    const requested = new Set<string>();
+    while (convHasMore.value && requested.size < 3) {
+      if (convLoading.value || revision != convRevision) {
+        // 正在刷新或翻页回包被实时更新作废，同一批触底合并成一次。
+        pendingConvPage = (): void => {
+          if (nearConversationEnd(firstVisibleConvIndex)) handleConvScrollLower();
+        };
+        return;
+      }
+      const cursor = nextCursor.value;
+      if (cursor.length == 0 || requested.has(cursor)) return;
+      requested.add(cursor);
+      await loadMoreConversations();
+      if (!nearConversationEnd(firstVisibleConvIndex) || messagePageDisposed ||
+          !messagePageVisible.value || isAppInBackground() || messagePageSession != getImSessionStamp()) return;
+    }
+  }
+
+  function handleListScroll(firstVisibleIndex: number): void {
+    const previous = firstVisibleConvIndex;
+    handleWindowRestored(firstVisibleIndex);
+    lastScrollEventAt = Date.now();
+    if (messagePageVisible.value) listDiagnostics.scroll(lastScrollEventAt);
+    // 滚动事件 = 手势已被原生滚动接管：立即清触摸判定态（否则抬手会被误判为
+    // 点击闪灰）。Android 上子视图 touchmove 在 touchslop(≈8px) 拦截后断流，
+    // 位移清除路径走不到（iOS move 持续分发故无此问题），滚动事件是兜底。
+    clearRowTouch();
+    // 滚动即收起长按操作浮层；横滑切 tab 期间 direction 已锁 none 不产生滚动事件，
+    // 不会与切 tab 手势竞争
+    if (rowMenuVisible.value) {
+      rowMenuVisible.value = false;
+    }
+    // 原生触底可能漏发。只在向下进入最后一屏余量或抵达末行时补触发。
+    if (!nearConversationEnd(firstVisibleIndex)) {
+      pendingConvPage = null;
+      return;
+    }
+    if (firstVisibleIndex <= previous) return;
+    const lastScreen = conversations.value.length - visibleConvRows;
+    if (!nearConversationEnd(previous) || (previous < lastScreen && firstVisibleIndex >= lastScreen)) {
+      handleConvScrollLower();
+    }
   }
 
   /** 首条未读会话（数组序即视觉序：置顶行已在解析端重排在前）。 */
@@ -4098,6 +4146,7 @@
   const onPersonalAgentUpdated = (payload: any): void => { handlePersonalAgentUpdated(payload); };
 
   function clearMessageUiResources(): void {
+    pendingConvPage = null;
     cancelConvAvatarWindow();
     // #ifdef APP-HARMONY
     conversationAvatarGeneration += 1;
@@ -4286,6 +4335,7 @@
   });
 
   onHide(() => {
+    pendingConvPage = null;
     cancelConvAvatarWindow();
     conversationNavigation.cancel();
     listDiagnostics.stopScroll();

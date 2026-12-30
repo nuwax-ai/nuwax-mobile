@@ -215,7 +215,7 @@ function fixture() {
     { loader: "ts" }).code;
   const handlers = new Function(...Object.keys(scope), `
     const messagePageVisible = {value: true};
-    let messagePageDisposed = false, convRevision = 0, convRefreshOwed = false;
+    let messagePageDisposed = false, convRevision = 0, convRefreshOwed = false, pendingConvPage = null;
     const messagePageSession = 'a', CONV_PAGE_SIZE = 50, SUCCESS_CODE = 'ok';
     const convLoading = {value: false}, convLoadingMore = {value: false};
     const trackDiagnostic = () => {}, conversationPageDepth = 1, convLoadedBadgeUnread = {value: -1};
@@ -282,7 +282,7 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
     const messagePageSession = "session", messagePageDisposed = false, convRevision = 1, SUCCESS_CODE = "ok", CONV_PAGE_SIZE = 50;
     const convLoading = {}, convLoadingMore = {}, convLoaded = {value: true}, convHasMore = {};
     const resolvedIconCache = new Map(), dirtyConvIconRowIds = new Set(), convLoadedBadgeUnread = {value: -1};
-    let firstVisibleConvIndex = ${firstIndex}, conversationPageDepth = 3, convRefreshOwed = false, convSilentRetryUsed = false, convLoadRetryCount = 0;
+    let firstVisibleConvIndex = ${firstIndex}, conversationPageDepth = 3, convRefreshOwed = false, pendingConvPage = null, convSilentRetryUsed = false, convLoadRetryCount = 0;
   `;
   const load = new Function(...Object.keys(scope), setup + transformSync(extract("refreshLoadedConversationPages", true) + extract("loadConversations", true), { loader: "ts" }).code + "return loadConversations;")(...Object.values(scope));
   await load(true);
@@ -524,4 +524,135 @@ it("三端普通返回不为同一个昵称替换列表，昵称变化只刷新�
   await refresh();
   expect(conversations.value[0]).toBe(other);
   expect(conversations.value[1]).not.toBe(first[1]);
+});
+
+function conversationPaging(platform = "APP-HARMONY") {
+  const rows = (start: number, size = 50) => Array.from({ length: size }, (_, i) => ({
+    convId: String(start + i), avatarDisplay: "", badgeUnreadCount: 0,
+  }));
+  const conversations = { value: rows(0) };
+  const api = vi.fn(async (cursor: string) => cursor === ""
+    ? { rows: rows(0), next: "fresh" }
+    : { rows: rows(50), next: "third" });
+  const scope = {
+    conversations, apiImConversations: api, apiResCode: () => 0, SUCCESS_CODE: 0, CONV_PAGE_SIZE: 50,
+    getImSessionStamp: vi.fn(() => "s"), isAppInBackground: vi.fn(() => false), hasLoginSession: () => true,
+    messagePageVisible: { value: true }, messagePageSession: "s", messagePageDisposed: false,
+    refreshLoadedConversationPages: (page: any) => ({ rows: page.rows, depth: 1, cursor: page.next }),
+    waitForConvPageCommitIdle: async () => true, waitConvPageCommitNextTick: async () => {},
+    nextTick: (run: () => void) => queueMicrotask(run), CONV_PAGE_BATCH_RESUME_IDLE_MS: 0,
+    parseConvRecords: (page: any) => page.rows, readConvNextCursor: (page: any) => page.next,
+    mergeDraftConversationRows: (list: any[]) => list, reorderConvRows: (list: any[]) => list,
+    reconcileConversationRows, sumConversationBadgeUnread, showFirstListAvatar: () => false,
+    listDiagnostics: { startData: () => 0, timedDataReady: vi.fn(), scroll: vi.fn() },
+    sampleConversationRefresh: vi.fn(), trackDiagnostic: vi.fn(), saveImConvCache: vi.fn(),
+    clearRowTouch: vi.fn(), queueConvAvatarWindow: vi.fn(), scheduleConvRefresh: vi.fn(),
+    scheduleCurrentConvRowsIcons: vi.fn(), assignConvFallbacks: vi.fn(),
+  };
+  const file = utsForPlatform(source, platform);
+  const functions = ["copyConvRows", "handleWindowRestored", "handleListScroll", "nearConversationEnd", "handleConvScrollLower",
+    "loadConversations", "loadMoreConversations"];
+  const code = functions.map(name => extract(name, file.includes("async function " + name + "("), file)).join("\n");
+  const list = new Function(...Object.keys(scope), `
+    const convLoading = {}, convLoadingMore = {}, convLoadingMoreIndicator = {}, rowMenuVisible = {};
+    const convLoaded = {}, convFailed = {}, convHasMore = {value:true}, nextCursor = {value:"old"};
+    const resolvedIconCache = new Map(), dirtyConvIconRowIds = new Set(), convLoadedBadgeUnread = {value:0};
+    let convRevision = 0, conversationPageDepth = 1, convRefreshOwed = false, convLoadRetryCount, convSilentRetryUsed;
+    let firstVisibleConvIndex = 0, lastScrollEventAt = 0, visibleConvRows = 11, pendingConvPage = null;
+    ${transformSync(code, {loader:"ts"}).code}
+    return { refresh: loadConversations, lower: handleConvScrollLower, scroll: handleListScroll, invalidate: () => convRevision++ };
+  `)(...Object.values(scope));
+  return { ...list, scope, api, rows, cursors: () => api.mock.calls.map(([cursor]) => cursor),
+    settle: () => new Promise<void>(resolve => setTimeout(resolve, 0)) };
+}
+
+describe("会话列表触底翻页", () => {
+  it.each(["APP-HARMONY", "APP-IOS", "APP-ANDROID"])("%s 只有滚动事件也能连续翻页，同一页重复触底只请求一次", async platform => {
+    const f = conversationPaging(platform);
+    f.scroll(4);
+    expect(f.cursors()).toEqual([]);
+    f.scroll(39);
+    expect(f.cursors()).toEqual(["old"]);
+    f.lower();
+    f.scroll(40);
+    await f.settle();
+    expect(f.scope.conversations.value).toHaveLength(100);
+    f.api.mockResolvedValueOnce({ rows: f.rows(100, 3), next: "" });
+    f.scroll(89);
+    await f.settle();
+    f.scroll(92);
+    f.lower();
+    expect(f.cursors()).toEqual(["old", "third"]);
+    expect(f.scope.conversations.value).toHaveLength(103);
+  });
+
+  it.each(["stay", "leave", "hidden", "background", "session", "end"])("刷新期间触底，按当前窗口和新游标补一次 %s", async scenario => {
+    const f = conversationPaging();
+    if (scenario === "end") f.api.mockResolvedValueOnce({ rows: f.rows(0), next: "" });
+    const refresh = f.refresh();
+    f.scroll(39);
+    f.lower();
+    f.lower();
+    expect(f.cursors()).toEqual([""]);
+    if (scenario === "leave") f.scroll(2);
+    if (scenario === "hidden") f.scope.messagePageVisible.value = false;
+    if (scenario === "background") f.scope.isAppInBackground.mockReturnValue(true);
+    if (scenario === "session") f.scope.getImSessionStamp.mockReturnValue("other");
+    await refresh;
+    await f.settle();
+    expect(f.cursors()).toEqual(scenario === "stay" ? ["", "fresh"] : [""]);
+  });
+
+  it("预取失败后继续滑到底，仅靠滚动事件可再次加载", async () => {
+    const f = conversationPaging();
+    f.api.mockRejectedValueOnce(new Error("offline"));
+    f.scroll(28);
+    await f.settle();
+    f.scroll(31);
+    f.scroll(38);
+    expect(f.cursors()).toEqual(["old"]);
+    f.scroll(39);
+    await f.settle();
+    expect(f.cursors()).toEqual(["old", "old"]);
+    expect(f.scope.conversations.value).toHaveLength(100);
+  });
+
+  it("异常游标循环或连续空页都不会无限请求", async () => {
+    const f = conversationPaging();
+    f.api.mockImplementation(async cursor => ({ rows: [], next: cursor === "old" ? "other" : "old" }));
+    f.scroll(39);
+    await f.settle();
+    expect(f.cursors()).toEqual(["old", "other"]);
+    f.api.mockImplementation(async cursor => ({ rows: [], next: cursor + "+" }));
+    f.lower();
+    await f.settle();
+    expect(f.cursors()).toEqual(["old", "other", "old", "old+", "old++"]);
+  });
+
+  it("翻页在途被推送作废，等下一次有效刷新后再补页", async () => {
+    const f = conversationPaging();
+    f.scroll(39);
+    f.lower();
+    f.invalidate();
+    await f.settle();
+    expect(f.scope.conversations.value).toHaveLength(50);
+    expect(f.scope.scheduleConvRefresh).toHaveBeenCalled();
+    await f.refresh();
+    await f.settle();
+    expect(f.cursors()).toEqual(["old", "", "fresh"]);
+    expect(f.scope.conversations.value).toHaveLength(100);
+  });
+
+  it("整页重复且游标前进时继续取下一页，失败不自动重试", async () => {
+    const f = conversationPaging();
+    f.api.mockResolvedValueOnce({ rows: f.rows(0), next: "more" }).mockRejectedValueOnce(new Error("offline"));
+    f.scroll(39);
+    f.lower();
+    await f.settle();
+    expect(f.cursors()).toEqual(["old", "more"]);
+    f.lower();
+    await f.settle();
+    expect(f.cursors()).toEqual(["old", "more", "more"]);
+    expect(f.scope.conversations.value).toHaveLength(100);
+  });
 });

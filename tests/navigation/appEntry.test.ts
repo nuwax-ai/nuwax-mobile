@@ -24,7 +24,7 @@ function evaluate(source: string, names: string[], context: object, platforms?: 
 }
 function setup(consent = true, initialToken = '', platforms?: string[]) {
   let accepted = consent;
-  let routes = ['pages/tab-shell/tab-shell'];
+  let pages = [{ route: 'pages/tab-shell/tab-shell' }];
   const ticks: (() => void)[] = [];
   let nextTimer = 0;
   const timers = new Map<number, () => void>();
@@ -41,7 +41,7 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
     },
     CUSTOM_TAB_BAR_ENABLED: true, closeAllPopups: vi.fn(), trackDiagnostic: vi.fn(),
     TENANT_CONFIG_INFO: 'TENANT_CONFIG_INFO',
-    getCurrentPages: () => routes.map(route => ({ route })),
+    getCurrentPages: () => pages.slice(),
     eventBus: { on: vi.fn(), off: vi.fn() },
     IM_SESSION_READY: 'im_session_ready',
     prefetchLoginGuideStep: vi.fn(),
@@ -78,7 +78,7 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
     'MAIN_TAB_PATHS', 'isMainTabPath', 'mainTabPathOnly', 'selectMainTab', 'selectMainTabPath',
     'switchMainTab', 'resolveMainTabPagePath', 'mainTabActivePath',
   ], context, platforms));
-  context.getCurrentPageFullPath = () => context.resolveMainTabPagePath(routes[routes.length - 1]);
+  context.getCurrentPageFullPath = () => context.resolveMainTabPagePath(pages[pages.length - 1].route);
   context.mobileLoginDestination = (url: string, back: string) => url.includes('?redirect=')
     ? url : `${url}?redirect=${encodeURIComponent(back || '/pages/message/message')}`;
   // 登录链路诊断的事件名与记录函数用真实实现，最底层的 trackDiagnostic 是上面的桩。
@@ -92,7 +92,10 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
     api: context,
     setToken: (value: string) => { storage.token = value; },
     consent: () => { accepted = true; },
-    setRoutes: (value: string[]) => { routes = value; },
+    setRoutes: (value: string[]) => {
+      pages = value.map((route, i) => pages[i]?.route === route ? pages[i] : { route });
+    },
+    setPages: (value: { route: string }[]) => { pages = value; },
     flush: () => {
       const pending = [...timers.values()];
       timers.clear();
@@ -199,6 +202,44 @@ return { acceptPrivacy, pageVisible, entryActive, entryOwner }; })();`, ['page']
     expect(api.uni.reLaunch).not.toHaveBeenCalled();
     expect(api.attachAppEntry()).toBeGreaterThan(current.page.entryOwner);
     expect(old.page.entryActive.value).toBe(false);
+  });
+  it('三星连续返回时原首页先显示，两个替换页迟到的卸载不能让首页失活', () => {
+    const { old, current, api } = replace();
+    current.hooks.onShow(); current.hooks.onReady();
+    const [original] = api.getCurrentPages();
+    current.setPages([original]);
+    old.hooks.onShow();
+    expect(old.page.entryActive.value).toBe(true);
+    expect(current.page.entryActive.value).toBe(false);
+    old.hooks.onHide();
+    current.setPages([original, { route: shell }]);
+    const next = root(true, 'token', current);
+    next.hooks.onLoad({});
+    next.setPages([original]);
+    old.hooks.onShow();
+    current.hooks.onUnload(); next.hooks.onReady(); next.hooks.onUnload();
+    old.flush();
+    expect(old.page.entryActive.value).toBe(true);
+    expect(old.page.pageVisible.value).toBe(true);
+    expect(api.isAppEntryMainReady()).toBe(true);
+    expect(api.uni.reLaunch).not.toHaveBeenCalled();
+  });
+  it('新首页已成为唯一页面时，旧首页的迟到显示不能抢回同一路由', () => {
+    const { old, current, api } = replace();
+    current.hooks.onShow(); current.hooks.onReady();
+    current.setPages([api.getCurrentPages()[1]]);
+    old.hooks.onShow(); old.hooks.onUnload();
+    expect(old.page.entryActive.value).toBe(false);
+    expect(current.page.entryActive.value).toBe(true);
+    expect(current.page.pageVisible.value).toBe(true);
+    expect(api.isAppEntryMainReady()).toBe(true);
+  });
+  it('替换页提前就绪时等到显示再挂载消息列表和预热聊天', () => {
+    const { current } = replace();
+    current.hooks.onReady();
+    expect(current.page.entryActive.value).toBe(false);
+    current.hooks.onShow();
+    expect(current.page.entryActive.value).toBe(true);
   });
   it.each(['已关闭旧页', '聊天打开', '退后台', '收到分享', '切到登录', '新页隐藏', '又一次重建'])('等待清理时%s，保留已有页面', change => {
     const { current, api } = replace();

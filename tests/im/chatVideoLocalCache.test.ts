@@ -68,9 +68,188 @@ function setup(platform: string, complete = false, overrides: Record<string, unk
   media.stopChatAudio = vi.fn();
   media.scheduleChatMediaRefresh = vi.fn();
   const row = Object.assign(new ImMsgRow(), { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024 });
-  Object.assign(media.view.timeline, { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), setChatVideoPinned: vi.fn() });
+  Object.assign(media.view.timeline, { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), setChatVideoPinned: vi.fn(),
+    videoRowInViewport: () => true, canPinVideoBottom: () => false });
   return { media, row, control, overlayControl, showToast, trace, lookup, resolve, sign, downloadFile, address, play, pause, seek, requestFullScreen, element, timer, progress, keepAwake, releaseAwake, setKeepScreenOn, player, page, switchAccount: () => { stamp = "account-b"; } };
 }
+
+function coverScenario(platform: string, overrides: Record<string, unknown> = {}) {
+  const s = setup(platform, false, {
+    peekLocalVideoAspect: () => 16 / 9, peekLocalVideoDuration: () => 9, deleteVideoCover: vi.fn(), ...overrides,
+  });
+  s.row.videoPlayUrl = "";
+  const { timeline, session } = s.media.view;
+  session.scheduleChatUiTimeout = (fn: () => void, delay: number) => setTimeout(fn, delay);
+  session.cancelChatUiTimeout = (timer: number) => clearTimeout(timer);
+  return { ...s, timeline, session };
+}
+
+describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 接收视频封面自愈", platform => {
+  it("共用的首次请求失败后，消息刷新不会抢跑，停稳自动补图和时长", async () => {
+    vi.useFakeTimers();
+    try {
+      const s = coverScenario(platform);
+      let finish!: (value: string) => void;
+      s.resolve.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+        .mockResolvedValueOnce("/recovered.jpg");
+      s.media.queueIncomingVideo(s.row);
+      await flushPromises();
+      finish("");
+      await flushPromises();
+      for (let i = 0; i < 3; i++) {
+        s.timeline.messages.value.push(Object.assign(new ImMsgRow(), { msgId: "text" + i }));
+        s.timeline.chatRenderWindow.value.end++;
+        await s.media.preloadChatVideos();
+      }
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(s.resolve).toHaveBeenCalledOnce();
+      s.timeline.chatScrolling.value = true;
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(s.resolve).toHaveBeenCalledOnce();
+      s.timeline.chatScrolling.value = false;
+      s.media.view.session.isChatActive = () => false;
+      await s.media.preloadChatVideos();
+      expect(s.resolve).toHaveBeenCalledOnce();
+      s.media.view.session.isChatActive = () => true;
+      await s.media.preloadChatVideos();
+      await flushPromises();
+      expect(s.resolve).toHaveBeenCalledTimes(2);
+      expect(s.row.videoCoverUrl).toBe("/recovered.jpg");
+      expect(s.row.videoDuration).toBe(9);
+      expect(s.play).not.toHaveBeenCalled();
+      expect(s.downloadFile).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("已经有本地封面时只补秒数，首次只读到秒数时能补封面", async () => {
+    vi.useFakeTimers();
+    try {
+      const build = vi.fn((_src, done, metadataOnly) => done(metadataOnly ? "" : "/ok.jpg", 9));
+      const cached = coverScenario(platform, {
+        peekLocalVideoCover: () => "/disk.jpg", peekLocalVideoDuration: () => 0, buildVideoCover: build,
+      });
+      cached.resolve.mockResolvedValue("/disk.jpg");
+      await cached.media.preloadChatVideos();
+      await flushPromises();
+      expect(cached.row).toMatchObject({ videoCoverUrl: "/disk.jpg", videoDuration: 9 });
+      expect(build).toHaveBeenCalledExactlyOnceWith(expect.any(String), expect.any(Function), true);
+      build.mockClear().mockImplementationOnce((_src, done) => done("", 9));
+      const partial = coverScenario(platform, { buildVideoCover: build });
+      partial.media.queueIncomingVideo(partial.row);
+      await flushPromises();
+      expect(partial.row).toMatchObject({ videoCoverUrl: "", videoDuration: 9 });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(partial.row).toMatchObject({ videoCoverUrl: "/ok.jpg", videoDuration: 9 });
+      expect(build).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("多个失败的封面只共用一个定时器，补取串行且只覆盖可见的两条", async () => {
+    vi.useFakeTimers();
+    try {
+      const s = coverScenario(platform);
+      const rows = Array.from({ length: 10 }, (_, i) =>
+        Object.assign(new ImMsgRow(), { msgId: String(i), videoUrl: "/api/f/s3/" + i + ".mp4" }));
+      s.timeline.messages.value = rows;
+      s.timeline.chatRenderWindow.value.end = 10;
+      s.timeline.videoRowInViewport = (i: number) => i < 2;
+      s.resolve.mockResolvedValue("");
+      await s.media.preloadChatVideos();
+      await flushPromises();
+      expect(s.resolve).toHaveBeenCalledTimes(10);
+      expect(vi.getTimerCount()).toBe(1);
+      let done!: (path: string) => void;
+      s.resolve.mockImplementationOnce(() => new Promise(resolve => { done = resolve; }));
+      await vi.advanceTimersByTimeAsync(3000);
+      for (let i = 0; i < 20; i++) await s.media.preloadChatVideos();
+      expect(s.resolve).toHaveBeenCalledTimes(11);
+      done("/ok.jpg");
+      await flushPromises();
+      expect(s.resolve.mock.calls.slice(10).map(call => call[0])).toEqual([rows[1].videoUrl, rows[0].videoUrl]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("持续失败只延迟重试一次，重连或回页共用最后一次机会", async () => {
+    vi.useFakeTimers();
+    try {
+      const s = coverScenario(platform);
+      s.resolve.mockResolvedValue("");
+      s.media.queueIncomingVideo(s.row);
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(s.resolve).toHaveBeenCalledTimes(2);
+      for (let i = 0; i < 5; i++) {
+        s.media.resumeVideoCoverRetries();
+        await s.media.preloadChatVideos();
+        await vi.advanceTimersByTimeAsync(60000);
+      }
+      expect(s.resolve).toHaveBeenCalledTimes(3);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("离窗、撤回、卸载、切账号或缓存已补齐时不再取帧", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const reason of ["outside", "revoked", "released", "cached", "replaced", "account"]) {
+        const s = coverScenario(platform);
+        s.resolve.mockResolvedValue("");
+        s.media.queueIncomingVideo(s.row);
+        await flushPromises();
+        if (reason === "outside") s.timeline.videoRowInViewport = () => false;
+        if (reason === "revoked") s.row.revoked = true;
+        if (reason === "released") s.media.releaseChatVideos();
+        if (reason === "cached") Object.assign(s.row, { videoDuration: 5, videoCoverUrl: "/from-cache.jpg" });
+        if (reason === "replaced") s.timeline.messages.value = [new ImMsgRow()];
+        if (reason === "account") {
+          s.switchAccount();
+          s.session.isChatCurrent = () => false;
+          s.session.isChatActive = () => false;
+        }
+        await vi.advanceTimersByTimeAsync(10000);
+        expect(s.resolve, reason).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(0);
+        if (reason === "outside") {
+          s.timeline.videoRowInViewport = () => true;
+          await s.media.preloadChatVideos();
+          await flushPromises();
+          expect(s.resolve).toHaveBeenCalledTimes(2);
+        }
+      }
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+it("大量坏视频不累积任务，不反复请求已淘汰的失败行，隐藏时取消唤醒", async () => {
+  vi.useFakeTimers();
+  try {
+    const s = coverScenario("APP-ANDROID");
+    const rows = Array.from({ length: 150 }, (_, i) =>
+      Object.assign(new ImMsgRow(), { msgId: String(i), videoUrl: "/api/f/s3/" + i + ".mp4" }));
+    s.timeline.messages.value = rows;
+    s.timeline.chatRenderProtected.value = true;
+    s.resolve.mockResolvedValue("");
+    for (let i = 0; i < rows.length; i += 5) {
+      s.timeline.chatRenderWindow.value = { start: i, end: i + 5 };
+      await s.media.preloadChatVideos();
+      await flushPromises();
+    }
+    expect(s.resolve).toHaveBeenCalledTimes(150);
+    expect(s.media.videoCoverRetries.size).toBeLessThanOrEqual(64);
+    expect(vi.getTimerCount()).toBe(1);
+    s.session.isChatActive = () => false;
+    s.media.pauseChatVideos();
+    expect(vi.getTimerCount()).toBe(0);
+    s.session.isChatActive = () => true;
+    s.timeline.chatRenderWindow.value = { start: 0, end: 5 };
+    await s.media.preloadChatVideos();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(s.resolve).toHaveBeenCalledTimes(150);
+    s.media.releaseChatVideos();
+    expect(s.media.videoCoverRetries.size).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
 
 it("holds the active Android video view awake only while playing", () => {
   const s = setup("APP-ANDROID");
@@ -681,7 +860,6 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(s.row.videoStarting).toBe(false);
     s.media.handleVideoTimeUpdate(s.row.msgId, { detail: { currentTime: 2.1, duration: 8 } });
     s.row.videoCoverUrl = "";
-    s.media.videoCoverAttempts.add(s.row.videoUrl);
     s.media.refreshVideoCovers = vi.fn();
     s.media.handleVideoPaused(s.row.msgId);
     expect(s.media.refreshVideoCovers).not.toHaveBeenCalled();

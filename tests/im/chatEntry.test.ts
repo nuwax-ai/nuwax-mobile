@@ -306,6 +306,23 @@ function entryLayout(platform: string, bottomTop: () => number | null, session: 
   return timeline;
 }
 
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 视频补取只覆盖可见行，贴底时兼容尚未上报的滚动位置", platform => {
+  const t = entryLayout(platform, () => null);
+  t.messages.value = Array.from({ length: 6 }, () => new ImMsgRow());
+  t.chatRowOffsets.replace([100, 100, 100, 100, 100, 100]);
+  t.chatRenderWindow.value.end = 6;
+  t.chatViewport = 200;
+  t.entryFollowLatest = true;
+  const visible = () => [0, 1, 2, 3, 4, 5].filter(index => t.videoRowInViewport(index));
+  expect(visible()).toEqual([4, 5]);
+  t.entryUserTouched = true;
+  t.chatRowsOrigin = 40;
+  t.chatLastScrollTop = 190;
+  expect(visible()).toEqual([1, 2, 3]);
+  t.chatLastScrollTop = 240;
+  expect(visible()).toEqual([2, 3]);
+});
+
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 下拉首屏等待正文高度稳定，松手不重复滚底，晚到的撑高仍补位", async platform => {
   vi.useFakeTimers();
   try {

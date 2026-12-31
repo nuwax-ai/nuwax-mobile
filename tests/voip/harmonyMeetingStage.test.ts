@@ -201,7 +201,8 @@ describe('Harmony meeting native stage', () => {
 
 });
 
-const releaseURL = 'https://testagent.xspaceagi.com/api/instant-message/meetings/public/rooms/room-1/share-holder/release';
+const releasePath = '/api/instant-message/meetings/public/rooms/room-1/share-holder/release';
+const releaseURL = `https://testagent.xspaceagi.com${releasePath}`;
 
 function connectedStage() {
   const fixture = nativeStage();
@@ -249,9 +250,12 @@ it('routes ArkWeb meeting audio through the app-level audio session', async () =
 });
 
 describe('Harmony meeting share lease', () => {
-  it('releases the seat on OS capture stop even with all business views detached', async () => {
+  it.each([
+    releaseURL,
+    `https://agent.nuwax.com${releasePath}`,
+  ])('releases the seat on OS capture stop with all business views detached (%s)', async (endpoint) => {
     const { session, mount, request, destroy } = connectedStage();
-    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'release-seat-token')).toBe(true);
+    expect(session.prepareShare('Share', 'Cancel', endpoint, 'release-seat-token')).toBe(true);
     const browser = session.host.controller.runJavaScript;
     expect(browser.mock.lastCall?.[0]).not.toContain('release-seat-token');
     session.releaseView(mount.id);
@@ -260,11 +264,11 @@ describe('Harmony meeting share lease', () => {
     session.stopShare();
     expect(request).toHaveBeenCalledOnce();
     const [url, options] = request.mock.lastCall!;
-    expect(url).toBe(releaseURL);
+    expect(url).toBe(endpoint);
     expect(options.method).toBe('POST');
     expect(JSON.parse(options.extraData)).toEqual({ token: 'release-seat-token' });
     expect(session.isShareReleaseRunning()).toBe(true);
-    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'release-seat-token')).toBe(false);
+    expect(session.prepareShare('Share', 'Cancel', endpoint, 'release-seat-token')).toBe(false);
     await settle();
     expect(destroy).toHaveBeenCalledOnce();
     expect(session.isShareReleaseRunning()).toBe(false);

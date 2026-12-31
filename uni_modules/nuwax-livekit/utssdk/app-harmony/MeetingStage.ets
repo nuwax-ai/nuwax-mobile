@@ -673,8 +673,10 @@ export class MeetingStageSession {
     if (!MeetingStageSession.isConnected() || MeetingStageSession.shareRelease || MeetingStageSession.shareLease) return false
     if (native ? !MeetingStageSession.nativeShareRequested || MeetingStageSession.audioOwner !== 'native' ||
         !MeetingStageSession.foreground : !MeetingStageSession.host?.screenSupported) return false
-    const base = 'https://testagent.xspaceagi.com/api/instant-message/meetings/public/rooms/'
-    if (!releaseURL.startsWith(base) || !releaseURL.endsWith('/share-holder/release') || seatToken.length === 0) return false
+    const roomPath = '/api/instant-message/meetings/public/rooms/'
+    const trustedEndpoint = releaseURL.startsWith('https://agent.nuwax.com' + roomPath) ||
+      releaseURL.startsWith('https://testagent.xspaceagi.com' + roomPath)
+    if (!trustedEndpoint || !releaseURL.endsWith('/share-holder/release') || seatToken.length === 0) return false
     MeetingStageSession.nextShareId += 1
     const shareId = MeetingStageSession.nextShareId
     MeetingStageSession.shareLease = { id: shareId, url: releaseURL, token: seatToken }

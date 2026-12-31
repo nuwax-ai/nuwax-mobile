@@ -42,7 +42,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("%s 点同群同文案的通�
   expect(uni.navigateTo).toHaveBeenCalledOnce();
   const route = uni.navigateTo.mock.calls[0][0];
   const target = "/pages/message/chat?convId=g&convType=2&jumpMsgId=1923456789012345679&jumpSeq=32";
-  expect(route.url).toBe(target + (platform === "APP-HARMONY" ? "&pushEntry=1" : ""));
+  expect(route.url).toBe(target + "&pushEntry=1");
   route.fail({ errMsg: "page locked" });
   route.complete();
   state.route = "pages/message/chat";
@@ -50,23 +50,29 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("%s 点同群同文案的通�
   expect(uni.redirectTo.mock.calls[0][0].url).toBe(target);
 });
 
-it("鸿蒙点击定位通知下一拍检查首次导航，未就绪时保留原重试与会话校验", () => {
-  const { uni, state, notify } = fixture("APP-HARMONY");
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("%s 定位通知下一拍检查首次导航，未就绪时保留重试与会话校验", platform => {
+  const { uni, state, notify, click } = fixture(platform);
   const hit = (msgId: string) => notify({ convId: "g", msgId });
   state.ready = false;
   hit("1");
   vi.advanceTimersByTime(1);
   expect(uni.navigateTo).not.toHaveBeenCalled();
   state.ready = true;
+  vi.advanceTimersByTime(299);
+  expect(uni.navigateTo.mock.calls[0][0].url).toContain("jumpMsgId=1&pushEntry=1");
+  uni.navigateTo.mock.calls[0][0].complete();
   hit("2");
   hit("3");
   vi.advanceTimersByTime(1);
-  expect(uni.navigateTo.mock.calls[0][0].url).toContain("jumpMsgId=3&pushEntry=1");
-  uni.navigateTo.mock.calls[0][0].complete();
+  expect(uni.navigateTo.mock.calls[1][0].url).toContain("jumpMsgId=3&pushEntry=1");
+  uni.navigateTo.mock.calls[1][0].complete();
+  click("legacy");
+  vi.advanceTimersByTime(299);
+  expect(uni.navigateTo).toHaveBeenCalledTimes(2);
   hit("4");
   state.stamp = "changed";
   vi.runAllTimers();
-  expect(uni.navigateTo).toHaveBeenCalledOnce();
+  expect(uni.navigateTo).toHaveBeenCalledTimes(2);
 });
 
 it.each([

@@ -46,7 +46,9 @@ export function loadUtsClass(path: string, className: string, scope: Record<stri
       uni: { getWindowInfo: () => ({ pixelRatio: 1 }) },
       UTSAndroid: { getAppContext: () => null }, UTSHarmony: { getUIAbilityContext: () => ({}) },
     }, platform);
-    scope = { ...scope, ChatCardLayouts, ChatHistorySource: loadUtsClass(
+    const ChatEntryJump = loadUtsClass("pages/message/components/chat-view-runtime/chat-entry-jump.uts",
+      "ChatEntryJump", scope, platform);
+    scope = { ...scope, ChatEntryJump, ChatCardLayouts, ChatHistorySource: loadUtsClass(
       "pages/message/components/chat-view-runtime/chat-history-source.uts", "ChatHistorySource", scope, platform) };
   }
   const source = readFileSync(path, "utf8");

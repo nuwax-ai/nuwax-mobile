@@ -1525,8 +1525,8 @@ it.each(['1', '10', '20'])('鸿蒙从搜索进入只为命中消息 %s 附近的
   expect(shown()).toContain('20');
 });
 
-it('鸿蒙通知首屏短消息实测换窗保留相邻行，触摸后允许回收', () => {
-  const { timeline: t, rows } = firstPageFixture('APP-HARMONY', 640);
+it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('%s 通知首屏短消息实测换窗保留相邻行，触摸后允许回收', platform => {
+  const { timeline: t, rows } = firstPageFixture(platform, 640);
   rows.forEach(row => Object.assign(row, { msgType: 'text', bodyText: '通知', videoUrl: '' }));
   t.pendingJumpId = '19';
   t.pushEntry = true;
@@ -1569,8 +1569,10 @@ it('鸿蒙搜索长文首屏不挂屏外前文，原生回报晚于普通锚点�
   expect(mounted()).toContain('1');
 });
 
-it.each([true, false])('鸿蒙点系统通知只有消息 ID，随后又来新消息仍定位到被点的那条，已缓存=%s', async cached => {
-  const { timeline: t, rows, showToast } = firstPageFixture('APP-HARMONY', 640);
+it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'].flatMap(platform => [true, false].map(cached => ({ platform, cached }))))(
+  '$platform 通知只有消息 ID，随后又来新消息仍定位到被点的那条，已缓存=$cached', async ({ platform, cached }) => {
+  const { timeline: t, rows, showToast } = firstPageFixture(platform, 640);
+  t.pushEntry = true;
   const id = '1923456789012345678';
   const message = Object.assign(new ImMsgRow(), { msgId: id, seq: 21, msgType: 'text', bodyText: '通知内容' });
   const newer = Object.assign(new ImMsgRow(), { msgId: '1923456789012345679', seq: 22, msgType: 'text', bodyText: '其他消息' });
@@ -2581,11 +2583,15 @@ it.each(['会话内搜索', '未读首屏', '切换目标', 'APP-ANDROID', 'APP-
   } finally { vi.useRealTimers(); }
 });
 
-it.each(['目标贴顶', '末条已贴底', '仍在定位', '用户已接管'])('鸿蒙搜索进页按实测位置显示，不重复滚动（%s）', async scenario => {
+it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'].flatMap(platform =>
+  ['目标贴顶', '末条已贴底', '仍在定位', '用户已接管', '有历史缺口', '非通知'].map(scenario => ({ platform, scenario }))))(
+  '$platform 进页按实测位置显示，不重复滚动（$scenario）', async ({ platform, scenario }) => {
   vi.useFakeTimers();
   try {
     let top = 840, end = 952;
-    const t = entryLayout('APP-HARMONY', () => end, {}, () => ({ top, height: 78 }));
+    const t = entryLayout(platform, () => end, {}, () => ({ top, height: 78 }));
+    t.pushEntry = scenario !== '非通知';
+    if (scenario === '有历史缺口') t.historyGaps = { readBoundary: { value: 10 } };
     t.pendingJumpId = '10';
     t.beginEntryRecord('entry');
     t.entryFollowLatest = false;
@@ -2598,7 +2604,8 @@ it.each(['目标贴顶', '末条已贴底', '仍在定位', '用户已接管'])(
     if (scenario === '末条已贴底') end = 698;
     t.entryUserTouched = scenario === '用户已接管';
     t.noteChatListLaidOut();
-    expect(t.listSettled.value).toBe(scenario === '目标贴顶' || scenario === '末条已贴底');
+    expect(t.listSettled.value).toBe(scenario === '目标贴顶' || scenario === '末条已贴底' ||
+      (scenario === '非通知' && platform === 'APP-HARMONY'));
     await vi.advanceTimersByTimeAsync(200);
     expect(t.listSettled.value).toBe(true);
     expect(t.scheduleJumpLatestCheck).toHaveBeenCalledOnce();

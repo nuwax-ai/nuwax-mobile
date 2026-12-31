@@ -76,6 +76,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   const fileSystem = {
     accessSync: (path: string) => { if (platform !== "APP-IOS") fs.accessSync(path); }, mkdirSync: (p: string) => fs.mkdirSync(p, { recursive: true }),
     readdirSync: fs.readdirSync, statSync: stats, unlinkSync: fs.unlinkSync,
+    unlink({ filePath, success, fail }: any) { fs.unlink(filePath, err => err ? fail(err) : success()); },
     stat({ path, success, fail }: any) { try { success({ stats: stats(path) }); } catch { fail(); } },
     copyFile({ srcPath, destPath, success, fail }: any) {
       fs.copyFile(srcPath, destPath, error => error ? fail(error) : success());
@@ -99,7 +100,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   let account = "alice";
   const state = { uni, getImSessionStamp: () => account, getCachedMyInfo: () => ({ userId: account }),
     getApiBaseUrl: () => host, localMediaResourceKey, LocalMediaEntry, LocalMediaIndex, LocalMediaSummary,
-    mediaEntryUses, mediaUseMatches, summarizeLocalMedia, recordDiagnosticMeasurements() {}, setTimeout: () => 0 };
+    mediaEntryUses, mediaUseMatches, summarizeLocalMedia, recordDiagnosticMeasurements() {}, setTimeout: (fn: () => void, ms: number) => ms == 0 ? setTimeout(fn, 0) : 0 };
   const sign = vi.fn(async (url: string) => host + (url.includes("movie2") ? "/signed2" : "/signed"));
   function open() {
     const cache = loadUtsClass("utils/im/localMediaCache.uts",
@@ -193,7 +194,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     sign.mockRejectedValueOnce(new Error("offline"));
     await read(offline, 0, video.length - 1);
     await read(await address(session, true), 24500, 24599);
-    expect(session.cache.clearLocalMedia("video", "conversation")).toBe(0);
+    expect(await session.cache.clearLocalMedia("video", "conversation")).toBe(0);
     expect(await session.cache.lookupLocalMediaFile(picture, "image", "conversation")).toBe(image);
     account = "bob";
     await expect(fetch(offline)).rejects.toThrow();

@@ -64,6 +64,22 @@ it('鸿蒙普通缓存重进不等首帧，搜索定位和未命中缓存的首�
   expect(cached.timeline.scrollToBottom).toHaveBeenCalledTimes(1);
 
   const target = [{ msgId: 'hit', seq: 12 }];
+  for (const records of [target, null]) {
+    const { timeline: push, media } = make(records);
+    push.pushEntry = true;
+    push.pendingJumpId = 'hit';
+    push.beginLocateLoading = vi.fn();
+    const pendingPush = push.initHistory();
+    if (records != null) {
+      await pendingPush;
+      expect(push.mergeSyncedMessages).toHaveBeenCalledWith(target);
+      expect(push.silentSyncLatest).toHaveBeenCalledOnce();
+      expect(push.scrollToBottom).not.toHaveBeenCalled();
+    } else {
+      expect(media.waitHarmonyFirstPaint).toHaveBeenCalledOnce();
+      expect(push.loadHistory).not.toHaveBeenCalled();
+    }
+  }
   const search = make(target).timeline;
   const closed = make(target).timeline;
   for (const t of [search, closed]) {
@@ -1507,6 +1523,30 @@ it.each(['1', '10', '20'])('鸿蒙从搜索进入只为命中消息 %s 附近的
   expect(shown()).toContain('1');
   t.scrollToBottom();
   expect(shown()).toContain('20');
+});
+
+it('鸿蒙通知首屏短消息实测换窗保留相邻行，触摸后允许回收', () => {
+  const { timeline: t, rows } = firstPageFixture('APP-HARMONY', 640);
+  rows.forEach(row => Object.assign(row, { msgType: 'text', bodyText: '通知', videoUrl: '' }));
+  t.pendingJumpId = '19';
+  t.pushEntry = true;
+  t.beginEntryRecord('entry');
+  t.entryFollowLatest = false;
+  t.flashHighlight = vi.fn();
+  t.applyPendingJump();
+  const range = t.chatRenderWindow.value;
+  expect(range.start).toBeGreaterThan(0);
+  expect(range.start).toBeLessThan(18);
+  t.listSettled.value = true;
+  t.chatViewport = t.chatRowOffsets.at(rows.length) - t.chatRowOffsets.at(range.start + 1);
+  t.updateChatWindow(true);
+  expect(t.chatRenderWindow.value.start).toBe(range.start);
+  t.entryUserTouched = true;
+  t.chatWindowAnchorUntil = 0;
+  t.chatLastScrollTop = 0;
+  t.updateChatWindow(true);
+  expect(t.chatRenderWindow.value.start).toBe(0);
+  expect(t.chatRenderWindow.value.end).toBeLessThan(rows.length);
 });
 
 it('鸿蒙搜索长文首屏不挂屏外前文，原生回报晚于普通锚点保护期仍保留命中行', () => {

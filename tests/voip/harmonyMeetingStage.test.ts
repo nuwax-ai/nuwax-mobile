@@ -4,7 +4,8 @@ import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
 function nativeStage() {
-  const source = readFileSync(new URL('../../uni_modules/nuwax-livekit/utssdk/app-harmony/MeetingStage.ets', import.meta.url), 'utf8');
+  const source = ['HarmonyCallSession', 'MeetingStage'].map(name =>
+    readFileSync(new URL(`../../uni_modules/nuwax-livekit/utssdk/app-harmony/${name}.ets`, import.meta.url), 'utf8')).join('\n');
   // Execute the host and NodeController state machine. ArkUI's declarative layout
   // and component lifecycle are tested on a device, outside this suite.
   const hostSource = source.split('\n@Builder\n')[0].replace(/^import .*$/gm, '').replace(/^export /gm, '');

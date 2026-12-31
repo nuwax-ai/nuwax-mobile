@@ -38,11 +38,14 @@ vi.mock('@kit.AudioKit', () => ({ audio: {
   StreamUsage: { STREAM_USAGE_VOICE_COMMUNICATION: 1 },
   AudioDataCallbackResult: { INVALID: 0, VALID: 1 },
 } }));
-vi.mock('@uni_modules/nuwax-livekit', () => ({ EntryVoipBackgroundTask: {
-  acquire: mocks.acquire,
-  active: mocks.taskActive,
-  release: mocks.releaseTask,
-} }));
+vi.mock('@uni_modules/nuwax-livekit', async () => ({
+  ...await import('../../uni_modules/nuwax-livekit/utssdk/app-harmony/HarmonyMicrophone.ets'),
+  EntryVoipBackgroundTask: {
+    acquire: mocks.acquire,
+    active: mocks.taskActive,
+    release: mocks.releaseTask,
+  },
+}));
 vi.mock('libnuwax_harmony_rtc.so', () => ({ default: {
   start: mocks.rtcStart,
   stop: mocks.rtcStop,

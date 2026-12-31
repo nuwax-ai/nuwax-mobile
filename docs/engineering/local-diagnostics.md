@@ -177,6 +177,8 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 - `interrupted` 表示系统中断、任务不可用或录音受限，`stream_muted` 表示采集流静音。`capture_stalled` 表示连续多个采样窗口没有回调，`missing` 为窗口数。`capture_rebind` 和 `capture_resume` 记录恢复尝试，后续应核对 `flow` 和计数变化。`mic_failed` 时保留收听。
 - 比较同一次原生连接内的累计帧数。`tx` 是本地写入成功的帧数，`signal` 是其中超过幅度阈值的帧数，`rx` 是接收帧数。`tx_stalled` 表示有采集回调但写入计数停滞。`quiet` 表示信号计数持续不增长，正常安静也会出现。本地写入成功无法证明对端收到了声音。
 
+鸿蒙一对一语音通话查找 `custom.media.native stage=microphone`。用 `native_attempt` 区分本进程内各次原生通话，`background=1` 表示采样时主窗口和通话窗口都在后台。`result` 与上面的会议采集状态同义，`tx`、`signal`、`rx` 仅在采样事件中出现。首次 `capture_stalled` 后检查 `capture_rebind` 或 `capture_resume`，再确认 `flow` 和讲话期间的计数。连续两次尝试仍无回调会出现 `mic_failed` 和本机麦克风提示，收听保持。回前台或再次手动开麦可重新尝试。系统打断和主动静音期间不主动恢复采集。
+
 Android 单人通话单向无声时，按时间查找 `custom.media.native stage=microphone`，再用 `native_attempt` 聚合同一次原生通话。该序号在进程内递增，独立于 JS 的 `attempt`，仅供本机排查。开麦、掉轨和重连会各自记录触发原因。按 `try=1/2/3` 依次核对。
 
 - `permission_denied` 表示应用无录音权限。 `foreground_ready/timeout/denied/failed` 分别对应麦克风前台服务就绪、超时、被系统拒绝和其他失败。

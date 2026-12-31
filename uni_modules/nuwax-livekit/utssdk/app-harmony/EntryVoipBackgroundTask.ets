@@ -11,6 +11,7 @@ export class EntryVoipBackgroundTask {
   private static taskId: number = -1
   private static suspended: boolean = false
   static meetingObserver: ((event: string, reason: number) => void) | undefined
+  static voiceObserver: ((event: string, reason: number) => void) | undefined
 
   static active(owner: string): boolean {
     return EntryVoipBackgroundTask.owners.has(owner) && !EntryVoipBackgroundTask.suspended
@@ -22,18 +23,21 @@ export class EntryVoipBackgroundTask {
     EntryVoipBackgroundTask.owners.clear()
     EntryVoipBackgroundTask.clearTask()
     EntryVoipBackgroundTask.meetingObserver?.('task_cancel', info.reason)
+    EntryVoipBackgroundTask.voiceObserver?.('task_cancel', info.reason)
   }
 
   private static paused(info: backgroundTaskManager.ContinuousTaskSuspendInfo): void {
     if (info.continuousTaskId !== EntryVoipBackgroundTask.taskId) return
     EntryVoipBackgroundTask.suspended = true
     EntryVoipBackgroundTask.meetingObserver?.('task_suspend', info.suspendReason)
+    EntryVoipBackgroundTask.voiceObserver?.('task_suspend', info.suspendReason)
   }
 
   private static resumed(info: backgroundTaskManager.ContinuousTaskActiveInfo): void {
     if (info.id !== EntryVoipBackgroundTask.taskId) return
     EntryVoipBackgroundTask.suspended = false
     EntryVoipBackgroundTask.meetingObserver?.('task_active', 0)
+    EntryVoipBackgroundTask.voiceObserver?.('task_active', 0)
   }
 
   private static clearTask(): void {

@@ -1,8 +1,7 @@
 import { abilityAccessCtrl, common, Permissions, Want } from '@kit.AbilityKit'
 import { webview } from '@kit.ArkWeb'
 import { audio } from '@kit.AudioKit'
-import { avSession } from '@kit.AVSessionKit'
-import { BusinessError } from '@kit.BasicServicesKit'
+import { HarmonyCallSession } from './HarmonyCallSession.ets'
 import { util } from '@kit.ArkTS'
 import { http } from '@kit.NetworkKit'
 import { BuilderNode, FrameNode, NodeController, PiPWindow, UIContext } from '@kit.ArkUI'
@@ -958,16 +957,12 @@ export class MeetingStageHost {
   private handoffTimer: number = -1
   private finishHandoff: ((left: boolean) => void) | undefined
   private tasks: Promise<void> = Promise.resolve()
-  private callSessionWork: Promise<void> = Promise.resolve()
-  private callSession: avSession.AVSession | undefined
-  private callController: avSession.AVSessionController | undefined
-  private callSessionMuted: boolean | undefined
-  private callRetryTimer: number = -1
-  private callRetries: number = 0
+  private readonly callSession: HarmonyCallSession
   private activeRetryTimer: number = -1
 
   constructor(context: common.UIAbilityContext) {
     this.context = context
+    this.callSession = new HarmonyCallSession(context, 'nuwax-meeting')
   }
 
   frame(context: UIContext): FrameNode | null {
@@ -1017,79 +1012,14 @@ export class MeetingStageHost {
   }
 
   updateCallSession(id: number, muted: boolean, verify: boolean = false): void {
-    this.callSessionWork = this.callSessionWork.then(async (): Promise<void> => {
-      if (MeetingStageSession.host !== this || MeetingStageSession.id !== id || !MeetingStageSession.isConnected()) return
-      try {
-        if (!this.callSession) {
-          // 保留同一个系统通话会话，覆盖 ArkWeb 离席与原生 RTC 接管之间的空窗。
-          if (!MeetingStageSession.isAppForeground()) return
-          const session = await avSession.createAVSession(this.context, 'nuwax-meeting', 'voice_call')
-          this.callSession = session
-          await session.setAVCallState({ state: avSession.CallState.CALL_STATE_ACTIVE, muted })
-          await session.activate()
-          this.callSessionMuted = muted
-          MeetingStageSession.reportAudio('av_active')
-        } else {
-          const session = this.callSession
-          let inactive = false
-          if (verify) {
-            if (!this.callController) this.callController = await session.getController()
-            inactive = !(await this.callController.isActive())
-            if (MeetingStageSession.id !== id || !MeetingStageSession.isConnected() ||
-                muted !== !MeetingStageSession.mic) return
-          }
-          if (this.callSessionMuted !== muted || inactive) {
-            await session.setAVCallState({ state: avSession.CallState.CALL_STATE_ACTIVE, muted })
-            if (inactive) {
-              await session.activate()
-              MeetingStageSession.reportAudio('av_reactivated')
-            }
-            this.callSessionMuted = muted
-          }
-        }
-        this.clearCallRetry()
-      } catch (error) {
-        const code = (error as BusinessError)?.code ?? 0
-        if (MeetingStageSession.id === id) MeetingStageSession.reportAudio('av_failed', 'code=' + code)
-        if (this.callSessionMuted === undefined || code === 6600102) await this.destroyCallSession()
-        if (code === 6600103) this.callController = undefined
-        if (this.callRetryTimer >= 0 || this.callRetries >= 2 || MeetingStageSession.id !== id ||
-            !MeetingStageSession.isAppForeground() || !MeetingStageSession.isConnected()) return
-        this.callRetries++
-        this.callRetryTimer = setTimeout(() => {
-          this.callRetryTimer = -1
-          if (MeetingStageSession.id === id && MeetingStageSession.isAppForeground()) {
-            this.updateCallSession(id, !MeetingStageSession.mic, true)
-          }
-        }, this.callRetries * 1000)
-      }
-    })
-  }
-
-  private clearCallRetry(): void {
-    if (this.callRetryTimer >= 0) clearTimeout(this.callRetryTimer)
-    this.callRetryTimer = -1
-    this.callRetries = 0
+    // 同一场会议从 ArkWeb 切到原生 RTC 时保留系统会话。
+    this.callSession.update(muted, verify,
+      () => MeetingStageSession.host === this && MeetingStageSession.id === id && MeetingStageSession.isConnected(),
+      MeetingStageSession.isAppForeground, MeetingStageSession.reportAudio)
   }
 
   closeCallSession(): void {
-    this.clearCallRetry()
-    this.callSessionWork = this.callSessionWork.then(() => this.destroyCallSession())
-  }
-
-  private async destroyCallSession(): Promise<void> {
-    const session = this.callSession
-    const controller = this.callController
-    this.callController = undefined
-    this.callSession = undefined
-    this.callSessionMuted = undefined
-    if (controller) {
-      try { await controller.destroy() } catch (_) {}
-    }
-    if (!session) return
-    try {
-      await session.destroy()
-    } catch (_) {}
+    void this.callSession.close()
   }
 
   leave(id: number): Promise<boolean> {

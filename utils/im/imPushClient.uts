@@ -19,13 +19,16 @@ import { postIosMeetingInvitationNotice, syncVoipPushCid } from "@/uni_modules/n
 import eventBus from "@/utils/eventBus";
 import { IM_PUSH_PREFERENCE_CHANGED } from "@/utils/im/imPushPreference";
 // #endif
+// #ifdef APP-ANDROID || APP-HARMONY
+import { apiImMeetingInviteHandled } from "@/servers/imMeeting";
+import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
+// #endif
 // #ifdef APP-HARMONY
 import { buildMeetingInviteUrl } from "@/utils/meeting/meetingLink";
 import { openMeetingInvite } from "@/utils/meeting/meetingInviteNavigation";
 import { meetingMediaSupported } from "@/utils/meeting/meetingMedia";
 import { markNativeMeetingInviteHandled } from "@/features/voip/integration";
 import { getNativeMeetingInviteState } from "@/uni_modules/nuwax-voip";
-import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
 // ★勿改成 @kit.NotificationKit 具名导入：基座 JS 运行时模块表不提供 notificationManager
 //   具名导出（SyntaxError，2026-10-22 真机实锤），必须默认导入（官方 runtime 同款）。
 import notificationManager from "@ohos.notificationManager";
@@ -488,6 +491,7 @@ function registerPushListener(): void {
             pushPayloadField(evData, "inviteId"),
             pushPayloadField(evData, "msgId"),
             pushedCallee,
+            pushPayloadField(evData, "convId"),
           );
           return;
         }
@@ -560,7 +564,8 @@ function registerPushListener(): void {
         // 被直接邀请的人免填密码：邀请推送里带了密码就带给令牌接口
         const meetingPasscode = pushPayloadField(data, "passcode");
         openMeetingRoomWithRetry(meetingRoom, meetingTitle, meetingPasscode, 0, getImSessionStamp(),
-          pushPayloadField(data, "inviteId"), pushPayloadField(data, "msgId"), pushPayloadField(data, "calleeId"));
+          pushPayloadField(data, "inviteId"), pushPayloadField(data, "msgId"), pushPayloadField(data, "calleeId"),
+          pushPayloadField(data, "convId"));
         return;
       }
       // #endif
@@ -1441,6 +1446,7 @@ function openMeetingRoomWithRetry(
   inviteId: string = "",
   msgId: string = "",
   calleeId: string = "",
+  convId: string = "",
 ): void {
   setTimeout((): void => {
     if (stamp != getImSessionStamp()) return;
@@ -1452,30 +1458,43 @@ function openMeetingRoomWithRetry(
     const top = pages.length > 0 ? pages[pages.length - 1] : null;
     const topRoute = top != null ? `${top.route}` : "";
     let notReady = pages.length == 0 || topRoute == LAUNCH_PAGE_ROUTE || topRoute == LOGIN_PAGE_ROUTE;
-    // #ifdef APP-HARMONY
     const userId = getMyUserIdSync();
     if (calleeId.length > 0 && userId.length > 0 && userId != calleeId) return;
-    notReady = notReady || (topRoute == "pages/tab-shell/tab-shell" && appEntryStage.value != "main");
     notReady = notReady || (calleeId.length > 0 && userId.length == 0);
+    // #ifdef APP-HARMONY
+    notReady = notReady || (topRoute == "pages/tab-shell/tab-shell" && appEntryStage.value != "main");
     // #endif
     if (notReady && attempt < PUSH_CLICK_NAV_MAX_RETRY) {
-      openMeetingRoomWithRetry(roomName, title, passcode, attempt + 1, stamp, inviteId, msgId, calleeId);
+      openMeetingRoomWithRetry(roomName, title, passcode, attempt + 1, stamp, inviteId, msgId, calleeId, convId);
       return;
     }
     if (topRoute == LOGIN_PAGE_ROUTE) {
       console.error("[ImPush] meeting click dropped: still on login page");
       return;
     }
-    // #ifdef APP-HARMONY
     if (notReady) return;
+    // #ifdef APP-ANDROID || APP-HARMONY
+    const reportHandled = (): void => {
+      if (inviteId.length == 0 && (convId.length == 0 || msgId.length == 0)) return;
+      void apiImMeetingInviteHandled(convId, msgId, inviteId, roomName).catch((_error) => {});
+    };
+    // #endif
+    // #ifdef APP-HARMONY
     if (isNativeImVoipEnabled() && meetingMediaSupported()) {
       try { if (getNativeMeetingInviteState(msgId) == "handled") return; } catch (_error) {}
       markNativeMeetingInviteHandled(msgId);
       hideHandledMeetingInviteBanner(msgId, inviteId);
+      reportHandled();
       openMeetingInvite(inviteId, roomName, title, passcode);
     } else {
       const h5 = buildMeetingInviteUrl(getApiBaseUrl(), roomName);
-      if (h5.length > 0) uni.navigateTo({ url: "/subpackages/pages/webview/webview?url=" + encodeURIComponent(h5) });
+      if (h5.length > 0) {
+        uni.navigateTo({ url: "/subpackages/pages/webview/webview?url=" + encodeURIComponent(h5), success: (_res): void => {
+          if (stamp != getImSessionStamp()) return;
+          hideHandledMeetingInviteBanner(msgId, inviteId);
+          reportHandled();
+        } });
+      }
     }
     return;
     // #endif
@@ -1485,7 +1504,14 @@ function openMeetingRoomWithRetry(
     if (passcode.length > 0) {
       url += "&pc=" + encodeURIComponent(passcode);
     }
-    uni.navigateTo({ url: url, fail: (err: any): void => {
+    // #ifdef APP-ANDROID
+    hideHandledMeetingInviteBanner(msgId, inviteId);
+    // #endif
+    uni.navigateTo({ url: url,
+      // #ifdef APP-ANDROID
+      success: (_res): void => { if (stamp == getImSessionStamp()) reportHandled(); },
+      // #endif
+      fail: (err: any): void => {
       console.error(`[ImPush] meeting nav fail: ${JSON.stringify(err)}`);
     } });
   }, attempt == 0 ? PUSH_CLICK_NAV_DELAY_MS : 300);

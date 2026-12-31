@@ -256,12 +256,29 @@ pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
 
 在私有仓库 `ci/nuwax-mobile` 打开「Actions → 移动端手动打包 → 运行工作流」，选择已同步、已审查的源码分支。工作流 `mobile.yml` 只接受手动触发。推送、创建 Tag 都不会触发构建。
 
+**先同步代码。** `ci/nuwax-mobile` 不是镜像，源码远端上新推的提交不会自己过去。在仓库检出里运行：
+
+```bash
+python3 scripts/packaging/gitea_sync.py
+```
+
+脚本只读环境变量，缺的从 `scripts/local-gitea.env` 补（不进仓库，模板是 [`local-gitea.env.example`](../../scripts/local-gitea.env.example)）。它按地址特征认出各源远端并取分支头，各远端不一致时拒绝；再经打包机上的部署密钥，以 Gitea 分支当前的头为父节点造一个同步提交并普通推送，回读分支头和树哈希后打印下一个可用的 Build 号。只快进，不强推、不建分支。所选提交没有推送，或比 Gitea 上现有的代码旧时会停下。同步提交的信息是 `chore(sync): 同步 <分支> (<源提交>)`，`build.json` 里的提交对应的就是它。
+
+| 变量 | 作用 |
+|---|---|
+| `NUWAX_GITEA_SOURCES` | 各源远端的地址特征，空格分隔；它们的分支头必须一致 |
+| `NUWAX_GITEA_BRANCH` | 默认同步的分支，`--branch` 可换 |
+| `NUWAX_GITEA_HOST`、`NUWAX_GITEA_SERVE` | 打包机的 ssh 目标，和同步脚本在打包机上的启动包装路径 |
+| `NUWAX_GITEA_WEB` | 「移动端手动打包」的网页地址，用来提示下一步 |
+
+首次使用先加 `--install`，把打包机一端装到 `NUWAX_GITEA_SERVE`，这需要打包机的 `ssh` 权限。打包机的配置放启动包装同目录的 `gitea-sync.env`：`NUWAX_GITEA_URL`（没有时用流水线的 `CI_TAG_URL`）和带 Tag 部署密钥的 `GIT_SSH_COMMAND`。本机脚本更新后重跑 `--install`，两端版本不一致时同步会先停下。`--dry-run` 走到试推为止；`--commit` 指定较早的提交，比 Gitea 现有代码旧时要加 `--allow-diverged`。
+
 | 输入 | 用法 |
 |---|---|
 | 平台 | `android` 出 APK，`ios` 出真机 IPA，`harmony` 出指定设备 HAP |
 | 打包类型 | `release` 为独立运行的验包，`base` 为 HBuilderX 调试基座，`appstore` 仅用于 iOS 分发签名，`select` 仅指定已归档的鸿蒙版本 |
 | 证书 | `auto` 按平台和用途选择 `android-release`、`ios-development`、`ios-distribution` 或 `harmony-internaltesting`。仅 Android 基座可另选 `android-debug`，签名不同无法覆盖安装 |
-| 版本号与 Build 号 | 分别填 `1.5.0` 与 `150`，成功后登记 `v1.5.0+150`。Build 是正整数，同版本重打换新 Build |
+| 版本号与 Build 号 | 分别填 `1.5.0` 与 `150`，成功后登记 `v1.5.0+150`。Build 是正整数，同版本重打换新 Build，同步脚本会打印下一个可用值 |
 
 **等上一项完成再触发下一项。** 当前 Gitea 1.23.8 会取消同分支、同工作流中未完成的手动任务。即使平台、类型、Build 不同也要依次触发，已上传成功的文件不受影响。
 

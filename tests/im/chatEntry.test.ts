@@ -32,7 +32,7 @@ function fixture(cached: unknown[] | null, cachedHasMore: boolean | null = null,
     bottom, history, finish: () => finish(), timeline,
   };
 }
-it('鸿蒙缓存重进不等首帧放行，未命中缓存的首进仍等待首帧', async () => {
+it('鸿蒙普通缓存重进不等首帧，搜索定位和未命中缓存的首进先让页面绘制', async () => {
   let releasePaint: () => void = () => {};
   const paint = new Promise<void>(resolve => releasePaint = resolve);
   function make(cached: unknown[] | null) {
@@ -63,6 +63,18 @@ it('鸿蒙缓存重进不等首帧放行，未命中缓存的首进仍等待首�
   expect(cached.media.waitHarmonyFirstPaint).not.toHaveBeenCalled();
   expect(cached.timeline.scrollToBottom).toHaveBeenCalledTimes(1);
 
+  const target = [{ msgId: 'hit', seq: 12 }];
+  const search = make(target).timeline;
+  const closed = make(target).timeline;
+  for (const t of [search, closed]) {
+    t.pendingJumpId = 'hit';
+    t.beginLocateLoading = vi.fn();
+  }
+  const entering = search.initHistory();
+  const leaving = closed.initHistory();
+  closed.view.session.isChatCurrent = () => false;
+  expect(search.mergeSyncedMessages).not.toHaveBeenCalled();
+
   const network = make(null);
   const pending = network.timeline.initHistory();
   await Promise.resolve();
@@ -71,7 +83,13 @@ it('鸿蒙缓存重进不等首帧放行，未命中缓存的首进仍等待首�
   expect(network.timeline.entryResolved.value).toBe(false);
   expect(network.timeline.entryFromCache.value).toBe(false);
   releasePaint();
-  await pending;
+  await Promise.all([pending, entering, leaving]);
+  expect(search.entryFromCache.value).toBe(true);
+  expect(search.mergeSyncedMessages).toHaveBeenCalledWith(target);
+  expect(search.silentSyncLatest).toHaveBeenCalledOnce();
+  expect(search.scrollToBottom).not.toHaveBeenCalled();
+  expect(closed.mergeSyncedMessages).not.toHaveBeenCalled();
+  expect(closed.silentSyncLatest).not.toHaveBeenCalled();
   expect(network.timeline.entryResolved.value).toBe(true);
   expect(network.timeline.entryFromCache.value).toBe(false);
   expect(network.timeline.loadHistory).toHaveBeenCalledWith(0);
@@ -1046,11 +1064,13 @@ it("allows retrying failed older history pages without resetting the chat", asyn
 });
 
 function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0, preserve = vi.fn()) {
+  const showToast = vi.fn();
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
     ...chatTimelineImports,
+    t: (key: string) => key,
     preserveImPrependAnchor: preserve,
     nextTick: (fn: () => void) => Promise.resolve().then(fn),
-    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => {
+    uni: { ...chatTimelineImports.uni, showToast, getElementById: (id: string) => {
       if (id === 'chat-window-origin') return { getBoundingClientRect: () => ({ top: 90 - rowOffset }) };
       if (id === 'im-chat-body' && bodyHeight > 0) return { scrollTop: 0, getBoundingClientRect: () => ({ top: 90, height: bodyHeight }) };
       return null;
@@ -1068,7 +1088,7 @@ function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0, prese
     msgId: String(i + 1), msgType: 'video', videoUrl: '/video/' + i, status: 1, videoAspect: 9 / 16,
   }));
   timeline.messages.value = rows;
-  return { timeline, rows, restore };
+  return { timeline, rows, restore, showToast };
 }
 
 it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('%s 仅为有效待办和日程预留卡片高度，撤回后恢复文字高度', platform => {
@@ -1462,6 +1482,47 @@ it.each(['APP-ANDROID', 'APP-IOS'])('%s 缓存未读首屏只挂足够贴底或�
     expect(range.end).toBe(rows.length);
     expect(range.start).toBeLessThanOrEqual(rows.length - unread);
   }
+});
+
+it.each(['1', '10', '20'])('鸿蒙从搜索进入只为命中消息 %s 附近的行恢复媒体，保留上下文和回最新', id => {
+  const { timeline: t, rows, restore } = firstPageFixture('APP-HARMONY', 640);
+  t.pendingJumpId = id;
+  t.beginEntryRecord('entry');
+  t.entryFromCache.value = true;
+  t.syncChatWindowRows();
+  t.updateChatWindow(true);
+  expect(restore).not.toHaveBeenCalled();
+  t.entryFollowLatest = false;
+  t.flashHighlight = vi.fn();
+  t.applyPendingJump();
+  expect(t.flashHighlight).toHaveBeenCalledWith(id);
+  const shown = () => t.chatRows.value.entries.filter(entry => entry.message != null).map(entry => entry.message.msgId);
+  expect(shown()).toContain(id);
+  expect(shown().length).toBeLessThan(rows.length / 2);
+  expect(restore).toHaveBeenCalledTimes(shown().length);
+  t.listSettled.value = true;
+  t.chatWindowAnchorUntil = 0;
+  t.chatLastScrollTop = 0;
+  t.updateChatWindow(true);
+  expect(shown()).toContain('1');
+  t.scrollToBottom();
+  expect(shown()).toContain('20');
+});
+
+it('鸿蒙搜索结果已被删除时仍能显示最新消息，不停在空窗口', async () => {
+  const { timeline: t, showToast } = firstPageFixture('APP-HARMONY', 640);
+  t.view.session.isChatCurrent = () => true;
+  t.pendingJumpId = 'deleted';
+  t.beginEntryRecord('entry');
+  t.entryFromCache.value = true;
+  t.updateChatWindow(true);
+  t.beginLocateLoading = t.endLocateLoading = vi.fn();
+  t.fetchJumpWindow = vi.fn(async () => {});
+  t.resolveJumpSeqByMsgId = vi.fn(async () => 0);
+  await t.jumpToMsg('deleted', 100);
+  expect(showToast).toHaveBeenCalledOnce();
+  expect(t.scrollAnchor.value).toBe('chat-bottom');
+  expect(t.isChatRowDetailed('20')).toBe(true);
 });
 
 it('leaves short conversations and unread or search entry targets fully addressable', () => {
@@ -2313,6 +2374,30 @@ it.each(['原生滚动没有回调', '页面离开', '用户已接管'])('安卓
       expect(t.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
     }
     t.cancelSettle();
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(['目标贴顶', '末条已贴底', '仍在定位', '用户已接管'])('鸿蒙搜索进页按实测位置显示，不重复滚动（%s）', async scenario => {
+  vi.useFakeTimers();
+  try {
+    let top = 840, end = 952;
+    const t = entryLayout('APP-HARMONY', () => end, {}, () => ({ top, height: 78 }));
+    t.pendingJumpId = '10';
+    t.beginEntryRecord('entry');
+    t.entryFollowLatest = false;
+    t.pendingJumpId = '';
+    t.scrollToAnchorWithSettle('msg-10');
+    await vi.advanceTimersByTimeAsync(1);
+    t.noteChatListLaidOut();
+    expect(t.listSettled.value).toBe(false);
+    top = scenario === '末条已贴底' || scenario === '仍在定位' ? 620 : 100;
+    if (scenario === '末条已贴底') end = 698;
+    t.entryUserTouched = scenario === '用户已接管';
+    t.noteChatListLaidOut();
+    expect(t.listSettled.value).toBe(scenario === '目标贴顶' || scenario === '末条已贴底');
+    await vi.advanceTimersByTimeAsync(200);
+    expect(t.listSettled.value).toBe(true);
+    expect(t.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
   } finally { vi.useRealTimers(); }
 });
 

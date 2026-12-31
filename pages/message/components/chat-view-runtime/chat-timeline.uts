@@ -481,7 +481,7 @@ export class ChatTimeline {
     this.entryRecordPull = this.view.gestures.pullEntryDialog;
     this.entryRecordTrigger = trigger;
     this.entryRecordSource = "";
-    this.entryRecordTarget = this.pendingJumpId.length > 0 ? "jump" : (this.unreadViewportRead ? "unread" : "bottom");
+    this.entryTarget = this.pendingJumpId.length > 0 ? "jump" : (this.unreadViewportRead ? "unread" : "bottom");
     this.entryRecordInfoMs = 0;
     this.entryRecordPaintMs = 0;
     this.entryRevealedAt = 0;
@@ -508,7 +508,7 @@ export class ChatTimeline {
     // #ifdef APP-ANDROID
     this.pinUnreadBeforeDraw();
     // #endif
-    this.tryRevealUnreadAnchor();
+    this.tryRevealEntryAnchor();
     // #endif
   }
 
@@ -524,10 +524,17 @@ export class ChatTimeline {
       this.pendingJumpId.length == 0 && !this.jumpLocating && !this.view.gestures.pullEntryDialog;
   }
 
-  /** 仅当首条未读已贴顶，或剩余内容不足一屏且已经贴底时，略过定时重定位。 */
-  private tryRevealUnreadAnchor(reason: string = "anchor"): boolean {
+  /** 仅当目标已贴顶，或剩余内容不足一屏且已经贴底时，略过定时重定位。 */
+  private tryRevealEntryAnchor(reason: string = "anchor"): boolean {
     const anchor = this.settlingAnchor;
-    if (!this.isUnreadEntryAnchor(anchor) || this.scrollAnchor.value != anchor || !this.canMeasureEntry()) return false;
+    let eligible = this.isUnreadEntryAnchor(anchor);
+    // #ifdef APP-HARMONY
+    // 搜索首屏等实测落位即可显示。跨页缺口仍在补齐时保留原有的二次定位。
+    if (this.entryTarget == "jump" && !this.listSettled.value && !this.entryUserTouched &&
+        this.pendingJumpId.length == 0 && anchor.startsWith("msg-") &&
+        this.historyGaps.readBoundary.value == 0 && this.view.session.isChatActive()) eligible = true;
+    // #endif
+    if (!eligible || this.scrollAnchor.value != anchor || !this.canMeasureEntry()) return false;
     const body = uni.getElementById("im-chat-body");
     const row = uni.getElementById(anchor);
     if (body == null || row == null) return false;
@@ -563,7 +570,7 @@ export class ChatTimeline {
     this.settleTimer = setTimeout((): void => {
       this.settleTimer = 0;
       if (version != this.settleVersion || !this.canSettleEntry() || this.listSettled.value) return;
-      if (this.entryLaidOutAt > 0 && this.tryRevealUnreadAnchor("probe")) return;
+      if (this.entryLaidOutAt > 0 && this.tryRevealEntryAnchor("probe")) return;
       const remaining = Math.max(0, deadline - Date.now());
       if (remaining < 20 || !this.isUnreadEntryAnchor(anchor) || this.scrollAnchor.value != anchor) {
         this.settleTimer = setTimeout(retry, remaining);
@@ -651,7 +658,7 @@ export class ChatTimeline {
     // 只有耗时、来源和揭幕路径，不含会话与消息内容。
     recordDiagnosticMeasurements("chat_entry", "/pages/message/chat",
       `list_instance=${this.historyDiagnostics.listInstance} trigger=${this.entryRecordTrigger} entry=${this.entryRecordPull ? "pull" : "page"}` +
-      ` source=${this.entryRecordSource} target=${this.entryRecordTarget} info_ms=${this.entryRecordInfoMs} paint_ms=${this.entryRecordPaintMs}` +
+      ` source=${this.entryRecordSource} target=${this.entryTarget} info_ms=${this.entryRecordInfoMs} paint_ms=${this.entryRecordPaintMs}` +
       ` reveal_ms=${revealMs} layout_ms=${layoutMs} indicator_ms=${Math.round(indicatorMs)} reason=${this.entryRevealReason}`);
   }
 
@@ -1424,6 +1431,11 @@ export class ChatTimeline {
   // #endif
 
   updateChatWindow(rebuilt: boolean = false): void {
+    // #ifdef APP-HARMONY
+    // 搜索命中可能在另一页。定位前只建行索引，避免先挂整页最新消息再全部换掉。
+    // 命中和未命中都会先消费 pendingJumpId，再分别按目标行或末屏建窗。
+    if (!this.listSettled.value && this.pendingJumpId.length > 0 && this.chatRenderWindow.value.end == 0) return;
+    // #endif
     const count = this.historyGaps.renderCount();
     let offset = Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin);
     // #ifdef APP-IOS
@@ -1455,6 +1467,11 @@ export class ChatTimeline {
     if (count < this.messages.value.length) offset = Math.min(offset, Math.max(0, this.chatRowOffsets.at(count) - this.chatViewport));
     const previous = this.chatRenderWindow.value;
     let firstPage = this.isInitialChatWindow();
+    // #ifdef APP-HARMONY
+    // 命中首批消息时也按目标的实际索引取视口。回到最新后恢复普通末屏规则。
+    const jumpWindow = this.entryTarget == "jump" && this.chatWindowAnchor.startsWith("msg-");
+    if (jumpWindow) firstPage = false;
+    // #endif
     // #ifdef APP
     // 40 条混合消息可能跨十几屏。用户接管后使用历史页相同的有界窗口，
     // 避免一次快划逐渐挂满整页卡片。小会话、未读和显式定位保留原有规则。
@@ -1486,6 +1503,7 @@ export class ChatTimeline {
     let compact = tail || (!anchoring && !this.chatScrolling.value && !this.historyLock.value);
     const direction = !anchoring && this.chatScrolling.value && !this.chatRenderProtected.value ? this.chatScrollDirection : 0;
     // #ifdef APP-HARMONY
+    if (jumpWindow && anchoring && !this.listSettled.value) compact = true;
     let extendPrepend = false;
     if (anchoring && this.chatWindowAnchor.startsWith("msg-") && this.loadingOlder.value &&
         !this.jumpLocating && !this.unreadLocating && this.pendingJumpId.length == 0) {
@@ -1611,7 +1629,7 @@ export class ChatTimeline {
     if (this.deferredAnchor.length > 0 && this.view.session.isChatActive()) {
       // #ifdef APP
       if (this.deferredAnchor == "chat-bottom" && this.tryRevealCachedBottom()) return;
-      if (this.tryRevealUnreadAnchor()) return;
+      if (this.tryRevealEntryAnchor()) return;
       // #endif
       this.scrollToAnchorWithSettle(this.deferredAnchor);
     }
@@ -1819,6 +1837,7 @@ export class ChatTimeline {
   // 进页同步、快捷任务等待回执期间可跟随最新消息，用户触摸会话即停止跟随。
   entryFollowLatest = true;
   entryUserTouched = false;
+  private entryTarget = "";
 
   // ===== 进页记录（custom.perf.chat_entry）：从 initHistory 记到揭幕，揭幕或页面卸载时写出 =====
   private entryRecordAt = 0;
@@ -1826,7 +1845,6 @@ export class ChatTimeline {
   private entryRecordPull = false;
   private entryRecordTrigger = "";
   private entryRecordSource = "";
-  private entryRecordTarget = "";
   private entryRecordInfoMs = 0;
   private entryRecordPaintMs = 0;
   private entryShownAt = 0;
@@ -2257,7 +2275,11 @@ export class ChatTimeline {
     // 回前台时原生列表可能已经贴底却没有派发 scroll。若一直沿用 0，锚点保护到期后
     // 窗口会误判在顶部，补挂全部前置行，估高差会把已显示的消息挤出视口。
     // 只校准首屏内部坐标，不写原生滚动位置，用户接管后不再校准。
-    if (!this.listSettled.value && this.settlingAnchor == "chat-bottom" && this.entryFollowLatest &&
+    let syncPosition = this.settlingAnchor == "chat-bottom" && this.entryFollowLatest;
+    // #ifdef APP-HARMONY
+    if (this.entryTarget == "jump" && this.settlingAnchor.startsWith("msg-") && !this.entryUserTouched) syncPosition = true;
+    // #endif
+    if (!this.listSettled.value && syncPosition &&
         this.chatRenderWindow.value.start > 0 && this.chatLastScrollTop == 0 && this.canMeasureEntry()) {
       const nodes = this.readChatWindowNodes(false);
       const body = nodes?.get("im-chat-body") ?? uni.getElementById("im-chat-body");
@@ -3159,7 +3181,7 @@ export class ChatTimeline {
       this.chatScrolling.value = true;
     }
     // #ifdef APP
-    if (this.unreadViewportRead) this.tryRevealUnreadAnchor();
+    if (!this.listSettled.value) this.tryRevealEntryAnchor();
     // 首次原生滚底通知到达时若末条已真实排版并在屏内，立即显示。
     // 下拉的滚动通知可能早于正文撑开，保留连续两次的布局探测。
     if (!this.listSettled.value && !this.view.gestures.pullEntryDialog &&
@@ -4526,9 +4548,15 @@ export class ChatTimeline {
     }
     const infoReadyAt = Date.now();
     // 命中缓存：免网络立即渲染上次窗口并滚底，随后静默增量同步（Q3：重进不重新 load）。
-    // 鸿蒙缓存首屏不再等页面首帧后再落数据：先挂消息行（图片节点由 harmonyImgOn
-    // 闸到 onReady 后创建），把缓存提交与原生首帧并行；防跳位仍由 listSettled 遮蔽
-    // 与底部稳定探测保证。未命中缓存的首进才继续等首帧，保持页签/图标同拍出现。
+    // #ifdef APP-HARMONY
+    // 搜索进入时先让标题和页面转场起步。onReady 放行图片后再读当前快照，
+    // 避免转场前做整页解析，或把等待期间已失效的缓存带入新窗口。
+    const waitForJumpPaint = this.pendingJumpId.length > 0;
+    if (waitForJumpPaint) {
+      await this.view.media.waitHarmonyFirstPaint();
+      if (!this.view.session.isChatCurrent()) return;
+    }
+    // #endif
     const cacheReadStartedAt = this.historyDiagnostics.startData();
     const smallUnread = this.entryUnreadSnapshot > 0 && this.entryUnreadSnapshot <= this.UNREAD_BOTTOM_LIMIT;
     const unreadEnd = this.unreadViewportRead && smallUnread &&
@@ -4585,8 +4613,10 @@ export class ChatTimeline {
     }
     // #ifdef APP-HARMONY
     // 未命中缓存：仍等首帧渲染完成再拉网络首屏，页签/头像等真图与数据同拍创建。
-    await this.view.media.waitHarmonyFirstPaint();
-    if (!this.view.session.isChatCurrent()) return;
+    if (!waitForJumpPaint) {
+      await this.view.media.waitHarmonyFirstPaint();
+      if (!this.view.session.isChatCurrent()) return;
+    }
     // #endif
     const dataStartedAt = this.historyDiagnostics.startData();
     const dataReceivedAt = this.historyDiagnostics.startData();

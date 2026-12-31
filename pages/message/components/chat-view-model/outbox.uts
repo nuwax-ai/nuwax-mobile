@@ -212,7 +212,7 @@ export class ChatOutbox {
     pendingMediaSendIds.delete(clientMsgId);
   }
 
-  applyMediaSettlement(payload: UTSJSONObject): void {
+  applyMediaSettlement(payload: UTSJSONObject, members: ImMember[]): void {
     if (readString(payload, "convId") != this.convId.value) return;
     const clientMsgId = readString(payload, "clientMsgId");
     const existing = this.findRowByClientMsgId(clientMsgId);
@@ -222,7 +222,12 @@ export class ChatOutbox {
       this.replaceByClientMsgId(confirmed, false, false);
       return;
     }
-    if (existing == null || existing.status == 1) return;
+    if (existing == null) {
+      // 重进可能早于 WAV 转码完成，此时新页面还没有占位行。只恢复本次失败项。
+      if (!readBool(payload, "discarded")) this.restoreFailedRows(members, clientMsgId);
+      return;
+    }
+    if (existing.status == 1) return;
     if (readBool(payload, "discarded")) {
       const rows = this.messages.value.slice();
       for (let i = 0; i < rows.length; i++) {
@@ -258,11 +263,12 @@ export class ChatOutbox {
         if (this.convId.value.length > 0) {
           upsertFailedSend(this.convId.value, clientMsgId, failedRowToPayload(rows[i]));
         }
-        if (publishMediaSettlement && wasPending) {
-          this.publishMediaSettlement(clientMsgId, null, false);
-        }
-        return;
+        break;
       }
+    }
+    // 退页时旧列表已释放，重进页中恢复的占位仍需要结束“发送中”。
+    if (publishMediaSettlement && wasPending) {
+      this.publishMediaSettlement(clientMsgId, null, false);
     }
   }
 
@@ -279,13 +285,14 @@ export class ChatOutbox {
   /** 发件箱恢复（幂等，可在任意列表重建后调）：按 clientMsgId 查重后回显，并按
    *  发送时间插回会话。媒体的本地文件重启后
    *  可能已被清理：行照常回显（图裂灰底），重发时 localFileReadable 提示。 */
-  restoreFailedRows(members: ImMember[]): void {
+  restoreFailedRows(members: ImMember[], onlyClientMsgId: string = ""): void {
     if (this.convId.value.length == 0) {
       return;
     }
     const payloads = getFailedSends(this.convId.value);
     let appended = false;
     for (let i = 0; i < payloads.length; i++) {
+      if (onlyClientMsgId.length > 0 && readString(payloads[i], "clientMsgId") != onlyClientMsgId) continue;
       const row = failedPayloadToRow(payloads[i], members);
       if (row == null) {
         continue;

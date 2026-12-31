@@ -638,25 +638,31 @@ export class ChatDelivery {
    * 本地行 audioUrl 先用本地 WAV 路径（即时可播），确认替换后变远端 url。
    */
   async sendAudioWithRow(row: ImMsgRow): Promise<void> {
+    const session = this.view.session;
+    const convId = session.convId.value;
+    if (!session.isImSessionCurrent() || convId.length == 0 || !this.chatOutbox.beginMediaSend(row.clientMsgId)) return;
     row.status = 0;
     const wavPath = row.audioUrl;
     const durationSec = row.audioDuration;
     try {
       const up = await uploadSingleFile(wavPath, row.clientMsgId, null, `voice-${row.clientMsgId}.wav`);
-      if (!this.view.session.isChatCurrent()) return;
+      if (!session.isImSessionCurrent() || session.convId.value != convId) {
+        this.chatOutbox.endMediaSend(row.clientMsgId);
+        return;
+      }
       if (up.success != true || up.file == null) {
-        this.chatOutbox.markRowFailed(row.clientMsgId);
+        this.chatOutbox.markRowFailed(row.clientMsgId, true);
         // 上传失败统一给发送失败提示，不透出原生 errMsg。
-        uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
+        if (session.isChatCurrent()) uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
         return;
       }
       const file = up.file;
       // 本机 WAV ↔ 服务端地址登记（乐观窗口内转发按服务端地址入快照，见 chatMediaOrigins）
-      if (wavPath.length > 0 && file.url.length > 0 && wavPath != file.url) {
+      if (session.isChatCurrent() && wavPath.length > 0 && file.url.length > 0 && wavPath != file.url) {
         this.view.media.chatMediaOrigins.set(wavPath, file.url);
       }
       const res = await apiImSendMediaMsg(
-        this.view.session.convId.value,
+        convId,
         "audio",
         file.url,
         file.name,
@@ -667,7 +673,10 @@ export class ChatDelivery {
         durationSec,
         row.bizType,
       );
-      if (!this.view.session.isChatCurrent()) return;
+      if (!session.isImSessionCurrent() || session.convId.value != convId) {
+        this.chatOutbox.endMediaSend(row.clientMsgId);
+        return;
+      }
       if (apiResCode(res) == SUCCESS_CODE) {
         const dataRaw = apiResData<any>(res);
         const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
@@ -678,14 +687,16 @@ export class ChatDelivery {
         confirmed.audioUrl = file.url;
         confirmed.audioDuration = durationSec;
         confirmed.linkAtts = [];
-        this.chatOutbox.replaceByClientMsgId(confirmed);
+        this.chatOutbox.replaceByClientMsgId(confirmed, true);
+        if (!session.isChatCurrent()) return;
         this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
         this.view.realtime.refreshReadStatus();
         this.view.timeline.scrollToBottom(true);
       } else {
         // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
         if (this.handleMuteRejection(res, row.clientMsgId)) return;
-        this.chatOutbox.markRowFailed(row.clientMsgId);
+        this.chatOutbox.markRowFailed(row.clientMsgId, true);
+        if (!session.isChatCurrent()) return;
         const message = apiResMessage(res);
         uni.showToast({
           title: message.length > 0 ? message : t("Mobile.Message.sendFailed"),
@@ -693,10 +704,12 @@ export class ChatDelivery {
         });
       }
     } catch (_error) {
-      if (this.view.session.isChatCurrent() == true) {
-        this.chatOutbox.markRowFailed(row.clientMsgId);
-        uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
+      if (!session.isImSessionCurrent() || session.convId.value != convId) {
+        this.chatOutbox.endMediaSend(row.clientMsgId);
+        return;
       }
+      this.chatOutbox.markRowFailed(row.clientMsgId, true);
+      if (session.isChatCurrent()) uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
     }
   }
 

@@ -57,7 +57,7 @@ it("updates a reopened chat when a media send settles on the previous page", () 
   };
   const staleOutbox = new Outbox({ value: "42" }, staleRows);
   const reopenedOutbox = new Outbox({ value: "42" }, reopenedRows);
-  eventBus.on("media_settled", (payload) => reopenedOutbox.applyMediaSettlement(payload as any));
+  eventBus.on("media_settled", (payload) => reopenedOutbox.applyMediaSettlement(payload as any, []));
   const confirmed = Object.assign(new ImMsgRow(), {
     msgId: "server-image", clientMsgId: "image-1", seq: 11, status: 1, sendTime: 1,
   });

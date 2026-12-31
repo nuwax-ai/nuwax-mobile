@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadUtsClass } from "./runtimeHarness";
 
-function clientFixture(options: { storageToken?: unknown; embedded?: boolean; afterSeqs?: any } = {}) {
+function clientFixture(options: {
+  storageToken?: unknown; embedded?: boolean; afterSeqs?: any; platform?: string;
+  session?: () => string; snapshot?: () => unknown;
+} = {}) {
   const callbacks: Record<string, Function> = {};
   const adapter = {
     connect: vi.fn(), close: vi.fn(), send: vi.fn(() => true), isOpen: () => true,
@@ -17,28 +20,28 @@ function clientFixture(options: { storageToken?: unknown; embedded?: boolean; af
   const scope = {
     ACCESS_TOKEN: "token", trackDiagnostic: vi.fn(),
     uni: { getStorageSync: () => storageToken, onNetworkStatusChange: (f: Function) => callbacks.network = f },
-    getImSessionStamp: () => "session-a",
+    getImSessionStamp: options.session ?? (() => "session-a"),
     getApiBaseUrl: () => "https://example.test", isAppWebViewEmbedded: () => options.embedded !== false,
     applyBearerAuthorization: () => {}, createImWsSocketAdapter: () => adapter,
     getImDeviceId: () => "device", apiImSync: sync, apiResData: (r: any) => r.data,
     // 本地水位线（真实实现见 utils/im/imSeqWatermarks.uts）
-    imLocalSeqSnapshot: () => (options.afterSeqs === undefined ? null : options.afterSeqs),
+    imLocalSeqSnapshot: options.snapshot ?? (() => options.afterSeqs ?? null),
     apiResCode: () => "0000", SUCCESS_CODE: "0000",
     dispatchImEnvelope: () => {},
     eventBus: { emit }, IM_EVENT: { ConnectionState: "state", MessagesSynced: "batch" },
     IM_WS_PATH: "/ws", IM_DEFAULT_HEARTBEAT_INTERVAL_SEC: 30,
-    IM_OP: { CONNECT: 1000, CONNECT_ACK: 1001, PING: 2000, PONG: 2001 },
+    IM_OP: { CONNECT: 1000, CONNECT_ACK: 1001, CONNECT_REJECT: 1002, PING: 2000, PONG: 2001 },
     IM_PROTOCOL_VERSION: 1, ImEnvelope: class {}, ApiImSyncParams: class {}, ApiImSyncCursor: class {},
     imSafeJsonParse: JSON.parse, imParseEnvelope: (o: any) => o,
     imStringifyEnvelope: JSON.stringify, imClampHeartbeatInterval: () => 30,
-    newImReqId: () => "req", imFormatId: String, isRetryableRejectCode: () => true,
+    newImReqId: () => "req", imFormatId: String, isRetryableRejectCode: loadUtsClass("utils/im/imProtocol.uts", "isRetryableRejectCode", {}),
     // imWsClient 加载即注册踢登录附加动作（App 段），连接恢复用例不触发它
     setAuthKickSideEffect: vi.fn(),
     // 握手 CONNECT 帧和 CONNECT_ACK 后的设备注册要用到
     imDevicePlatform: () => "android", getImPushCid: () => "push-cid",
     apiImDeviceRegister: register, apiResMessage: () => "",
   };
-  const Client = loadUtsClass("utils/im/imWsClient.uts", "ImWsClientImpl", scope);
+  const Client = loadUtsClass("utils/im/imWsClient.uts", "ImWsClientImpl", { ...scope, console: { warn: vi.fn() } }, options.platform);
   return { client: new Client(), callbacks, adapter, sync, emit, register };
 }
 
@@ -123,5 +126,100 @@ describe("IM sync cursor and generation", () => {
     const batches = f.emit.mock.calls.filter(c => c[0] === "batch");
     expect(batches).toHaveLength(1);
     expect(batches[0][1].records).toEqual([]);
+  });
+});
+
+describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 消息补拉与重连", platform => {
+  it("换号和换站后只上报新会话持有的序号，旧页面迟到不能覆盖它", async () => {
+    let identity = "account-a";
+    const session = loadUtsClass("utils/im/imSessionScope.uts", "({ getImSessionStamp, invalidateImSession })", {
+      getAuthSessionIdentity: () => identity, clearNativePushSession: vi.fn(), eventBus: { emit: vi.fn() },
+    }, platform);
+    const { noteImLocalSeq: note, imLocalSeqSnapshot: snapshot } = loadUtsClass(
+      "utils/im/imSeqWatermarks.uts", "({ noteImLocalSeq, imLocalSeqSnapshot })",
+      { getImSessionStamp: session.getImSessionStamp, UTSJSONObject: class { static keys = Object.keys; } }, platform,
+    );
+    const a = session.getImSessionStamp();
+    note("34567", 800, a);
+    note("98765", 15, a);
+    const oldRequest = snapshot();
+    session.invalidateImSession(true);
+    identity = "account-b";
+    const b = session.getImSessionStamp();
+    note("34567", 12, b);
+    note("34567", 900, a);
+    note("34567", 10, b);
+    const f = clientFixture({ platform, session: session.getImSessionStamp, snapshot });
+    f.client.start();
+    f.callbacks.open();
+    f.callbacks.message(JSON.stringify({ op: 1001, body: {} }));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.sync).toHaveBeenCalledWith(expect.objectContaining({ afterSeqs: { "34567": 12 } }));
+    expect(oldRequest).toEqual({ "34567": 800, "98765": 15 });
+    // 换站时即使持久化身份尚未变化，epoch 也已经失效。
+    session.invalidateImSession();
+    note("34567", 20, b);
+    expect(snapshot()).toBeNull();
+  });
+
+  function exhaustRetries() {
+    const f = clientFixture({ platform, afterSeqs: { "34567": 12 } });
+    f.client.start();
+    for (let i = 0; i < 30; i++) {
+      f.callbacks.close(1006, "temporary");
+      vi.advanceTimersToNextTimer();
+    }
+    expect(f.adapter.connect).toHaveBeenCalledTimes(31);
+    f.callbacks.error("still unavailable");
+    return f;
+  }
+
+  it("持续联网时低频重连，成功握手后只补拉一次并恢复普通退避", async () => {
+    const f = exhaustRetries();
+    const failedAt = Date.now();
+    vi.advanceTimersByTime(59999);
+    expect(f.adapter.connect).toHaveBeenCalledTimes(31);
+    vi.advanceTimersToNextTimer();
+    expect(Date.now() - failedAt).toBeLessThanOrEqual(90000);
+    expect(f.adapter.connect).toHaveBeenCalledTimes(32);
+    f.callbacks.open();
+    f.callbacks.message(JSON.stringify({ op: 1002, body: { code: "IM_10503" } }));
+    vi.advanceTimersToNextTimer();
+    expect(f.adapter.connect).toHaveBeenCalledTimes(33);
+    f.callbacks.open();
+    f.callbacks.message(JSON.stringify({ op: 1001, body: {} }));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.sync).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ afterSeqs: { "34567": 12 } }));
+    f.callbacks.close(1006, "again");
+    vi.advanceTimersByTime(1000);
+    expect(f.adapter.connect).toHaveBeenCalledTimes(34);
+  });
+
+  it("后台和断网暂停探测，恢复事件合并为一次连接，登出取消余下重试", () => {
+    const f = exhaustRetries();
+    f.client.pauseKeepalive();
+    vi.advanceTimersByTime(180000);
+    expect(f.adapter.connect).toHaveBeenCalledTimes(31);
+    f.callbacks.network({ isConnected: false });
+    f.client.resumeKeepaliveAndReconnect();
+    vi.advanceTimersByTime(180000);
+    expect(f.adapter.connect).toHaveBeenCalledTimes(31);
+    f.callbacks.network({ isConnected: true });
+    f.client.resumeKeepaliveAndReconnect();
+    f.callbacks.close(1006, "offline");
+    f.client.stop();
+    vi.advanceTimersByTime(180000);
+    expect(f.adapter.connect).toHaveBeenCalledTimes(32);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("不可重试的鉴权拒绝后，关闭回调不会再拉起连接", () => {
+    const f = clientFixture({ platform });
+    f.client.start();
+    f.callbacks.open();
+    f.callbacks.message(JSON.stringify({ op: 1002, body: { code: "IM_10401" } }));
+    f.callbacks.close(1006, "closed");
+    vi.advanceTimersByTime(180000);
+    expect(f.adapter.connect).toHaveBeenCalledTimes(1);
   });
 });

@@ -8,7 +8,7 @@ import { trackDiagnostic } from "@/utils/diagnostics/index";
  * - onOpen 第一件事就是发 CONNECT(1000)（握手超时 10s 从 TCP accept 起算）
  * - 心跳间隔必须读 CONNECT_ACK.body.heartbeatInterval，不要硬编码
  * - MSG_RECV 必须先回 ACK(3003) 再 emit（先 ACK 后落盘，反之中途崩了永久丢）
- * - 重连退避 1→2→4→8→16→30s，连上后重置 + 调 HTTP /sync 兜底
+ * - 前台重连退避 1→2→4→8→16→30s，持续失败转为低频探测，连上后重置并调 HTTP /sync
  * - onHide 暂停心跳**并 close**：后端只认 im:route 判在线，连接留着就收不到离线推送
  *   （2026-10-30 改；锁屏 / 退后台都会触发 onHide，真机已验）
  * - onShow reconnect('foreground') 强制重连（OS 后台期间 socket 状态不可信）
@@ -70,8 +70,10 @@ const IM_RECONNECT_BACKOFF_MS: Array<number> = [
   30000,
 ];
 
-/** 重连最大连续失败次数（超过后停止重连，避免无意义死循环）。 */
-const IM_RECONNECT_MAX_FAILURES = 30;
+/** 网络在线但服务持续不可用时，普通重试用尽后每 60–90 秒错峰探测一次。 */
+const IM_RECONNECT_FAST_ATTEMPTS = 30;
+const IM_RECONNECT_PROBE_MS = 60000;
+const IM_RECONNECT_JITTER_MS = 30000;
 
 /** token 未就绪时的重试节奏（毫秒）与次数上限（约 1 分钟内每 3s 一次）。 */
 const IM_TOKEN_RETRY_INTERVAL_MS = 3000;
@@ -226,6 +228,7 @@ class ImWsClientImpl {
   stop(): void {
     imLog("stop");
     this.manualClosed = true;
+    this.reconnectFailures = 0;
     this.generation += 1;
     this.cancelConnectTimeout();
     this.cancelReconnect();
@@ -365,6 +368,8 @@ class ImWsClientImpl {
       return;
     }
     this.cancelTokenRetry();
+    // 显式启动和定时重连共用一条连接，不能留下上一次的探测定时器。
+    this.cancelReconnect();
     const url = buildImWsUrl(token);
     const headers = buildImWsHeaders(token);
     imLog("connect");
@@ -482,14 +487,6 @@ class ImWsClientImpl {
       this.state = "disconnected";
       return;
     }
-    if (this.reconnectTimerId != null) return;
-    // 异常关 → 走退避重连（除非已达上限）
-    if (this.reconnectFailures >= IM_RECONNECT_MAX_FAILURES) {
-      this.state = "failed";
-      this.emitState("failed");
-      imWarn(`reconnect max failures (${IM_RECONNECT_MAX_FAILURES}) reached, stop`);
-      return;
-    }
     this.scheduleReconnect();
   }
 
@@ -547,7 +544,12 @@ class ImWsClientImpl {
     const codeRaw = body["code"];
     const code = typeof codeRaw === "string" ? codeRaw : `${env.code ?? ""}`;
     imWarn(`CONNECT_REJECT code=${code}`);
-    if (isRetryableRejectCode(code)) this.handleClose(null, code);
+    if (isRetryableRejectCode(code)) {
+      this.handleClose(null, code);
+    } else {
+      // 明确的拒绝不参与探测。先停掉连接，避免后续 close 再次触发重连。
+      this.stop();
+    }
   }
 
   /** 通过 ConnectionState 事件对外广播状态。 */
@@ -622,9 +624,12 @@ class ImWsClientImpl {
     if (this.manualClosed || this.inBackground || !this.networkAvailable || this.reconnectTimerId != null) return;
     this.state = "reconnecting";
     this.emitState("reconnecting");
+    const probe = this.reconnectFailures >= IM_RECONNECT_FAST_ATTEMPTS;
     const idx = Math.min(this.reconnectFailures, IM_RECONNECT_BACKOFF_MS.length - 1);
-    const backoff = IM_RECONNECT_BACKOFF_MS[idx];
-    this.reconnectFailures += 1;
+    const backoff = probe
+      ? IM_RECONNECT_PROBE_MS + Math.floor(Math.random() * IM_RECONNECT_JITTER_MS)
+      : IM_RECONNECT_BACKOFF_MS[idx];
+    if (!probe) this.reconnectFailures += 1;
     imLog(`scheduleReconnect in ${backoff}ms (attempt ${this.reconnectFailures})`);
     this.reconnectTimerId = setTimeout((): void => {
       this.reconnectTimerId = null;

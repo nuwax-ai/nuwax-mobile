@@ -26,27 +26,27 @@ function createGrid(canAdd: boolean, members: string[], memberCount = 0) {
 }
 
 describe("group member grid", () => {
-  it("shows a single row of 5 columns, reserving the last slot for add when allowed", () => {
+  it("shows a single row of 6 columns, reserving the last slot for add when allowed", () => {
     const members = Array.from({ length: 37 }, (_, i) => `u${i}`);
     const admin = createGrid(true, members, 37);
-    expect(admin.GRID_COLS).toBe(5);
-    expect(admin.gridMembers.value).toEqual(members.slice(0, 4));
+    expect(admin.GRID_COLS).toBe(6);
+    expect(admin.gridMembers.value).toEqual(members.slice(0, 5));
 
     const member = createGrid(false, members, 37);
-    expect(member.gridMembers.value).toEqual(members.slice(0, 5));
+    expect(member.gridMembers.value).toEqual(members.slice(0, 6));
   });
 
   it("does not reserve an add slot for ordinary members", () => {
     const members = Array.from({ length: 8 }, (_, i) => `u${i}`);
-    expect(createGrid(false, members, 8).gridMembers.value).toHaveLength(5);
-    expect(createGrid(true, members, 8).gridMembers.value).toHaveLength(4);
+    expect(createGrid(false, members, 8).gridMembers.value).toHaveLength(6);
+    expect(createGrid(true, members, 8).gridMembers.value).toHaveLength(5);
     expect(createGrid(false, members.slice(0, 2), 2).gridMembers.value).toHaveLength(2);
     expect(createGrid(true, [], 0).gridMembers.value).toEqual([]);
   });
 
   it("keeps a full single-row skeleton while loading unknown member count", () => {
-    expect(createGrid(false, [], 0).skeletonCells.value).toHaveLength(5);
+    expect(createGrid(false, [], 0).skeletonCells.value).toHaveLength(6);
     expect(createGrid(true, [], 3).skeletonCells.value).toHaveLength(3);
-    expect(createGrid(false, [], 99).skeletonCells.value).toHaveLength(5);
+    expect(createGrid(false, [], 99).skeletonCells.value).toHaveLength(6);
   });
 });

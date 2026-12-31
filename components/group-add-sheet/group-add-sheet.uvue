@@ -1,0 +1,587 @@
+<template>
+  <!--
+    群添加成员底部弹窗（群信息页「添加成员」入口）：
+    - 选人区直接复用公共人员选择组件：组件内搜索、已选横滑栏/已选列表、字母分组与右侧字母导航
+    - 候选来源 = 当前用户联系人（status=1，真人与智能体同列表），行尾身份标签与智联录同口径；
+      已在群内的成员直接从候选里过滤，避免重复添加
+    - 多选提交走 convAddMembers（群开审批时转申请），结果文案按六类计数汇总
+    - 选中智能体时展示「衔接模式」（默认唤起，每次打开复位），原生 App 底部按钮避让安全区
+  -->
+  <!-- 视觉圆角由 .gas 负责：page-container 圆角会裁切组件内嵌套的「已选」全屏弹层 -->
+  <uni-modal-popup
+    ref="popupRef"
+    position="bottom"
+    height="82%"
+    :show-header="false"
+    :body-scroll="false"
+    :round="false"
+    @afterenter="handleAfterEnter"
+    @afterleave="handleAfterLeave"
+  >
+    <view class="gas">
+      <view class="gas__header">
+        <text class="gas__title">{{ t("Mobile.Message.groupAddTitle") }}</text>
+        <view
+          class="gas__close"
+          @click="handleCloseTapFallback"
+          @touchstart="handleCloseTouchStart($event)"
+          @touchend="handleCloseTouchEnd($event)"
+          @touchcancel="handleCloseTouchEnd($event)"
+        >
+          <svg-icon name="icon-X" size="18" unit="px" color="#8a8a8a" />
+        </view>
+      </view>
+
+      <!-- 统一选人组件：搜索 / 已选列表 / 字母导航全部由 person-picker 承载 -->
+      <view class="gas__picker">
+        <person-picker
+          :candidates="candidates"
+          :selected="selected"
+          :loading="loading"
+          :load-failed="loadFailed"
+          :avatar-ready="avatarReady"
+          :empty-text="t('Mobile.Message.emptyContact')"
+          :no-match-text="t('Mobile.Discover.todoAssigneePickNoMatch')"
+          :loading-text="t('Mobile.Common.loading')"
+          :load-failed-text="t('Mobile.Message.loadFailed')"
+          :foot-note="ruleNote"
+          @selection-change="onPickerSelectionChange"
+          @retry="loadCandidates"
+        />
+      </view>
+
+      <!-- 本次选中了智能体才展示衔接模式（默认唤起，监听是花钱开关） -->
+      <view v-if="selectedAgentCount > 0" class="gas__mode">
+        <view class="gas__mode-row">
+          <text class="gas__mode-label">{{ t("Mobile.Message.agentModeName") }}</text>
+          <view class="gas__mode-seg">
+            <segmented-control
+              :options="agentModeOptions"
+              :model-value="agentMode"
+              :default-index="0"
+              @change="handleAgentModeChange"
+            />
+          </view>
+        </view>
+        <view class="gas__mode-hint">
+          <text class="gas__mode-hint-line">{{ t("Mobile.Message.agentModeHint") }}</text>
+          <text class="gas__mode-hint-line">{{ t("Mobile.Message.agentModeAddHint") }}</text>
+        </view>
+      </view>
+
+      <view class="gas__footer" :style="footerStyle">
+        <view class="gas__btn" hover-class="gas__btn-cancel--active" @click="close">
+          <text class="gas__btn-text gas__btn-text--cancel">{{ t("Mobile.Common.cancel") }}</text>
+        </view>
+        <view
+          class="gas__btn gas__btn--ok"
+          :class="{ 'gas__btn--disabled': busy }"
+          hover-class="gas__btn-ok--active"
+          @click="handleConfirm"
+        >
+          <text class="gas__btn-text gas__btn-text--ok">{{ t("Mobile.Message.groupAddSubmit") }}</text>
+        </view>
+      </view>
+    </view>
+  </uni-modal-popup>
+</template>
+
+<script setup lang="uts">
+  import PersonPicker from "@/components/person-picker/person-picker.uvue";
+  import {
+    PersonPickerItem,
+    copyPersonPickerItems,
+  } from "@/components/person-picker/person-picker-model.uts";
+  import SegmentedControl from "@/components/segmented-control/segmented-control.uvue";
+  import { computed, ref, type ComponentPublicInstance } from "vue";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+  import { ReliableTap } from "@/utils/reliableTap.uts";
+  import { AGENT_MODE_LISTEN, AGENT_MODE_MENTION } from "@/utils/im/imAgentMode";
+  import { groupAddOutcomeText } from "@/utils/im/memberAddOutcome";
+  import { imContactIdentityTag } from "@/utils/im/identityTag.uts";
+  import { apiImContacts, apiImConvMembersAll, apiImGroupAddMembers } from "@/servers/im";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  const emit = defineEmits<{
+    /** 添加提交成功（convId：宿主据此失效成员缓存并刷新页面） */
+    added: [convId: string];
+  }>();
+
+  const popupRef = ref<any | null>(null);
+  const groupConvId = ref<string>("");
+  const candidates = ref<PersonPickerItem[]>([]);
+  const selected = ref<PersonPickerItem[]>([]);
+  /** 联系人里 subjectType != 1 的 userId 集：提交时据此决定是否携带衔接模式 */
+  const agentIds = ref<string[]>([]);
+  const loading = ref<boolean>(false);
+  const loadFailed = ref<boolean>(false);
+  const busy = ref<boolean>(false);
+  /** 本次添加的智能体衔接模式（1=唤起 / 2=监听），每次打开复位为唤起 */
+  const agentMode = ref<number>(AGENT_MODE_MENTION);
+  const agentModeOptions: UTSJSONObject[] = [
+    { label: "Mobile.Message.agentModeMention", value: AGENT_MODE_MENTION } as UTSJSONObject,
+    { label: "Mobile.Message.agentModeListen", value: AGENT_MODE_LISTEN } as UTSJSONObject,
+  ];
+  /** 候选加载序号：换群/重新打开后旧请求晚归丢弃 */
+  let loadSeq = 0;
+
+  /** 鸿蒙：<image> 节点在首帧/隐藏态创建时不会补绘，弹窗进场完成后再放行头像真图。 */
+  function avatarImgInitiallyOn(): boolean {
+    // #ifdef APP-HARMONY
+    return false;
+    // #endif
+    // #ifndef APP-HARMONY
+    return true;
+    // #endif
+  }
+
+  const avatarReady = ref<boolean>(avatarImgInitiallyOn());
+
+  function handleAfterEnter(): void {
+    avatarReady.value = true;
+  }
+
+  function callPopupMethod(methodName: string): void {
+    const proxy = popupRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(methodName);
+  }
+
+  /** 底部安全距离（同 add-buddy-sheet）：App 端样式表 env(safe-area-inset-bottom) 不可靠。 */
+  const footerStyle = computed((): string => {
+    let style = "";
+    // #ifdef APP
+    try {
+      const win = uni.getWindowInfo();
+      style = `padding-bottom: ${12 + win.safeAreaInsets.bottom}px;`;
+    } catch (_e) {
+      style = "";
+    }
+    // #endif
+    return style;
+  });
+
+  /** 进群规则说明：作为选人列表底部补充说明展示（沿用旧弹窗口径）。 */
+  const ruleNote = computed((): string => {
+    return (
+      t("Mobile.Message.groupAddRuleTeam") + "\n" +
+      t("Mobile.Message.groupAddRuleOther") + "\n" +
+      t("Mobile.Message.groupAddRuleAgent") + "\n" +
+      t("Mobile.Message.groupAddRuleElsewhere")
+    );
+  });
+
+  function readString(obj: UTSJSONObject, key: string): string {
+    const raw = obj[key];
+    return raw != null ? `${raw}` : "";
+  }
+
+  function readNumber(obj: UTSJSONObject, key: string, fallback: number): number {
+    const raw = obj[key];
+    if (raw == null) {
+      return fallback;
+    }
+    const parsed = parseFloat(`${raw}`);
+    return isNaN(parsed) ? fallback : parsed;
+  }
+
+  function readArrayLen(obj: UTSJSONObject, key: string): number {
+    const raw = obj[key];
+    if (raw == null) {
+      return 0;
+    }
+    const arr = raw as Array<any>;
+    return arr.length;
+  }
+
+  function includesId(ids: string[], userId: string): boolean {
+    for (let i = 0; i < ids.length; i++) {
+      if (ids[i] == userId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 当前已选里是否包含智能体（只计仍在已选列表中的联系人）。 */
+  const selectedAgentCount = computed((): number => {
+    let count = 0;
+    const sel = selected.value;
+    const ids = agentIds.value;
+    for (let i = 0; i < sel.length; i++) {
+      if (includesId(ids, sel[i].userId)) {
+        count++;
+      }
+    }
+    return count;
+  });
+
+  /** ★必须是箭头常量且形参收全 (value, index)，否则绑自定义组件 @change 时 UTS→Kotlin 编译失败。 */
+  const handleAgentModeChange = (value: string | number, index: number): void => {
+    const parsed = parseFloat(`${value}`);
+    agentMode.value = parsed == AGENT_MODE_LISTEN ? AGENT_MODE_LISTEN : AGENT_MODE_MENTION;
+  };
+
+  function onPickerSelectionChange(items: PersonPickerItem[]): void {
+    selected.value = copyPersonPickerItems(items);
+  }
+
+  /** 拉群成员（过滤已在群内）与当前用户联系人（status=1），合成选人组件候选。 */
+  async function loadCandidates(): Promise<void> {
+    const conv = groupConvId.value;
+    if (conv.length == 0) {
+      return;
+    }
+    loadSeq++;
+    const seq = loadSeq;
+    loading.value = true;
+    loadFailed.value = false;
+
+    const existing: string[] = [];
+    try {
+      const records = await apiImConvMembersAll(conv);
+      if (seq != loadSeq || conv != groupConvId.value) {
+        return;
+      }
+      if (records != null) {
+        const list = records as UTSJSONObject[];
+        for (let i = 0; i < list.length; i++) {
+          const id = readString(list[i], "userId");
+          if (id.length > 0) {
+            existing.push(id);
+          }
+        }
+      }
+    } catch (_e) {
+      // 已在群成员只是过滤辅助：拉取失败不阻塞候选加载
+    }
+
+    try {
+      const res = await apiImContacts();
+      if (seq != loadSeq || conv != groupConvId.value) {
+        return;
+      }
+      if (apiResCode(res) != SUCCESS_CODE) {
+        loadFailed.value = true;
+        return;
+      }
+      const next: PersonPickerItem[] = [];
+      const agents: string[] = [];
+      const dataRaw = apiResData<any>(res);
+      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      if (dataObj != null) {
+        const itemsRaw = dataObj["items"];
+        if (itemsRaw != null) {
+          const items = itemsRaw as UTSJSONObject[];
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (readNumber(item, "status", 1) != 1) {
+              continue;
+            }
+            const userId = readString(item, "userId");
+            if (userId.length == 0 || includesId(existing, userId)) {
+              continue;
+            }
+            const subjectType = readNumber(item, "subjectType", 1);
+            const row = new PersonPickerItem();
+            row.userId = userId;
+            const display = readString(item, "displayName");
+            const nickName = readString(item, "nickName");
+            const userName = readString(item, "userName");
+            if (display.length > 0) {
+              row.name = display;
+            } else if (nickName.length > 0) {
+              row.name = nickName;
+            } else {
+              row.name = userName.length > 0 ? userName : userId;
+            }
+            row.avatarRaw = readString(item, "avatar");
+            // 行尾身份标签与智联录同口径（智能体/聊天/云助理/Bot 等）
+            row.tag = imContactIdentityTag(readString(item, "tag"), subjectType);
+            if (subjectType != 1) {
+              agents.push(userId);
+            }
+            next.push(row);
+          }
+        }
+      }
+      candidates.value = next;
+      agentIds.value = agents;
+    } catch (_e) {
+      if (seq == loadSeq) {
+        loadFailed.value = true;
+      }
+    } finally {
+      if (seq == loadSeq) {
+        loading.value = false;
+      }
+    }
+  }
+
+  /** ★须定义在关闭键处理函数之前（UTS 无提升，前向引用报 error18）。 */
+  function close(): void {
+    loadSeq++;
+    loading.value = false;
+    callPopupMethod("close");
+  }
+
+  // ===== 关闭键点按三通道（三星 One UI 弹层内按压带微移不合成 click，统一走 ReliableTap） =====
+  const closeTap = new ReliableTap(12);
+
+  function handleCloseTouchStart(eventValue: Any): void {
+    closeTap.touchStart(eventValue);
+  }
+
+  function handleCloseTouchEnd(eventValue: Any): void {
+    if (closeTap.touchEnd(eventValue)) {
+      close();
+    }
+  }
+
+  function handleCloseTapFallback(): void {
+    if (closeTap.clickFallback()) {
+      close();
+    }
+  }
+
+  /** 打开添加成员弹窗：重置已选与衔接模式，再加载候选。 */
+  function openForGroup(conv: string): void {
+    groupConvId.value = conv;
+    candidates.value = [];
+    selected.value = [];
+    agentIds.value = [];
+    loadFailed.value = false;
+    // ★DEV-271：模式复位成默认「唤起」（监听是花钱开关，绝不静默继承上一次的选择）
+    agentMode.value = AGENT_MODE_MENTION;
+    // #ifdef APP-HARMONY
+    avatarReady.value = false;
+    // #endif
+    callPopupMethod("open");
+    loadCandidates();
+  }
+
+  function handleAfterLeave(): void {
+    // 弹窗收起后清理本轮状态，避免下次打开先闪旧列表
+    candidates.value = [];
+    selected.value = [];
+    agentIds.value = [];
+  }
+
+  async function handleConfirm(): Promise<void> {
+    if (busy.value) {
+      return;
+    }
+    const sel = selected.value;
+    if (sel.length == 0) {
+      uni.showToast({ title: t("Mobile.Message.groupAddNone"), icon: "none" });
+      return;
+    }
+    const conv = groupConvId.value;
+    if (conv.length == 0) {
+      return;
+    }
+    busy.value = true;
+    try {
+      const ids: string[] = [];
+      let hasAgent = false;
+      const agents = agentIds.value;
+      for (let i = 0; i < sel.length; i++) {
+        ids.push(sel[i].userId);
+        if (includesId(agents, sel[i].userId)) {
+          hasAgent = true;
+        }
+      }
+      // 本批没有智能体就不传衔接模式（服务端对真人忽略它）
+      const res = await apiImGroupAddMembers(conv, ids, hasAgent ? agentMode.value : null);
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        let inserted = 0;
+        let revived = 0;
+        let alreadyIn = 0;
+        let applied = 0;
+        let pendingConfirm = 0;
+        let failed = 0;
+        let skipped = 0;
+        if (dataObj != null) {
+          inserted = readNumber(dataObj, "inserted", 0);
+          revived = readNumber(dataObj, "revived", 0);
+          alreadyIn = readNumber(dataObj, "alreadyIn", 0);
+          applied = readNumber(dataObj, "applied", 0);
+          pendingConfirm = readNumber(dataObj, "pendingConfirm", 0);
+          failed = readArrayLen(dataObj, "failedUserIds");
+          skipped = readArrayLen(dataObj, "skippedUserIds");
+        }
+        uni.showToast({
+          title: groupAddOutcomeText(inserted, revived, alreadyIn, applied, pendingConfirm, failed, skipped),
+          icon: "none",
+        });
+        emit("added", conv);
+        close();
+      } else {
+        const failMsg = apiResMessage(res);
+        uni.showToast({ title: failMsg.length > 0 ? failMsg : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    } catch (_error) {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    } finally {
+      busy.value = false;
+    }
+  }
+
+  defineExpose({
+    openForGroup: openForGroup as any,
+    close: close as any,
+  });
+</script>
+
+<style lang="scss" scoped>
+  /* 添加成员弹层自身的 10px 顶角也会裁切嵌套的已选列表，圆角只留在 .gas 上 */
+  :deep(.uni-modal-popup__panel) {
+    border-radius: 0;
+  }
+
+  .gas {
+    width: 100%;
+    height: 100%;
+    padding: 20px 16px 0;
+    background-color: #ffffff;
+    border-radius: 16px 16px 0 0;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .gas__header {
+    height: 26px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+
+  .gas__title {
+    color: #111111;
+    font-size: 16px;
+    line-height: 22px;
+    font-weight: 600;
+  }
+
+  .gas__close {
+    width: 28px;
+    height: 28px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 选人组件宿主：占满弹窗剩余高度（组件内部自己滚动） */
+  .gas__picker {
+    flex: 1;
+    height: 0;
+    min-height: 0;
+    margin-top: 4px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .gas__mode {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid #f2f1f7;
+    flex-shrink: 0;
+  }
+
+  .gas__mode-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .gas__mode-seg {
+    width: 132px;
+  }
+
+  .gas__mode-label {
+    color: #4b4b52;
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 500;
+  }
+
+  .gas__mode-hint {
+    margin-top: 6px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .gas__mode-hint-line {
+    font-size: 11px;
+    line-height: 16px;
+    color: #8a8a92;
+  }
+
+  .gas__footer {
+    flex-shrink: 0;
+    padding: 8px 0 12px;
+    /* #ifdef H5 || MP-WEIXIN */
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+    /* #endif */
+    display: flex;
+    flex-direction: row;
+    justify-content: flex-end;
+    align-items: center;
+  }
+
+  .gas__btn {
+    min-width: 96px;
+    height: 44px;
+    padding: 0 16px;
+    border-radius: 12px;
+    background-color: #f2f1f7;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .gas__btn-cancel--active {
+    background-color: #e8e7f0;
+  }
+
+  .gas__btn--ok {
+    margin-left: 12px;
+    background-color: #111111;
+  }
+
+  .gas__btn-ok--active {
+    background-color: #333333;
+  }
+
+  .gas__btn--disabled {
+    opacity: 0.55;
+  }
+
+  .gas__btn-text {
+    font-size: 15px;
+    line-height: 21px;
+    font-weight: 500;
+  }
+
+  .gas__btn-text--cancel {
+    color: #4b4b52;
+  }
+
+  .gas__btn-text--ok {
+    color: #ffffff;
+  }
+</style>

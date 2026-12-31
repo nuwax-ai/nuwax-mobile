@@ -3,6 +3,7 @@ import { handleVoipInvitation, isNativeImVoipEnabled } from "@/features/voip/int
 import { getApiBaseUrl, getImPushEnvironment, getMeetingInviteCloudUrl } from "@/constants/config";
 import { showMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
+import { isStalePushMessage } from "@/utils/push/pushMessageFreshness";
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
 import { ACCESS_TOKEN } from "@/constants/home.constants";
 import { apiImDeviceRegister } from "@/servers/im";
@@ -99,6 +100,18 @@ export function hasPushClickSinceLaunch(): boolean {
   return pushClickReceived;
 }
 
+/**
+ * 最近一次前后台切换时刻（App.uvue onShow / onHide 刷新；进程内初值取模块加载时刻）。
+ * 用于识别个推延迟/重放的旧消息：早于该时刻发送的消息可能已在 App 内展示过、
+ * 通知栏也已清空，后台收到补推透传时不能再补本地通知（否则旧消息会重新出现在通知栏）。
+ */
+let pushForegroundStateAtMs = Date.now();
+
+/** 前后台切换时刷新基线（App.uvue onShow / onHide 调用）。 */
+export function notePushForegroundState(): void {
+  pushForegroundStateAtMs = Date.now();
+}
+
 /** 防重复绑定（App 生命周期内只绑一次）。 */
 let pushBound = false;
 /**
@@ -177,6 +190,9 @@ function showLocalNoticeForReceive(data: UTSJSONObject | null, ringMeeting: bool
   }
   const content = pushPayloadField(data, "content");
   if (content.length == 0) {
+    return;
+  }
+  if (isStalePushMessage(pushPayloadField(data, "msgId"), pushForegroundStateAtMs)) {
     return;
   }
   // ★桌面角标：在线透传**不走 APNs**，服务端下发的 aps.badge 在这一刻根本不生效，
@@ -581,6 +597,10 @@ function showLocalNoticeForAndroid(data: UTSJSONObject | null): void {
   }
   const content = pushPayloadField(data, "content");
   if (content.length == 0) {
+    return;
+  }
+  // 旧消息延迟/重放：划掉任务后主进程仍可能存活，个推缓存的旧透传晚到时不再补通知。
+  if (isStalePushMessage(pushPayloadField(data, "msgId"), pushForegroundStateAtMs)) {
     return;
   }
   const badgeCount = readPushBadgeCount(data);

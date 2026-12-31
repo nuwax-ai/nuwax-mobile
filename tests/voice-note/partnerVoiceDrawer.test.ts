@@ -1,11 +1,10 @@
-import { loadUtsClass } from "../im/runtimeHarness";
+import { loadUtsClass, utsForPlatform } from "../im/runtimeHarness";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { transformSync } from "esbuild";
 import { expect, it, vi } from "vitest";
 
-const drawer = readFileSync("utils/voice-note/partnerVoiceDrawer.uts", "utf8")
-  .replace(/^export const partnerVoiceRecordEnabled = false;\n/m, "");
+const drawer = utsForPlatform(readFileSync("utils/voice-note/partnerVoiceDrawer.uts", "utf8"), "APP-ANDROID");
 const message = readFileSync("pages/message/message-content.uvue", "utf8");
 const start = message.indexOf("  let voiceDragToken = 0;");
 const end = message.indexOf("  /** 气泡 - 语音笔记", start);
@@ -18,19 +17,29 @@ const code = transformSync(drawer + message.slice(start, end) + handlers + `
     handleConvRowTouchEnd, handleConvRowClick };
 `, { loader: "ts", format: "cjs" }).code;
 
-function setup() {
+function setup(startX = 100, leftInset = 0, rightInset = 0) {
   let now = 1000;
   const vue = { nextTick: (cb: () => void) => cb(), ref: (value: unknown) => ({ value }) };
   const openConversation = vi.fn();
   const flashRowPressed = vi.fn();
   const module = { exports: {} };
   runInNewContext(code, {
-    module, exports: module.exports, require: () => vue, Date: { now: () => now },
-    uni: { getWindowInfo: () => ({ windowWidth: 360 }), vibrateShort: vi.fn() },
+    module, exports: module.exports, require: (id: string) => id === "android.os.Build" ? { VERSION: { SDK_INT: 34 } } : vue,
+    Date: { now: () => now },
+    uni: { getWindowInfo: () => ({ windowWidth: 360, screenWidth: 360 }), vibrateShort: vi.fn() },
+    UTSAndroid: {
+      devicePX2px: (px: number) => px / 3,
+      getUniActivity: () => ({ getWindow: () => ({ getDecorView: () => ({
+        getRootWindowInsets: () => ({ getSystemGestureInsets: () => ({ left: leftInset, right: rightInset }) }),
+      }) }) }),
+    },
     setTimeout: () => 1, clearTimeout: () => {},
     conversationTapRowId: "", conversationTapTrace: "", conversationTapEndedAt: 0,
     beginConversationTap: () => "", conversationTapForClick: () => "", recordConversationTap: () => {},
-    clearRowTouch: () => {}, settleRowTouchEnd: () => true, markPageTouchActive: () => {},
+    clearRowTouch: () => {},
+    settleRowTouchEnd: (event: { changedTouches: { clientX: number }[] }) =>
+      Math.abs(event.changedTouches[0].clientX - startX) <= 6,
+    markPageTouchActive: () => {},
     closeAddDrawerOnOutsideTouch: () => {}, armPageTouchIdleClear: () => {}, touchingRowPending: "row",
     rowTapGuard: { clickFallback: () => true }, addDrawerTouchSwallowed: false, rowMenuTouchSwallowed: false,
     addDrawerVisible: { value: false }, suppressNextSwipeClick: false, rowMenuVisible: { value: false },
@@ -40,7 +49,7 @@ function setup() {
   });
   const api = module.exports as any;
   const row = { convId: "row" };
-  const point = (dx: number, dy = 0) => ({ screenX: 100 + dx, screenY: 100 + dy, clientX: 100 + dx, clientY: 100 + dy });
+  const point = (dx: number, dy = 0) => ({ screenX: startX + dx, screenY: 100 + dy, clientX: startX + dx, clientY: 100 + dy });
   return {
     api, openConversation, flashRowPressed,
     start() { now += 60; api.handlePageTouchStart({ touches: [point(0)] }); },
@@ -114,6 +123,26 @@ it("does not start a drawer swipe from a cancel event", () => {
   expect(gesture.api.partnerVoiceDragging.value).toBe(false);
 });
 
+it.each([[29, 90, 0, false], [30, 90, 0, true], [0, 0, 0, true], [330, 0, 90, false]] as const)(
+  "respects the Android gesture area at x=%s with left and right insets of %s and %s physical pixels",
+  (startX, leftInset, rightInset, opensDrawer) => {
+    const gesture = setup(startX, leftInset, rightInset);
+    gesture.start();
+    gesture.move(120);
+    expect(gesture.api.partnerVoiceDragging.value).toBe(opensDrawer);
+    gesture.end(150);
+    expect(gesture.api.partnerVoiceOffset.value > 0).toBe(opensDrawer);
+    expect(gesture.openConversation).not.toHaveBeenCalled();
+  },
+);
+
+it("allows a conversation tap inside the Android back gesture area", () => {
+  const gesture = setup(12, 90);
+  gesture.start();
+  gesture.end(0);
+  expect(gesture.openConversation).toHaveBeenCalledOnce();
+});
+
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 丢失抬手后恢复竖滑，切走时保留已打开的录音", platform => {
   vi.useFakeTimers();
   try {
@@ -123,6 +152,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 丢失抬手后恢复竖�
       setPartnerVoiceRecording, partnerVoiceRecording
     })`, {
       ref: (value: unknown) => ({ value }), nextTick: (fn: () => void) => fn(),
+      Build: { VERSION: { SDK_INT: 28 } },
       uni: { getWindowInfo: () => ({ windowWidth: 390 }), vibrateShort: vi.fn() },
     }, platform);
     v.beginPartnerVoiceDrag(10, 100);

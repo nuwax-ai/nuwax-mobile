@@ -25,7 +25,7 @@ function mount(total: number) {
   const writes: number[] = [];
   const state: Record<string, { value: any }> = {};
   for (const name of names) {
-    for (const key of ["Items", "Total", "LoadingMore", "Loaded", "Refreshing"]) {
+    for (const key of ["Items", "Total", "LoadingMore", "Loaded", "Refreshing", "Loading"]) {
       state[name + key] = { value: key === "Items" ? [] : key === "Total" ? 0 : false };
     }
   }

@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit'
 
-type MeetingNativeAudioEvent = (generation: number, event: string) => void
+type MeetingNativeAudioEvent = (generation: number, event: string, measurements?: string) => void
 type MeetingNativeAudioStart = (context: common.UIAbilityContext, generation: number,
   endpoint: string, token: string, microphone: boolean, event: MeetingNativeAudioEvent) => Promise<void>
 type MeetingNativeAudioStop = () => Promise<void>

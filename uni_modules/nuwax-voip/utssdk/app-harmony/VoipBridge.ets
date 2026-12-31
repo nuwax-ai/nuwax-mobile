@@ -5,6 +5,7 @@ import { util } from '@kit.ArkTS'
 import { asset } from '@kit.AssetStoreKit'
 import { pushService, pushCommon } from '@kit.PushKit'
 import { voipCall } from '@kit.CallServiceKit'
+import { call, observer, sim } from '@kit.TelephonyKit'
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit'
 import { image } from '@kit.ImageKit'
 import { audio } from '@kit.AudioKit'
@@ -85,6 +86,7 @@ interface CallEvent extends MediaEvent {
   title?: string; mediaType?: string; passcode?: string; handoffExpiresAt?: number;
   callerName?: string; callerAvatar?: string;
   stage?: string; result?: string; category?: string; background?: boolean; count?: number; observedAt?: number;
+  mediaAttempt?: number; tx?: number; signal?: number; rx?: number;
 }
 interface PushInvitation {
   type?: string; scene?: string; callId: string; convId: string; msgId: string;
@@ -127,6 +129,7 @@ export class VoipBridge {
   static readonly nativeVoiceTestOrigin = 'https://testagent.xspaceagi.com'
   static configuration: Configuration | null = null
   static current: CallData | null = null
+  private static cellularCallObservers: ((info: observer.CallStateInfo) => void)[] = []
   static controller: webview.WebviewController | null = null
   static background = true
   static mediaReady = false
@@ -174,8 +177,17 @@ export class VoipBridge {
   }
   static diagnostic(stage: string, result: string, action: string = 'none', category: string = 'other'): void {
     if (!VoipBridge.diagnosticEnabled) return
-    VoipBridge.diagnosticQueue.push({ type: 'nativeDiagnostic', scope: VoipBridge.configuration?.scope ?? '',
+    VoipBridge.queueDiagnostic({ type: 'nativeDiagnostic', scope: VoipBridge.configuration?.scope ?? '',
       stage, result, action, category, background: VoipBridge.background, observedAt: Date.now() })
+  }
+  static microphoneDiagnostic(result: string, mediaAttempt: number, tx?: number, signal?: number, rx?: number): void {
+    if (!VoipBridge.diagnosticEnabled) return
+    VoipBridge.queueDiagnostic({ type: 'nativeDiagnostic', scope: VoipBridge.configuration?.scope ?? '',
+      stage: 'microphone', result, mediaAttempt, tx, signal, rx,
+      background: VoipBridge.background && !VoipBridge.mediaForeground, observedAt: Date.now() })
+  }
+  private static queueDiagnostic(event: CallEvent): void {
+    VoipBridge.diagnosticQueue.push(event)
     if (VoipBridge.diagnosticQueue.length > 128) { VoipBridge.diagnosticQueue.shift(); VoipBridge.diagnosticDropped++ }
   }
   static commands: string[] = []
@@ -726,10 +738,38 @@ export class VoipBridge {
         if (VoipBridge.current?.callId === value.callId && VoipBridge.current.state === 'connecting') VoipBridge.finish('connectionTimeout')
       }, Math.max(0, Math.min(30000, (value.connectExpiresAt ?? (Date.now() + 30000)) - Date.now())))
       const owner = (value.callerId === config.userId && value.callerDeviceId === config.deviceId) || (value.calleeId === config.userId && value.acceptedDeviceId === config.deviceId)
+      if (owner) VoipBridge.observeCellularCalls(value.callId)
       if (owner && value.state === 'connecting' && value.calleeId === config.userId) VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_ANSWERED)
       if (owner && VoipBridge.mediaId !== value.callId) VoipBridge.startMedia(value)
     }
   }
+  private static observeCellularCalls(callId: string): void {
+    if (VoipBridge.cellularCallObservers.length > 0) return
+    let slots = 1
+    try { slots = Math.max(1, sim.getMaxSimCount()) } catch (_) {}
+    for (let slotId = 0; slotId < slots; slotId++) {
+      const onState = (info: observer.CallStateInfo): void => {
+        const current = VoipBridge.current
+        if (info.state !== call.CallState.CALL_STATE_ANSWERED || current?.callId !== callId ||
+            (current.state !== 'connecting' && current.state !== 'active') ||
+            !VoipBridge.cellularCallObservers.includes(onState)) return
+        void VoipBridge.action('end')
+      }
+      try {
+        observer.on('callStateChange', { slotId }, onState)
+        VoipBridge.cellularCallObservers.push(onState)
+      } catch (_) {}
+    }
+  }
+
+  private static stopObservingCellularCalls(): void {
+    const callbacks = VoipBridge.cellularCallObservers
+    VoipBridge.cellularCallObservers = []
+    for (const callback of callbacks) {
+      try { observer.off('callStateChange', callback) } catch (_) {}
+    }
+  }
+
   static async action(action: string, mediaType: string = 'audio', systemAnswer: boolean = false): Promise<void> {
     const call = VoipBridge.current, run = VoipBridge.generation, token = VoipBridge.configuration?.accessToken; if (!call) return
     if (action === 'accept') {
@@ -1776,6 +1816,7 @@ export class VoipBridge {
     })
   }
   static finish(reason: string = '', notifyRemote: boolean = true): void {
+    VoipBridge.stopObservingCellularCalls()
     VoipBridge.clearPendingIncoming()
     VoipBridge.releaseIncomingControl()
     VoipBridge.stopIncomingRingtone()

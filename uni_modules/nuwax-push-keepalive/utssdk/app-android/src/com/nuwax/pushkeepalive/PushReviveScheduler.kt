@@ -7,7 +7,7 @@ import android.content.Context
 import android.util.Log
 
 /**
- * 划掉 App 后的 JobScheduler 拉活兜底（仅 vendor == none 的设备启用）。
+ * 划掉 App 后的 JobScheduler 拉活兜底（仅对会话已启用保活的设备生效）。
  *
  * 主路径仍是 START_STICKY：单次划掉约 1s 由 AMS 重建服务。但 AMS 的重启延迟会随
  * 连续被杀的次数递增（三星实测 4 倍递增，可达 4096000ms ≈ 68 分钟），这段时间里

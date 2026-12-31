@@ -362,10 +362,14 @@ exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') =
   const requestId = createHash('sha256')
     .update(JSON.stringify(requestKey))
     .digest('hex').slice(0, 32)
-  const ttl = harmony || transmission
+  // 测试环境：小米一对一来电只尝试个推透传，有效期内允许客户端重连。
+  const xiaomiGetui = strategy === 'xm' && body.payload?.scene !== 'meeting'
+  const ttl = harmony || transmission || xiaomiGetui
     ? invitation.settings.ttl
     : Math.min(5_000, invitation.settings.ttl)
-  const settings = strategy ? { ttl, strategy: { [strategy]: 2 } } : { ttl }
+  const settings = xiaomiGetui
+    ? { ttl, strategy: { default: 3 } }
+    : strategy ? { ttl, strategy: { [strategy]: 2 } } : { ttl }
   if (strategy === 'vv') {
     // Test-space probe via UniPush. Vendor receipt and SDK callback are verified separately.
     const seconds = Math.floor(ttl / 1000)
@@ -381,5 +385,6 @@ exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') =
   }
   const callPayload = withSenderAvatar(callFields, senderAvatar)
   return { payload: callPayload, requestId, settings,
+    ...(xiaomiGetui ? { xiaomiGetui: true } : {}),
     ...(ios ? { options: { ios: { type: 'voip', payload: JSON.stringify(callPayload) } } } : {}) }
 }

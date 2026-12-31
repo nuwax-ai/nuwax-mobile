@@ -7,11 +7,15 @@ import android.util.Log
 object PushDeliverySession {
     private const val PREFS = "nuwax-im-headless-session"
 
-    @JvmStatic fun sync(context: Context, user: String, environment: String, enabled: Boolean, fallback: Boolean) {
+    @JvmStatic fun sync(
+        context: Context, user: String, environment: String, enabled: Boolean,
+        fallback: Boolean, keepAlive: Boolean
+    ) {
         val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val accepted = user.isNotEmpty() && (environment == "test" || environment == "production")
         if (!saved.edit().putString("user", user).putString("environment", environment)
-            .putBoolean("enabled", accepted && enabled).putBoolean("fallback", fallback).commit()) {
+            .putBoolean("enabled", accepted && enabled).putBoolean("fallback", fallback)
+            .putBoolean("keepAlive", keepAlive).commit()) {
             Log.w("NuwaxPushKeepAlive", "native session persistence failed")
         }
     }
@@ -31,7 +35,8 @@ object PushDeliverySession {
 
     @JvmStatic fun isEnabled(context: Context): Boolean {
         val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return saved.getBoolean("enabled", false) && saved.getBoolean("fallback", false)
+        return saved.getBoolean("enabled", false) &&
+            saved.getBoolean("keepAlive", saved.getBoolean("fallback", false))
             && !saved.getString("user", null).isNullOrEmpty()
     }
 }

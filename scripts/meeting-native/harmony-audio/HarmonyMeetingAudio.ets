@@ -20,8 +20,7 @@ class MeetingMicrophone {
 class MeetingAudioSession {
   renderer: audio.AudioRenderer | null = null
   pollTimer: number = -1
-  connectTimer: number = -1
-  connectDeadlineTimer: number = -1
+  cancelConnect: (() => void) | undefined
   playbackStartup: Promise<void> | null = null
   taskOwned: boolean = false
   connected: boolean = false
@@ -198,7 +197,10 @@ export class HarmonyMeetingAudio {
   }
 
   private static waitUntilConnected(session: MeetingAudioSession): Promise<void> {
+    let timer = -1
+    let deadline = -1
     return new Promise<void>((resolve, reject) => {
+      session.cancelConnect = () => { reject(new Error('MEETING_NATIVE_AUDIO_CANCELLED')) }
       const check = (): void => {
         if (HarmonyMeetingAudio.current !== session) {
           reject(new Error('MEETING_NATIVE_AUDIO_CANCELLED'))
@@ -207,23 +209,19 @@ export class HarmonyMeetingAudio {
         const phase = rtc.status(session.handle, 0) as number
         if (phase === 1) {
           session.connected = true
-          if (session.connectDeadlineTimer >= 0) clearTimeout(session.connectDeadlineTimer)
-          session.connectDeadlineTimer = -1
           resolve()
         } else if (phase < 0) {
-          if (session.connectDeadlineTimer >= 0) clearTimeout(session.connectDeadlineTimer)
-          session.connectDeadlineTimer = -1
           reject(new Error('MEETING_NATIVE_AUDIO_CONNECT_FAILED'))
         } else {
-          session.connectTimer = setTimeout(check, 120)
+          timer = setTimeout(check, 120)
         }
       }
-      session.connectTimer = setTimeout(check, 0)
-      session.connectDeadlineTimer = setTimeout(() => {
-        if (!session.connected && HarmonyMeetingAudio.current === session) {
-          reject(new Error('MEETING_NATIVE_AUDIO_CONNECT_TIMEOUT'))
-        }
-      }, 10000)
+      timer = setTimeout(check, 0)
+      deadline = setTimeout(() => { reject(new Error('MEETING_NATIVE_AUDIO_CONNECT_TIMEOUT')) }, 10000)
+    }).finally(() => {
+      session.cancelConnect = undefined
+      if (timer >= 0) clearTimeout(timer)
+      if (deadline >= 0) clearTimeout(deadline)
     })
   }
 
@@ -280,8 +278,8 @@ export class HarmonyMeetingAudio {
     if (!session) return
     HarmonyMeetingAudio.current = null
     if (session.pollTimer >= 0) clearInterval(session.pollTimer)
-    if (session.connectTimer >= 0) clearTimeout(session.connectTimer)
-    if (session.connectDeadlineTimer >= 0) clearTimeout(session.connectDeadlineTimer)
+    // 取消必须让 start 结束。只清定时器会把后续回前台、下一场会议都堵在接力队列里。
+    session.cancelConnect?.()
     rtc.stop(session.handle)
     const cleanup = HarmonyMeetingAudio.release(session)
     HarmonyMeetingAudio.cleanup = cleanup

@@ -528,7 +528,9 @@ async function sendHuaweiRingNotice(body, cid, nativeVoip, invocationId) {
 async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTestMessage) {
   const huaweiTransmission = route.transport === 'android-huawei'
   const harmony = route.transport === 'harmony-huawei'
-  if ((huaweiTransmission || harmony) && typeof uniPush.request !== 'function') {
+  const vendorGetui = nativeVoip.vendorGetui === true
+  const rawTransmission = huaweiTransmission || harmony || vendorGetui
+  if (rawTransmission && typeof uniPush.request !== 'function') {
     return { errCode: 503, errMsg: 'UniPush transmission adapter unavailable', data: { requestId: nativeVoip.requestId } }
   }
   try {
@@ -556,7 +558,7 @@ async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTest
           audience: { cid: [route.cid] },
           settings: nativeVoip.settings,
           push_message: { transmission },
-          push_channel: pushChannel
+          ...(vendorGetui ? {} : { push_channel: pushChannel })
         }
       })
       // 华为：透传之后补一条通知消息，保证 App 被杀时系统仍能展示并响铃。
@@ -970,6 +972,10 @@ async function sendOrdinaryPush(body, ids, voip, meeting, invocationId) {
     // Forward only the validated TTL; vendor capabilities/options need separate approval.
     if (voip) args.settings = voip.settings
     else if (expiry !== null) args.settings = { ttl: Math.min(Math.max(expiry, 1_000), 3_600_000) }
+    // 支持保活的厂商设备保活时个推可能在线。普通 IM 请求各自的厂商投递策略。
+    if (!privateInvitation && xiaomiChannel.kind !== 'voip' && (body.type == null || body.type === 'im')) {
+      args.settings = { ...args.settings, strategy: { default: 1, xm: 2, ho: 2, op: 2, vv: 2 } }
+    }
     // ★角标：Number 或 String（"+1"/"-1"/绝对值）。同一批 cid 只能共用一个值，
     //   因此调用方必须保证一批 = 同一个接收者的设备（见 docs/engineering/im-offline-push.md）。
     //   顶层 badge 只吃 iOS（APNs aps.badge）与鸿蒙通道；华为等 Android 厂商通道

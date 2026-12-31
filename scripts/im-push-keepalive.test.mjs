@@ -94,10 +94,17 @@ test('a failed start does not latch success and a later foreground can request r
   gate.advance(); gate.run(); assert.equal(gate.count(), 3);
 });
 
-test('vendor devices do not start the ordinary keepalive service', () => {
-  const gate = clientGate('huawei');
-  gate.run(); gate.advance(); gate.run();
-  assert.equal(gate.count(), 0);
+test('Xiaomi, Honor, OPPO and vivo can start keepalive', () => {
+  for (const vendor of ['xiaomi', 'honor', 'oppo', 'vivo']) {
+    const gate = clientGate(vendor);
+    gate.run();
+    assert.equal(gate.count(), 1, vendor);
+  }
+  for (const vendor of ['huawei', 'fcm', 'unknown']) {
+    const gate = clientGate(vendor);
+    gate.run();
+    assert.equal(gate.count(), 0, vendor);
+  }
 });
 
 test('native session starts only after identity binding and follows the account preference', () => {

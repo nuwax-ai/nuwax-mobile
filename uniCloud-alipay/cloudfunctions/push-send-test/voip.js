@@ -335,7 +335,10 @@ exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') =
   else if (body.payload?.scene === 'meeting') invitation = prepareMeetingRingInvitation(body, now)
   else invitation = prepareCallInvitation(body, now)
   if (invitation.error || invitation.expired) return invitation
-  if (!strategy && !transmission) return { notificationOnly: true }
+  // 这些厂商的单聊来电走个推透传。会议保留各自的原有投递方式。
+  const vendorGetui = body.payload?.scene !== 'meeting' &&
+    ['android-xiaomi', 'android-honor', 'android-oppo', 'android-vivo'].includes(route.transport)
+  if (!strategy && !transmission && !vendorGetui) return { notificationOnly: true }
   const payload = { ...invitation.payload }
   if (ios) payload.routeRegistrationId = route.registrationId
   if (meetingSignal) {
@@ -362,11 +365,13 @@ exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') =
   const requestId = createHash('sha256')
     .update(JSON.stringify(requestKey))
     .digest('hex').slice(0, 32)
-  const ttl = harmony || transmission
+  const ttl = harmony || transmission || vendorGetui
     ? invitation.settings.ttl
     : Math.min(5_000, invitation.settings.ttl)
-  const settings = strategy ? { ttl, strategy: { [strategy]: 2 } } : { ttl }
-  if (strategy === 'vv') {
+  const settings = vendorGetui
+    ? { ttl, strategy: { default: 3 } }
+    : strategy ? { ttl, strategy: { [strategy]: 2 } } : { ttl }
+  if (strategy === 'vv' && !vendorGetui) {
     // Test-space probe via UniPush. Vendor receipt and SDK callback are verified separately.
     const seconds = Math.floor(ttl / 1000)
     if (seconds < 1) return { expired: true }
@@ -381,5 +386,6 @@ exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') =
   }
   const callPayload = withSenderAvatar(callFields, senderAvatar)
   return { payload: callPayload, requestId, settings,
+    ...(vendorGetui ? { vendorGetui: true } : {}),
     ...(ios ? { options: { ios: { type: 'voip', payload: JSON.stringify(callPayload) } } } : {}) }
 }

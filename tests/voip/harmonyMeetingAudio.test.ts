@@ -126,6 +126,42 @@ describe('Harmony production meeting audio host', () => {
     expect(mocks.releaseTask).toHaveBeenCalledExactlyOnceWith('meeting-native:43');
   });
 
+  it('settles an interrupted RTC join so the next background handoff can run', async () => {
+    mocks.rtcStatus.mockReturnValue(0);
+    const outcome = vi.fn();
+    const joining = HarmonyMeetingAudio.start(context, 42, 'wss://rtc.example.test', 'seat-token', false, event)
+      .then(() => outcome('connected'), () => outcome('cancelled'));
+    await vi.advanceTimersByTimeAsync(771);
+    expect(mocks.rtcStatus).toHaveBeenCalledWith(7, 0);
+    expect(outcome).not.toHaveBeenCalled();
+    mocks.rtcStatus.mockReturnValue(-1);
+    await HarmonyMeetingAudio.stop();
+    await flushPromises();
+    expect(outcome).toHaveBeenCalledWith('cancelled');
+    expect(mocks.rtcStop).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    mocks.rtcStatus.mockReturnValue(1);
+    HarmonyMeetingAudio.prepareMicrophone(context, 43, () => true);
+    const next = joining.then(() => HarmonyMeetingAudio.start(context, 43, 'wss://rtc.example.test', 'next', true, event));
+    await vi.advanceTimersByTimeAsync(1);
+    await next;
+    expect(mocks.rtcStart).toHaveBeenCalledTimes(2);
+    expect(mocks.rtcMute).toHaveBeenLastCalledWith(7, false);
+  });
+
+  it('still times out a stalled RTC join and clears all timers', async () => {
+    mocks.rtcStatus.mockReturnValue(0);
+    mocks.rtcStop.mockImplementationOnce(() => mocks.rtcStatus.mockReturnValue(-1));
+    const starting = HarmonyMeetingAudio.start(context, 42, 'wss://rtc.example.test', 'seat-token', false, event);
+    const failure = expect(starting).rejects.toThrow('MEETING_NATIVE_AUDIO_FAILED');
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(mocks.rtcStop).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await failure;
+    expect(vi.getTimerCount()).toBe(0);
+    expect(mocks.releaseTask).toHaveBeenCalledExactlyOnceWith('meeting-native:42');
+  });
+
   it('keeps a muted, ungranted participant connected and playing audio', async () => {
     mocks.checkAccessToken.mockReturnValue(-1);
     const renderer = audioResource();

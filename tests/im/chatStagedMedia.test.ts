@@ -18,7 +18,7 @@ function media(path: string, kind = "image") {
   return item;
 }
 
-function chatHarness() {
+function chatHarness(platform = "APP-ANDROID") {
   let id = 0;
   const ref = <T>(value: T) => ({ value });
   const uni = {
@@ -96,7 +96,7 @@ function chatHarness() {
         lastPublishMediaSettlement = false;
         findRowByClientMsgId() { return messages.value[0]; }
       },
-    }, "APP-ANDROID",
+    }, platform,
   );
   const attachments = new Attachments(view);
   view.attachments = attachments;
@@ -179,6 +179,25 @@ describe("composer send", () => {
 });
 
 describe("media send lifecycle", () => {
+  it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 单视频、混排只携带发送时已知的有效秒数", async platform => {
+    for (const caption of ["", "caption"]) {
+      for (const seconds of [8.75, 0, Infinity]) {
+        const h = chatHarness(platform);
+        h.attachments.stagedImages.value = [media("/cache/video.mp4", "video")];
+        h.delivery.dispatchStagedSend(caption);
+        h.messages.value[0].videoDuration = seconds;
+        await h.delivery.mediaSendChain;
+        const duration = seconds === 8.75 ? 8 : undefined;
+        if (caption) {
+          expect(JSON.parse(h.apiImSendRichTextMsg.mock.calls[0][2])[0].duration).toBe(duration);
+        } else {
+          expect(h.apiImSendMediaMsg.mock.calls[0][8]).toBe(duration ?? -1);
+          expect(h.rememberReceivedChatRecord.mock.calls[0][0].body.duration).toBe(duration);
+        }
+      }
+    }
+  });
+
   it.each(["", "with caption"])("keeps the selected video and its cover across confirmation (%s)", async (caption) => {
     const h = chatHarness();
     const video = media("content://media/external/video/123", "video");

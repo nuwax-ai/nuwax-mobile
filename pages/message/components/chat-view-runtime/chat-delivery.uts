@@ -191,6 +191,12 @@ export class ChatDelivery {
   }
 
   // #ifdef APP
+  // 只带上上传期间已有的取帧结果，不为发消息额外打开视频或等待解码。
+  private sendingVideoDuration(row: ImMsgRow): number {
+    const seconds = row.videoDuration;
+    return seconds > 0 && Number.isFinite(seconds) ? Math.max(1, Math.floor(seconds)) : -1;
+  }
+
   // 快速发送时暂存条可能还没读到宽高。复用上传期间量得的封面尺寸，不阻塞上传。
   private async prepareSendingVideo(row: ImMsgRow, poster: string, width: number, height: number): Promise<VideoPreview> {
     const preview = await prepareVideoPreview(poster, width, height);
@@ -282,12 +288,14 @@ export class ChatDelivery {
       let width = row.imageNaturalWidth;
       let height = row.imageNaturalHeight;
       let preview = "";
+      let videoSeconds = -1;
       // #ifdef APP
       if (kind == "video" && previewTask != null) {
         const info = await previewTask;
         width = info.width;
         height = info.height;
         preview = info.jpeg;
+        videoSeconds = this.sendingVideoDuration(row);
         if (!this.view.session.isImSessionCurrent()) {
           this.chatOutbox.endMediaSend(row.clientMsgId);
           return;
@@ -303,7 +311,7 @@ export class ChatDelivery {
         mediaMime,
         row.clientMsgId,
         row.replyId.length > 0 ? row.replyId : "",
-        -1,
+        videoSeconds,
         row.bizType,
         width,
         height,
@@ -360,12 +368,14 @@ export class ChatDelivery {
           // 服务端不向发送设备推送自己的视频。发完即退出、随后收到回复时，
           // 这条已确认的消息也要能补齐缓存。只复用上行的远端资源，不能保留本机路径。
           if (confirmed.seq > 0 && confirmed.msgId.length > 0 && confirmed.senderId.length > 0 && row.replyId.length == 0) {
+            const body = { url: file.url, fileName: file.name, size: file.size, mime: mediaMime,
+              width: width, height: height, videoPreview: preview } as UTSJSONObject;
+            if (videoSeconds > 0) body["duration"] = videoSeconds;
             rememberReceivedChatRecord({
               convId: this.view.session.convId.value, msgId: confirmed.msgId, seq: confirmed.seq,
               clientMsgId: confirmed.clientMsgId, sendTime: confirmed.sendTime, msgType: kind, bizType: row.bizType,
               senderId: confirmed.senderId, senderName: confirmed.senderName, senderAvatar: confirmed.senderAvatar,
-              body: { url: file.url, fileName: file.name, size: file.size, mime: mediaMime,
-                width: width, height: height, videoPreview: preview },
+              body: body,
             } as UTSJSONObject);
           }
           // #endif
@@ -495,6 +505,8 @@ export class ChatDelivery {
           height = preview.height;
           previewAspect = videoAspectRatio(width, height);
           if (preview.jpeg.length > 0) attsJson += `,"videoPreview":${JSON.stringify(preview.jpeg)}`;
+          const seconds = this.sendingVideoDuration(row);
+          if (seconds > 0) attsJson += `,"duration":${seconds}`;
         }
         // #endif
         if ((media[i].kind == "image" || media[i].kind == "video") && width > 0 && height > 0) {

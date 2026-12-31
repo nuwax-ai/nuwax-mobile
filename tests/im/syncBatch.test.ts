@@ -25,7 +25,7 @@ function fixture(platform = "APP-ANDROID") {
   const view = {
     timeline: null as any, realtime: null as any, gestures: { pullEntryDialog: false },
     session: { convId: { value: "a" }, myUserId: { value: "me" }, myDisplayName: { value: "Me" }, myAvatar: { value: "" }, isChatActive: () => true, isChatCurrent: () => true, isAgentP2p: { value: false }, chatUiTimerCount: () => 0 },
-    media: { scheduleChatMediaRefresh, queueIncomingVideo: vi.fn() },
+    media: { scheduleChatMediaRefresh, queueIncomingVideo: vi.fn(), resumeVideoCoverRetries: vi.fn() },
     presentation: {
       isMine: (row: ImMsgRow) => row.local || row.senderId === "me",
       readMsgRow: (obj: any) => Object.assign(new ImMsgRow(), { senderId: "peer", revisionAt: Math.max(obj.editTime ?? 0, obj.revokeTime ?? 0), revoked: obj.msgStatus === 2, ...obj }),
@@ -41,6 +41,7 @@ function fixture(platform = "APP-ANDROID") {
   view.realtime.recomputeAgentP2pMarks = vi.fn();
   return {
     timeline: view.timeline,
+    resumeVideoCoverRetries: view.media.resumeVideoCoverRetries,
     onConnectionState: view.realtime.onImConnectionState,
     messages: view.timeline.messages, reportReadIfNeeded, scheduleChatMediaRefresh, scheduleReadRefresh, scrollToBottom,
     handleImMessagesSynced: view.realtime.onImMessagesSynced, handleImMessageReceived: view.realtime.onImMessageReceived,
@@ -138,6 +139,16 @@ it("prepends one sorted history page without shifting existing row references", 
 });
 
 describe("IM recovery batch side effects", () => {
+  it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 重连后通知视频队列并保留原有补拉", platform => {
+    const f = fixture(platform);
+    f.timeline.silentSyncLatest = vi.fn();
+    f.onConnectionState({ state: "disconnected" });
+    expect(f.resumeVideoCoverRetries).not.toHaveBeenCalled();
+    f.onConnectionState({ state: "open" });
+    expect(f.resumeVideoCoverRetries).toHaveBeenCalledOnce();
+    expect(f.timeline.silentSyncLatest).toHaveBeenCalledOnce();
+  });
+
   it("retries an empty failed history on reconnect without reloading a healthy empty chat", () => {
     const f = fixture();
     f.messages.value = [];

@@ -53,6 +53,14 @@ import { isVoipAudioOccupied } from "@/features/voip/audioFocus";
 import type { ChatViewRuntime } from "./chat-view-runtime";
 import { t } from "./chat-text";
 
+// #ifdef APP
+class VideoCoverRetry {
+  failures = 0;
+  retryAt = 0;
+  afterPlayback = false;
+}
+// #endif
+
 class PendingPictureError {
   readonly row: ImMsgRow;
   readonly attachment: ImMsgAtt | null;
@@ -684,6 +692,7 @@ export class ChatMedia {
   pauseChatVideos(): void {
     // #ifdef APP
     this.closeVideoOverlay();
+    if (!this.view.session.isChatActive()) this.cancelVideoCoverRetry();
     // #endif
     // #ifdef APP-IOS || APP-HARMONY
     this.releaseChatVideoAwake();
@@ -865,10 +874,59 @@ export class ChatMedia {
 
   // 实时消息可位于窗口外，只保留 ID，开始前重查行以跳过已撤回/删除的消息。
   private readonly incomingVideoIds: string[] = [];
-  private readonly videoCoverAttempts = new Set<string>();
+  private readonly videoCoverRetries = new Map<string, VideoCoverRetry>();
+  private videoCoverRetryTimer = 0;
   private readonly temporaryVideoCovers = new Set<string>();
   private loadingVideoCoverUrl = "";
   private videoCoverGeneration = 0;
+
+  private videoCoverAttempted(row: ImMsgRow): boolean {
+    const url = row.videoUrl;
+    return row.videoAutoAttempted || this.loadingVideoCoverUrl == url || this.videoCovers.has(url) || this.videoCoverRetries.has(url);
+  }
+
+  private cancelVideoCoverRetry(): void {
+    if (this.videoCoverRetryTimer == 0) return;
+    this.view.session.cancelChatUiTimeout(this.videoCoverRetryTimer);
+    this.videoCoverRetryTimer = 0;
+  }
+
+  // 单个页面只挂一个唤醒任务。回调不持有消息行，停稳、回页、换窗时也由同一队列重查。
+  private scheduleVideoCoverRetry(delay: number): void {
+    if (this.videoCoverRetryTimer != 0) return;
+    this.videoCoverRetryTimer = this.view.session.scheduleChatUiTimeout((): void => {
+      this.videoCoverRetryTimer = 0;
+      this.refreshVideoCovers();
+    }, delay);
+  }
+
+  // 连续两次失败后，仅回页或重连可再放行一次；反复重连不重置次数。
+  resumeVideoCoverRetries(refresh: boolean = true): void {
+    if (this.videoCoverRetries.size == 0 || !this.view.session.isChatActive()) return;
+    let ready = false;
+    this.videoCoverRetries.forEach((retry: VideoCoverRetry): void => {
+      if (retry.failures == 2 && retry.retryAt == 0 && !retry.afterPlayback) {
+        retry.retryAt = Date.now();
+      }
+      if (retry.retryAt > 0) ready = true;
+    });
+    if (refresh && ready) this.refreshVideoCovers();
+  }
+
+  private videoCoverRetryFor(url: string): VideoCoverRetry {
+    const existing = this.videoCoverRetries.get(url);
+    if (existing != null) return existing;
+    if (this.videoCoverRetries.size >= 64) {
+      let oldest = "";
+      this.videoCoverRetries.forEach((_item: VideoCoverRetry, key: string): void => {
+        if (oldest.length == 0) oldest = key;
+      });
+      this.videoCoverRetries.delete(oldest);
+    }
+    const retry = new VideoCoverRetry();
+    this.videoCoverRetries.set(url, retry);
+    return retry;
+  }
 
   private applyVideoFrameAspect(row: ImMsgRow, aspect: number): boolean {
     if (!(aspect > 0) || !Number.isFinite(aspect) || this.historyVideoFrameAspect(row) != null) return false;
@@ -953,6 +1011,8 @@ export class ChatMedia {
     const range = this.view.timeline.chatRenderWindow.value;
     const rows = this.view.timeline.messages.value;
     let candidate: ImMsgRow | null = null;
+    let retryCandidate: ImMsgRow | null = null;
+    let nextRetryAt = 0;
     // 先处理窗口内，随后交替查看上下相邻行，只生成封面，不下载视频主体。
     const visible = range.end - range.start;
     const extra = this.view.timeline.chatRenderProtected.value ? 0 : this.CHAT_WINDOW_PREFETCH_ROWS;
@@ -964,29 +1024,45 @@ export class ChatMedia {
       if (n < visible) {
         if (this.restoreVideoCover(row)) {
           this.scheduleChatMediaRefresh();
-        } else if (candidate == null && !this.videoCoverAttempts.has(row.videoUrl) &&
-            (row.videoCoverUrl.length == 0 || row.videoLocalSource.length > 0 || (row.local && row.localPath.length > 0))) {
+        }
+        const retry = this.videoCoverRetries.size > 0 ? this.videoCoverRetries.get(row.videoUrl) : null;
+        if (retry != null) {
+          if (row.videoCoverUrl.length > 0 && row.videoDuration > 0) {
+            this.videoCoverRetries.delete(row.videoUrl);
+          } else if (retry.retryAt > 0 && row.videoPlayUrl.length == 0 && this.videoStartId.value != row.msgId &&
+              this.view.timeline.videoRowInViewport(i)) {
+            if (retry.retryAt <= Date.now()) {
+              if (retryCandidate == null) retryCandidate = row;
+            } else if (nextRetryAt == 0 || retry.retryAt < nextRetryAt) nextRetryAt = retry.retryAt;
+          }
+        } else if (candidate == null && !this.videoCoverAttempted(row) &&
+            (row.videoCoverUrl.length == 0 || row.videoLocalSource.length > 0 || (row.local && row.localPath.length > 0) ||
+              (row.videoDuration <= 0 && this.view.timeline.videoRowInViewport(i)))) {
           candidate = row;
         }
         // 滑动中解码的旧封面或微缩图只在停稳后补高度，不占用完整封面的取帧机会。
         if (row.videoAspect <= 0 && row.videoCoverAspect > 0 && this.applyVideoFrameAspect(row, row.videoCoverAspect)) {
           this.scheduleChatMediaRefresh();
         }
-      } else if (candidate == null && !row.local && !this.videoCoverAttempts.has(row.videoUrl) && row.videoCoverUrl.length == 0) {
+      } else if (candidate == null && retryCandidate == null && !row.local && !this.videoCoverAttempted(row) && row.videoCoverUrl.length == 0) {
         candidate = row;
       }
     }
     if (this.loadingVideoCoverUrl.length > 0) return;
+    if (candidate == null) candidate = retryCandidate;
     while (candidate == null && this.incomingVideoIds.length > 0) {
       const incoming = this.videoRow(this.incomingVideoIds.splice(0, 1)[0]);
-      if (incoming != null && !incoming.revoked && incoming.videoUrl.length > 0 && !this.videoCoverAttempts.has(incoming.videoUrl)) {
+      if (incoming != null && !incoming.revoked && incoming.videoUrl.length > 0 && !this.videoCoverAttempted(incoming)) {
         candidate = incoming;
       }
     }
-    if (candidate == null) return;
+    if (candidate == null) {
+      if (nextRetryAt > 0) this.scheduleVideoCoverRetry(Math.max(1, nextRetryAt - Date.now()));
+      else this.cancelVideoCoverRetry();
+      return;
+    }
     const url = candidate.videoUrl;
     const generation = this.videoCoverGeneration;
-    this.videoCoverAttempts.add(url);
     this.loadingVideoCoverUrl = url;
     const localSource = candidate.videoLocalSource.length > 0 ? candidate.videoLocalSource : (candidate.local ? candidate.localPath : "");
     const localCover = this.videoCovers.get(localSource);
@@ -1002,16 +1078,25 @@ export class ChatMedia {
             this.videoStartId.value == target.msgId || target.videoUrl != url)) return;
         if (target.videoCoverLoading == loading) return;
         target.videoCoverLoading = loading;
-        if (current()) this.scheduleChatMediaRefresh();
+        if (current()) this.scheduleChatMediaRefresh(false);
       }).then((cover: ChatVideoCover | null): void => {
-      if (generation != this.videoCoverGeneration || !this.view.session.isChatCurrent()) return;
+      if (!current()) return;
+      if (cover == null || cover.path.length == 0 || cover.duration <= 0) {
+        // 大量坏视频滚过时只保留有限次补取机会，淘汰后同一行不能又当成首次加载。
+        if (target.videoUrl == url) target.videoAutoAttempted = true;
+        const retry = this.videoCoverRetryFor(url);
+        retry.failures++;
+        retry.retryAt = retry.failures == 1 && !retry.afterPlayback ? Date.now() + 2500 : 0;
+      } else {
+        if (target.videoUrl == url && target.videoAutoAttempted) target.videoAutoAttempted = false;
+        this.videoCoverRetries.delete(url);
+      }
       if (cover != null) {
-        if (this.videoCovers.size >= 64) {
+        if (this.videoCovers.size >= 64 && !this.videoCovers.has(url)) {
           let oldest = "";
           this.videoCovers.forEach((_value: ChatVideoCover, key: string): void => { if (oldest.length == 0) oldest = key; });
           if (oldest.length > 0) {
             this.videoCovers.delete(oldest);
-            this.videoCoverAttempts.delete(oldest);
           }
         }
         this.videoCovers.set(url, cover);
@@ -1032,7 +1117,7 @@ export class ChatMedia {
   }
 
   queueIncomingVideo(row: ImMsgRow): void {
-    if (row.videoUrl.length == 0 || row.revoked || this.videoCoverAttempts.has(row.videoUrl) || this.incomingVideoIds.includes(row.msgId)) return;
+    if (row.videoUrl.length == 0 || row.revoked || this.videoCoverAttempted(row) || this.incomingVideoIds.includes(row.msgId)) return;
     this.incomingVideoIds.push(row.msgId);
     this.refreshVideoCovers();
   }
@@ -1045,8 +1130,10 @@ export class ChatMedia {
     const url = row.videoUrl;
     if (row.videoCoverUrl.length > 0 || this.loadingVideoCoverUrl == url) return;
     // 全屏返回给已失败的取帧一次重试机会。仍由原队列串行处理，失败后不自动重试。
-    this.videoCoverAttempts.delete(url);
-    this.queueIncomingVideo(row);
+    const retry = this.videoCoverRetryFor(url);
+    retry.afterPlayback = true;
+    retry.retryAt = Date.now();
+    this.refreshVideoCovers();
   }
 
   private pruneTemporaryVideoCovers(): void {
@@ -1228,7 +1315,8 @@ export class ChatMedia {
     this.videoCoverGeneration++;
     this.loadingVideoCoverUrl = "";
     this.videoCovers.clear();
-    this.videoCoverAttempts.clear();
+    this.cancelVideoCoverRetry();
+    this.videoCoverRetries.clear();
     this.incomingVideoIds.splice(0, this.incomingVideoIds.length);
     this.temporaryVideoCovers.forEach((path: string): void => { deleteVideoCover(path); });
     this.temporaryVideoCovers.clear();
@@ -1658,6 +1746,9 @@ export class ChatMedia {
       row.mediaPrepared = false;
       row.previewPending = false;
       row.videoCoverUrl = "";
+      // #ifdef APP
+      row.videoAutoAttempted = false;
+      // #endif
       if (row.videoPlayUrl.startsWith("http://127.0.0.1:") || (row.videoPlayUrl.indexOf("/nuwax-media/") >= 0 && !isChatVideoPlaying(this.chatVideoKeyOf(row.msgId)))) {
         row.videoPlayUrl = "";
       }

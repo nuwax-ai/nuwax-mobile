@@ -42,10 +42,46 @@
     </view>
 
     <scroll-view class="ui-body" direction="vertical" :show-scrollbar="false">
-      <!-- 加载中直接展示默认页面项（头像取路由入参、资料/操作入口先出），
-           数据回来后就地补全，避免先显示整页「加载中」 -->
+      <!-- 首帧：缓存可完整预填（本人信息/通讯录/会话态）直接出真实内容；否则出骨架，
+           数据一次到位再替换，避免各行跟接口分批冒出导致页面闪动 -->
       <view v-if="loadFailed" class="ui-state" @click="resolveData">
         <text class="ui-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
+      </view>
+      <view v-else-if="skeleton" class="ui-list ui-list--skeleton">
+        <view class="ui-section ui-section--profile">
+          <view class="sk sk-avatar" />
+          <view class="ui-profile">
+            <view class="sk sk-line sk-name" />
+            <view class="sk sk-line sk-username" />
+          </view>
+        </view>
+        <view class="ui-section">
+          <view class="ui-row">
+            <view class="sk sk-line sk-row-label" />
+            <view class="ui-row__space" />
+            <view class="sk sk-line sk-row-value" />
+          </view>
+          <view class="ui-divider" />
+          <view class="ui-row">
+            <view class="sk sk-line sk-row-label" />
+            <view class="ui-row__space" />
+            <view class="sk sk-line sk-row-value" />
+          </view>
+        </view>
+        <view class="ui-section">
+          <view class="ui-row">
+            <view class="sk sk-line sk-row-label" />
+          </view>
+          <view class="ui-divider" />
+          <view class="ui-row">
+            <view class="sk sk-line sk-row-label" />
+          </view>
+        </view>
+        <view class="ui-section">
+          <view class="ui-row">
+            <view class="sk sk-line sk-row-label" />
+          </view>
+        </view>
       </view>
       <view v-else class="ui-list">
         <!-- 个人资料区：圆形头像（可点击预览）+ 名称/用户名（简介），通栏白底 -->
@@ -241,9 +277,9 @@
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { apiUserInfo } from "@/servers/account";
   import { apiPersonalAgentList } from "@/servers/personalAgent";
-  import { getCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
   import { setCachedContactRemarks } from "@/utils/im/contactRemarkCache";
-  import { readImConvCache, saveImContactsCache } from "@/utils/im/imListCache";
+  import { readImConvCache, readCachedContactItem, saveImContactsCache } from "@/utils/im/imListCache";
   import { readCloudAssistantInfo } from "@/utils/im/cloudAssistant";
   import { refreshImUnreadBadge } from "@/utils/imUnreadBadge";
   import {
@@ -325,6 +361,8 @@
 
   // ===== 展示态 =====
   const loading = ref<boolean>(true);
+  /** 首帧缓存未命中（无法同步完整预填）时先出骨架，等接口一次到位再渲染真实内容 */
+  const skeleton = ref<boolean>(false);
   const loadFailed = ref<boolean>(false);
   const busy = ref<boolean>(false);
   const displayName = ref<string>("");
@@ -417,6 +455,8 @@
       if (ava.length > 0) {
         avatarRaw.value = ava;
       }
+      // 回写本人缓存（补上 userName）：再次进入本页首帧不再等接口才出用户名
+      setCachedMyInfo(userId, displayName.value, avatarRaw.value, name);
     } catch (_e) {
       // 拉取失败保留入参首帧
     }
@@ -465,6 +505,41 @@
     }
   }
 
+  /** 把联系人行原文映射到页面展示态（通讯录接口命中与本地缓存首帧预填共用）。 */
+  function applyContactItem(item: UTSJSONObject): void {
+    status.value = readString(item, "status");
+    subjectType.value = readNumber(item, "subjectType", 1);
+    if (subjectType.value != 1) {
+      isAgent.value = true;
+    }
+    // 联系人行身份标签（同智联录胶囊口径）：四种个人助理/Bot 角色显示各自名称
+    const hitTag = readString(item, "tag");
+    if (hitTag.length > 0) {
+      applyRoleTag(hitTag);
+    }
+    remark.value = readString(item, "remark");
+    const display = readString(item, "displayName");
+    const nick = readString(item, "nickName");
+    const name = display.length > 0 ? display : nick;
+    if (name.length > 0) {
+      displayName.value = name;
+    }
+    nickName.value = nick;
+    userName.value = readString(item, "userName");
+    const ava = readString(item, "avatar");
+    if (ava.length > 0) {
+      avatarRaw.value = ava;
+    }
+  }
+
+  /** 首帧用本地通讯录缓存预填：避免「修改备注」行/用户名等等通讯录接口回来才冒出（页面跳动）。 */
+  function hydratePeerFromCache(): void {
+    const cachedItem = readCachedContactItem(userId);
+    if (cachedItem != null) {
+      applyContactItem(cachedItem);
+    }
+  }
+
   /**
    * 对方资料解析：通讯录按 userId 查（status/姓名/头像，displayName 服务端已按
    * 备注>昵称>账号算好直接用）；用户名缺则按姓名搜平台用户回落——ContactSearchItem
@@ -473,6 +548,9 @@
    * 命中：用户名/简介行不渲染。
    */
   async function resolvePeer(): Promise<void> {
+    if (status.value.length == 0) {
+      hydratePeerFromCache();
+    }
     let hit: UTSJSONObject | null = null;
     // 云助理不在通讯录联系人里：本地缓存的个人助理 uid/id 命中即认 CloudAssistant 角色。
     const cloudAssistant = readCloudAssistantInfo();
@@ -517,6 +595,11 @@
           }
         }
         contactsFetched.value = true;
+        if (hit == null) {
+          // 本地预填的联系人态以接口为准：通讯录未命中则清掉，避免残留「修改备注」行
+          status.value = "";
+          remark.value = "";
+        }
         // 回写通讯录缓存：本页改完备注后这次回包是最新真值，消息页冷启动水合展示名
         // 索引、智联录水合联系人表都靠它——不写的话杀进程重开又回到旧备注。
         saveImContactsCache(res);
@@ -527,29 +610,7 @@
     // 可空判空先落局部常量（Kotlin smart-cast 纪律，同聊天页 avatarPressTarget）
     const item = hit;
     if (item != null) {
-      status.value = readString(item, "status");
-      subjectType.value = readNumber(item, "subjectType", 1);
-      if (subjectType.value != 1) {
-        isAgent.value = true;
-      }
-      // 联系人行身份标签（同智联录胶囊口径）：四种个人助理/Bot 角色显示各自名称
-      const hitTag = readString(item, "tag");
-      if (hitTag.length > 0) {
-        applyRoleTag(hitTag);
-      }
-      remark.value = readString(item, "remark");
-      const display = readString(item, "displayName");
-      const nick = readString(item, "nickName");
-      const name = display.length > 0 ? display : nick;
-      if (name.length > 0) {
-        displayName.value = name;
-      }
-      nickName.value = nick;
-      userName.value = readString(item, "userName");
-      const ava = readString(item, "avatar");
-      if (ava.length > 0) {
-        avatarRaw.value = ava;
-      }
+      applyContactItem(item);
     }
     if (isAgent.value) {
       await resolveAgentFallback();
@@ -677,6 +738,31 @@
   }
 
   /**
+   * 首帧同步落会话初态（免打扰/置顶/会话 ID/角色标签）：从会话列表缓存取。
+   * 必须由 resolveData 在任何 await 之前调用——接口回来前用旧值渲染，
+   * 避免开关先画成关闭再跳成开启（原实现挂在 resolvePeer 之后，缓存也算晚）。
+   */
+  function hydrateConvStateFromCache(): void {
+    if (isSelf.value || loadFailed.value) {
+      return;
+    }
+    const cached = readImConvCache();
+    if (cached == null) {
+      return;
+    }
+    const cachedRecords = cached.records;
+    for (let i = 0; i < cachedRecords.length; i++) {
+      if (readNumber(cachedRecords[i], "convType", 0) == 1 && readString(cachedRecords[i], "peerUserId") == userId) {
+        peerConvId.value = readString(cachedRecords[i], "convId");
+        dndFlag.value = readBool(cachedRecords[i], "dnd");
+        topFlag.value = readBool(cachedRecords[i], "topFlag");
+        applyConvRoleInfo(cachedRecords[i]);
+        break;
+      }
+    }
+  }
+
+  /**
    * 找与对方的单聊会话并读取免打扰/置顶态：带 fromConvId 且是单聊时先用它，
    * 否则在会话列表按 peerUserId 匹配；都未命中则留空（首次切换设置时懒建会话）。
    */
@@ -685,20 +771,6 @@
       return;
     }
     const token = ++convStateToken;
-    // 先用会话列表缓存同步落一下初态（从消息页进入时已有缓存），避免开关先闪成关闭态
-    const cached = readImConvCache();
-    if (cached != null) {
-      const cachedRecords = cached.records;
-      for (let i = 0; i < cachedRecords.length; i++) {
-        if (readNumber(cachedRecords[i], "convType", 0) == 1 && readString(cachedRecords[i], "peerUserId") == userId) {
-          peerConvId.value = readString(cachedRecords[i], "convId");
-          dndFlag.value = readBool(cachedRecords[i], "dnd");
-          topFlag.value = readBool(cachedRecords[i], "topFlag");
-          applyConvRoleInfo(cachedRecords[i]);
-          break;
-        }
-      }
-    }
     if (fromConvId.length > 0) {
       try {
         const res = await apiImConvDetail(fromConvId);
@@ -752,10 +824,50 @@
     }
   }
 
+  /**
+   * 首帧是否能用同步缓存把整页渲染到最终形态：
+   * - 本人：需缓存里有 userName（否则用户名行要等接口才出）；
+   * - 对方：需通讯录缓存命中且是普通联系人（有 userName、无角色 tag、subjectType=1），
+   *   并且会话缓存里能找到该单聊（否则免打扰/置顶开关要先画关闭再跳开启）；
+   * - 智能体/四角色还需简介搜索与「我的 Bot」查询，缓存拿不到这些字段，一律走骨架。
+   * 未命中返回 false → 整页骨架等到 resolveData 全部完成。
+   */
+  function canRenderFromCache(): boolean {
+    if (isSelf.value) {
+      const myInfo = getCachedMyInfo();
+      return myInfo != null && myInfo.userId == userId && myInfo.userName.length > 0;
+    }
+    const item = readCachedContactItem(userId);
+    if (item == null) {
+      return false;
+    }
+    if (isAgent.value || readNumber(item, "subjectType", 1) != 1) {
+      return false;
+    }
+    if (readString(item, "tag").length > 0) {
+      return false;
+    }
+    if (readString(item, "userName").length == 0) {
+      return false;
+    }
+    const convCache = readImConvCache();
+    if (convCache == null) {
+      return false;
+    }
+    const records = convCache.records;
+    for (let i = 0; i < records.length; i++) {
+      if (readNumber(records[i], "convType", 0) == 1 && readString(records[i], "peerUserId") == userId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** 总解析（首开/失败重试同一入口）：本人走 getLoginInfo，对方走通讯录+搜索回落。 */
   async function resolveData(): Promise<void> {
     if (userId.length == 0) {
       loading.value = false;
+      skeleton.value = false;
       loadFailed.value = true;
       return;
     }
@@ -772,6 +884,8 @@
     dndFlag.value = false;
     topFlag.value = false;
     roleInMyBots.value = false;
+    hydrateConvStateFromCache();
+    skeleton.value = !canRenderFromCache();
     if (isSelf.value) {
       await resolveSelfInfo();
     } else {
@@ -780,6 +894,7 @@
     await resolvePeerConvState();
     await resolveRoleInMyBots();
     loading.value = false;
+    skeleton.value = false;
   }
 
   /** 页头标题：四种个人助理/Bot 显示各自角色名；其余智能体仍显示「智能体」，普通人显示「个人信息」。 */
@@ -849,7 +964,7 @@
   // #endif
 
   const footerVisible = computed((): boolean => {
-    return loadFailed.value != true && (showAccept.value || showAdd.value || showWait.value);
+    return loadFailed.value != true && skeleton.value != true && (showAccept.value || showAdd.value || showWait.value);
   });
 
   /** 昵称行（微信式）：仅设置了备注（标题行显示备注名）时在下方补「昵称：xxx」；
@@ -1269,6 +1384,16 @@
     avatarRaw.value = avatarParam;
     const cached = getCachedMyInfo();
     isSelf.value = cached != null && cached.userId == userId;
+    // 本人资料：路由只带 name/avatar，用户名先用缓存首帧展示，getLoginInfo 回来再刷新
+    const selfCached = cached;
+    if (isSelf.value && selfCached != null) {
+      if (selfCached.userName.length > 0) {
+        userName.value = selfCached.userName;
+      }
+      if (displayName.value.length == 0 && selfCached.displayName.length > 0) {
+        displayName.value = selfCached.displayName;
+      }
+    }
     resolveData();
   });
 </script>
@@ -1397,6 +1522,44 @@
     font-size: 13px;
     line-height: 18px;
     color: #9a98a5;
+  }
+
+  /* ===== 首帧骨架（缓存未命中时占位，避免各行随接口分批冒出） ===== */
+  .sk {
+    background-color: #ecebf0;
+  }
+
+  .sk-avatar {
+    width: 60px;
+    height: 60px;
+    border-radius: 30px;
+    flex-shrink: 0;
+  }
+
+  .sk-line {
+    height: 14px;
+    border-radius: 7px;
+  }
+
+  .sk-name {
+    width: 112px;
+    height: 18px;
+    border-radius: 9px;
+  }
+
+  .sk-username {
+    width: 84px;
+    height: 12px;
+    margin-top: 8px;
+    border-radius: 6px;
+  }
+
+  .sk-row-label {
+    width: 92px;
+  }
+
+  .sk-row-value {
+    width: 48px;
   }
 
   /* 智能体简介行：两行阅读态，行距放宽（text-ellipsis-2 截两行） */

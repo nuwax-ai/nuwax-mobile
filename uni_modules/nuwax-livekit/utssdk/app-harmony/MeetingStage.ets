@@ -369,11 +369,19 @@ export class MeetingStageSession {
     MeetingStageSession.host?.pip.setForeground(foreground)
     if (MeetingStageSession.nativeShareRequested) return
     const nativeAvailable = MeetingNativeAudio.available()
+    if (lifecycleChanged && MeetingStageSession.credential) {
+      MeetingStageSession.reportAudio('handoff_request', 'owner=' + MeetingStageSession.audioOwner +
+        ' native=' + (nativeAvailable ? '1' : '0') + ' mic=' + (MeetingStageSession.mic ? '1' : '0') +
+        ' allowed=' + (MeetingStageSession.micAllowed ? '1' : '0'))
+    }
     if (nativeAvailable && MeetingStageSession.credential && MeetingStageSession.isConnected()) {
       if (!lifecycleChanged) return
       // 回前台要立即打断尚未完成的原生启动，避免串行队列等满连接超时后才恢复页面。
       if (foreground) {
         MeetingStageSession.restoreRetryCount = 0
+        // 在原生席位释放任务之前交回网页，避免重连中再次锁屏时只能在后台申请。
+        MeetingStageSession.updateBackgroundTask()
+        if (MeetingStageSession.audioOwner === 'native') MeetingStageSession.audioOwner = 'nativeStopped'
         void MeetingNativeAudio.stop()
         if (MeetingStageSession.host?.ready === false) MeetingStageSession.host.refreshRenderer()
       }
@@ -400,9 +408,15 @@ export class MeetingStageSession {
       else await MeetingStageSession.startNativeAudio(generation)
     }).catch(async () => {
       if (generation !== MeetingStageSession.id || !MeetingStageSession.credential) return
+      // 用户在原生入房完成前切回前台，后面的恢复操作会等待原生退出。
+      if (!restoring && MeetingStageSession.foreground) {
+        MeetingStageSession.reportAudio('handoff_cancel')
+        return
+      }
+      MeetingStageSession.reportAudio('handoff_failed', 'owner=' + MeetingStageSession.audioOwner)
       MeetingStageSession.controlError = 'native_audio'
       await MeetingNativeAudio.stop()
-      if (!restoring && MeetingStageSession.foreground) return
+      if (generation !== MeetingStageSession.id || (!restoring && MeetingStageSession.foreground)) return
       if (!MeetingStageSession.foreground) {
         MeetingStageSession.audioOwner = 'nativeFailed'
         return
@@ -414,44 +428,45 @@ export class MeetingStageSession {
 
   private static async startNativeAudio(generation: number): Promise<void> {
     if (MeetingStageSession.taskCancelledByUser) return
-    if (MeetingStageSession.audioOwner === 'nativeFailed') {
-      const retryCredential = MeetingStageSession.credential
-      if (!retryCredential || MeetingStageSession.foreground) return
+    if (MeetingStageSession.audioOwner === 'nativeFailed' || MeetingStageSession.audioOwner === 'nativeStopped') {
+      // 已停止原生连接、还没重进网页就又隐藏。等旧连接退出后直接恢复原生席位。
       await MeetingNativeAudio.stop()
-      MeetingNativeAudio.setRemoteAudioMuted(MeetingStageSession.remoteAudioMuted)
-      await MeetingNativeAudio.start(generation, retryCredential.url, retryCredential.token,
-        MeetingStageSession.restoreMicOn, MeetingStageSession.nativeAudioEvent)
-      if (generation === MeetingStageSession.id && !MeetingStageSession.foreground) {
-        MeetingStageSession.audioOwner = 'native'
-      }
+      await MeetingStageSession.joinNativeAudio(generation)
       return
     }
     if (MeetingStageSession.audioOwner !== 'web' || MeetingStageSession.foreground) return
     const host = MeetingStageSession.host
-    const credential = MeetingStageSession.credential
-    if (!host || !credential) return
+    if (!host || !MeetingStageSession.credential) return
     MeetingStageSession.audioOwner = 'toNative'
-    MeetingStageSession.restoreMicOn = MeetingStageSession.mic && MeetingStageSession.micAllowed
+    // 回前台重连尚未完成就再次隐藏，网页初始的 mic=false 不代表用户主动关麦。
+    MeetingStageSession.restoreMicOn = (MeetingStageSession.mic || MeetingStageSession.restoreMicOn) &&
+      MeetingStageSession.micAllowed
+    if (MeetingStageSession.mic !== MeetingStageSession.restoreMicOn) {
+      MeetingStageSession.mic = MeetingStageSession.restoreMicOn
+      host.updateCallSession(generation, !MeetingStageSession.mic)
+    }
     MeetingStageSession.restoreCameraOn = MeetingStageSession.camera
     MeetingStageSession.releaseShare()
     await (MeetingStageSession.shareRelease ?? Promise.resolve())
+    if (generation !== MeetingStageSession.id) return
+    host.keepActive()
     const left = await host.handoff(generation)
     if (!left) throw new Error('MEETING_WEB_HANDOFF_FAILED')
-    if (generation !== MeetingStageSession.id || !MeetingStageSession.credential) return
+    if (generation !== MeetingStageSession.id) return
+    MeetingStageSession.reportAudio('web_left', 'mic=' + (MeetingStageSession.restoreMicOn ? '1' : '0'))
+    await MeetingStageSession.joinNativeAudio(generation)
+  }
+
+  private static async joinNativeAudio(generation: number): Promise<void> {
+    const credential = MeetingStageSession.credential
+    if (generation !== MeetingStageSession.id || !credential || MeetingStageSession.foreground) return
     if (MeetingStageSession.taskCancelledByUser) throw new Error('MEETING_TASK_CANCELLED')
-    if (MeetingStageSession.foreground) {
-      await MeetingStageSession.resumeWeb(generation)
-      return
-    }
     MeetingNativeAudio.setRemoteAudioMuted(MeetingStageSession.remoteAudioMuted)
     await MeetingNativeAudio.start(generation, credential.url, credential.token,
       MeetingStageSession.restoreMicOn, MeetingStageSession.nativeAudioEvent)
-    if (generation !== MeetingStageSession.id || MeetingStageSession.foreground) {
-      await MeetingNativeAudio.stop()
-      await MeetingStageSession.resumeWeb(generation)
-      return
-    }
+    if (generation !== MeetingStageSession.id || MeetingStageSession.foreground) return
     MeetingStageSession.audioOwner = 'native'
+    MeetingStageSession.reportAudio('native_ready', 'mic=' + (MeetingStageSession.mic ? '1' : '0'))
     MeetingStageSession.releaseBackgroundTask()
   }
 
@@ -462,6 +477,7 @@ export class MeetingStageSession {
       return
     }
     await MeetingNativeAudio.stop()
+    if (!MeetingStageSession.foreground && MeetingStageSession.audioOwner === 'nativeStopped') return
     await MeetingStageSession.resumeWeb(generation)
   }
 
@@ -606,6 +622,10 @@ export class MeetingStageSession {
   }
 
   static control(type: string, on: boolean = false): void {
+    if (type === 'mic' && !on) {
+      MeetingStageSession.restoreMicOn = false
+      if (!MeetingStageSession.isConnected()) MeetingNativeAudio.releaseMicrophone(MeetingStageSession.id)
+    }
     if (!MeetingStageSession.isConnected()) return
     if (type === 'remoteAudio') {
       MeetingStageSession.remoteAudioMuted = on
@@ -643,7 +663,10 @@ export class MeetingStageSession {
     command.type = type
     command.on = on
     command.id = MeetingStageSession.id
-    MeetingStageSession.host?.control(command)
+    if (type === 'mic' && on && MeetingStageSession.restoreMicOn) {
+      MeetingStageSession.host?.control(command, () => MeetingStageSession.foreground &&
+        MeetingStageSession.audioOwner === 'web' && MeetingStageSession.restoreMicOn && MeetingStageSession.micAllowed)
+    } else MeetingStageSession.host?.control(command)
   }
 
   static sendMessage(text: string, name: string, danmaku: boolean): void {
@@ -860,32 +883,32 @@ export class MeetingStageSession {
         MeetingNativeAudio.releaseMicrophone(event.id)
       }
       MeetingStageSession.people = event.people ?? 0
+      MeetingStageSession.micAllowed = event.micAllowed === true
       if (MeetingStageSession.audioOwner === 'web') {
         const mic = event.mic === true
         if (event.connection === 'connected' && (becameConnected || returningToWeb || mic !== MeetingStageSession.mic)) {
           MeetingStageSession.host?.updateCallSession(event.id, !mic)
         }
         MeetingStageSession.mic = mic
+        if (event.connection === 'connected') {
+          // ArkWeb 刚连上时会多次报告尚未发布麦克风。等开麦确认后再消费恢复意愿。
+          if (mic || !MeetingStageSession.micAllowed) MeetingStageSession.restoreMicOn = false
+          if (!MeetingStageSession.micAllowed || (!mic && !MeetingStageSession.restoreMicOn)) {
+            MeetingNativeAudio.releaseMicrophone(event.id)
+          } else if (MeetingStageSession.foreground && mic && MeetingNativeAudio.available()) {
+            const generation = event.id
+            MeetingNativeAudio.prepareMicrophone(generation, () => MeetingStageSession.id === generation &&
+              MeetingStageSession.foreground && MeetingStageSession.audioOwner === 'web' &&
+              MeetingStageSession.mic && MeetingStageSession.micAllowed)
+          }
+        }
       }
       MeetingStageSession.camera = event.camera === true
-      MeetingStageSession.micAllowed = event.micAllowed === true
       MeetingStageSession.cameraAllowed = event.cameraAllowed === true
       // 交接时若收到明确的发布权撤销，废弃预开的采集器和待恢复的开麦意愿。
       if (event.connection === 'connected' && event.micAllowed === false &&
-          (MeetingStageSession.audioOwner === 'toNative' || MeetingStageSession.audioOwner === 'native') &&
+          MeetingStageSession.audioOwner !== 'web' &&
           MeetingStageSession.restoreMicOn) MeetingStageSession.control('mic', false)
-      if (MeetingStageSession.audioOwner === 'web' && MeetingStageSession.foreground &&
-          event.connection === 'connected') {
-        const restoringMic = returningToWeb && MeetingStageSession.restoreMicOn
-        if (MeetingStageSession.micAllowed && MeetingStageSession.mic && MeetingNativeAudio.available()) {
-          const generation = event.id
-          MeetingNativeAudio.prepareMicrophone(generation, () => MeetingStageSession.id === generation &&
-            MeetingStageSession.foreground && MeetingStageSession.audioOwner === 'web' &&
-            MeetingStageSession.mic && MeetingStageSession.micAllowed)
-        } else if (!restoringMic || !MeetingStageSession.micAllowed) {
-          MeetingNativeAudio.releaseMicrophone(event.id)
-        }
-      }
       // 初始开麦仍走 control：由 ArkTS 先校验发布权限并申请系统麦克风授权，
       // 不让 ArkWeb 直接绕过原生权限链路。清标记后，断线重连不会擅自重开麦。
       if (becameConnected && MeetingStageSession.initialMicOn) {
@@ -893,12 +916,14 @@ export class MeetingStageSession {
         MeetingStageSession.control('mic', true)
       }
       if (returningToWeb) {
-        const restoreMic = MeetingStageSession.restoreMicOn
         const restoreCamera = MeetingStageSession.restoreCameraOn
-        MeetingStageSession.restoreMicOn = false
         MeetingStageSession.restoreCameraOn = false
-        if (restoreMic) MeetingStageSession.control('mic', true)
-        if (restoreCamera) MeetingStageSession.control('camera', true)
+        if (MeetingStageSession.foreground) {
+          if (MeetingStageSession.restoreMicOn) MeetingStageSession.control('mic', true)
+          if (restoreCamera) MeetingStageSession.control('camera', true)
+        } else {
+          MeetingStageSession.camera = restoreCamera && MeetingStageSession.cameraAllowed
+        }
       }
       MeetingStageSession.level = event.level ?? 0
       MeetingStageSession.raised = event.raised === true
@@ -915,7 +940,7 @@ export class MeetingStageSession {
       MeetingStageSession.captureAllowed = currentShare && event.captureAllowed === true
       if (MeetingStageSession.sharing) MeetingStageSession.clearShareStartTimer()
       MeetingStageSession.updateBackgroundTask()
-      if (becameConnected && !MeetingStageSession.foreground && MeetingNativeAudio.available() &&
+      if ((becameConnected || returningToWeb) && !MeetingStageSession.foreground && MeetingNativeAudio.available() &&
           MeetingStageSession.credential) MeetingStageSession.scheduleAudioHandoff()
     } else if (event.type === 'shareError') {
       MeetingStageSession.shareFailed(event.shareId ?? 0, event.error ?? '')
@@ -925,6 +950,10 @@ export class MeetingStageSession {
     } else if (event.type === 'stageTap' && event.identity && MeetingStageSession.mount) {
       MeetingStageSession.stageTap = JSON.stringify(event)
     } else if (event.type === 'error') {
+      if (event.error === 'mic' && MeetingStageSession.audioOwner === 'web') {
+        MeetingStageSession.restoreMicOn = false
+        MeetingNativeAudio.releaseMicrophone(event.id)
+      }
       if (event.error === 'connect' && MeetingStageSession.audioOwner === 'toWeb' &&
           MeetingStageSession.foreground && MeetingStageSession.restoreRetryCount < 3) {
         const generation = MeetingStageSession.id
@@ -1192,15 +1221,18 @@ export class MeetingStageHost {
       }
       if (MeetingStageSession.host !== this || MeetingStageSession.id !== id) return
       if (command.type === 'connect') MeetingStageSession.notifyConnectFailed(id)
+      if (command.type === 'mic') MeetingStageSession.receive({ type: 'error', id, error: 'mic' })
       if (command.type === 'prepareShare') {
         MeetingStageSession.shareFailed(command.shareId ?? 0, 'screen_capture_failed')
       }
     }
   }
 
-  control(command: Command): void {
+  control(command: Command, needed?: () => boolean): void {
     this.tasks = this.tasks.then(async () => {
       if (MeetingStageSession.host !== this || MeetingStageSession.id !== command.id) return
+      // 排队或等待授权时可能再次退后台、主动关麦或被禁言。
+      if (needed && !needed()) return
       if (command.type === 'speaker') {
         if (!MeetingStageSession.isConnected()) return
         const applied = await MeetingStageSession.setSpeakerRoute(command.on === true, command.id)
@@ -1224,11 +1256,14 @@ export class MeetingStageHost {
         if (manager.checkAccessTokenSync(this.context.applicationInfo.accessTokenId, permission) !== 0) {
           const result = await manager.requestPermissionsFromUser(this.context, [permission])
           if (result.authResults[0] !== 0) throw new Error('permission')
+          if (needed && !needed()) return
         }
       }
       if (MeetingStageSession.host === this && MeetingStageSession.id === command.id) await this.send(command)
     }).catch(() => {
-      if (MeetingStageSession.id === command.id) MeetingStageSession.controlError = command.type
+      if (MeetingStageSession.host === this) {
+        MeetingStageSession.receive({ type: 'error', id: command.id, error: command.type })
+      }
     })
   }
 

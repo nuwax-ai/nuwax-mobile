@@ -280,6 +280,84 @@ describe('Harmony meeting share lease', () => {
 });
 
 describe('Harmony meeting background lifecycle', () => {
+  it.each(['open', 'revoked', 'user_muted', 'restore_failed', 'permission_denied', 'awaiting_mic', 'before_dispatch', 'cancel_restore'])(
+    'uses the latest mic intent when hidden during web reconnection (%s)', async (scenario) => {
+      const { session, nativeAudio, callSession, task, permissions } = connectedStage();
+      const { host, id } = session;
+      const allowed = scenario !== 'revoked';
+      const publish = scenario === 'open' || scenario === 'awaiting_mic' || scenario === 'before_dispatch';
+      nativeAudio.enabled = true;
+      session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
+      await settle();
+      session.setAppForeground(false);
+      await settle();
+      host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+      await settle();
+      session.setAppForeground(true);
+      await settle();
+      expect(task.acquire).toHaveBeenCalledTimes(2);
+      nativeAudio.releaseMicrophone.mockClear();
+      session.receive({ type: 'state', id, connection: 'connecting', mic: false, micAllowed: false });
+      if (scenario === 'user_muted') session.control('mic', false);
+      if (scenario === 'permission_denied') {
+        permissions.requestPermissionsFromUser.mockResolvedValueOnce({ authResults: [-1] });
+      }
+      const failed = scenario === 'restore_failed' || scenario === 'permission_denied';
+      const returning = !['open', 'revoked', 'user_muted'].includes(scenario);
+      if (!returning) session.setAppForeground(false);
+      session.receive({ type: 'state', id, connection: 'connected', mic: false, micAllowed: allowed });
+      if (returning) {
+        if (scenario === 'cancel_restore') session.control('mic', false);
+        if (scenario !== 'before_dispatch') await settle();
+        if (scenario === 'restore_failed') session.receive({ type: 'error', id, error: 'mic' });
+        session.receive({ type: 'state', id, connection: 'connected', mic: false, micAllowed: allowed });
+        session.setAppForeground(false);
+      }
+      await settle();
+      host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+      await settle();
+      expect(nativeAudio.start).toHaveBeenCalledTimes(2);
+      expect(nativeAudio.start).toHaveBeenLastCalledWith(id, 'wss://room.test', 'seat-token', publish, expect.any(Function));
+      expect(session.controlError).toBe(failed ? 'mic' : '');
+      expect(callSession.setAVCallState).toHaveBeenLastCalledWith({ state: 2, muted: !publish });
+      if (scenario === 'cancel_restore') expect(permissions.requestPermissionsFromUser).not.toHaveBeenCalled();
+      if (publish) expect(nativeAudio.releaseMicrophone).not.toHaveBeenCalled();
+      else expect(nativeAudio.releaseMicrophone).toHaveBeenCalledWith(id);
+    });
+
+  it('restores the web room only once if the app returns before ArkWeb has left', async () => {
+    const { session, nativeAudio } = connectedStage();
+    const { host, id } = session;
+    nativeAudio.enabled = true;
+    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
+    session.setAppForeground(false);
+    await settle();
+    session.setAppForeground(true);
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    await settle();
+    expect(nativeAudio.start).not.toHaveBeenCalled();
+    const commands = host.controller.runJavaScript.mock.calls.map(([js]: string[]) => js);
+    expect(commands.filter((js: string) => js.includes('"type":"connect"'))).toHaveLength(1);
+  });
+
+  it('restarts an already stopped native room if the app immediately hides again', async () => {
+    const { session, nativeAudio } = connectedStage();
+    const { host, id } = session;
+    nativeAudio.enabled = true;
+    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
+    session.setAppForeground(false);
+    await settle();
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    await settle();
+    host.controller.runJavaScript.mockClear();
+    session.setAppForeground(true);
+    session.setAppForeground(false);
+    await settle();
+    expect(nativeAudio.start).toHaveBeenCalledTimes(2);
+    expect(nativeAudio.start).toHaveBeenLastCalledWith(id, 'wss://room.test', 'seat-token', true, expect.any(Function));
+    expect(host.controller.runJavaScript).not.toHaveBeenCalled();
+  });
+
   it('honors loss of publication permission during handoff even when the next web seat can publish', async () => {
     const { session, nativeAudio } = connectedStage();
     const { host, id } = session;

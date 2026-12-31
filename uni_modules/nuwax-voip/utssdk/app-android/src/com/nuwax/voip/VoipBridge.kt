@@ -2181,6 +2181,12 @@ object VoipBridge {
                                     }
                                 }
                             }
+                            is RoomEvent.Connected -> {
+                                // connect() can return before the room is ready to publish.
+                                if (connected && wantsMicrophone() && !microphoneTrackReady) {
+                                    updateMicrophone("room_connected")
+                                }
+                            }
                             is RoomEvent.Reconnecting -> {
                                 reconnecting = true
                                 if (wantsMicrophone()) cancelMicrophoneUpdate()

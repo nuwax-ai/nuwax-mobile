@@ -9,6 +9,7 @@ import { apiImDeviceRegister } from "@/servers/im";
 import { appEntryStage, isAppEntryMainReady } from "@/utils/appEntryState";
 import { isAppInBackground } from "@/utils/appLifecycle.uts";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { noticeMessageQuery } from "@/utils/im/noticeRouteGate";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiResCode } from "@/utils/apiResponse";
 import { NOTIFY_PERMISSION_ASKED_KEY } from "@/utils/installScopedStorage";
@@ -398,7 +399,10 @@ function registerPushListener(): void {
       const evContent = evData != null ? pushPayloadField(evData, "content") : "";
       const evCallId = evData != null ? pushPayloadField(evData, "callId") : "";
       const evInviteId = evData != null ? pushPayloadField(evData, "inviteId") : "";
-      const eventKey = `${res.type}|${pushEnvironment}|${evConvId}|${evContent}|${evCallId}|${evInviteId}`;
+      const messageQuery = res.type == "click" && evData != null && evConvId.length > 0 &&
+        evCallId.length == 0 && evInviteId.length == 0 ? pushChatMessageQuery(evData, evConvId) : "";
+      // 同群同文案的两条通知可以指向不同消息。接收事件、通话和会议沿用原去重。
+      const eventKey = `${res.type}|${pushEnvironment}|${evConvId}|${evContent}|${evCallId}|${evInviteId}` + messageQuery;
       const eventNow = Date.now();
       const duplicated = eventKey == lastPushEventKey && eventNow - lastPushEventAt < 1500;
       lastPushEventKey = eventKey;
@@ -564,6 +568,7 @@ function registerPushListener(): void {
         convType,
         pushPayloadField(data, "name"),
         pushPayloadField(data, "avatar"),
+        messageQuery,
         0,
         getImSessionStamp(),
         convClickRevision,
@@ -1346,12 +1351,32 @@ function showIosMeetingPush(data: UTSJSONObject, stamp: string, attempt: number 
 }
 // #endif
 
+/** 只认与会话同层的业务消息 ID，避免把推送信封自身的 ID 当成聊天消息。 */
+function pushChatMessageQuery(data: UTSJSONObject, convId: string): string {
+  let node = data;
+  for (let depth = 0; depth <= 3; depth++) {
+    if (pushField(node, "convId") == convId) {
+      const type = pushField(node, "type");
+      if (type == "voip" || type == "meeting_invite" || pushField(node, "kind") == "voip.invite") return "";
+      const id = node["msgId"];
+      if (typeof id != "string" && typeof id != "number") return "";
+      if (typeof id == "number" && (!Number.isSafeInteger(id) || id <= 0)) return "";
+      return noticeMessageQuery(`${id}`, pushField(node, "seq"));
+    }
+    const inner = node["payload"];
+    if (inner == null || typeof inner != "object" || Array.isArray(inner)) return "";
+    node = inner as UTSJSONObject;
+  }
+  return "";
+}
+
 /** 每次重试重新判断前台、账号及栈顶。准备超时丢弃，避免在旧页面或登录页上开聊天。 */
 function openConvWithRetry(
   convId: string,
   convType: string,
   name: string,
   avatar: string,
+  messageQuery: string,
   attempt: number,
   stamp: string,
   revision: number,
@@ -1366,7 +1391,7 @@ function openConvWithRetry(
         topRoute == LAUNCH_PAGE_ROUTE || topRoute == LOGIN_PAGE_ROUTE ||
         (topRoute == "pages/tab-shell/tab-shell" && !isAppEntryMainReady())) {
       if (attempt < PUSH_CLICK_NAV_MAX_RETRY) {
-        openConvWithRetry(convId, convType, name, avatar, attempt + 1, stamp, revision, retriedLock);
+        openConvWithRetry(convId, convType, name, avatar, messageQuery, attempt + 1, stamp, revision, retriedLock);
       }
       return;
     }
@@ -1378,6 +1403,7 @@ function openConvWithRetry(
     if (avatar.length > 0) {
       url += `&avatar=${encodeURIComponent(avatar)}`;
     }
+    url += messageQuery;
     convRouteOwner += 1;
     const owner = convRouteOwner;
     convRouteBusyUntil = Date.now() + PUSH_CHAT_NAV_TIMEOUT_MS;
@@ -1388,7 +1414,7 @@ function openConvWithRetry(
       finish();
       if (revision != convClickRevision) return;
       if (!retriedLock && attempt < PUSH_CLICK_NAV_MAX_RETRY && reason.indexOf("locked") >= 0) {
-        openConvWithRetry(convId, convType, name, avatar, attempt + 1, stamp, revision, true);
+        openConvWithRetry(convId, convType, name, avatar, messageQuery, attempt + 1, stamp, revision, true);
         return;
       }
       console.error("[ImPush] chat navigation failed");

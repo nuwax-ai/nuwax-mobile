@@ -1,1 +1,0 @@
-import{U as r,d7 as s}from"./index-DkEzkHDS.js";function e(e=!1){return r(this,void 0,void 0,(function*(){return yield s(new UTSJSONObject({url:"/api/space/list",method:"GET",suppressErrorToast:e,suppressAuthRedirect:e}))}))}export{e as a};

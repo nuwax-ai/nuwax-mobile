@@ -45,6 +45,9 @@ import { getMyUserIdSync } from "@/utils/imNoticeBar";
 import { setChatLocateLoadingVisible, setChatLocateLoadingInline } from "@/utils/chatLocateLoading.uts";
 import { setChatNewMsgTipCount } from "@/utils/chatNewMsgTip.uts";
 import type { ChatViewRuntime } from "./chat-view-runtime";
+// #ifdef APP-HARMONY
+import { HarmonyEntryJump } from "./chat-entry-jump";
+// #endif
 import { ChatHistoryGaps } from "./chat-history-gaps";
 import { ChatHistoryCache } from "./chat-history-cache";
 import { t } from "./chat-text";
@@ -711,6 +714,9 @@ export class ChatTimeline {
   private chatRowsOrigin = 0;
   private chatWindowAnchor = "";
   private chatWindowAnchorUntil = 0;
+  // #ifdef APP-HARMONY
+  private entryJump: HarmonyEntryJump | null = null;
+  // #endif
   private chatWindowLayoutTimer = 0;
   private indexedChatRows: ImMsgRow[] | null = null;
   private indexedChatRowCount = 0;
@@ -1491,6 +1497,13 @@ export class ChatTimeline {
     offset = Math.max(0, offset - this.iosTopSlack.value);
     // #endif
     let anchoring = Date.now() < this.chatWindowAnchorUntil;
+    // #ifdef APP-HARMONY
+    // 首屏排版可能比普通锚点的保护期更长。原生滚动回报前不能用旧的 0 换回首行。
+    const jump = this.entryJump;
+    const keepJump = jump != null && jump.anchor == this.chatWindowAnchor &&
+      !this.entryUserTouched && this.chatWindowAnchorUntil > 0;
+    if (keepJump) anchoring = true;
+    // #endif
     // #ifdef APP
     let keepTail = this.isInitialChatWindow();
     // #ifdef APP-ANDROID
@@ -1552,7 +1565,7 @@ export class ChatTimeline {
     let compact = tail || (!anchoring && !this.chatScrolling.value && !this.historyLock.value);
     const direction = !anchoring && this.chatScrolling.value && !this.chatRenderProtected.value ? this.chatScrollDirection : 0;
     // #ifdef APP-HARMONY
-    if (jumpWindow && anchoring && !this.listSettled.value) compact = true;
+    if (keepJump || (jumpWindow && anchoring && !this.listSettled.value)) compact = true;
     let extendPrepend = false;
     if (anchoring && this.chatWindowAnchor.startsWith("msg-") && this.loadingOlder.value &&
         !this.jumpLocating && !this.unreadLocating && this.pendingJumpId.length == 0) {
@@ -1595,6 +1608,9 @@ export class ChatTimeline {
     let next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction, null, guardReversal)
       : new ImRowWindow(start, count, this.chatRowOffsets.at(start), 0);
     // #ifdef APP-HARMONY
+    if (keepJump && jump != null && count > 0 && this.chatViewport > 0) {
+      next = jump.window(this.chatRowOffsets, offset, this.chatViewport, count);
+    }
     // 前插先交付锚点和原屏。连续上翻最多再补两行，给长文留出一屏，
     // 避免在短消息密集处同时挂载两侧十几行，拖慢原生定位。
     if (extendPrepend && next.start > 0) {
@@ -2621,12 +2637,37 @@ export class ChatTimeline {
   }
   // #endif
 
+  // #ifdef APP-HARMONY
+  private placeHarmonyEntryJump(jump: HarmonyEntryJump, version: number, fallback: () => void): void {
+    if (version != this.settleVersion || this.settlingAnchor != jump.anchor || !this.canSettleEntry()) return;
+    this.settleTimer = 0;
+    if (this.entryUserTouched) {
+      this.finishSettle("touch");
+      return;
+    }
+    const result = jump.place(this.readChatWindowNodes(true, jump.anchor));
+    if (result == "fallback") {
+      fallback();
+    } else if (result == "placed") {
+      this.chatRowsOrigin = jump.originOffset;
+      this.chatLastScrollTop = jump.position;
+      this.finishSettle("jump");
+    } else {
+      this.settleTimer = setTimeout((): void => { this.placeHarmonyEntryJump(jump, version, fallback); }, 16);
+    }
+  }
+  // #endif
+
   scrollToAnchorWithSettle(anchorId: string, followLatest: boolean = false): void {
     this.resumeRowId = "";
     this.resumeRevision++;
     this.prependRevision++;
     this.historyGestureUntil = 0;
     this.cancelSettle();
+    // #ifdef APP-HARMONY
+    this.entryJump = this.entryTarget == "jump" && !this.listSettled.value &&
+      !this.entryUserTouched && anchorId.startsWith("msg-") ? new HarmonyEntryJump(anchorId) : null;
+    // #endif
     if (!this.canSettleEntry()) {
       this.deferredAnchor = anchorId;
       // #ifdef APP
@@ -2667,7 +2708,7 @@ export class ChatTimeline {
       return !followLatest || !this.listSettled.value || this.entryFollowLatest;
     };
     this.scrollAnchor.value = "";
-    nextTick(() => {
+    const applyAnchor = (): void => {
       if (!canSettle()) return;
       this.scrollAnchor.value = anchorId;
       const retry = (): void => {
@@ -2713,6 +2754,16 @@ export class ChatTimeline {
       }
       // #endif
       this.settleTimer = setTimeout(retry, 150);
+    };
+    nextTick(() => {
+      // #ifdef APP-HARMONY
+      const jump = this.entryJump;
+      if (jump != null && jump.anchor == anchorId && canSettle()) {
+        this.placeHarmonyEntryJump(jump, version, applyAnchor);
+        return;
+      }
+      // #endif
+      applyAnchor();
     });
   }
 

@@ -1,4 +1,5 @@
 import { loadUtsClass } from "./runtimeHarness";
+import { HarmonyEntryJump } from "@/pages/message/components/chat-view-runtime/chat-entry-jump.uts";
 import { ImRowOffsets, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow.uts";
 import { videoBoxHeight } from "@/pages/message/components/chat-view-model/video-layout.uts";
 import { parseImAmapLinks } from "@/utils/im/imLocationCard.uts";
@@ -16,7 +17,7 @@ export const chatTimelineImports = {
   ...loadUtsClass("utils/im/imChatCache.uts", "({ CHAT_ENTRY_PAGE_SIZE })", {}),
   chatDeleteVersion: () => 0,
   getCachedChatHasMore: () => null,
-  ImRowOffsets, ImRowSlots, ImRowWindow,
+  HarmonyEntryJump, ImRowOffsets, ImRowSlots, ImRowWindow,
   computed: (read: () => unknown) => ({ get value() { return read(); } }),
   ref: (value: unknown) => ({ value }),
   toRaw: (value: unknown) => value,

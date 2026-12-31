@@ -29,6 +29,28 @@
       <view class="cp-header__btn cp-header__btn--ghost" />
     </view>
 
+    <!-- 有群会话上下文时：群成员 / 我的联系人分开展示（群成员仅真人，排除智能体） -->
+    <view v-if="hasGroupTab" class="cp-tabs">
+      <view class="cp-tab" @click="switchTab('group')">
+        <text class="cp-tab__text" :class="activeTab == 'group' ? 'cp-tab__text--active' : ''">
+          {{ t("Mobile.ContactPick.tabGroupMembers") }}
+        </text>
+        <view v-if="activeTab == 'group'" class="cp-tab__indicator" />
+      </view>
+      <view class="cp-tab" @click="switchTab('contacts')">
+        <text class="cp-tab__text" :class="activeTab == 'contacts' ? 'cp-tab__text--active' : ''">
+          {{ t("Mobile.ContactPick.tabMyContacts") }}
+        </text>
+        <view v-if="activeTab == 'contacts'" class="cp-tab__indicator" />
+      </view>
+    </view>
+    <view v-if="hasGroupTab && activeTab == 'group'" class="cp-hint">
+      <text class="cp-hint__text">{{ t("Mobile.ContactPick.groupInviteHint") }}</text>
+    </view>
+    <view v-else-if="activeTab == 'contacts'" class="cp-hint">
+      <text class="cp-hint__text">{{ t("Mobile.ContactPick.contactInviteHint") }}</text>
+    </view>
+
     <view class="cp-search">
       <view class="cp-search__box">
         <svg-icon name="icon-Search" size="16" unit="px" color="#9999a3" />
@@ -108,6 +130,7 @@
   import { cnHasHanzi, cnPinyinFull, cnPinyinFullSurname, cnPinyinInitials, cnPinyinInitialsSurname } from "@/utils/cn-pinyin";
   import { getCachedMyInfo } from "@/utils/im/myInfoCache";
   import { imContactIdentityTag, imGroupRoleTag } from "@/utils/im/identityTag.uts";
+  import { isAgentMemberMode } from "@/utils/im/imAgentMode";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { getSafeAreaBottom } from "@/utils/system";
 
@@ -170,13 +193,21 @@
   const excludedAgentNameKeys = new Set<string>();
 
   // ===== 列表状态 =====
+  /** 我的联系人池（通讯录 + 额外注入 + 已选但不在列表中的兜底行）。 */
   const pool = ref<PickRow[]>([]);
-  /** 远程搜索结果（本地没命中的平台用户补在后面）。 */
+  /** 群成员池：仅当前群会话的真人成员（已排除智能体）。 */
+  const groupPool = ref<PickRow[]>([]);
+  /** 当前标签页：group = 群成员 / contacts = 我的联系人（无群会话上下文时恒为 contacts）。 */
+  const activeTab = ref<string>("contacts");
+  /** 远程搜索结果（本地没命中的平台用户补在后面，仅联系人标签页使用）。 */
   const remote = ref<PickRow[]>([]);
   const selected = ref<PickRow[]>([]);
   const keyword = ref<string>("");
   const loading = ref<boolean>(false);
+  /** 联系人加载失败（我的联系人标签页用）。 */
   const failed = ref<boolean>(false);
+  /** 群成员加载失败（群成员标签页用，失败不阻塞联系人）。 */
+  const groupFailed = ref<boolean>(false);
   /** 通讯录撞到服务端上限（500）时为 true。 */
   const truncated = ref<boolean>(false);
   /** 远程搜索：idle | loading | done | failed */
@@ -195,10 +226,15 @@
   }
 
   const isMulti = computed((): boolean => mode.value == "multi");
+  /** 只有带群会话上下文（群内发起的会议）才出现「群成员 / 我的联系人」标签页。 */
+  const hasGroupTab = computed((): boolean => convId.value.length > 0);
   const hasKeyword = computed((): boolean => keyword.value.trim().length > 0);
   const selectedCount = computed((): number => selected.value.length);
   const selectedText = computed((): string => tOf("Mobile.ContactPick.selected", makeCountParams(selectedCount.value)));
   const searchPlaceholderText = computed((): string => {
+    if (activeTab.value == "group") {
+      return t("Mobile.ContactPick.searchGroupPlaceholder");
+    }
     return searchHint.value.length > 0 ? searchHint.value : t("Mobile.ContactPick.searchPlaceholder");
   });
   const truncatedText = computed((): string => {
@@ -443,7 +479,7 @@
 
   // ===== 数据加载 =====
 
-  /** 群成员（convId 非空时）：排在联系人之前，按角色显示群主 / 管理员 / 群成员。 */
+  /** 群成员（convId 非空时）：「群成员」标签页数据源；★恒排除智能体（仅真人可受邀）。 */
   async function loadGroupMembers(): Promise<PickRow[]> {
     const rows: PickRow[] = [];
     if (convId.value.length == 0) {
@@ -463,6 +499,12 @@
       if (readNumber(item, "memberStatus", 1) != 1) {
         continue;
       }
+      // ★群成员档只展示真人：智能体（agentMode 有效值 / subjectType=2）不进入候选
+      const subjectType = readNumber(item, "subjectType", 1);
+      const agentModeRaw = readNumber(item, "agentMode", 0);
+      if (subjectType == 2 || isAgentMemberMode(agentModeRaw)) {
+        continue;
+      }
       // 群名片 > 昵称 > 占位（与 @提及面板 / 群通话选人页同口径）；群名片不是账号，
       // 不塞 userName，避免副标题出现「@群名片」
       const nickName = readString(item, "nickName");
@@ -472,14 +514,8 @@
       entry.nickName = nickName.length > 0 ? nickName : alias;
       entry.displayName = entry.nickName;
       entry.avatarRaw = readString(item, "avatar");
-      entry.isAgent = item["agentMode"] != null;
-      if (entry.isAgent && !allowAgents.value) {
-        continue;
-      }
-      if (entry.isAgent && isExcludedAgentName(entry.displayName, entry.nickName)) {
-        continue;
-      }
-      entry.subjectType = entry.isAgent ? 2 : 1;
+      entry.isAgent = false;
+      entry.subjectType = 1;
       // 群成员角色：3=群主、2=管理员、其余=群成员（智联录无此标签，单独保留）
       entry.tag = imGroupRoleTag(readNumber(item, "role", 1));
       rows.push(rowFromEntry(entry));
@@ -556,6 +592,14 @@
         }
       }
       if (!found) {
+        for (let j = 0; j < groupPool.value.length; j++) {
+          if (groupPool.value[j].userId == entry.userId) {
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) {
         appendUnique(out, seen, rowFromEntry(entry));
       }
     }
@@ -568,15 +612,16 @@
     return out;
   }
 
-  /** 进页 / 重试：群成员（容错）→ 通讯录（失败才报错，除非连额外联系人都没有）。 */
+  /** 进页 / 重试：群成员（容错，仅真人）与我的联系人分别落池。 */
   async function loadData(): Promise<void> {
     if (loading.value) {
       return;
     }
     loading.value = true;
     failed.value = false;
+    groupFailed.value = false;
     try {
-      // 调用方注入的额外联系人（如群成员）先落行模型；convId 非空时再从会话补一档
+      // 调用方注入的额外联系人先落行模型（并入我的联系人档）
       const extraRows: PickRow[] = [];
       for (let i = 0; i < extraEntries.length; i++) {
         const entry = extraEntries[i];
@@ -590,21 +635,21 @@
       }
       if (convId.value.length > 0) {
         try {
-          const groupRows = await loadGroupMembers();
-          for (let i = 0; i < groupRows.length; i++) {
-            extraRows.push(groupRows[i]);
-          }
+          groupPool.value = await loadGroupMembers();
         } catch (_e) {
-          // 群成员拉失败只少这一档，不影响通讯录主列表
+          // 群成员拉失败只在群成员标签页提示，不影响联系人主列表
+          groupPool.value = [];
+          groupFailed.value = true;
         }
+      } else {
+        groupPool.value = [];
       }
       const contactRows = await loadContacts();
       if (contactRows == null) {
+        pool.value = buildPool(extraRows, []);
         if (extraRows.length == 0) {
           failed.value = true;
-          return;
         }
-        pool.value = buildPool(extraRows, []);
       } else {
         pool.value = buildPool(extraRows, contactRows);
       }
@@ -724,7 +769,8 @@
       clearTimeout(searchTimer);
       searchTimer = -1;
     }
-    if (val.trim().length == 0) {
+    // 群成员标签页只做本地搜索（群名片 / 昵称），不触发平台用户远程搜索
+    if (activeTab.value != "contacts" || val.trim().length == 0) {
       resetRemoteSearch();
       return;
     }
@@ -735,8 +781,24 @@
     }, 400);
   });
 
-  /** 展示行：空关键字 = 全量池；有关键字 = 本地命中 + 远程补位（去重）。 */
-  const displayRows = computed((): PickRow[] => {
+  /** 群成员标签页展示行：本地按群名片 / 昵称 / 拼音过滤。 */
+  const groupDisplayRows = computed((): PickRow[] => {
+    const query = keyword.value.trim().toLowerCase();
+    const all = groupPool.value;
+    if (query.length == 0) {
+      return all;
+    }
+    const out: PickRow[] = [];
+    for (let i = 0; i < all.length; i++) {
+      if (matchesQuery(all[i], query)) {
+        out.push(all[i]);
+      }
+    }
+    return out;
+  });
+
+  /** 我的联系人标签页展示行：空关键字 = 全量池；有关键字 = 本地命中 + 远程补位（去重）。 */
+  const contactDisplayRows = computed((): PickRow[] => {
     const query = keyword.value.trim().toLowerCase();
     if (query.length == 0) {
       return pool.value;
@@ -768,6 +830,11 @@
     return out;
   });
 
+  /** 当前标签页展示行。 */
+  const displayRows = computed((): PickRow[] => {
+    return activeTab.value == "group" ? groupDisplayRows.value : contactDisplayRows.value;
+  });
+
   /** 公共组件展示项：保持原有展示名、头像与行尾标签。 */
   function toPickerItem(row: PickRow): PersonPickerItem {
     const item = new PersonPickerItem();
@@ -797,6 +864,10 @@
     if (inPool != null) {
       return inPool;
     }
+    const inGroup = findRowByUserId(groupPool.value, item.userId);
+    if (inGroup != null) {
+      return inGroup;
+    }
     const inRemote = findRowByUserId(remote.value, item.userId);
     if (inRemote != null) {
       return inRemote;
@@ -823,6 +894,9 @@
   });
 
   const pickerLoading = computed((): boolean => {
+    if (activeTab.value == "group") {
+      return loading.value;
+    }
     if (!hasKeyword.value) {
       return loading.value;
     }
@@ -833,6 +907,9 @@
   });
 
   const pickerLoadFailed = computed((): boolean => {
+    if (activeTab.value == "group") {
+      return !hasKeyword.value && groupFailed.value;
+    }
     if (!hasKeyword.value) {
       return failed.value;
     }
@@ -840,10 +917,18 @@
   });
 
   const pickerEmptyText = computed((): string => {
+    if (activeTab.value == "group") {
+      return hasKeyword.value
+        ? t("Mobile.ContactPick.emptyGroupMembers")
+        : t("Mobile.ContactPick.noGroupMembers");
+    }
     return hasKeyword.value ? t("Mobile.ContactPick.empty") : t("Mobile.ContactPick.noContacts");
   });
 
   const pickerFootNote = computed((): string => {
+    if (activeTab.value == "group") {
+      return "";
+    }
     return truncated.value ? truncatedText.value : "";
   });
 
@@ -949,9 +1034,20 @@
     keyword.value = "";
   }
 
-  /** 失败态重试：搜索态重发搜索，否则重拉通讯录。 */
+  /** 切换标签页：清空关键字与远程搜索态，避免上一页搜索结果串到另一页。 */
+  function switchTab(tab: string): void {
+    if (activeTab.value == tab) {
+      return;
+    }
+    activeTab.value = tab;
+    keyword.value = "";
+    resetRemoteSearch();
+    hideKeyboard();
+  }
+
+  /** 失败态重试：群成员页重拉数据；联系人搜索态重发搜索，否则重拉通讯录。 */
   function handleRetry(): void {
-    if (hasKeyword.value) {
+    if (activeTab.value == "contacts" && hasKeyword.value) {
       doRemoteSearch();
       return;
     }
@@ -1005,6 +1101,8 @@
         }
       }
     }
+    // 有群会话上下文时默认落在「群成员」标签页
+    activeTab.value = convId.value.length > 0 ? "group" : "contacts";
     // 已选先上屏（不等接口）：进页立刻能看到勾选态
     const presetRows: PickRow[] = [];
     for (let i = 0; i < presetEntries.length; i++) {
@@ -1080,6 +1178,60 @@
     line-height: 24px;
     font-weight: 600;
     color: #141416;
+  }
+
+  /* 群成员 / 我的联系人 标签页：下划线指示条（当前页蓝色） */
+  .cp-tabs {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-end;
+    height: 42px;
+    padding: 0 16px;
+    background-color: #ffffff;
+    border-bottom: 1px solid #f0eff3;
+  }
+
+  .cp-tab {
+    position: relative;
+    height: 42px;
+    margin-right: 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cp-tab__text {
+    font-size: 15px;
+    line-height: 21px;
+    font-weight: 500;
+    color: #8a8a92;
+  }
+
+  .cp-tab__text--active {
+    color: $nuwax-selection-color;
+    font-weight: 600;
+  }
+
+  .cp-tab__indicator {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    border-radius: 1px;
+    background-color: $nuwax-selection-color;
+  }
+
+  .cp-hint {
+    padding: 10px 16px 0;
+    background-color: #ffffff;
+  }
+
+  .cp-hint__text {
+    font-size: 12px;
+    line-height: 17px;
+    color: #8a8a92;
   }
 
   .cp-search {

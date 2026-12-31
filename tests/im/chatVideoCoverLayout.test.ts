@@ -353,7 +353,7 @@ it("keeps the sender's decoded size if confirmation replaces the row before scro
   chatTimelineImports.carrySentVideoPreview(row, confirmed);
   timeline.messages.value = [confirmed];
   timeline.chatRowIndices.set("7", 0);
-  media.videoCoverAttempts.add(confirmed.videoUrl);
+  media.loadingVideoCoverUrl = confirmed.videoUrl;
   media.restoreCachedChatWindowRow(confirmed);
   scrolling.value = false;
   media.refreshVideoCovers();

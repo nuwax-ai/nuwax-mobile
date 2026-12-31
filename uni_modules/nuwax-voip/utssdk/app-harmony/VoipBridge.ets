@@ -86,6 +86,7 @@ interface CallEvent extends MediaEvent {
   title?: string; mediaType?: string; passcode?: string; handoffExpiresAt?: number;
   callerName?: string; callerAvatar?: string;
   stage?: string; result?: string; category?: string; background?: boolean; count?: number; observedAt?: number;
+  mediaAttempt?: number; tx?: number; signal?: number; rx?: number;
 }
 interface PushInvitation {
   type?: string; scene?: string; callId: string; convId: string; msgId: string;
@@ -176,8 +177,17 @@ export class VoipBridge {
   }
   static diagnostic(stage: string, result: string, action: string = 'none', category: string = 'other'): void {
     if (!VoipBridge.diagnosticEnabled) return
-    VoipBridge.diagnosticQueue.push({ type: 'nativeDiagnostic', scope: VoipBridge.configuration?.scope ?? '',
+    VoipBridge.queueDiagnostic({ type: 'nativeDiagnostic', scope: VoipBridge.configuration?.scope ?? '',
       stage, result, action, category, background: VoipBridge.background, observedAt: Date.now() })
+  }
+  static microphoneDiagnostic(result: string, mediaAttempt: number, tx?: number, signal?: number, rx?: number): void {
+    if (!VoipBridge.diagnosticEnabled) return
+    VoipBridge.queueDiagnostic({ type: 'nativeDiagnostic', scope: VoipBridge.configuration?.scope ?? '',
+      stage: 'microphone', result, mediaAttempt, tx, signal, rx,
+      background: VoipBridge.background && !VoipBridge.mediaForeground, observedAt: Date.now() })
+  }
+  private static queueDiagnostic(event: CallEvent): void {
+    VoipBridge.diagnosticQueue.push(event)
     if (VoipBridge.diagnosticQueue.length > 128) { VoipBridge.diagnosticQueue.shift(); VoipBridge.diagnosticDropped++ }
   }
   static commands: string[] = []

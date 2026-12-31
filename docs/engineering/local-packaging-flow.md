@@ -288,7 +288,7 @@ python3 scripts/packaging/gitea_sync.py
 
 **上架包**单独选择 `ios`、`appstore` 和 `auto`。按 [Apple 的 SDK 最低要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a)，Runner 会校验 Xcode 和 iOS SDK 均至少为 26。分发环境使用独立的 `ios/distribution/`，需准备私有钥匙串、`distribution.cer`、`local-secrets.env`、主应用和三个扩展的分发描述文件、匹配的广播扩展。校验主应用和各扩展的证书、App ID 与调试权限，要求主应用使用生产推送。输出 `…-ios-appstore.ipa`，不会调用 App Store Connect。
 
-Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对源码树、提交、分支、SDK、证书指纹和耗时。上传成功后，部署密钥登记 Tag，受限发布账号通过仓外 `keys/release-token` 向本仓库的 Release 添加包。若仅附件同步失败，在打包机加载对应平台的 `environment.sh`，在 `source/` 执行 `python3 scripts/packaging/release.py "$NUWAX_CI_HOME/artifacts/<Tag>/<产物目录>"`，从已核验归档补传。不会自动安装、上架或向其他仓库发布附件。
+Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对源码树、提交、分支、SDK、证书指纹和耗时。上传成功后，部署密钥登记 Tag，受限发布账号通过仓外 `keys/release-token` 向本仓库的 Release 添加包。若仅附件同步失败，在打包机加载对应平台的 `environment.sh`，在 `source/` 执行 `python3 scripts/packaging/release.py "$NUWAX_CI_HOME/artifacts/<Tag>/<产物目录>"`，从已核验归档补传。不会自动安装、上架或向其他仓库发布附件。Release 说明里的下载和构建记录链接使用 `NUWAX_GITEA_PUBLIC_URL`（在打包机 `environment.sh` 配置为对用户可达的 Gitea 实例基地址，如 `http://192.168.1.24:3301`，脚本自动拼接仓库路径）；未配置时沿用 Gitea API 返回的 `html_url`，因此 Gitea 的 `ROOT_URL` 与实际入口不一致时不会出现在新生成的说明里。
 
 专用 macOS Runner 使用标签 `nuwax-mobile-macos`，并发数为 1。`~/nuwax-mobile-ci/environment.sh` 按平台选择 `android/`、`ios/` 或 `harmony/`。各端都要准备分支锁定版本的 HX 编译器和离线 SDK。Android 需要 JDK 17 和 Android SDK，iOS 需要完整 Xcode、iOS 平台、XcodeGen、CocoaPods 和临时解锁专用开发钥匙串的 `with-identity.sh`。各平台的 `source/` 会被清理，勿在其中开发。签名仅放仓外 `signing/`，日志在 `logs/build-<run_id>.log`，归档在 `artifacts/<Tag>/`。有签名权限的宿主只接受可信代码。
 

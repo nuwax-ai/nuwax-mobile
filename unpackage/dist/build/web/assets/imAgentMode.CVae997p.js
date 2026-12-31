@@ -1,0 +1,1 @@
+const n=1,e=2;function t(n){return n>0}function s(n){return 2==n?2:1}function a(n){return 2==s(n)?"Mobile.Message.agentModeListen":"Mobile.Message.agentModeMention"}function o(n,e,s,a){return!!t(n)&&(e>=2||0!=a.length&&0!=s.length&&s==a)}export{n as A,e as a,a as b,o as c,t as i,s as n};

@@ -1,0 +1,1 @@
+import{a2 as s,a7 as t}from"./index-DkEzkHDS.js";class a{constructor(){this.title="",this.convId="",this.items=[]}}let e="",n=null;function l(a){e=s(),n=a,t({url:"/pages/message/merge-forward-detail"})}function o(){const t=e==s()?n:null;return n=null,t}export{a as I,l as o,o as t};

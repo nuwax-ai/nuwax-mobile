@@ -108,7 +108,7 @@ object VideoCoverBridge {
                 // 部分视频的零时刻没有可用同步帧。失败后只让系统再选一次代表帧。
                 fun readFrame(time: Long): Bitmap? = try {
                     if (Build.VERSION.SDK_INT >= 27) {
-                        retriever.getScaledFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320)
+                        retriever.getScaledFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 800, 800)
                     } else {
                         // API 26 没有缩略图接口，重试也不能放宽原图的内存上限。
                         val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toLongOrNull() ?: 0

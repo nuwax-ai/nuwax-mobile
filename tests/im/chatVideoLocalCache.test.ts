@@ -709,6 +709,30 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
   });
 });
 
+it.each(["APP-HARMONY", "APP-IOS", "APP-ANDROID"])("%s 高清封面未生成时仅回读本账号旧封面，账号切换后丢弃结果", async platform => {
+  let stamp = "one";
+  const lookup = vi.fn(async () => "/old.jpg");
+  const resolve = vi.fn(async () => "");
+  const write = vi.fn();
+  const { loadVideoCover } = loadVideoCovers({
+    resolveLocalMediaFile: resolve,
+    lookupLocalMediaFile: lookup,
+    peekLocalVideoAspect: (_url: string, _group: string, _path: string, legacy: boolean) => legacy ? 9 / 16 : 0,
+    peekLocalVideoDuration: (_url: string, _group: string, _path: string, legacy: boolean) => legacy ? 13 : 0,
+    rememberLocalVideoMetadata: write,
+    getImSessionStamp: () => stamp,
+  }, platform);
+  const start = () => loadVideoCover("/video", "group", {}, () => true, new Set(), "", "", 0, vi.fn());
+  for (const failure of ["empty", "offline"]) {
+    if (failure === "offline") resolve.mockRejectedValueOnce(new Error("offline"));
+    expect(await start()).toMatchObject({ path: "/old.jpg", duration: 13, aspect: 9 / 16 });
+  }
+  expect(write).not.toHaveBeenCalled();
+  expect(lookup).toHaveBeenCalledWith("/video", "video", "group", platform === "APP-HARMONY" ? "video-cover-v2" : "video-cover-v1");
+  lookup.mockImplementationOnce(async () => { stamp = "two"; return "/old.jpg"; });
+  expect(await start()).toBeNull();
+});
+
 it("delays cover feedback, keeps metadata on frame failure and discards timed-out frames", async () => {
   vi.useFakeTimers();
   const loading = vi.fn();
@@ -716,6 +740,7 @@ it("delays cover feedback, keeps metadata on frame failure and discards timed-ou
   let finish!: (path: string, seconds: number) => void;
   const { loadVideoCover } = loadVideoCovers({
     getImSessionStamp: () => "session", deleteVideoCover: remove,
+    lookupLocalMediaFile: async () => "",
     resolveLocalMediaFile: (_url: string, _kind: string, _conv: string, fetch: () => Promise<string>) => fetch(),
     buildVideoCover: (_source: string, callback: typeof finish) => { finish = callback; },
   }, "APP-ANDROID");

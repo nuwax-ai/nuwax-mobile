@@ -64,7 +64,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("replaces an unknown box with
   media.refreshVideoCovers();
   await flushPromises();
   expect(read).toHaveBeenCalledTimes(1);
-  expect(resolve).toHaveBeenCalledWith(row.videoUrl, "video", "g", expect.any(Function), platform === "APP-HARMONY" ? "video-cover-v2" : "video-cover-v1");
+  expect(resolve).toHaveBeenCalledWith(row.videoUrl, "video", "g", expect.any(Function), "video-cover-v3-800");
   expect(read.mock.calls[0][0].src).toBe(cached);
   expect(row.videoCoverUrl).toBe("");
   read.mock.calls[0][0].success({ width: 180, height: 320 });

@@ -173,6 +173,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 
 鸿蒙会议后台单向无声时，按 `attempt` 查找 `custom.media.meeting.audio`，对照切后台时间和对端实际听感。原生接管且开麦时，采集状态变化和约每分钟的采样会留下记录。日志不含音频。
 
+- 刚退后台就失声时，先查 `handoff_request`。其中 `owner` 为当前音频归属或切换阶段，`native` 表示原生接口可用，`mic` 表示开麦状态，`allowed` 表示最近一次网页上报的麦克风发布权限。正常从网页转到后台时，`web_left` 表示网页已离开，`native_ready` 表示原生已连上。开麦时还要查后续 `flow`。切回前台打断原生启动可见 `handoff_cancel`，切换异常查 `handoff_failed`。连续入会时也要检查上一场是否中途切回了前台。
 - `task_cancel`、`task_suspend`、`task_active` 记录系统长时任务变化。`av_failed` 和 `av_reactivated` 分别表示系统通话会话操作失败和重新激活成功。
 - `interrupted` 表示系统中断、任务不可用或录音受限，`stream_muted` 表示采集流静音。`capture_stalled` 表示连续多个采样窗口没有回调，`missing` 为窗口数。`capture_rebind` 和 `capture_resume` 记录恢复尝试，后续应核对 `flow` 和计数变化。`mic_failed` 时保留收听。
 - 比较同一次原生连接内的累计帧数。`tx` 是本地写入成功的帧数，`signal` 是其中超过幅度阈值的帧数，`rx` 是接收帧数。`tx_stalled` 表示有采集回调但写入计数停滞。`quiet` 表示信号计数持续不增长，正常安静也会出现。本地写入成功无法证明对端收到了声音。

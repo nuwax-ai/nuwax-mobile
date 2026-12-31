@@ -45,8 +45,8 @@ import { getMyUserIdSync } from "@/utils/imNoticeBar";
 import { setChatLocateLoadingVisible, setChatLocateLoadingInline } from "@/utils/chatLocateLoading.uts";
 import { setChatNewMsgTipCount } from "@/utils/chatNewMsgTip.uts";
 import type { ChatViewRuntime } from "./chat-view-runtime";
-// #ifdef APP-HARMONY
-import { HarmonyEntryJump } from "./chat-entry-jump";
+// #ifdef APP
+import { ChatEntryJump } from "./chat-entry-jump";
 // #endif
 import { ChatHistoryGaps } from "./chat-history-gaps";
 import { ChatHistoryCache } from "./chat-history-cache";
@@ -531,12 +531,10 @@ export class ChatTimeline {
   private tryRevealEntryAnchor(reason: string = "anchor"): boolean {
     const anchor = this.settlingAnchor;
     let eligible = this.isUnreadEntryAnchor(anchor);
-    // #ifdef APP-HARMONY
-    // 搜索首屏等实测落位即可显示。跨页缺口仍在补齐时保留原有的二次定位。
-    if (this.entryTarget == "jump" && !this.listSettled.value && !this.entryUserTouched &&
+    // 定位首屏实测落位即可显示。跨页缺口仍在补齐时保留原有的二次定位。
+    if (this.usesEntryJumpWindow() && !this.listSettled.value && !this.entryUserTouched &&
         this.pendingJumpId.length == 0 && anchor.startsWith("msg-") &&
         this.historyGaps.readBoundary.value == 0 && this.view.session.isChatActive()) eligible = true;
-    // #endif
     if (!eligible || this.scrollAnchor.value != anchor || !this.canMeasureEntry()) return false;
     const body = uni.getElementById("im-chat-body");
     const row = uni.getElementById(anchor);
@@ -714,9 +712,20 @@ export class ChatTimeline {
   private chatRowsOrigin = 0;
   private chatWindowAnchor = "";
   private chatWindowAnchorUntil = 0;
-  // #ifdef APP-HARMONY
-  private entryJump: HarmonyEntryJump | null = null;
+  // #ifdef APP
+  private entryJump: ChatEntryJump | null = null;
   pushEntry = false;
+
+  // 安卓和 iOS 只在根页通知的首次定位复用窗口。换目标后不接管会话内跳转。
+  private usesEntryJumpWindow(): boolean {
+    if (this.entryTarget != "jump") return false;
+    // #ifdef APP-HARMONY
+    return true;
+    // #endif
+    // #ifndef APP-HARMONY
+    return this.pushEntry && (!this.listSettled.value || this.entryJump != null);
+    // #endif
+  }
   // #endif
   private chatWindowLayoutTimer = 0;
   private indexedChatRows: ImMsgRow[] | null = null;
@@ -1498,7 +1507,7 @@ export class ChatTimeline {
     offset = Math.max(0, offset - this.iosTopSlack.value);
     // #endif
     let anchoring = Date.now() < this.chatWindowAnchorUntil;
-    // #ifdef APP-HARMONY
+    // #ifdef APP
     // 首屏排版可能比普通锚点的保护期更长。原生滚动回报前不能用旧的 0 换回首行。
     const jump = this.entryJump;
     const keepJump = jump != null && jump.anchor == this.chatWindowAnchor &&
@@ -1530,12 +1539,10 @@ export class ChatTimeline {
     if (count < this.messages.value.length) offset = Math.min(offset, Math.max(0, this.chatRowOffsets.at(count) - this.chatViewport));
     const previous = this.chatRenderWindow.value;
     let firstPage = this.isInitialChatWindow();
-    // #ifdef APP-HARMONY
-    // 命中首批消息时也按目标的实际索引取视口。回到最新后恢复普通末屏规则。
-    const jumpWindow = this.entryTarget == "jump" && this.chatWindowAnchor.startsWith("msg-");
-    if (jumpWindow) firstPage = false;
-    // #endif
     // #ifdef APP
+    // 命中首批消息时也按目标的实际索引取视口。回到最新后恢复普通末屏规则。
+    const jumpWindow = this.usesEntryJumpWindow() && this.chatWindowAnchor.startsWith("msg-");
+    if (jumpWindow) firstPage = false;
     // 40 条混合消息可能跨十几屏。用户接管后使用历史页相同的有界窗口，
     // 避免一次快划逐渐挂满整页卡片。小会话、未读和显式定位保留原有规则。
     let limitFirstPage = this.heavyChatEntry && !this.historyLock.value;
@@ -1565,8 +1572,10 @@ export class ChatTimeline {
     // #endif
     let compact = tail || (!anchoring && !this.chatScrolling.value && !this.historyLock.value);
     const direction = !anchoring && this.chatScrolling.value && !this.chatRenderProtected.value ? this.chatScrollDirection : 0;
-    // #ifdef APP-HARMONY
+    // #ifdef APP
     if (keepJump || (jumpWindow && anchoring && !this.listSettled.value)) compact = true;
+    // #endif
+    // #ifdef APP-HARMONY
     let extendPrepend = false;
     if (anchoring && this.chatWindowAnchor.startsWith("msg-") && this.loadingOlder.value &&
         !this.jumpLocating && !this.unreadLocating && this.pendingJumpId.length == 0) {
@@ -1608,11 +1617,13 @@ export class ChatTimeline {
     // #endif
     let next = !firstPage ? this.chatRowOffsets.range(offset, this.chatViewport, compact, direction, null, guardReversal)
       : new ImRowWindow(start, count, this.chatRowOffsets.at(start), 0);
-    // #ifdef APP-HARMONY
+    // #ifdef APP
     if (keepJump && jump != null && count > 0 && this.chatViewport > 0) {
       const hold = this.pushEntry && !this.chatRenderProtected.value && !this.historyLock.value;
       next = jump.window(this.chatRowOffsets, offset, this.chatViewport, count, hold ? previous : null);
     }
+    // #endif
+    // #ifdef APP-HARMONY
     // 前插先交付锚点和原屏。连续上翻最多再补两行，给长文留出一屏，
     // 避免在短消息密集处同时挂载两侧十几行，拖慢原生定位。
     if (extendPrepend && next.start > 0) {
@@ -2343,9 +2354,7 @@ export class ChatTimeline {
     // 窗口会误判在顶部，补挂全部前置行，估高差会把已显示的消息挤出视口。
     // 只校准首屏内部坐标，不写原生滚动位置，用户接管后不再校准。
     let syncPosition = this.settlingAnchor == "chat-bottom" && this.entryFollowLatest;
-    // #ifdef APP-HARMONY
-    if (this.entryTarget == "jump" && this.settlingAnchor.startsWith("msg-") && !this.entryUserTouched) syncPosition = true;
-    // #endif
+    if (this.usesEntryJumpWindow() && this.settlingAnchor.startsWith("msg-") && !this.entryUserTouched) syncPosition = true;
     if (!this.listSettled.value && syncPosition &&
         this.chatRenderWindow.value.start > 0 && this.chatLastScrollTop == 0 && this.canMeasureEntry()) {
       const nodes = this.readChatWindowNodes(false);
@@ -2640,7 +2649,7 @@ export class ChatTimeline {
   // #endif
 
   // #ifdef APP-HARMONY
-  private placeHarmonyEntryJump(jump: HarmonyEntryJump, version: number, fallback: () => void): void {
+  private placeHarmonyEntryJump(jump: ChatEntryJump, version: number, fallback: () => void): void {
     if (version != this.settleVersion || this.settlingAnchor != jump.anchor || !this.canSettleEntry()) return;
     this.settleTimer = 0;
     if (this.entryUserTouched) {
@@ -2666,9 +2675,9 @@ export class ChatTimeline {
     this.prependRevision++;
     this.historyGestureUntil = 0;
     this.cancelSettle();
-    // #ifdef APP-HARMONY
-    this.entryJump = this.entryTarget == "jump" && !this.listSettled.value &&
-      !this.entryUserTouched && anchorId.startsWith("msg-") ? new HarmonyEntryJump(anchorId) : null;
+    // #ifdef APP
+    this.entryJump = this.usesEntryJumpWindow() && !this.listSettled.value &&
+      !this.entryUserTouched && anchorId.startsWith("msg-") ? new ChatEntryJump(anchorId) : null;
     // #endif
     if (!this.canSettleEntry()) {
       this.deferredAnchor = anchorId;
@@ -2716,6 +2725,10 @@ export class ChatTimeline {
       const retry = (): void => {
         this.settleTimer = 0;
         if (!canSettle()) return;
+        // 原生列表可能未派发滚动事件。重写锚点前再确认一次通知目标。
+        // #ifdef APP-ANDROID || APP-IOS
+        if (this.pushEntry && !this.listSettled.value && this.tryRevealEntryAnchor()) return;
+        // #endif
         // 跟随补偿已经生效时，避免 150ms 后再次驱动原生滚动。
         // #ifdef APP
         if (followLatest && this.listSettled.value && anchorId == "chat-bottom" &&

@@ -66,7 +66,7 @@ public final class VideoCoverBridge: NSObject {
         if !metadataOnly {
           let generator = AVAssetImageGenerator(asset: asset)
           generator.appliesPreferredTrackTransform = true
-          generator.maximumSize = CGSize(width: 320, height: 320)
+          generator.maximumSize = CGSize(width: 800, height: 800)
           do {
             let done = DispatchSemaphore(value: 0)
             let lock = NSLock()

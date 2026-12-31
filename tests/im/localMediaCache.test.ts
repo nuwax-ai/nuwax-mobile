@@ -61,7 +61,7 @@ it.each(["APP-ANDROID", "APP-HARMONY"])("keeps the video cover separate from vid
   const api = h.open();
   const url = "/api/f/s3/b/video.mp4?ak=old";
   const video = await api.resolveLocalMediaFile(url, "video", "g", async () => "/tmp/source");
-  const coverVariant = platform === "APP-HARMONY" ? "video-cover-v2" : "video-cover-v1";
+  const coverVariant = "video-cover-v3-800";
   const cover = await api.resolveLocalMediaFile(url, "video", "g", async () => "/tmp/cover.jpg", coverVariant);
   expect(video).not.toBe(cover);
   expect(cover).toMatch(/\.jpg$/);
@@ -1299,7 +1299,7 @@ it("Android 连续上翻时新图、封面和视频分块可立即复用，停�
   const load = async () => "/tmp/source";
   api.noteLocalMediaScroll();
   const path = await api.resolveLocalMediaFile(image, "image", "chat", load);
-  const cover = await api.resolveLocalMediaFile(video, "video", "chat", load, "video-cover-v1");
+  const cover = await api.resolveLocalMediaFile(video, "video", "chat", load, "video-cover-v3-800");
   api.rememberLocalVideoMetadata(video, "chat", cover, 9 / 16, 8);
   for (let i = 0; i < 9; i++) {
     await api.resolveLocalMediaFile(video, "video", "chat", load, "video-block-v1-" + i);

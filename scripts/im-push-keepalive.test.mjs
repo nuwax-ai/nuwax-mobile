@@ -96,13 +96,13 @@ test('a failed start does not latch success and a later foreground can request r
   gate.advance(); gate.run(); assert.equal(gate.count(), 3);
 });
 
-test('Xiaomi and Honor can start keepalive while the other vendor devices do not', () => {
-  for (const vendor of ['xiaomi', 'honor']) {
+test('Xiaomi, Honor, OPPO and vivo can start keepalive', () => {
+  for (const vendor of ['xiaomi', 'honor', 'oppo', 'vivo']) {
     const gate = clientGate(vendor);
     gate.run();
     assert.equal(gate.count(), 1, vendor);
   }
-  for (const vendor of ['huawei', 'oppo', 'vivo', 'fcm', 'unknown']) {
+  for (const vendor of ['huawei', 'fcm', 'unknown']) {
     const gate = clientGate(vendor);
     gate.run();
     assert.equal(gate.count(), 0, vendor);

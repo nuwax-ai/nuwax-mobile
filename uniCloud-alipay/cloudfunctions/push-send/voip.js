@@ -337,10 +337,9 @@ exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') =
   else if (body.payload?.scene === 'meeting') invitation = prepareMeetingRingInvitation(body, now)
   else invitation = prepareCallInvitation(body, now)
   if (invitation.error || invitation.expired) return invitation
-  // 小米与荣耀一对一来电走个推透传，有效期内允许客户端重连。
-  // 荣耀保留原来的会议通知回退，所以只在单聊来电启用透传。
-  const vendorGetui = (strategy === 'xm' || route.transport === 'android-honor') &&
-    body.payload?.scene !== 'meeting'
+  // 这些厂商的单聊来电走个推透传。会议保留各自的原有投递方式。
+  const vendorGetui = body.payload?.scene !== 'meeting' &&
+    ['android-xiaomi', 'android-honor', 'android-oppo', 'android-vivo'].includes(route.transport)
   if (!strategy && !transmission && !vendorGetui) return { notificationOnly: true }
   const payload = { ...invitation.payload }
   if (ios) payload.routeRegistrationId = route.registrationId
@@ -374,7 +373,7 @@ exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') =
   const settings = vendorGetui
     ? { ttl, strategy: { default: 3 } }
     : strategy ? { ttl, strategy: { [strategy]: 2 } } : { ttl }
-  if (strategy === 'vv') {
+  if (strategy === 'vv' && !vendorGetui) {
     // Test-space probe via UniPush. Vendor receipt and SDK callback are verified separately.
     const seconds = Math.floor(ttl / 1000)
     if (seconds < 1) return { expired: true }

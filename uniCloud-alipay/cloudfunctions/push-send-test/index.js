@@ -962,9 +962,9 @@ async function sendOrdinaryPush(body, ids, voip, meeting, invocationId) {
     // Forward only the validated TTL; vendor capabilities/options need separate approval.
     if (voip) args.settings = voip.settings
     else if (expiry !== null) args.settings = { ttl: Math.min(Math.max(expiry, 1_000), 3_600_000) }
-    // 小米与荣耀来电保活可能让个推 SDK 在线。普通 IM 优先验证厂商投递策略。
+    // 支持保活的厂商设备来电保活可能让个推 SDK 在线。普通 IM 优先验证厂商投递策略。
     if (!privateInvitation && xiaomiChannel.kind !== 'voip' && (body.type == null || body.type === 'im')) {
-      args.settings = { ...args.settings, strategy: { default: 1, xm: 2, ho: 2 } }
+      args.settings = { ...args.settings, strategy: { default: 1, xm: 2, ho: 2, op: 2, vv: 2 } }
     }
     // ★角标：Number 或 String（"+1"/"-1"/绝对值）。同一批 cid 只能共用一个值，
     //   因此调用方必须保证一批 = 同一个接收者的设备（见 docs/engineering/im-offline-push.md）。

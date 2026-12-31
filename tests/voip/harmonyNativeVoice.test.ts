@@ -9,6 +9,8 @@ const kits = vi.hoisted(() => ({
   createCapturer: vi.fn(),
   createRenderer: vi.fn(),
   startBackground: vi.fn(),
+  taskOn: vi.fn(),
+  taskOff: vi.fn(),
   stopBackground: vi.fn(),
   makeWantAgent: vi.fn(async (_info: unknown) => ({})),
   makeId: vi.fn(),
@@ -33,6 +35,8 @@ vi.mock('@kit.AudioKit', () => ({ audio: {
 } }));
 vi.mock('@kit.BackgroundTasksKit', () => ({ backgroundTaskManager: {
   BackgroundMode: { VOIP: 1 },
+  on: kits.taskOn,
+  off: kits.taskOff,
   startBackgroundRunning: kits.startBackground,
   stopBackgroundRunning: kits.stopBackground,
 } }));
@@ -224,6 +228,35 @@ describe('Harmony native voice hangup', () => {
 });
 
 describe('Harmony EntryAbility VOIP task ownership', () => {
+  it('matches system events by task ID and discards a cancelled task before reacquiring', async () => {
+    const observer = vi.fn();
+    EntryVoipBackgroundTask.meetingObserver = observer;
+    kits.startBackground.mockResolvedValueOnce({ continuousTaskId: 42 }).mockResolvedValueOnce({ continuousTaskId: 43 });
+    const owner = 'meeting-native:7';
+    try {
+      await EntryVoipBackgroundTask.acquire(owner, context, () => true);
+      const emit = (name: string, info: object) => kits.taskOn.mock.calls.find(([type]) => type === name)![1](info);
+      emit('continuousTaskSuspend', { continuousTaskId: 77, suspendReason: 9 });
+      expect(observer).not.toHaveBeenCalled();
+      emit('continuousTaskSuspend', { continuousTaskId: 42, suspendReason: 9 });
+      expect(EntryVoipBackgroundTask.active(owner)).toBe(false);
+      emit('continuousTaskActive', { id: 42 });
+      expect(EntryVoipBackgroundTask.active(owner)).toBe(true);
+      emit('continuousTaskCancel', { id: 42, reason: 2 });
+      expect(observer.mock.calls).toEqual([['task_suspend', 9], ['task_active', 0], ['task_cancel', 2]]);
+      expect(EntryVoipBackgroundTask.active(owner)).toBe(false);
+      expect(kits.taskOff).toHaveBeenCalledTimes(3);
+      await EntryVoipBackgroundTask.acquire(owner, context, () => true);
+      emit('continuousTaskCancel', { id: 42, reason: 1 });
+      expect(EntryVoipBackgroundTask.active(owner)).toBe(true);
+      expect(kits.startBackground).toHaveBeenCalledTimes(2);
+    } finally {
+      EntryVoipBackgroundTask.meetingObserver = undefined;
+      await EntryVoipBackgroundTask.release(owner);
+    }
+    expect(kits.stopBackground).toHaveBeenCalledOnce();
+  });
+
   it('keeps the task while a meeting remains after native voice hangs up', async () => {
     await EntryVoipBackgroundTask.acquire('meeting:42', context, () => true);
     try {

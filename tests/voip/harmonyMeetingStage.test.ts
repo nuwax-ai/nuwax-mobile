@@ -10,11 +10,13 @@ function nativeStage() {
   const hostSource = source.split('\n@Builder\n')[0].replace(/^import .*$/gm, '').replace(/^export /gm, '');
   const stages: MockBuilderNode[] = [];
   const task = {
+    meetingObserver: undefined as ((event: string, reason: number) => void) | undefined,
     acquire: vi.fn(async (_owner: string, _context: unknown, needed: () => boolean) => needed()),
     release: vi.fn(async (_owner: string) => {}),
     acceptsNotification: vi.fn((_want: unknown) => false),
   };
   const callSession = {
+    getController: vi.fn(async () => ({ isActive: async () => true })),
     activate: vi.fn(async () => {}),
     setAVCallState: vi.fn(async (_state: { state: number; muted: boolean }) => {}),
     destroy: vi.fn(async () => {}),
@@ -277,6 +279,83 @@ describe('Harmony meeting share lease', () => {
 });
 
 describe('Harmony meeting background lifecycle', () => {
+  it('honors loss of publication permission during handoff even when the next web seat can publish', async () => {
+    const { session, nativeAudio } = connectedStage();
+    const { host, id } = session;
+    nativeAudio.enabled = true;
+    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
+    session.setAppForeground(false);
+    await settle();
+    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: false });
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    await settle();
+    expect(nativeAudio.releaseMicrophone).toHaveBeenLastCalledWith(id);
+    expect(nativeAudio.start).toHaveBeenCalledWith(id, 'wss://room.test', 'seat-token', false, expect.any(Function));
+    session.setAppForeground(true);
+    await settle();
+    session.receive({ type: 'state', id, connection: 'connected', mic: false, micAllowed: true });
+    await settle();
+    expect(session.mic).toBe(false);
+    expect(nativeAudio.mute).not.toHaveBeenCalledWith(false);
+    expect(host.controller.runJavaScript.mock.calls.some(([js]: string[]) => js.includes('"type":"mic"'))).toBe(false);
+  });
+
+  it('retries a failed foreground call session and validates an inactive session without republishing', async () => {
+    const { session, callSession, timers, nativeAudio, createCallSession } = connectedStage();
+    const { host, id } = session;
+    const diagnostic = vi.fn();
+    session.audioDiagnostic = diagnostic;
+    nativeAudio.enabled = true;
+    callSession.activate.mockRejectedValueOnce(new Error('activation failed'));
+    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
+    await settle();
+    expect(diagnostic).toHaveBeenCalledWith('event=av_failed background=0 code=0');
+    expect(callSession.destroy).toHaveBeenCalledOnce();
+    [...timers.values()].find(timer => timer.delay === 1000)!.callback();
+    await settle();
+    expect(createCallSession).toHaveBeenCalledTimes(2);
+    expect(callSession.activate).toHaveBeenCalledTimes(2);
+    session.setAppForeground(false);
+    await settle();
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    await settle();
+    const notify = nativeAudio.start.mock.lastCall![4];
+    callSession.getController.mockResolvedValueOnce({ isActive: async () => false });
+    notify(id, 'stream_muted');
+    await settle();
+    expect(callSession.activate).toHaveBeenCalledTimes(3);
+    expect(diagnostic).toHaveBeenCalledWith('event=av_reactivated background=1');
+    expect(nativeAudio.start).toHaveBeenCalledOnce();
+    expect(nativeAudio.mute).not.toHaveBeenCalled();
+    session.control('mic', false);
+    notify(id, 'capture_stalled');
+    await settle();
+    expect(callSession.getController).toHaveBeenCalledOnce();
+    expect(nativeAudio.mute).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it('reacquires a system-cancelled foreground task but respects user cancellation', async () => {
+    const { session, task, nativeAudio } = connectedStage();
+    nativeAudio.enabled = true;
+    session.receive({ type: 'state', id: session.id, connection: 'connected', mic: true, micAllowed: true });
+    await settle();
+    session.receive({ type: 'state', id: session.id, connection: 'connecting' });
+    task.meetingObserver!('task_cancel', 2);
+    await settle();
+    expect(task.acquire).toHaveBeenCalledOnce();
+    session.receive({ type: 'state', id: session.id, connection: 'connected', mic: true, micAllowed: true });
+    await settle();
+    expect(task.acquire).toHaveBeenCalledTimes(2);
+    task.meetingObserver!('task_cancel', 1);
+    session.setAppForeground(false);
+    await settle();
+    expect(task.acquire).toHaveBeenCalledTimes(2);
+    expect(nativeAudio.start).not.toHaveBeenCalled();
+    expect(session.host.controller.runJavaScript.mock.calls.some(([js]: string[]) => js.includes('"handoff"'))).toBe(false);
+    void session.disconnect();
+    expect(task.meetingObserver).toBeUndefined();
+  });
+
   it('activates one call AVSession before lock and keeps it through both audio handoffs', async () => {
     const { session, nativeAudio, callSession, createCallSession } = connectedStage();
     const { host, id } = session;

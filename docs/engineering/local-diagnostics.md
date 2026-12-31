@@ -171,6 +171,12 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 - `presentation`：应用页面显示或隐藏，不等于系统全屏界面已关闭。`session.end` 记录原生本地结束或会议断开请求；会议断开可能由业务主动退出或连接校准触发。
 - `native`：独立原生诊断缓冲记录的信令匹配、控制连接生命周期、来电入口、过期观测、业务队列溢出／清空以及部分平台界面事件；`action` 为已知通话控制类型，`background` 是原生观测时的状态（`-1` 为未知），`duration_ms` 是原生观测到 JS 取出的延迟，`value` 是按阶段解释的数字值（毫秒、重试间隔或状态码）。`stage=diagnostic_queue result=overflow` 的 `count` 表示诊断缓冲自身丢弃的记录数；`stage=queue result=overflow` 的 `category` 是被丢弃原生事件的白名单类别，`other` 表示不在白名单。`reset_requested` 表示应用请求重置，并不证明原生队列已清空；`reset` 表示原生层观察到非空队列被重置。Android 的 `presentation visible/hidden` 是原生 Activity 显隐，鸿蒙的 `requested/failed` 是拉起原生界面的请求／失败，不代表页面已显示或关闭。
 
+鸿蒙会议后台单向无声时，按 `attempt` 查找 `custom.media.meeting.audio`，对照切后台时间和对端实际听感。原生接管且开麦时，采集状态变化和约每分钟的采样会留下记录。日志不含音频。
+
+- `task_cancel`、`task_suspend`、`task_active` 记录系统长时任务变化。`av_failed` 和 `av_reactivated` 分别表示系统通话会话操作失败和重新激活成功。
+- `interrupted` 表示系统中断、任务不可用或录音受限，`stream_muted` 表示采集流静音。`capture_stalled` 表示连续多个采样窗口没有回调，`missing` 为窗口数。`capture_rebind` 和 `capture_resume` 记录恢复尝试，后续应核对 `flow` 和计数变化。`mic_failed` 时保留收听。
+- 比较同一次原生连接内的累计帧数。`tx` 是本地写入成功的帧数，`signal` 是其中超过幅度阈值的帧数，`rx` 是接收帧数。`tx_stalled` 表示有采集回调但写入计数停滞。`quiet` 表示信号计数持续不增长，正常安静也会出现。本地写入成功无法证明对端收到了声音。
+
 Android 单人通话单向无声时，按时间查找 `custom.media.native stage=microphone`，再用 `native_attempt` 聚合同一次原生通话。该序号在进程内递增，独立于 JS 的 `attempt`，仅供本机排查。开麦、掉轨和重连会各自记录触发原因。按 `try=1/2/3` 依次核对。
 
 - `permission_denied` 表示应用无录音权限。 `foreground_ready/timeout/denied/failed` 分别对应麦克风前台服务就绪、超时、被系统拒绝和其他失败。

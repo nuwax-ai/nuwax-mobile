@@ -39,6 +39,8 @@ export class PendingShareSheet {
   /** 当前页原始地址。资料库文档分享可能把正文换成公开分享链，授权仍扫这个地址。 */
   pageUrl: string = "";
   onFavorite: (() => void) | null = null;
+  /** 用户真正发送/复制/打开时再解析最终分享地址；空表示 body/url 已经是最终地址。 */
+  resolveShareUrl: (() => Promise<string>) | null = null;
 }
 
 /** 当前页挂上的分享面板。后挂的盖住先挂的，关闭时按 id 摘掉。 */
@@ -126,19 +128,48 @@ function closeShareSheetThen(action: (() => void) | null): void {
   run();
 }
 
-function showLegacyShareSheet(title: string, body: string, shareOutside: () => void): void {
+/** 系统操作面板选「转发给女娲」：有按需解析回调时先生成最终分享地址，再进入选会话页。 */
+async function openLegacyShareIntoChat(
+  title: string,
+  fallback: string,
+  resolveShareUrl: (() => Promise<string>) | null,
+): Promise<void> {
+  if (hasLoginSession() != true) {
+    uni.showToast({ title: t("Mobile.Share.loginRequired"), icon: "none" });
+    redirectToLoginOnce();
+    return;
+  }
+  let text = fallback;
+  const resolver = resolveShareUrl;
+  if (resolver != null) {
+    try {
+      const resolved = await resolver();
+      if (resolved.length == 0) {
+        uni.showToast({ title: t("Mobile.Share.shareFailed"), icon: "none" });
+        return;
+      }
+      text = resolved;
+    } catch (_error) {
+      uni.showToast({ title: t("Mobile.Share.shareFailed"), icon: "none" });
+      return;
+    }
+  }
+  openShareIntoChat(title.length > 0 ? title : t("Mobile.Share.appName"), text);
+}
+
+function showLegacyShareSheet(
+  title: string,
+  body: string,
+  shareOutside: () => void,
+  resolveShareUrl: (() => Promise<string>) | null = null,
+): void {
   uni.showActionSheet({
     itemList: [t("Mobile.Share.toNuwax"), t("Mobile.Share.toOther")],
     cancelText: t("Mobile.Common.cancel"),
     success: (res) => {
       if (res.tapIndex == 0) {
-        if (hasLoginSession() != true) {
-          uni.showToast({ title: t("Mobile.Share.loginRequired"), icon: "none" });
-          redirectToLoginOnce();
-          return;
-        }
         const text = body.length > 0 ? body : title;
-        openShareIntoChat(title.length > 0 ? title : t("Mobile.Share.appName"), text);
+        void openLegacyShareIntoChat(title, text, resolveShareUrl);
         return;
       }
       shareOutside();
@@ -151,10 +182,13 @@ export function peekShareSheet(): PendingShareSheet | null {
 }
 
 /** 分享到女娲：关掉面板后进入选会话页。 */
-export function runShareToNuwax(): void {
+export function runShareToNuwax(resolvedBody: string = ""): void {
   const sheet = pendingSheet;
   const title = sheet != null && sheet.title.length > 0 ? sheet.title : t("Mobile.Share.appName");
-  const text = sheet != null && sheet.body.length > 0 ? sheet.body : title;
+  let text = resolvedBody;
+  if (text.length == 0) {
+    text = sheet != null && sheet.body.length > 0 ? sheet.body : title;
+  }
   const grantHint = sheet != null ? sheet.pageUrl : "";
   closeShareSheetThen(() => {
     if (hasLoginSession() != true) {
@@ -212,6 +246,7 @@ export function chooseShareTarget(
   onRefresh: (() => void) | null = null,
   onFavorite: (() => void) | null = null,
   pageUrl: string = "",
+  resolveShareUrl: (() => Promise<string>) | null = null,
 ): void {
   const sheet = new PendingShareSheet();
   sheet.title = title;
@@ -220,17 +255,18 @@ export function chooseShareTarget(
   sheet.host = hostOfHttp(sheet.url);
   sheet.pageUrl = pageUrl;
   sheet.onFavorite = onFavorite;
+  sheet.resolveShareUrl = resolveShareUrl;
   pendingSheet = sheet;
   pendingOutside = shareOutside;
   pendingRefresh = onRefresh;
   // #ifdef MP-WEIXIN
   clearPendingShare();
-  showLegacyShareSheet(title, sheet.body, shareOutside);
+  showLegacyShareSheet(title, sheet.body, shareOutside, resolveShareUrl);
   return;
   // #endif
   if (shareSheetBindings.length == 0) {
     clearPendingShare();
-    showLegacyShareSheet(title, sheet.body, shareOutside);
+    showLegacyShareSheet(title, sheet.body, shareOutside, resolveShareUrl);
     return;
   }
   shareSheetOpen = true;

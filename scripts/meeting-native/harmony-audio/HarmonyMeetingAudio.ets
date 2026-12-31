@@ -1,21 +1,32 @@
-import { common } from '@kit.AbilityKit'
+import { abilityAccessCtrl, common } from '@kit.AbilityKit'
 import { audio } from '@kit.AudioKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { EntryVoipBackgroundTask } from '@uni_modules/nuwax-livekit'
+import { display } from '@kit.ArkUI'
 import rtc from 'libnuwax_harmony_rtc.so'
 
 type MeetingNativeAudioEvent = (generation: number, event: string) => void
 
+class MeetingMicrophone {
+  readonly generation: number
+  capturer: audio.AudioCapturer | undefined
+  ready: Promise<boolean> = Promise.resolve(false)
+
+  constructor(generation: number) {
+    this.generation = generation
+  }
+}
+
 class MeetingAudioSession {
-  capturer: audio.AudioCapturer | null = null
   renderer: audio.AudioRenderer | null = null
   pollTimer: number = -1
   connectTimer: number = -1
   connectDeadlineTimer: number = -1
-  captureStartup: Promise<void> | null = null
   playbackStartup: Promise<void> | null = null
   taskOwned: boolean = false
   connected: boolean = false
+  microphoneRequested: boolean = false
+  microphoneRequest: number = 0
   readonly generation: number
   readonly handle: number
   readonly event: MeetingNativeAudioEvent
@@ -33,6 +44,8 @@ export class HarmonyMeetingAudio {
   private static cleanup: Promise<void> | null = null
   private static lifecycle: number = 0
   private static remoteAudioMuted: boolean = false
+  private static microphone: MeetingMicrophone | undefined
+  private static microphoneCleanup: Promise<void> = Promise.resolve()
 
   static async start(context: common.UIAbilityContext, generation: number, endpoint: string,
     token: string, microphone: boolean, event: MeetingNativeAudioEvent): Promise<void> {
@@ -44,6 +57,8 @@ export class HarmonyMeetingAudio {
     const taskOwned = await EntryVoipBackgroundTask.acquire(owner, context, () => {
       const current = HarmonyMeetingAudio.current
       return current == null || current.generation === generation
+    }).catch((error: BusinessError) => {
+      throw new Error('MEETING_NATIVE_AUDIO_VOIP_TASK_FAILED:' + error.code)
     })
     if (!taskOwned) throw new Error('MEETING_NATIVE_AUDIO_BACKGROUND_DENIED')
     if (lifecycle !== HarmonyMeetingAudio.lifecycle) {
@@ -59,9 +74,11 @@ export class HarmonyMeetingAudio {
     const session = new MeetingAudioSession(generation, handle, event)
     session.taskOwned = true
     HarmonyMeetingAudio.current = session
-    rtc.mute(handle, !microphone)
+    rtc.mute(handle, true)
     try {
-      await HarmonyMeetingAudio.startAudio(session)
+      await HarmonyMeetingAudio.startPlayback(session)
+      if (HarmonyMeetingAudio.current !== session) throw new Error('MEETING_NATIVE_AUDIO_CANCELLED')
+      await HarmonyMeetingAudio.setMicrophone(session, microphone)
       if (lifecycle !== HarmonyMeetingAudio.lifecycle) throw new Error('MEETING_NATIVE_AUDIO_CANCELLED')
       await HarmonyMeetingAudio.waitUntilConnected(session)
     } catch (_) {
@@ -70,30 +87,98 @@ export class HarmonyMeetingAudio {
     }
   }
 
-  private static async startAudio(session: MeetingAudioSession): Promise<void> {
-    const stream: audio.AudioStreamInfo = {
+  private static streamInfo(channels: audio.AudioChannel): audio.AudioStreamInfo {
+    return {
       samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_48000,
-      channels: audio.AudioChannel.CHANNEL_1,
+      channels,
       sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
       encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW,
     }
-    const capturer = await audio.createAudioCapturer({
-      streamInfo: stream,
-      capturerInfo: { source: audio.SourceType.SOURCE_TYPE_VOICE_COMMUNICATION, capturerFlags: 0 },
-    })
-    if (HarmonyMeetingAudio.current !== session) {
-      await capturer.release()
-      throw new Error('MEETING_NATIVE_AUDIO_CANCELLED')
-    }
-    session.capturer = capturer
-    capturer.on('readData', (data: ArrayBuffer) => {
-      if (HarmonyMeetingAudio.current === session) rtc.writePcm(session.handle, data)
-    })
-    session.captureStartup = capturer.start()
-    await session.captureStartup
+  }
 
+  static prepareMicrophone(context: common.UIAbilityContext, generation: number, needed: () => boolean,
+    requestPermission: boolean = false): void {
+    if (!needed() || HarmonyMeetingAudio.microphone?.generation === generation) return
+    const previous = HarmonyMeetingAudio.microphone
+    if (previous) HarmonyMeetingAudio.releaseMicrophone(previous.generation)
+    const microphone = new MeetingMicrophone(generation)
+    HarmonyMeetingAudio.microphone = microphone
+    microphone.ready = HarmonyMeetingAudio.microphoneCleanup.then(() => {
+      return HarmonyMeetingAudio.openMicrophone(context, microphone, needed, requestPermission)
+    }).then((ready) => {
+      if (!ready && HarmonyMeetingAudio.microphone === microphone) HarmonyMeetingAudio.microphone = undefined
+      return ready
+    })
+  }
+
+  static releaseMicrophone(generation: number): void {
+    const microphone = HarmonyMeetingAudio.microphone
+    if (!microphone || microphone.generation !== generation) return
+    HarmonyMeetingAudio.microphone = undefined
+    HarmonyMeetingAudio.microphoneCleanup = microphone.ready.then(async () => {
+      const capturer = microphone.capturer
+      if (capturer) await HarmonyMeetingAudio.closeCapturer(capturer)
+    })
+  }
+
+  private static async openMicrophone(context: common.UIAbilityContext, microphone: MeetingMicrophone,
+    needed: () => boolean, requestPermission: boolean): Promise<boolean> {
+    if (HarmonyMeetingAudio.microphone !== microphone || !needed()) return false
+    try {
+      const manager = abilityAccessCtrl.createAtManager()
+      if (manager.checkAccessTokenSync(context.applicationInfo.accessTokenId, 'ohos.permission.MICROPHONE') !== 0) {
+        if (!requestPermission) return false
+        const result = await manager.requestPermissionsFromUser(context, ['ohos.permission.MICROPHONE'])
+        if (result.authResults[0] !== 0 || HarmonyMeetingAudio.microphone !== microphone || !needed()) return false
+      }
+      const capturer = await audio.createAudioCapturer({
+        streamInfo: HarmonyMeetingAudio.streamInfo(audio.AudioChannel.CHANNEL_1),
+        capturerInfo: { source: audio.SourceType.SOURCE_TYPE_VOICE_COMMUNICATION, capturerFlags: 0 },
+      })
+      microphone.capturer = capturer
+      if (HarmonyMeetingAudio.microphone !== microphone || !needed()) {
+        microphone.capturer = undefined
+        await HarmonyMeetingAudio.closeCapturer(capturer)
+        return false
+      }
+      capturer.on('readData', (data: ArrayBuffer) => {
+        const session = HarmonyMeetingAudio.current
+        // 前台由 ArkWeb 发声。仅当原生席位已接管并连上，才把帧送入原生 RTC。
+        if (HarmonyMeetingAudio.microphone !== microphone || !session || !session.connected ||
+            session.generation !== microphone.generation || !session.microphoneRequested) return
+        rtc.writePcm(session.handle, data)
+      })
+      await capturer.start()
+      return true
+    } catch (_) {
+      const capturer = microphone.capturer
+      microphone.capturer = undefined
+      if (capturer) await HarmonyMeetingAudio.closeCapturer(capturer)
+      return false
+    }
+  }
+
+  private static async setMicrophone(session: MeetingAudioSession, enabled: boolean): Promise<void> {
+    session.microphoneRequested = enabled
+    const request = ++session.microphoneRequest
+    if (!enabled) {
+      rtc.mute(session.handle, true)
+      return
+    }
+    const microphone = HarmonyMeetingAudio.microphone
+    const ready = microphone?.generation === session.generation && await microphone.ready
+    if (HarmonyMeetingAudio.current !== session || request !== session.microphoneRequest) return
+    if (ready && HarmonyMeetingAudio.microphone === microphone) {
+      rtc.mute(session.handle, false)
+      return
+    }
+    session.microphoneRequested = false
+    session.event(session.generation, 'mic_failed')
+  }
+
+  private static async startPlayback(session: MeetingAudioSession): Promise<void> {
     const renderer = await audio.createAudioRenderer({
-      streamInfo: stream,
+      streamInfo: HarmonyMeetingAudio.streamInfo(audio.AudioChannel.CHANNEL_1),
       rendererInfo: { usage: audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION, rendererFlags: 0 },
     })
     if (HarmonyMeetingAudio.current !== session) {
@@ -149,9 +234,35 @@ export class HarmonyMeetingAudio {
     void HarmonyMeetingAudio.stop()
   }
 
+  static startScreen(): boolean {
+    const session = HarmonyMeetingAudio.current
+    if (!session || !session.connected) return false
+    try {
+      const screen = display.getDefaultDisplaySync()
+      // Keep the 30 fps target while reducing the screen capture and encoder pixel load.
+      const scale = Math.min(1, 1080 / Math.max(screen.width, screen.height),
+        608 / Math.min(screen.width, screen.height))
+      const width = Math.floor(screen.width * scale / 2) * 2
+      const height = Math.floor(screen.height * scale / 2) * 2
+      return rtc.startScreen(session.handle, width, height) === 0
+    } catch (_) {
+      return false
+    }
+  }
+
+  static screenStatus(): number {
+    const session = HarmonyMeetingAudio.current
+    return session ? rtc.screenStatus(session.handle) : -1
+  }
+
+  static stopScreen(): void {
+    const session = HarmonyMeetingAudio.current
+    if (session) rtc.stopScreen(session.handle)
+  }
+
   static mute(muted: boolean): void {
     const session = HarmonyMeetingAudio.current
-    if (session) rtc.mute(session.handle, muted)
+    if (session) void HarmonyMeetingAudio.setMicrophone(session, !muted)
   }
 
   static setRemoteAudioMuted(muted: boolean): void {
@@ -181,13 +292,7 @@ export class HarmonyMeetingAudio {
 
   private static async release(session: MeetingAudioSession): Promise<void> {
     const releases: Promise<void>[] = []
-    const capturer = session.capturer
     const renderer = session.renderer
-    if (capturer) releases.push(HarmonyMeetingAudio.releaseResource(async () => {
-      await session.captureStartup?.catch(() => {})
-      await capturer.stop().catch(() => {})
-      await capturer.release()
-    }))
     if (renderer) releases.push(HarmonyMeetingAudio.releaseResource(async () => {
       await session.playbackStartup?.catch(() => {})
       await renderer.stop().catch(() => {})
@@ -207,10 +312,14 @@ export class HarmonyMeetingAudio {
     }
   }
 
+  private static async closeCapturer(capturer: audio.AudioCapturer): Promise<void> {
+    await HarmonyMeetingAudio.releaseResource(async () => {
+      await capturer.stop().catch(() => {})
+      await capturer.release()
+    })
+  }
+
   private static async releaseResource(release: () => Promise<void>): Promise<void> {
-    try { await release() } catch (error) {
-      const code = (error as BusinessError).code
-      console.warn('[HarmonyMeetingAudio] resource release failed code=' + code)
-    }
+    try { await release() } catch (_) {}
   }
 }

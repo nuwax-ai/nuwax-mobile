@@ -135,9 +135,10 @@ for scenes in info.get('UIApplicationSceneManifest',{}).get('UISceneConfiguratio
 if FULL_APP:
  info.pop('NuwaxVoipDeviceTest',None)
  info['CFBundleDisplayName']=MANIFEST['name']
- # 根 Info.plist 同时用于云打包和离线宿主，定位用途说明必须随真实 App 一起签名。
- location_usage=plistlib.loads((ROOT/'Info.plist').read_bytes()).get('NSLocationWhenInUseUsageDescription')
- if location_usage: info['NSLocationWhenInUseUsageDescription']=location_usage
+ # 离线宿主与云打包共用定位用途说明和 iPhone 支持的屏幕方向。
+ app_info=plistlib.loads((ROOT/'Info.plist').read_bytes())
+ for key in ('NSLocationWhenInUseUsageDescription','UISupportedInterfaceOrientations~iphone'):
+  if key in app_info: info[key]=app_info[key]
  info['uniapp-x']['ipatype']=2 if STANDALONE else 1
  if QA_PROJECT:
   info['NuwaxBuildFlavor']='voip-business-qa'

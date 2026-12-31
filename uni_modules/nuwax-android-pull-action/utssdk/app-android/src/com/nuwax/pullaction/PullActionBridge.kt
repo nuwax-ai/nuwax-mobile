@@ -74,6 +74,9 @@ object PullActionRegistry {
     }
 
     @JvmStatic
+    fun hasConversationList(container: View): Boolean = sessions.values.any { it.ownsList(container) }
+
+    @JvmStatic
     fun setEnabled(key: String, enabled: Boolean) {
         sessions[key]?.setEnabled(enabled)
     }
@@ -164,6 +167,18 @@ private class PullActionSession(
     private val backgroundColor: String,
     private val callback: PullActionCallback
 ) {
+    private var fillsParent = false
+
+    fun ownsList(container: View): Boolean {
+        if (!fillsParent || target.width <= 0 || target.height <= 0) return false
+        var view = target
+        while (view !== container) {
+            if (view.visibility != View.VISIBLE) return false
+            view = view.parent as? View ?: return false
+        }
+        return true
+    }
+
     private var originalParent: ViewGroup? = null
     private var originalIndex = -1
     private var originalLayoutParams: ViewGroup.LayoutParams? = null
@@ -332,6 +347,22 @@ private class PullActionSession(
             val outerParams = originalLayoutParams?.takeUnless { fillParent }
                 ?: ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             parent.addView(wrapper, index, outerParams)
+            if (fillParent) {
+                // 已经可见的列表换父节点后，addView 只请求下一轮布局。期间新壳仍是
+                // 0×0，父节点分发触摸时会跳过整个列表。先按当前内容区完成一次布局，
+                // 保留 MATCH_PARENT，后续旋转、分屏和首次零尺寸仍由系统重新测量。
+                val left = parent.paddingLeft
+                val top = parent.paddingTop
+                val width = parent.width - left - parent.paddingRight
+                val height = parent.height - top - parent.paddingBottom
+                if (width > 0 && height > 0) {
+                    wrapper.measure(
+                        View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+                    )
+                    wrapper.layout(left, top, left + width, top + height)
+                }
+            }
             // 挂载成功后才能换掉回滚参数。正常解除时也不能把列表恢复到初始零高。
             if (fillParent) originalLayoutParams = wrapper.layoutParams
         } catch (error: Throwable) {
@@ -348,6 +379,7 @@ private class PullActionSession(
             }
             throw error
         }
+        fillsParent = fillParent
         refreshLayout = wrapper
         setEnabled(enabled)
         return true

@@ -21,7 +21,7 @@ vi.mock('../utils/authNavigation.uts', () => ({
 }));
 vi.mock('../utils/appWebViewDetect.uts', () => ({ applyXClientTypeHeader: vi.fn() }));
 vi.mock('../constants/i18n.local.constants.uts', () => ({ getLocalFallback: () => 'failed' }));
-import request from '../servers/useRequest.uts';
+import request, { parseJsonKeepInt64 } from '../servers/useRequest.uts';
 import { apiAuthIdpLoginList, apiAuthIdpSession } from '../servers/authIdp.uts';
 import { apiSpaceInviteInfo, apiSpaceInviteJoin } from '../servers/spaceInvite.uts';
 import { apiImConvDetail, apiImCreateP2pConversation, apiImCreateAgentConversation, apiImSpaceEnter, apiImMessages } from '../servers/im.uts';
@@ -176,5 +176,36 @@ describe('鉴权响应晚于同一会话的凭证更新', () => {
     expect(state.pending).toBe(first);
     expect(state.clear).not.toHaveBeenCalled();
     expect(state.redirect).not.toHaveBeenCalled();
+  });
+});
+
+describe('请求和 IM 推送的长整数解析', () => {
+  it('批量补拉时保留每个雪花号和相邻文本，首尾空白与 BOM 不影响位置', () => {
+    const messages = Array.from({ length: 2000 }, (_, i) => ({
+      convId: String(225429701454200828n + BigInt(i)),
+      msgId: String(9007199254740991000n + BigInt(i)),
+      seq: i,
+      text: `第 ${i} 条 🐾 "id":1234567890123456789 \\`,
+    }));
+    const rows = messages.map(({ convId, msgId, seq, text }) =>
+      `{"convId": ${convId},"text":${JSON.stringify(text)},"seq":${seq},"msgId":${msgId}}`);
+    const result = parseJsonKeepInt64(` \uFEFF\n{"messages":[${rows.join(',')}]} \t`);
+    expect(result).toEqual({ messages });
+  });
+
+  it('仅改写对象值里的无符号长整数，保留其他 JSON 数字类型', () => {
+    const raw = '[{"short":123456789012345,"long":\n\t1234567890123456,"neg":-1234567890123456,' +
+      '"frac":1234567890123456.5,"exp":1234567890123456E-8,"nested":[1234567890123456,{"id":9223372036854775807}]}]';
+    expect(parseJsonKeepInt64(raw)).toEqual([{
+      short: 123456789012345, long: '1234567890123456', neg: -1234567890123456,
+      frac: 1234567890123456.5, exp: 1234567890123456e-8, nested: [1234567890123456, { id: '9223372036854775807' }],
+    }]);
+  });
+
+  it('无长整数时正常解析，非 JSON 或损坏的响应保留原文', () => {
+    expect(parseJsonKeepInt64('{"text":"id:1234567890123456789","code":0}')).toEqual({ text: 'id:1234567890123456789', code: 0 });
+    expect(parseJsonKeepInt64('  Bad Gateway ')).toBe('Bad Gateway');
+    expect(parseJsonKeepInt64('{"id":9223372036854775807,}')).toBe('{"id":9223372036854775807,}');
+    expect(parseJsonKeepInt64(' \n ')).toBeNull();
   });
 });

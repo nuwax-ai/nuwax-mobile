@@ -256,22 +256,39 @@ pnpm perf:accept "$LOCAL_LOG" --baseline "$CLOUD_LOG"
 
 在私有仓库 `ci/nuwax-mobile` 打开「Actions → 移动端手动打包 → 运行工作流」，选择已同步、已审查的源码分支。工作流 `mobile.yml` 只接受手动触发。推送、创建 Tag 都不会触发构建。
 
+**先同步代码。** `ci/nuwax-mobile` 不是镜像，源码远端上新推的提交不会自己过去。在仓库检出里运行：
+
+```bash
+python3 scripts/packaging/gitea_sync.py
+```
+
+脚本只读环境变量，缺的从 `scripts/local-gitea.env` 补（不进仓库，模板是 [`local-gitea.env.example`](../../scripts/local-gitea.env.example)）。它按地址特征认出各源远端并取分支头，各远端不一致时拒绝；再经打包机上的部署密钥，以 Gitea 分支当前的头为父节点造一个同步提交并普通推送，回读分支头和树哈希后打印下一个可用的 Build 号。只快进，不强推、不建分支。所选提交没有推送，或比 Gitea 上现有的代码旧时会停下。同步提交的信息是 `chore(sync): 同步 <分支> (<源提交>)`，`build.json` 里的提交对应的就是它。
+
+| 变量 | 作用 |
+|---|---|
+| `NUWAX_GITEA_SOURCES` | 各源远端的地址特征，空格分隔；它们的分支头必须一致 |
+| `NUWAX_GITEA_BRANCH` | 默认同步的分支，`--branch` 可换 |
+| `NUWAX_GITEA_HOST`、`NUWAX_GITEA_SERVE` | 打包机的 ssh 目标，和同步脚本在打包机上的启动包装路径 |
+| `NUWAX_GITEA_WEB` | 「移动端手动打包」的网页地址，用来提示下一步 |
+
+首次使用先加 `--install`，把打包机一端装到 `NUWAX_GITEA_SERVE`，这需要打包机的 `ssh` 权限。打包机的配置放启动包装同目录的 `gitea-sync.env`：`NUWAX_GITEA_URL`（没有时用流水线的 `CI_TAG_URL`）和带 Tag 部署密钥的 `GIT_SSH_COMMAND`。本机脚本更新后重跑 `--install`，两端版本不一致时同步会先停下。`--dry-run` 走到试推为止；`--commit` 指定较早的提交，比 Gitea 现有代码旧时要加 `--allow-diverged`。
+
 | 输入 | 用法 |
 |---|---|
 | 平台 | `android` 出 APK，`ios` 出真机 IPA，`harmony` 出指定设备 HAP |
 | 打包类型 | `release` 为独立运行的验包，`base` 为 HBuilderX 调试基座，`appstore` 仅用于 iOS 分发签名，`select` 仅指定已归档的鸿蒙版本 |
 | 证书 | `auto` 按平台和用途选择 `android-release`、`ios-development`、`ios-distribution` 或 `harmony-internaltesting`。仅 Android 基座可另选 `android-debug`，签名不同无法覆盖安装 |
-| 版本号与 Build 号 | 分别填 `1.5.0` 与 `150`，成功后登记 `v1.5.0+150`。Build 是正整数，同版本重打换新 Build |
+| 版本号与 Build 号 | 分别填 `1.5.0` 与 `150`，成功后登记 `v1.5.0+150`。Build 是正整数，同版本重打换新 Build，同步脚本会打印下一个可用值 |
 
 **等上一项完成再触发下一项。** 当前 Gitea 1.23.8 会取消同分支、同工作流中未完成的手动任务。即使平台、类型、Build 不同也要依次触发，已上传成功的文件不受影响。
 
 同一份 Gitea 提交可以共用一个 Tag，分别打各端支持的包。Tag 指向不同提交或同一产物已经归档时会中止。要补打同一批次的其他包，先确认选中分支仍指向该提交。工作流按指定版本临时生成应用资源，不回写源码。
 
-在「发行版 / Releases」打开对应 Tag，点击 **APK 直接下载** 或 **IPA 直接下载**。验包文件为 `APK.apk` 和 `IPA.ipa`，基座为 `Android-base.apk`、`Android-base-debug.apk` 或 `iOS-base.ipa`。iOS 验包和基座使用开发签名，限描述文件内的真机使用。同名附件不覆盖。
+在「发行版 / Releases」打开对应 Tag，点击 **APK 直接下载** 或 **IPA 直接下载**。附件沿用产物文件名，带版本号和 Build 号，形如 `nuwax-v1.5.0+153-android-release.apk`：验包为 `…-android-release.apk` 和 `…-ios-release.ipa`，基座为 `…-android-base.apk`、`…-android-base-debug-key.apk` 或 `…-ios-base.ipa`。Build 157 及之前的附件仍是固定名（`APK.apk`、`IPA.ipa` 等）。iOS 验包和基座使用开发签名，限描述文件内的真机使用。同名附件不覆盖。
 
-**上架包**单独选择 `ios`、`appstore` 和 `auto`。按 [Apple 的 SDK 最低要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a)，Runner 会校验 Xcode 和 iOS SDK 均至少为 26。分发环境使用独立的 `ios/distribution/`，需准备私有钥匙串、`distribution.cer`、`local-secrets.env`、主应用和三个扩展的分发描述文件、匹配的广播扩展。校验主应用和各扩展的证书、App ID 与调试权限，要求主应用使用生产推送。输出 `AppStore.ipa`，不会调用 App Store Connect。
+**上架包**单独选择 `ios`、`appstore` 和 `auto`。按 [Apple 的 SDK 最低要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a)，Runner 会校验 Xcode 和 iOS SDK 均至少为 26。分发环境使用独立的 `ios/distribution/`，需准备私有钥匙串、`distribution.cer`、`local-secrets.env`、主应用和三个扩展的分发描述文件、匹配的广播扩展。校验主应用和各扩展的证书、App ID 与调试权限，要求主应用使用生产推送。输出 `…-ios-appstore.ipa`，不会调用 App Store Connect。
 
-Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对源码树、提交、分支、SDK、证书指纹和耗时。上传成功后，部署密钥登记 Tag，受限发布账号通过仓外 `keys/release-token` 向本仓库的 Release 添加包。若仅附件同步失败，在打包机加载对应平台的 `environment.sh`，在 `source/` 执行 `python3 scripts/packaging/release.py "$NUWAX_CI_HOME/artifacts/<Tag>/<产物目录>"`，从已核验归档补传。不会自动安装、上架或向其他仓库发布附件。
+Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `build.json` 核对源码树、提交、分支、SDK、证书指纹和耗时。上传成功后，部署密钥登记 Tag，受限发布账号通过仓外 `keys/release-token` 向本仓库的 Release 添加包。若仅附件同步失败，在打包机加载对应平台的 `environment.sh`，在 `source/` 执行 `python3 scripts/packaging/release.py "$NUWAX_CI_HOME/artifacts/<Tag>/<产物目录>"`，从已核验归档补传。不会自动安装、上架或向其他仓库发布附件。Release 说明里的下载和构建记录链接使用 `NUWAX_GITEA_PUBLIC_URL`（在打包机 `environment.sh` 配置为对用户可达的 Gitea 实例基地址，如 `http://192.168.1.24:3301`，脚本自动拼接仓库路径）；未配置时沿用 Gitea API 返回的 `html_url`，因此 Gitea 的 `ROOT_URL` 与实际入口不一致时不会出现在新生成的说明里。
 
 专用 macOS Runner 使用标签 `nuwax-mobile-macos`，并发数为 1。`~/nuwax-mobile-ci/environment.sh` 按平台选择 `android/`、`ios/` 或 `harmony/`。各端都要准备分支锁定版本的 HX 编译器和离线 SDK。Android 需要 JDK 17 和 Android SDK，iOS 需要完整 Xcode、iOS 平台、XcodeGen、CocoaPods 和临时解锁专用开发钥匙串的 `with-identity.sh`。各平台的 `source/` 会被清理，勿在其中开发。签名仅放仓外 `signing/`，日志在 `logs/build-<run_id>.log`，归档在 `artifacts/<Tag>/`。有签名权限的宿主只接受可信代码。
 
@@ -279,7 +296,7 @@ Actions 同时保留 ZIP，解压后执行 `shasum -a 256 -c SHA256SUMS`。用 `
 
 在「移动端手动打包」选 `harmony`，证书保持 `auto`。保持运行分支为最新的可信打包分支，版本号和 Build 分开填。两步分别运行。
 
-1. 选 `release`，例如填写 `1.5.0` 和 `153`。成功后在 `v1.5.0+153` 的 Release 下载 `Harmony.hap`，Actions 另存校验清单和构建记录。新包不会改变当前分发目标。
+1. 选 `release`，例如填写 `1.5.0` 和 `153`。成功后在 `v1.5.0+153` 的 Release 下载 `nuwax-v1.5.0+153-harmony-release.hap`，Actions 另存校验清单和构建记录。新包不会改变当前分发目标。
 2. 选 `select`，填要分发的已有版本号和 Build。允许选择较早提交打出的版本。任务校验 Tag、签名、有效期、当前指定设备 Profile、原生版本、资源版本及 Release 下载内容与归档的 SHA-256。通过后原子替换构建机 `~/nuwax-mobile-ci/harmony/distribution/current.json`，失败保留原选择。日志输出目标版本、来源提交和摘要。选版不构建、不创建 Tag、不改动 Release。
 
 **启用固定下载页**

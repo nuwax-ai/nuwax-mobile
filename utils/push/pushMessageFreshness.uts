@@ -1,0 +1,43 @@
+/**
+ * 离线推送消息新鲜度判定（纯函数，无平台依赖，供 Vitest 覆盖）。
+ *
+ * IM 消息 ID 是雪花号：高 41 位是毫秒时间，纪元与后端
+ * `ImCommonProperties.Snowflake.epoch` 一致（2025-01-01T00:00:00Z）。
+ * 用发送时间戳和「App 最近一次前后台切换时刻」比较，识别个推延迟/重放的旧消息。
+ *
+ * 背景（2026-12-31 红米 HyperOS 实证）：划掉任务后主进程/JS 仍可能存活在后台，
+ * 个推离线缓存的旧透传晚到时会再次触发 `onPushMessage(receive)`；若直接补本地通知，
+ * 上一次未读消息会被重新放回通知栏（小米角标=通知条数，数字随之变大）。
+ */
+
+const IM_SNOWFLAKE_EPOCH_MS = 1735689600000;
+/** 2^22：时间戳左移 22 位（10 位 workerId + 12 位序列号）。 */
+const IM_SNOWFLAKE_TIME_DIVISOR = 4194304;
+/** 允许的本地/服务端时钟偏差与临界余量。 */
+const FRESHNESS_TOLERANCE_MS = 1000;
+
+/** 从雪花 msgId 解析消息发送时间（毫秒）；非雪花格式返回 0。 */
+export function pushMessageSentAtMs(msgId: string): number {
+  const value = msgId.trim();
+  if (value.length < 15 || !/^[0-9]+$/.test(value)) {
+    return 0;
+  }
+  const raw = parseFloat(value);
+  if (isNaN(raw) || raw <= 0) {
+    return 0;
+  }
+  // 雪花号超出 double 精确整数范围，但除以 2^22 后的毫秒误差 < 0.001ms，足够比较先后。
+  return Math.floor(raw / IM_SNOWFLAKE_TIME_DIVISOR) + IM_SNOWFLAKE_EPOCH_MS;
+}
+
+/**
+ * 消息是否早于「最近一次前后台切换」之前发送。
+ * 这类消息用户已经能在 App 里看到/通知栏已被清过，后台收到补推透传时不应再补本地通知。
+ */
+export function isStalePushMessage(msgId: string, foregroundStateAtMs: number): boolean {
+  const sentAt = pushMessageSentAtMs(msgId);
+  if (sentAt <= 0 || foregroundStateAtMs <= 0) {
+    return false;
+  }
+  return sentAt < foregroundStateAtMs - FRESHNESS_TOLERANCE_MS;
+}

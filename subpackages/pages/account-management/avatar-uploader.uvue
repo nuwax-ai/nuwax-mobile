@@ -7,7 +7,14 @@
     @touchend="setPressed(false)"
     @touchcancel="setPressed(false)"
   >
-    <image v-if="resolvedAvatarSrc.length > 0" :src="resolvedAvatarSrc" mode="aspectFill" class="avatar-image" :alt="props.alt" @error="handleImageError" />
+    <im-buffered-avatar
+      v-if="props.avatar.length > 0"
+      :source-key="props.avatar"
+      :src="props.avatar"
+      :show-first-image="true"
+    >
+      <image class="avatar-image" :src="defaultAvatar" :fade-show="false" mode="aspectFill" :alt="props.alt" />
+    </im-buffered-avatar>
     <view v-else class="avatar-image"></view>
     <view class="avatar-edit-mask" :class="{ 'avatar-edit-mask-visible': isUploading || isPressed }"></view>
     <view class="avatar-edit-badge">
@@ -17,7 +24,8 @@
 </template>
 
 <script setup lang="uts">
-  import { ref, watch } from "vue";
+  import { ref } from "vue";
+  import ImBufferedAvatar from "@/components/im-buffered-avatar/im-buffered-avatar.uvue";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { getUploadFileAction } from "@/constants/common.constants";
   import { ACCESS_TOKEN } from "@/constants/home.constants";
@@ -26,7 +34,7 @@
   import { apiUserUpdate } from "@/servers/account";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { useI18n, emptyI18nParams } from "@/utils/i18n";
-  import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import { getImSessionStamp } from "@/utils/im/imSessionScope";
   import defaultAvatar from "@/static/assets/avatar.png";
 
   interface AvatarUploaderProps {
@@ -43,46 +51,6 @@
 
   const setPressed = (pressed: boolean): void => {
     isPressed.value = pressed;
-  };
-
-  // /api/f/ 受保护头像与远程 SVG 由 resolveDisplayImageUrl 按平台统一解析（SVG 自带 Bearer 取文本）。
-  // 解析完成前不给 <image> 任何 src（初始为空串）：iOS 端替换 src 会取消上一张的在途请求并补发一次 error，
-  // 事件无法区分是哪个 src 失败，handleImageError 会把刚解析好的头像误判为加载失败。
-  // 详见 components/agent-icon/agent-icon.uvue 的同类说明。
-  const resolvedAvatarSrc = ref<string>("");
-  let resolveSeq = 0;
-
-  const applyAvatar = async (avatar : string) : Promise<void> => {
-    const raw = avatar.length > 0 ? avatar : defaultAvatar;
-    const seq = ++resolveSeq;
-    resolvedAvatarSrc.value = "";
-    try {
-      const resolved = await resolveDisplayImageUrl(raw, 120, 120);
-      if (seq == resolveSeq) {
-        resolvedAvatarSrc.value = resolved;
-      }
-    } catch (_e) {
-      if (seq == resolveSeq) {
-        resolvedAvatarSrc.value = defaultAvatar;
-      }
-    }
-  };
-
-  watch(
-    () : string => props.avatar,
-    (avatar : string) => {
-      applyAvatar(avatar);
-    },
-    { immediate: true },
-  );
-
-  const handleImageError = () => {
-    // 尚未给出 src（解析中）时收到的 error 一定不属于当前头像，忽略
-    if (resolvedAvatarSrc.value.length == 0) return;
-    if (resolvedAvatarSrc.value != defaultAvatar) {
-      resolveSeq++;
-      resolvedAvatarSrc.value = defaultAvatar;
-    }
   };
 
   const isAvatarImage = (type: string, fileName: string): boolean => {
@@ -133,18 +101,22 @@
   };
 
   const uploadAvatar = async (filePath: string) => {
+    const session = getImSessionStamp();
     isUploading.value = true;
     uni.showLoading({ title: t("Mobile.Common.loading") });
     try {
       const avatarUrl = await uploadAvatarFile(filePath);
+      if (session != getImSessionStamp()) return;
       const updateBody = new UTSJSONObject();
       updateBody["avatar"] = avatarUrl;
       const updateResult = await apiUserUpdate(updateBody);
+      if (session != getImSessionStamp()) return;
       if (apiResCode(updateResult) != SUCCESS_CODE) {
         uni.showToast({ title: t("Mobile.Profile.avatarUploadFailed"), icon: "none" });
         return;
       }
-      emit("update-avatar", avatarUrl);
+      // 只在资料保存成功后回显所选文件，临时路径不写入用户资料。
+      emit("update-avatar", avatarUrl, filePath);
       uni.showToast({ title: t("Mobile.Profile.avatarUpdated"), icon: "success" });
     } catch (error) {
       console.error("更新头像失败", error);
@@ -157,11 +129,13 @@
 
   const handleChooseAvatar = () => {
     if (isUploading.value) return;
+    const session = getImSessionStamp();
     uni.chooseImage({
       count: 1,
       sizeType: ["compressed"],
       sourceType: ["album", "camera"],
       success: (res) => {
+        if (isUploading.value || session != getImSessionStamp()) return;
         const file = res.tempFiles.length > 0 ? res.tempFiles[0] : null;
         if (file == null) return;
         const fileType = file.type != null ? `${file.type}`.toLowerCase() : "";

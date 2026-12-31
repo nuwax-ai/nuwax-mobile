@@ -877,7 +877,7 @@ class MeetingRoomBridge(context: Context) {
    *   同一个 identity 复用同一个 TextureViewRenderer（重复初始化会黑屏），
    *   页面绑定它的黑底外框，由外框负责 fit 时的等比居中布局。
    */
-  fun createRemoteRenderer(context: Context, identity: String): android.view.View? {
+  fun createRemoteRenderer(context: Context, identity: String, zoomEnabled: Boolean): android.view.View? {
     val r = room ?: return null
     try {
       var target: io.livekit.android.room.participant.RemoteParticipant? = null
@@ -892,10 +892,13 @@ class MeetingRoomBridge(context: Context) {
       val video = preferredVideoTrack(participant)
       val existing = remoteRenderers[identity]
       if (existing != null) {
+        val container = existing.parent as? MeetingVideoView ?: return null
+        container.setZoomEnabled(zoomEnabled)
         attachRemoteTrack(identity, existing, video, participant)
-        return existing.parent as? MeetingVideoView
+        return container
       }
       val container = MeetingVideoView(context)
+      container.setZoomEnabled(zoomEnabled)
       val view = container.renderer
       r.initVideoRenderer(view)
       applyRemoteScaling(view, identity, hasActiveScreenShare(participant))

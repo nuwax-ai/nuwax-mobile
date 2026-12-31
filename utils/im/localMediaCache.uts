@@ -1,5 +1,5 @@
-// #ifdef APP-ANDROID || APP-IOS
-import { getAuthSessionIdentity } from "@/utils/authSessionIdentity";
+// #ifdef APP
+import { getPersistentAuthSessionId } from "@/utils/authSessionIdentity";
 // #endif
 import { getApiBaseUrl } from "@/constants/config";
 import { IMAGE_CHAT_WIDTH } from "./imageWidthVariant";
@@ -27,6 +27,9 @@ let indexAvailable = true;
 let indexWritable = true;
 let activeSlot = "";
 let indexGeneration = 0;
+let clearingMedia = false;
+// 分片筛选时允许正常使用缓存。新增的共享引用即使还没落盘，也必须使旧计划失效。
+let mediaChanges = 0;
 const occupiedNames = new Set<string>();
 const unavailablePaths = new Set<string>();
 // Negative lookup only. A matching key must still pass all normal ownership and availability checks.
@@ -57,7 +60,7 @@ let videoIndexCommits = 0;
 let videoIndexMaxMs = 0;
 let videoIndexFailures = 0;
 
-// 新视频块可重新拉取。内存索引立即可读，最多积攒 8 块或 8 秒。
+// 新视频块可重新拉取。内存索引立即可读，8 块或 8 秒触发，安卓滚动期间等停稳。
 // 异常退出后，双槽校验会清理尚未入索引的自有临时缓存。
 function resetVideoBatch(): void {
   if (videoIndexTimer != 0) clearTimeout(videoIndexTimer);
@@ -75,15 +78,26 @@ export function flushVideoBlockIndex(): void {
   scheduleReport();
 }
 
+function commitVideoBlocksWhenIdle(): void {
+  if (videoIndexTimer != 0) clearTimeout(videoIndexTimer);
+  videoIndexTimer = 0;
+  // #ifdef APP-ANDROID
+  const delay = mediaScrollRemaining();
+  // 图片或头像批次会同时写入视频块并取消本定时器，不能在同一帧抢先写第二遍。
+  if (delay > 0 || batchedIndexTimer != 0) {
+    videoIndexTimer = setTimeout((): void => { commitVideoBlocksWhenIdle(); }, delay > 0 ? delay : 100);
+    return;
+  }
+  // #endif
+  flushVideoBlockIndex();
+}
+
 function queueVideoBlockIndex(): void {
   dirtyVideoBlocks++;
-  if (dirtyVideoBlocks >= 8) {
-    flushVideoBlockIndex();
+  if (dirtyVideoBlocks == 8) {
+    commitVideoBlocksWhenIdle();
   } else if (videoIndexTimer == 0) {
-    videoIndexTimer = setTimeout((): void => {
-      videoIndexTimer = 0;
-      flushVideoBlockIndex();
-    }, 8000);
+    videoIndexTimer = setTimeout((): void => { commitVideoBlocksWhenIdle(); }, 8000);
   }
 }
 
@@ -139,13 +153,14 @@ class IndexSnapshot {
 }
 
 // Deterministic checksum over UTF-16 code units; detects torn and altered snapshots.
-function indexChecksum(text: string): string {
-  let a = 1;
-  let b = 0;
+function indexChecksum(text: string, previous: number[] | null = null): string {
+  let a = previous == null ? 1 : previous[0];
+  let b = previous == null ? 0 : previous[1];
   for (let i = 0; i < text.length; i++) {
     a = (a + (text.charCodeAt(i) ?? 0)) % 65521;
     b = (b + a) % 65521;
   }
+  if (previous != null) { previous[0] = a; previous[1] = b; }
   return `${a}:${b}`;
 }
 
@@ -224,10 +239,13 @@ function readSlot(name: string): IndexSnapshot | null {
   } catch (_error) { return null; }
 }
 
-// #ifdef APP-ANDROID || APP-IOS
 // 仅保存本会话的资源键和缓存文件名。共享文件仍由原媒体索引管理，不复制图片。
 const AVATAR_PATHS_KEY = "IM_AVATAR_PATHS_V1";
 let avatarPathsScope = "";
+let avatarPathsSession = "";
+let avatarNames: UTSJSONObject | null = null;
+// 首屏先显示，等完整索引打开再登记聊天引用，避免按会话清理时误删共享头像。
+const startupAvatarUses = new Map<string, string[]>();
 
 function avatarFileNames(entries: LocalMediaEntry[], scope: string, includePending: boolean = false): UTSJSONObject {
   const names = {} as UTSJSONObject;
@@ -254,36 +272,52 @@ function avatarFileNames(entries: LocalMediaEntry[], scope: string, includePendi
 }
 
 function saveAvatarPaths(names: UTSJSONObject, scope: string): void {
+  avatarNames = null;
+  avatarPathsScope = "";
+  avatarPathsSession = "";
   try {
-    const session = getAuthSessionIdentity();
-    // 老会话的回退标识可能含 token，禁止落盘。
+    const session = getPersistentAuthSessionId();
     if (!session.startsWith("session-") || session.includes("|") || scope.length == 0) return;
     const raw = JSON.stringify({ session: session, scope: scope, names: names } as UTSJSONObject);
     if (raw != null) {
       uni.setStorageSync(AVATAR_PATHS_KEY, raw);
       avatarPathsScope = scope;
+      avatarPathsSession = session;
+      avatarNames = names;
     }
   } catch (_error) {
     try { uni.removeStorageSync(AVATAR_PATHS_KEY); } catch (_ignored) {}
   }
 }
 
+/** 冷启动只信任本次登录保存的头像映射。不能用它恢复登录身份或读取其他媒体。 */
+function savedAvatarNames(base: string, scope: string): UTSJSONObject | null {
+  const session = getPersistentAuthSessionId();
+  if (!session.startsWith("session-") || session.includes("|")) return null;
+  if (avatarPathsSession != session || avatarNames == null) {
+    try {
+      const raw = uni.getStorageSync(AVATAR_PATHS_KEY);
+      const text = raw != null ? `${raw}` : "";
+      if (text.length == 0) return null;
+      const saved = JSON.parse<UTSJSONObject>(text);
+      if (saved == null || saved["session"] != session || saved["names"] == null) return null;
+      avatarPathsScope = `${saved["scope"]}`;
+      avatarPathsSession = session;
+      avatarNames = saved["names"] as UTSJSONObject;
+    } catch (_error) { return null; }
+  }
+  if (!avatarPathsScope.startsWith(base + "|") || (scope.length > 0 && scope != avatarPathsScope)) return null;
+  return avatarNames;
+}
+
 function readAvatarFileNames(base: string, scope: string): UTSJSONObject | null {
-  if (indexLoaded && scope.length > 0) return avatarFileNames(index.entries, scope);
-  try {
-    const raw = uni.getStorageSync(AVATAR_PATHS_KEY);
-    const saved = raw != null ? JSON.parse<UTSJSONObject>(`${raw}`) : null;
-    if (saved != null && saved["names"] != null) {
-      const owner = `${saved["scope"]}`;
-      const session = getAuthSessionIdentity();
-      if (session.startsWith("session-") && saved["session"] == session &&
-          owner.startsWith(base + "|") && (scope.length == 0 || scope == owner)) {
-        avatarPathsScope = owner;
-        return saved["names"] as UTSJSONObject;
-      }
-    }
-  } catch (_error) { /* iOS 上缺键也可能抛错。 */ }
-  if (scope.length == 0) return null;
+  if (indexLoaded && scope.length > 0) {
+    const current = avatarFileNames(index.entries, scope);
+    if (avatarPathsScope != scope || avatarPathsSession != getPersistentAuthSessionId()) saveAvatarPaths(current, scope);
+    return current;
+  }
+  const saved = savedAvatarNames(base, scope);
+  if (saved != null || scope.length == 0) return saved;
   // 升级后首次启动只读已校验的双槽快照，不触发全目录 stat、迁移或清理。
   const a = readSlot(SLOT_A);
   const b = readSlot(SLOT_B);
@@ -291,6 +325,50 @@ function readAvatarFileNames(base: string, scope: string): UTSJSONObject | null 
   const names = avatarFileNames(a.generation > b.generation ? a.entries : b.entries, scope);
   saveAvatarPaths(names, scope);
   return names;
+}
+
+function verifiedAvatarPath(names: UTSJSONObject, resource: string, minBytes: number): string {
+  try {
+    const name = names[resource];
+    if (typeof name != "string") return "";
+    const path = `${cacheDirectory()}/${name}`;
+    if (!isOwnedPath(path) || unavailablePaths.has(path) || pendingAvatarPaths.has(path)) return "";
+    const stats = uni.getFileSystemManager().statSync(path, false);
+    if (stats.length > 0 && stats[0].stats.size > 0 && stats[0].stats.size >= minBytes) return path;
+  } catch (_missing) { /* 文件可能已被系统回收。 */ }
+  return "";
+}
+
+/** 非聊天页面只读当前登录的已提交头像映射，不逐行扫描媒体索引或登记聊天引用。 */
+export function peekSavedAvatar(url: string): string {
+  if (!indexAvailable) return "";
+  const base = getApiBaseUrl();
+  const resource = localMediaResourceKey(url, base);
+  if (resource.length == 0) return "";
+  const names = savedAvatarNames(base, accountScope());
+  return names == null ? "" : verifiedAvatarPath(names, resource, 0);
+}
+
+/** 单张查询不触发全量索引加载，也不将头像原文件当作派生缩略图。 */
+function startupAvatarPath(resource: string, scope: string, conversation: string, minBytes: number = 0): string {
+  if (!indexAvailable || resource.length == 0) return "";
+  const names = savedAvatarNames(getApiBaseUrl(), scope);
+  if (names == null) return "";
+  const path = verifiedAvatarPath(names, resource, minBytes);
+  if (path.length == 0) return "";
+  const key = avatarPathsScope + "\n" + resource;
+  if (indexLoaded) {
+    const entry = reusableMediaEntry(key, resource);
+    if (entry == null || entry.path != path) return "";
+    rememberPeekReference(entry, "avatar", conversation);
+  } else if (conversation.length > 0) {
+    const refKey = key + "\n" + path;
+    const uses = startupAvatarUses.get(refKey);
+    if (uses == null) startupAvatarUses.set(refKey, [conversation]);
+    else if (!uses.includes(conversation)) uses.push(conversation);
+  }
+  hits++; scheduleReport();
+  return path;
 }
 
 /** 首屏只校验待展示的文件。没有本地身份或可信快照时，留给异步队列处理。 */
@@ -302,71 +380,70 @@ export function readLocalAvatarPaths(requests: string[], storedUserId: string): 
   const userId = info != null ? info.userId : storedUserId;
   const names = readAvatarFileNames(base, userId.length > 0 ? base + "|" + userId : "");
   if (names == null) return result;
-  const directory = cacheDirectory();
   for (let i = 0; i < requests.length; i++) {
     const url = requests[i];
     const resource = localMediaResourceKey(url, base);
     if (resource.length == 0 || result.has(url)) continue;
-    try {
-      const name = names[resource];
-      if (typeof name != "string") continue;
-      const path = `${directory}/${name}`;
-      if (!isOwnedPath(path) || unavailablePaths.has(path)) continue;
-      const stats = uni.getFileSystemManager().statSync(path, false);
-      if (stats.length > 0 && stats[0].stats.size > 0) result.set(url, path);
-    } catch (_missing) { /* 文件可能已被系统回收。 */ }
+    const path = verifiedAvatarPath(names, resource, 0);
+    if (path.length > 0) result.set(url, path);
   }
   return result;
 }
-// #endif
+
+// Android 的 UTS 类直接序列化可能是空对象。普通写入和手动清理共用同一组字段。
+function mediaIndexRecord(entry: LocalMediaEntry): UTSJSONObject {
+  const record = { key: entry.key, path: entry.path, kind: entry.kind, bytes: entry.bytes,
+    storedAt: entry.storedAt, thumbnailSource: entry.thumbnailSource, conversations: entry.conversations, uses: entry.uses } as UTSJSONObject;
+  if (entry.imageWidth > 0 && entry.imageHeight > 0) {
+    record["imageWidth"] = entry.imageWidth;
+    record["imageHeight"] = entry.imageHeight;
+  }
+  if (entry.videoDuration > 0) record["videoDuration"] = entry.videoDuration;
+  if (entry.chatPreviewed) record["chatPreviewed"] = true;
+  if (entry.videoAspect > 0) record["videoAspect"] = entry.videoAspect;
+  return record;
+}
+
+function commitIndexSlot(data: string, verifiedChunks: boolean, startedAt: number): boolean {
+  const target = activeSlot == SLOT_A ? SLOT_B : SLOT_A;
+  const generation = indexGeneration + 1;
+  const fs = uni.getFileSystemManager();
+  fs.writeFileSync(`${cacheDirectory()}/${target}`, data, "utf-8");
+  const readback = fs.readFileSync(`${cacheDirectory()}/${target}`, "utf-8");
+  if (`${readback}` != data || (!verifiedChunks && readSlot(target) == null)) { indexWritable = false; return false; }
+  activeSlot = target;
+  indexGeneration = generation;
+  // 头像、失效或清理等其他成功提交也已包含本批视频块。
+  if (dirtyVideoBlocks > 0) {
+    videoIndexCommits++;
+    videoIndexMaxMs = Math.max(videoIndexMaxMs, Date.now() - startedAt);
+    resetVideoBatch();
+  }
+  return true;
+}
 
 function saveIndex(refreshAvatars: boolean = false, includePendingAvatars: boolean = false): boolean {
   if (!indexAvailable || !indexWritable || indexGeneration >= 9007199254740990) return false;
   try {
     ensureDirectory();
     const startedAt = Date.now();
-    const target = activeSlot == SLOT_A ? SLOT_B : SLOT_A;
     const generation = indexGeneration + 1;
-    // UTS class instances can stringify as empty objects on Android. Persist
-    // plain records so every field survives a process restart.
     const entries: UTSJSONObject[] = [];
     const committedEntries: LocalMediaEntry[] = [];
     for (let i = 0; i < index.entries.length; i++) {
       const entry = index.entries[i];
       if (!includePendingAvatars && pendingAvatarPaths.has(entry.path)) continue;
       committedEntries.push(entry);
-      const record = { key: entry.key, path: entry.path, kind: entry.kind, bytes: entry.bytes,
-        storedAt: entry.storedAt, thumbnailSource: entry.thumbnailSource, conversations: entry.conversations, uses: entry.uses } as UTSJSONObject;
-      if (entry.imageWidth > 0 && entry.imageHeight > 0) {
-        record["imageWidth"] = entry.imageWidth;
-        record["imageHeight"] = entry.imageHeight;
-      }
-      if (entry.videoDuration > 0) record["videoDuration"] = entry.videoDuration;
-      if (entry.chatPreviewed) record["chatPreviewed"] = true;
-      if (entry.videoAspect > 0) record["videoAspect"] = entry.videoAspect;
-      entries.push(record);
+      entries.push(mediaIndexRecord(entry));
     }
     const payload = JSON.stringify({ entries: entries });
     const checksum = indexChecksum(`2|${generation}|${payload}`);
     const data = JSON.stringify({ version: 2, generation: generation, payload: payload, checksum: checksum });
-    const fs = uni.getFileSystemManager();
-    fs.writeFileSync(`${cacheDirectory()}/${target}`, data, "utf-8");
-    const readback = fs.readFileSync(`${cacheDirectory()}/${target}`, "utf-8");
-    if (`${readback}` != data || readSlot(target) == null) { indexWritable = false; return false; }
-    activeSlot = target;
-    indexGeneration = generation;
-    // 头像、失效或清理等其他成功提交也已包含本批视频块。
-    if (dirtyVideoBlocks > 0) {
-      videoIndexCommits++;
-      videoIndexMaxMs = Math.max(videoIndexMaxMs, Date.now() - startedAt);
-      resetVideoBatch();
-    }
-    // #ifdef APP-ANDROID || APP-IOS
+    if (data == null || !commitIndexSlot(data, false, startedAt)) return false;
     if (refreshAvatars) {
       const scope = accountScope();
       saveAvatarPaths(avatarFileNames(committedEntries, scope, includePendingAvatars), scope);
     }
-    // #endif
     return true;
   } catch (_error) { indexWritable = false; return false; }
 }
@@ -374,9 +451,15 @@ function saveIndex(refreshAvatars: boolean = false, includePendingAvatars: boole
 /** Keep synchronous index work out of an actively scrolling list. */
 export function noteLocalMediaScroll(): void { lastMediaScrollAt = Date.now(); }
 
+function mediaScrollRemaining(): number {
+  const elapsed = Date.now() - lastMediaScrollAt;
+  if (lastMediaScrollAt == 0 || elapsed < 0) return 0;
+  return Math.max(0, MEDIA_SCROLL_IDLE_MS - elapsed);
+}
+
 function flushBatchedIndex(): void {
   batchedIndexTimer = 0;
-  const remaining = MEDIA_SCROLL_IDLE_MS - (Date.now() - lastMediaScrollAt);
+  const remaining = mediaScrollRemaining();
   if (remaining > 0) {
     batchedIndexTimer = setTimeout((): void => { flushBatchedIndex(); }, remaining);
     return;
@@ -396,10 +479,27 @@ function flushBatchedIndex(): void {
 /** Coalesce avatar writes and new conversation references into one durable snapshot. */
 function commitIndexSoon(guard: () => void): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
+    mediaChanges++;
     batchedIndexWaiters.push(resolve);
     batchedIndexGuards.push(guard);
     if (batchedIndexTimer == 0) batchedIndexTimer = setTimeout((): void => { flushBatchedIndex(); }, 100);
   });
+}
+
+// 只延后可重新生成的缓存记录。文件已落盘，同一进程立即可读。头像、替换、
+// 失效和用户清理仍按原来的提交边界执行，避免未校验的路径提前对外可见。
+function deferChatMediaIndex(): boolean {
+  // #ifdef APP-ANDROID
+  if (mediaScrollRemaining() > 0 && indexWritable && indexAvailable) {
+    if (batchedIndexTimer == 0) {
+      commitIndexSoon((): void => {}).then((ok: boolean): void => {
+        if (!ok) indexAvailable = false;
+      });
+    }
+    return true;
+  }
+  // #endif
+  return false;
 }
 
 /** A cache hit is keyed by resource; references only govern selective cleanup. */
@@ -465,7 +565,7 @@ function rebuildChatPreviews(): void {
   for (let i = 0; i < index.entries.length; i++) indexChatPreview(index.entries[i]);
 }
 
-function loadIndex(): void {
+function loadIndex(management: boolean = false): void {
   if (indexLoaded) return;
   indexLoaded = true;
   try {
@@ -515,11 +615,24 @@ function loadIndex(): void {
       indexAvailable = false;
       return;
     }
+    // 存储页首次打开大目录时，已校验的索引自带文件大小，用目录快照判断缺失。
+    // 普通聊天启动的恢复流程不变，实际取文件仍会验证大小。
+    const quickSummary = management && selected != null && names.length > 128;
     const indexedPaths = new Set<string>();
     for (let i = 0; i < index.entries.length; i++) {
       const entry = index.entries[i];
       indexedPaths.add(entry.path);
+      if (startupAvatarUses.size > 0) {
+        const uses = startupAvatarUses.get(entry.key + "\n" + entry.path);
+        if (uses != null) {
+          for (let j = 0; j < uses.length; j++) rememberPeekReference(entry, "avatar", uses[j]);
+        }
+      }
       if (entry.key.endsWith("\n" + CHAT_TALL_VARIANT)) tallImageKeys.add(entry.key);
+      if (quickSummary) {
+        if (!occupiedNames.has(entry.path.substring(cacheDirectory().length + 1))) unavailablePaths.add(entry.path);
+        continue;
+      }
       // A missing or unreadable single file must not disable every other image.
       // Preserve its metadata and both snapshots; an actual lookup will miss and
       // replace the entry without deleting a file that may still be in use.
@@ -529,10 +642,12 @@ function loadIndex(): void {
         else unavailablePaths.add(entry.path);
       } catch (_error) { unavailablePaths.add(entry.path); }
     }
+    startupAvatarUses.clear();
     // #ifdef APP-ANDROID
     markLegacyThumbnailCollisions();
     // #endif
     rebuildChatPreviews();
+    if (quickSummary) return;
     // Count every cache-shaped file not in the selected snapshot, including files
     // protected by the older slot, legacy index, pending legacy .new and orphans.
     for (let i = 0; i < names.length; i++) {
@@ -644,9 +759,15 @@ function safeExtension(key: string): string {
 }
 // #endif
 
+const VIDEO_COVER_VARIANT = "video-cover-v3-800";
+
+function isVideoCoverVariant(variant: string): boolean {
+  return variant == "video-cover-v1" || variant == "video-cover-v2" || variant == VIDEO_COVER_VARIANT;
+}
+
 // Positions identify immutable byte blocks; never accept arbitrary query text as a variant.
 function supportedMediaVariant(variant: string): boolean {
-  return variant.length == 0 || variant == "chat-thumb-v1-448" || variant == CHAT_TALL_VARIANT || variant == CHAT_AVATAR_VARIANT || (variant == "video-cover-v1" || variant == "video-cover-v2") || /^video-block-v1-(0|[1-9][0-9]{0,15})$/.test(variant);
+  return variant.length == 0 || variant == "chat-thumb-v1-448" || variant == CHAT_TALL_VARIANT || variant == CHAT_AVATAR_VARIANT || isVideoCoverVariant(variant) || /^video-block-v1-(0|[1-9][0-9]{0,15})$/.test(variant);
 }
 
 /** Forget a failed resource without deleting a file that a mounted view may still use. */
@@ -681,7 +802,7 @@ export function invalidateLocalMediaFile(url: string, variant: string = ""): voi
 export function getLocalMediaSummary(): LocalMediaSummary {
   // #ifdef APP
   const scope = accountScope();
-  loadIndex();
+  loadIndex(true);
   if (!indexAvailable || scope.length == 0) return new LocalMediaSummary();
   return summarizeLocalMedia(index.entries.filter((entry: LocalMediaEntry): boolean => !unavailablePaths.has(entry.path) && !pendingAvatarPaths.has(entry.path)), scope);
   // #endif
@@ -690,15 +811,80 @@ export function getLocalMediaSummary(): LocalMediaSummary {
   // #endif
 }
 
-/** 0=success, 1=unavailable, 2=downloads in progress, 3=partially cleared. */
-export function clearLocalMedia(kind: string, conversation: string): number {
-  // #ifdef APP
-  const scope = accountScope();
-  if (scope.length == 0) return 1;
-  loadIndex();
-  if (!indexAvailable || !indexWritable) return 1;
-  // Do not delete or detach a path while an asynchronous downloader may commit it.
-  if (pending.size > 0) return 2;
+// #ifdef APP
+function yieldMediaCleanup(): Promise<void> {
+  return new Promise<void>((resolve) => { setTimeout((): void => { resolve(); }, 0); });
+}
+
+function readCacheNames(): Promise<string[] | null> {
+  return new Promise<string[] | null>((resolve) => {
+    try {
+      uni.getFileSystemManager().readdir({
+        dirPath: cacheDirectory(), success: (res) => { resolve(res.files); }, fail: (_error) => { resolve(null); },
+      });
+    } catch (_error) { resolve(null); }
+  });
+}
+
+function removeCacheFile(path: string): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    try {
+      uni.getFileSystemManager().unlink({
+        filePath: path, success: () => { resolve(true); }, fail: (_error) => { resolve(false); },
+      });
+    } catch (_error) { resolve(false); }
+  });
+}
+
+// 只清一部分时，留下的大索引比删除本身更费时。分段编码并用原解析器校验，
+// 最终仍写原有 v2 双槽，逐字比对落盘内容。等待期间索引若变更，调用方放弃整份计划。
+async function prepareClearSlots(entries: LocalMediaEntry[], generation: number, stamp: string): Promise<string[]> {
+  const first: number[] = [1, 0];
+  const second: number[] = [1, 0];
+  const prefix = '{"entries":[';
+  indexChecksum(`2|${generation + 1}|${prefix}`, first);
+  indexChecksum(`2|${generation + 2}|${prefix}`, second);
+  const parts: string[] = [prefix];
+  for (let start = 0; start < entries.length; start += 128) {
+    await yieldMediaCleanup();
+    if (stamp != getImSessionStamp() || generation != indexGeneration || pending.size > 0) return [];
+    const rows: UTSJSONObject[] = [];
+    for (let i = start; i < Math.min(entries.length, start + 128); i++) rows.push(mediaIndexRecord(entries[i]));
+    const json = JSON.stringify(rows);
+    if (json == null || parseEntries('{"entries":' + json + '}') == null) return [];
+    const part = (start == 0 ? "" : ",") + json.substring(1, json.length - 1);
+    parts.push(part);
+    indexChecksum(part, first);
+    indexChecksum(part, second);
+  }
+  const payload = parts.join("") + "]}";
+  const slots: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const checksum = indexChecksum("]}", i == 0 ? first : second);
+    const data = JSON.stringify({ version: 2, generation: generation + 1 + i, payload: payload, checksum: checksum });
+    if (data == null) return [];
+    slots.push(data);
+    await yieldMediaCleanup();
+  }
+  return slots;
+}
+
+function commitClearSlots(slots: string[], refreshAvatars: boolean): boolean {
+  if (slots.length == 0) return saveIndex(refreshAvatars) && saveIndex();
+  try {
+    const startedAt = Date.now();
+    if (!commitIndexSlot(slots[0], true, startedAt) || !commitIndexSlot(slots[1], true, startedAt)) return false;
+    if (refreshAvatars) {
+      const scope = accountScope();
+      saveAvatarPaths(avatarFileNames(index.entries, scope), scope);
+    }
+    return true;
+  } catch (_error) { return false; }
+}
+
+async function clearMediaSelection(scope: string, stamp: string, kind: string, conversation: string): Promise<number> {
+  const generation = indexGeneration;
+  const changes = mediaChanges;
   const protectedPaths = new Set<string>();
   if (occupiedNames.has(`${INDEX_FILE}.new`)) {
     try {
@@ -708,19 +894,36 @@ export function clearLocalMedia(kind: string, conversation: string): number {
       for (let i = 0; i < entries.length; i++) protectedPaths.add(entries[i].path);
     } catch (_error) { return 1; }
   }
-  const before = index.entries.slice();
-  const kept: LocalMediaEntry[] = [];
+  const all = kind == "*" && conversation == "*";
+  const before = index;
+  const kept = new LocalMediaIndex();
   const removed: LocalMediaEntry[] = [];
   const changedKeys: string[] = [];
+  const indexedPaths = new Set<string>();
   let partial = false;
-  for (let i = 0; i < before.length; i++) {
-    const entry = before[i];
-    if (!entry.key.startsWith(`${scope}\n`)) { kept.push(entry); continue; }
+  let sliceStart = Date.now();
+  for (let i = 0; i < before.entries.length; i++) {
+    if (i > 0 && (i % 128 == 0 || (i % 16 == 0 && Date.now() - sliceStart >= 5))) {
+      await yieldMediaCleanup();
+      if (stamp != getImSessionStamp() || scope != accountScope()) return 1;
+      if (generation != indexGeneration || changes != mediaChanges || pending.size > 0) return 2;
+      sliceStart = Date.now();
+    }
+    const entry = before.entries[i];
+    if (all) indexedPaths.add(entry.path);
+    // 空键是已明确作废、等下次启动回收的缓存。完整清理也回收它，绝不匹配别的有效账号。
+    if (!entry.key.startsWith(`${scope}\n`) && !(all && entry.key.length == 0)) { kept.entries.push(entry); continue; }
+    if (all) {
+      if (protectedPaths.has(entry.path)) { partial = true; kept.entries.push(entry); continue; }
+      if (entry.key.length > 0) changedKeys.push(entry.key);
+      removed.push(entry);
+      continue;
+    }
     const uses = mediaEntryUses(entry);
     const remaining = uses.filter((use: string): boolean => !mediaUseMatches(use, kind, conversation));
-    if (remaining.length == uses.length) { kept.push(entry); continue; }
+    if (remaining.length == uses.length) { kept.entries.push(entry); continue; }
     if (remaining.length == 0 && protectedPaths.has(entry.path)) {
-      partial = true; kept.push(entry); continue;
+      partial = true; kept.entries.push(entry); continue;
     }
     changedKeys.push(entry.key);
     if (remaining.length == 0) { removed.push(entry); continue; }
@@ -734,19 +937,46 @@ export function clearLocalMedia(kind: string, conversation: string): number {
     next.videoAspect = entry.videoAspect;
     next.uses = remaining;
     next.kind = remaining[0].substring(0, remaining[0].indexOf("|"));
+    const seenConversations = new Set<string>();
     for (let j = 0; j < remaining.length; j++) {
       const id = remaining[j].substring(remaining[j].indexOf("|") + 1);
-      if (id.length > 0 && !next.conversations.includes(id)) next.conversations.push(id);
+      if (id.length > 0 && !seenConversations.has(id)) { seenConversations.add(id); next.conversations.push(id); }
     }
-    kept.push(next);
+    kept.entries.push(next);
   }
-  if (changedKeys.length == 0) return partial ? 3 : 0;
-  index.entries.splice(0, index.entries.length);
-  for (let i = 0; i < kept.length; i++) index.entries.push(kept[i]);
-  // Both recoverable snapshots must forget a path before its file is removed.
-  if (!saveIndex(true) || !saveIndex()) {
-    index.entries.splice(0, index.entries.length);
-    for (let i = 0; i < before.length; i++) index.entries.push(before[i]);
+  // 仅回收本模块命名、无索引引用的中断副本。双槽提交后再删除，保留用户文件和旧格式未知文件。
+  const orphans: string[] = [];
+  if (all) {
+    const names = await readCacheNames();
+    if (names == null) partial = true;
+    else {
+      if (names.includes(INDEX_FILE + ".new") && !occupiedNames.has(INDEX_FILE + ".new")) return 1;
+      for (let i = 0; i < names.length; i++) {
+        if (i > 0 && i % 256 == 0) await yieldMediaCleanup();
+        const name = names[i];
+        if (!isRecoverableName(name)) continue;
+        const path = cacheDirectory() + "/" + name;
+        if (!indexedPaths.has(path) && !protectedPaths.has(path)) {
+          occupiedNames.add(name);
+          orphans.push(path);
+        }
+      }
+    }
+  }
+  if (generation != indexGeneration || changes != mediaChanges || pending.size > 0) return 2;
+  if (changedKeys.length == 0 && removed.length == 0 && orphans.length == 0) return partial ? 3 : 0;
+  const large = kept.entries.length > 128;
+  let slots: string[] = [];
+  if (large) slots = await prepareClearSlots(kept.entries, generation, stamp);
+  if (stamp != getImSessionStamp() || scope != accountScope()) return 1;
+  if (generation != indexGeneration || changes != mediaChanges || pending.size > 0) return 2;
+  if (!indexAvailable || !indexWritable || generation > 9007199254740989 || (large && slots.length != 2)) return 1;
+  // 计划校验与双槽提交之间不让出执行权，下载不能插入两次写入之间。
+  index = kept;
+  const committed = commitClearSlots(slots, true);
+  slots = [];
+  if (!committed) {
+    index = before;
     indexAvailable = false;
     return 1;
   }
@@ -754,20 +984,84 @@ export function clearLocalMedia(kind: string, conversation: string): number {
     const key = changedKeys[i];
     invalidationVersions.set(key, (invalidationVersions.get(key) ?? 0) + 1);
   }
-  const failed: LocalMediaEntry[] = [];
-  for (let i = 0; i < removed.length; i++) {
-    const entry = removed[i];
-    try { uni.getFileSystemManager().unlinkSync(entry.path); }
-    catch (_error) { failed.push(entry); partial = true; }
-  }
-  if (failed.length > 0) {
-    for (let i = 0; i < failed.length; i++) index.entries.push(failed[i]);
-    if (!saveIndex(true) || !saveIndex()) indexAvailable = false;
-  }
+  // 先撤下已脱离索引的路径。之后即使重新下载同一资源，也只会分配新的文件名。
   rebuildChatPreviews();
   localMediaCacheRevision++;
-  try { uni.$emit(LOCAL_MEDIA_CACHE_CLEARED); } catch (_error) { /* Optional listeners. */ }
+  let failed: LocalMediaEntry[] = [];
+  const total = removed.length + orphans.length;
+  for (let i = 0; i < total; i += 4) {
+    // 同时至多四个文件，每批重新核对会话。即使桥接同步回调也定期让出执行权。
+    if (i % 16 == 0) await yieldMediaCleanup();
+    if (stamp != getImSessionStamp() || scope != accountScope()) {
+      for (let j = i; j < removed.length; j++) failed.push(removed[j]);
+      partial = true;
+      break;
+    }
+    const tasks: Promise<boolean>[] = [];
+    for (let j = i; j < Math.min(i + 4, total); j++) {
+      const path = j < removed.length ? removed[j].path : orphans[j - removed.length];
+      tasks.push(removeCacheFile(path));
+    }
+    const results = await Promise.all(tasks);
+    for (let j = 0; j < results.length; j++) {
+      if (results[j]) continue;
+      if (i + j < removed.length) failed.push(removed[i + j]);
+      else partial = true;
+    }
+  }
+  // 系统已回收的文件无需恢复索引。只有目录读成功且确认不存在才能视为已删除。
+  if (failed.length > 0 && !partial) {
+    const names = await readCacheNames();
+    if (names != null) {
+      const existing = new Set<string>();
+      for (let i = 0; i < names.length; i++) existing.add(names[i]);
+      failed = failed.filter((entry: LocalMediaEntry): boolean => existing.has(entry.path.substring(cacheDirectory().length + 1)));
+    }
+  }
+  if (failed.length > 0) {
+    // 异步删除期间可能有新下载。只恢复仍缺失的旧键，不覆盖现有索引或新会话的头像表。
+    const present = new Set<string>();
+    for (let i = 0; i < index.entries.length; i++) present.add(index.entries[i].key);
+    for (let i = 0; i < failed.length; i++) {
+      if (failed[i].key.length == 0 || !present.has(failed[i].key)) index.entries.push(failed[i]);
+    }
+    rebuildChatPreviews();
+    // 换号中止可能留下大量未删条目。恢复时也分片，新的下载提交优先，不能用旧快照覆盖它。
+    const restoreGeneration = indexGeneration;
+    const restoreChanges = mediaChanges;
+    if (index.entries.length > 128 && pending.size == 0) {
+      slots = await prepareClearSlots(index.entries, restoreGeneration, getImSessionStamp());
+    }
+    if (restoreGeneration == indexGeneration) {
+      if (restoreChanges != mediaChanges || pending.size > 0) slots = [];
+      if (!commitClearSlots(slots, stamp == getImSessionStamp() && scope == accountScope())) indexAvailable = false;
+    }
+    partial = true;
+  }
+  if (stamp == getImSessionStamp() && scope == accountScope()) {
+    try { uni.$emit(LOCAL_MEDIA_CACHE_CLEARED); } catch (_error) { /* Optional listeners. */ }
+  }
   return partial ? 3 : 0;
+}
+// #endif
+
+/** 0=成功，1=不可用，2=缓存正在更新，3=部分文件未清理。 */
+export async function clearLocalMedia(kind: string, conversation: string): Promise<number> {
+  // #ifdef APP
+  if (clearingMedia || pending.size > 0) return 2;
+  const scope = accountScope();
+  const stamp = getImSessionStamp();
+  if (scope.length == 0) return 1;
+  clearingMedia = true;
+  try {
+    await yieldMediaCleanup();
+    if (stamp != getImSessionStamp() || scope != accountScope()) return 1;
+    loadIndex(true);
+    if (!indexAvailable || !indexWritable) return 1;
+    if (pending.size > 0) return 2;
+    return await clearMediaSelection(scope, stamp, kind, conversation);
+  } catch (_error) { return 1; }
+  finally { clearingMedia = false; }
   // #endif
   // #ifndef APP
   return 1;
@@ -808,8 +1102,9 @@ export function recentChatImageRequests(conversation: string, width: number, lim
 }
 // #endif
 
-/** A new Harmony cover format replaces thumbnails generated with distorted dimensions. */
-export function videoCoverCacheVariant(): string {
+/** 新取帧单独缓存。旧版本仅供离线回退，不把低清图永久写成新封面。 */
+export function videoCoverCacheVariant(legacy: boolean = false): string {
+  if (!legacy) return VIDEO_COVER_VARIANT;
   // #ifdef APP-HARMONY
   return "video-cover-v2";
   // #endif
@@ -840,24 +1135,24 @@ export function hasCompleteVideoBlocks(url: string, size: number): boolean {
 // #endif
 
 /** Reuse the current account's cover hint by resource; row admission does not read disk. */
-function localVideoCoverEntry(url: string, conversation: string): LocalMediaEntry | null {
+function localVideoCoverEntry(url: string, conversation: string, legacy: boolean = false): LocalMediaEntry | null {
   if (!indexLoaded || !indexAvailable) return null;
   const resource = localMediaResourceKey(url, getApiBaseUrl());
   const scope = accountScope();
   if (resource.length == 0 || scope.length == 0) return null;
-  const entry = reusableMediaEntry(`${scope}\n${resource}\n${videoCoverCacheVariant()}`, resource);
+  const entry = reusableMediaEntry(`${scope}\n${resource}\n${videoCoverCacheVariant(legacy)}`, resource);
   if (entry == null || unavailablePaths.has(entry.path)) return null;
   rememberPeekReference(entry, "video", conversation);
   return entry;
 }
 
-export function peekLocalVideoAspect(url: string, conversation: string, path: string = ""): number {
-  const entry = localVideoCoverEntry(url, conversation);
+export function peekLocalVideoAspect(url: string, conversation: string, path: string = "", legacy: boolean = false): number {
+  const entry = localVideoCoverEntry(url, conversation, legacy);
   return entry != null && (path.length == 0 || entry.path == path) ? entry.videoAspect : 0;
 }
 
-export function peekLocalVideoDuration(url: string, conversation: string, path: string): number {
-  const entry = localVideoCoverEntry(url, conversation);
+export function peekLocalVideoDuration(url: string, conversation: string, path: string, legacy: boolean = false): number {
+  const entry = localVideoCoverEntry(url, conversation, legacy);
   return entry != null && entry.path == path ? entry.videoDuration : 0;
 }
 
@@ -878,7 +1173,7 @@ export function rememberLocalVideoMetadata(url: string, conversation: string, pa
   if (updateDuration) entry.videoDuration = duration;
   // Preserve the hint even when no other media is written before process exit.
   // A read-only or damaged index stays read-only; the in-memory hint still works.
-  if (indexWritable) saveIndex();
+  if (indexWritable && !deferChatMediaIndex()) saveIndex();
 }
 
 // 存量消息缺尺寸时复用当前账号、当前 w 规格的解码结果。与缓存文件一起淘汰。
@@ -945,15 +1240,15 @@ export function rememberLocalChatImageSize(url: string, width: number, height: n
   if (indexWritable) void commitIndexSoon((): void => {});
 }
 
-// #ifdef APP-ANDROID
-/** 换窗时只查已加载的当前账号索引，不读盘、不取原图，也不把头像记入聊天图片。 */
+/** 冷启用会话头像映射，完整索引就绪后换窗沿用内存命中。 */
 export function peekLocalChatAvatar(url: string, conversation: string, originalOnly: boolean = false, minBytes: number = 0): string {
-  if (!indexLoaded || !indexAvailable) return "";
+  if (!indexAvailable) return "";
   const resource = localMediaResourceKey(url, getApiBaseUrl());
   if (resource.length == 0) return "";
   const scope = accountScope();
-  if (scope.length == 0) return "";
+  if (!indexLoaded || scope.length == 0) return startupAvatarPath(resource, scope, conversation, minBytes);
   const key = scope + "\n" + resource;
+  // #ifdef APP-ANDROID
   if (!originalOnly) {
     const thumb = reusableMediaEntry(key + "\n" + CHAT_AVATAR_VARIANT, resource);
     if (thumb != null && thumb.thumbnailSource == "isolated" && !unavailablePaths.has(thumb.path)) {
@@ -962,13 +1257,16 @@ export function peekLocalChatAvatar(url: string, conversation: string, originalO
       return thumb.path;
     }
   }
+  // #endif
   const entry = reusableMediaEntry(key, resource);
-  if (entry == null || entry.bytes < minBytes || entry.thumbnailSource != "isolated" || unavailablePaths.has(entry.path)) return "";
+  if (entry == null || entry.bytes < minBytes || unavailablePaths.has(entry.path)) return "";
+  // #ifdef APP-ANDROID
+  if (entry.thumbnailSource != "isolated") return "";
+  // #endif
   rememberPeekReference(entry, "avatar", conversation);
   hits++; scheduleReport();
   return entry.path;
 }
-// #endif
 
 /** Row admission reuses the resource immediately and batches cleanup references. */
 export function peekLocalChatImage(url: string, conversation: string, variant: string = "", bubble: boolean = false): string {
@@ -1011,7 +1309,12 @@ export function peekVerifiedLocalChatImage(url: string, conversation: string): s
 export async function lookupLocalMediaFile(url: string, kind: string, conversation: string, variant: string = ""): Promise<string> {
   // #ifdef APP
   const startStamp = getImSessionStamp();
-  if (accountScope().length == 0 && localMediaResourceKey(url, getApiBaseUrl()).length > 0) await ensureMediaCacheIdentity();
+  if (accountScope().length == 0) {
+    const requested = localMediaResourceKey(url, getApiBaseUrl());
+    const local = kind == "avatar" && variant.length == 0 ? startupAvatarPath(requested, "", conversation) : "";
+    if (local.length > 0) return local;
+    if (requested.length > 0) await ensureMediaCacheIdentity();
+  }
   if (startStamp != getImSessionStamp()) return "";
   const scope = accountScope();
   const resource = localMediaResourceKey(url, getApiBaseUrl());
@@ -1028,11 +1331,12 @@ export async function lookupLocalMediaFile(url: string, kind: string, conversati
   if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
   const oldLength = entry.conversations.length + entry.uses.length;
   index.addReference(entry, conversation, kind);
-  if (oldLength != entry.conversations.length + entry.uses.length) saveIndex(kind == "avatar");
-  // #ifdef APP-ANDROID || APP-IOS
+  if (oldLength != entry.conversations.length + entry.uses.length) mediaChanges++;
+  if (oldLength != entry.conversations.length + entry.uses.length && (kind == "avatar" || !deferChatMediaIndex())) saveIndex(kind == "avatar");
   // 升级首启若本地没有可确认的身份，首次异步命中时补建，避免以后的冷启动继续等接口。
-  if (kind == "avatar" && avatarPathsScope != scope) saveAvatarPaths(avatarFileNames(index.entries, scope), scope);
-  // #endif
+  if (kind == "avatar" && (avatarPathsScope != scope || avatarPathsSession != getPersistentAuthSessionId())) {
+    saveAvatarPaths(avatarFileNames(index.entries, scope), scope);
+  }
   hits++; scheduleReport();
   return entry.path;
   // #endif
@@ -1049,7 +1353,12 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
   fetchFile: () => Promise<string>, variant: string = ""): Promise<string> {
   // #ifdef APP
   const startStamp = getImSessionStamp();
-  if (accountScope().length == 0 && localMediaResourceKey(url, getApiBaseUrl()).length > 0) await ensureMediaCacheIdentity();
+  if (accountScope().length == 0) {
+    const requested = localMediaResourceKey(url, getApiBaseUrl());
+    const local = kind == "avatar" && variant.length == 0 ? startupAvatarPath(requested, "", conversation) : "";
+    if (local.length > 0) return local;
+    if (requested.length > 0) await ensureMediaCacheIdentity();
+  }
   if (startStamp != getImSessionStamp()) return "";
   const scope = accountScope();
   const resource = localMediaResourceKey(url, getApiBaseUrl());
@@ -1076,7 +1385,8 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
       if (shared != null && shared.path == result) {
         const oldLength = shared.conversations.length + shared.uses.length;
         index.addReference(shared, conversation, kind);
-        if (oldLength != shared.conversations.length + shared.uses.length) saveIndex(kind == "avatar");
+        if (oldLength != shared.conversations.length + shared.uses.length) mediaChanges++;
+        if (oldLength != shared.conversations.length + shared.uses.length && (kind == "avatar" || !deferChatMediaIndex())) saveIndex(kind == "avatar");
       }
     }
     return (invalidationVersions.get(key) ?? 0) == version ? result : "";
@@ -1088,7 +1398,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     const size = await fileSize(source);
     if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
     if (size <= 0) return source;
-    const extension = (variant == "chat-thumb-v1-448" || variant == CHAT_TALL_VARIANT || variant == CHAT_AVATAR_VARIANT) ? safeExtension(source) : (variant == "video-cover-v1" || variant == "video-cover-v2") ? "jpg" : (variant.startsWith("video-block-v1-") ? "blk" : safeExtension(resource));
+    const extension = (variant == "chat-thumb-v1-448" || variant == CHAT_TALL_VARIANT || variant == CHAT_AVATAR_VARIANT) ? safeExtension(source) : isVideoCoverVariant(variant) ? "jpg" : (variant.startsWith("video-block-v1-") ? "blk" : safeExtension(resource));
     let name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
     while (occupiedNames.has(name)) name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
     occupiedNames.add(name);
@@ -1117,6 +1427,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     index.addReference(next, conversation, kind);
     if (kind == "avatar") pendingAvatarPaths.add(path);
     index.entries.push(next);
+    mediaChanges++;
     let committed = false;
     if (kind == "avatar") committed = await commitIndexSoon((): void => {
       if (scope == accountScope() && stamp == getImSessionStamp() && (invalidationVersions.get(key) ?? 0) == version) return;
@@ -1129,6 +1440,8 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     else if (kind == "video" && entry == null && variant.startsWith("video-block-v1-")) {
       queueVideoBlockIndex();
       committed = indexAvailable;
+    } else if (entry == null && (kind == "image" || variant == "video-cover-v1" || variant == VIDEO_COVER_VARIANT) && deferChatMediaIndex()) {
+      committed = true;
     } else committed = saveIndex(entry != null);
     if (kind == "avatar") pendingAvatarPaths.delete(path);
     if (!committed) {

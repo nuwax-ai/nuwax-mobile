@@ -59,6 +59,27 @@ it('releases an unchanged or abandoned layout without retaining its views', () =
   expect(hidden.body.scrollTop).toBe(35);
 });
 
+it('前插后滚动范围延后一拍时只补足截短的距离，保留期间的手势', () => {
+  const f = fixture(3);
+  f.prepend(32000);
+  const scroll = f.view.scrollTo;
+  f.view.scrollTo = (x, y) => scroll(x, Math.min(y, 500));
+  expect(f.draw()).toBe(false);
+  expect(f.body.scrollTop).toBe(500);
+  f.body.scrollTop -= 120;
+  f.view.scrollTo = scroll;
+  expect(f.draw()).toBe(false);
+  expect(f.body.scrollTop).toBe(31915);
+  expect(f.draw()).toBe(true);
+});
+
+it('原生边界一直不可达也能恢复绘制', () => {
+  const f = fixture();
+  f.prepend(32000);
+  f.view.scrollTo = () => {};
+  expect([f.draw(), f.draw(), f.draw(), f.draw()]).toEqual([false, false, true, true]);
+});
+
 it('红米 450dpi 下前插只补偿一次物理高度，惯性滑动不触发二次补偿', () => {
   const f = fixture(450 / 160);
   f.prepend(18743);
@@ -237,4 +258,26 @@ it('按物理像素换算；到期与外部取消只撤除一次监听；用户�
 it('不是 Android 时没有原生通道，返回 null', () => {
   const pin = loadUtsClass("utils/im/imPrependAnchor.uts", "pinChatBottomBeforeDraw", {}, 'APP-IOS');
   expect(pin('body', 'end', () => true)).toBeNull();
+});
+
+it("安卓竖屏视频取帧改变父容器位置时，在绘制前恢复任意行顶，触摸后停止", () => {
+  const f = pinFixture(3);
+  f.view.scrollTo(0, 3504);
+  let reading = true;
+  const release = f.pin("body", "end", () => reading, null, true, false, 330);
+  expect(release).not.toBeNull();
+  // 父容器已滚动，原有内容偏移没变。只按屏幕坐标恢复一次。
+  f.view.scrollTo(0, 4014);
+  expect(f.draw()).toBe(false);
+  expect(f.scrollY).toBe(3504);
+  expect(f.draw()).toBe(true);
+  f.reflow(64);
+  expect(f.draw()).toBe(false);
+  expect(f.scrollY).toBe(3696);
+  reading = false;
+  f.reflow(120);
+  expect(f.draw()).toBe(true);
+  expect(f.scrollY).toBe(3696);
+  release?.();
+  expect(f.observer.removeOnPreDrawListener).toHaveBeenCalledTimes(1);
 });

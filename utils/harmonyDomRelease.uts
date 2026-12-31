@@ -282,7 +282,7 @@ function createNativeReleaseQueue(documentRef: WeakRef<NativeDocument> | null, a
     },
   } as ReleaseTelemetry;
   return new ReleaseQueue((node: ReleaseCandidate): void => { disposeElement(node, anchorId); },
-    (task: () => void): void => { afterNativeRender(documentRef?.deref() ?? null, RELEASE_FRAMES, task); }, telemetry, true);
+    (task: () => void): void => { afterNativeRender(documentRef?.deref() ?? null, RELEASE_FRAMES, task); }, telemetry, true, 96);
 }
 
 function enqueueNativeRelease(root: ReleaseCandidate | null, anchorId: string, nodes: ReleaseCandidate[]): void {
@@ -353,13 +353,15 @@ export class ReleaseQueue {
   private readonly defer: Defer;
   private readonly telemetry: ReleaseTelemetry | null;
   private readonly tracked: boolean;
+  private readonly batchLimit: number;
   private queuedAt: number = 0;
 
-  constructor(dispose: Dispose, defer: Defer, telemetry: ReleaseTelemetry | null = null, tracked: boolean = false) {
+  constructor(dispose: Dispose, defer: Defer, telemetry: ReleaseTelemetry | null = null, tracked: boolean = false, batchLimit: number = 0) {
     this.dispose = dispose;
     this.defer = defer;
     this.telemetry = telemetry;
     this.tracked = tracked;
+    this.batchLimit = batchLimit;
   }
 
   private telemetryEnabled(): boolean {
@@ -391,8 +393,8 @@ export class ReleaseQueue {
   }
 
   private releasePending(): void {
-    const nodes = this.pending;
-    this.pending = [];
+    const count = this.batchLimit > 0 && this.pending.length > this.batchLimit ? this.batchLimit : this.pending.length;
+    const nodes = this.pending.splice(0, count);
     const capture = this.telemetryEnabled();
     const started = capture ? Date.now() : 0;
     const queuedAt = this.queuedAt;
@@ -420,6 +422,14 @@ export class ReleaseQueue {
         queuedAt > 0 ? Math.max(0, started - queuedAt) : 0, Math.max(0, Date.now() - started));
     }
     if (this.tracked) markDetachedDomReleasesSettled(nodes.length);
+    if (this.pending.length > 0 && !this.flushScheduled) {
+      this.flushScheduled = true;
+      if (capture) this.queuedAt = Date.now();
+      this.defer((): void => {
+        this.flushScheduled = false;
+        this.releasePending();
+      });
+    }
   }
 }
 
@@ -456,6 +466,15 @@ export class DetachedDomReleaser {
   }
 }
 
+// #ifdef APP-HARMONY
+/** 常驻页面里由 v-if 单独移除的图层。内容由自身的卸载钩子负责时，只回收外壳。 */
+export function releaseDetachedLayer(element: UniElement | null, redrawAnchorId: string, includeChildren: boolean): void {
+  const root = element as ReleaseCandidate | null;
+  if (root == null || root.isConnected) return;
+  enqueueNativeRelease(root, redrawAnchorId, includeChildren ? collectSubtreeElements(root) : [root]);
+}
+// #endif
+
 /** 常驻宿主替换整棵组件时，框架不会销毁宿主文档。只在卸载后收集一次，
  * 不在每次滚动更新时扫描整页。与行组件共用延迟队列和 dispose 去重。 */
 export function useReleaseUnmountedDom(redrawAnchorId: string, enabled: () => boolean): void {
@@ -465,9 +484,7 @@ export function useReleaseUnmountedDom(redrawAnchorId: string, enabled: () => bo
   const proxy = instance.proxy;
   onUnmounted((): void => {
     if (proxy == null || !enabled()) return;
-    const root = proxy.$el as UniElement | null as ReleaseCandidate | null;
-    if (root == null || root.isConnected) return;
-    enqueueNativeRelease(root, redrawAnchorId, collectSubtreeElements(root));
+    releaseDetachedLayer(proxy.$el as UniElement | null, redrawAnchorId, true);
   });
   // #endif
 }

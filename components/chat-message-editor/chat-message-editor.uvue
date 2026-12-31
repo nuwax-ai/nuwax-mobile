@@ -17,6 +17,9 @@
 
 <script setup lang="uts">
   import { getCurrentInstance, nextTick, onUnmounted, ref, watch } from "vue";
+  // #ifdef APP-HARMONY
+  import inputMethod from "@ohos.inputMethod";
+  // #endif
 
   const props = withDefaults(
     defineProps<{
@@ -44,7 +47,11 @@
   const editorRef = ref<UniEditorElement | null>(null);
   let editorContext: EditorContext | null = null;
   let editorReady = false;
-  let syncingContent = false;
+  let pendingContentWrites = 0;
+  let focusAfterContentSync = false;
+  let modelSelection = -1;
+  let selectionFocusTimer = 0;
+  let softKeyboardTimer = 0;
   let localText = "";
   let styleRetryTimer = 0;
   /**
@@ -117,6 +124,53 @@
     );
   }
 
+  function cancelSelectionFocus(): void {
+    if (selectionFocusTimer == 0) return;
+    clearTimeout(selectionFocusTimer);
+    selectionFocusTimer = 0;
+  }
+
+  function cancelSoftKeyboardRequest(): void {
+    if (softKeyboardTimer == 0) return;
+    clearTimeout(softKeyboardTimer);
+    softKeyboardTimer = 0;
+  }
+
+  function requestSoftKeyboardForFocusedEditor(): void {
+    // #ifdef APP-HARMONY
+    cancelSoftKeyboardRequest();
+    // ArkWeb 的 DOM 焦点和系统输入法是两步。等编辑器发出 focus 后，再让系统显示软键盘。
+    softKeyboardTimer = setTimeout((): void => {
+      softKeyboardTimer = 0;
+      if (!editorReady || !props.focusRequest || props.readonly) return;
+      try {
+        inputMethod.getController().showTextInput().catch((): void => {});
+      } catch (_error) {
+        // 系统输入法暂不可用时保留编辑器焦点，用户仍可点击输入区。
+      }
+    }, 16) as number;
+    // #endif
+  }
+
+  function focusFromRequest(): void {
+    if (!props.focusRequest || !editorReady || props.readonly) return;
+    if (pendingContentWrites > 0) {
+      focusAfterContentSync = true;
+      return;
+    }
+    cancelSelectionFocus();
+    // 鸿蒙真机上元素 focus() 可能没有进到内层编辑区。等原生 focus 回调，超时才由 Quill 聚焦并放置光标。
+    if (modelSelection >= 0) {
+      const selection = modelSelection;
+      selectionFocusTimer = setTimeout((): void => {
+        selectionFocusTimer = 0;
+        if (!props.focusRequest || !editorReady || props.readonly || pendingContentWrites > 0 || modelSelection != selection) return;
+        setEditorSelection(selection);
+      }, 180) as number;
+    }
+    focusEditor();
+  }
+
   function setPlainText(
     text: string,
     selection: number = -1,
@@ -130,13 +184,17 @@
     ops.push(insert);
     const delta = new UTSJSONObject();
     delta["ops"] = ops;
-    syncingContent = true;
+    pendingContentWrites++;
     editorContext!.setContents({
       delta,
       complete: (_res: any): void => {
-        syncingContent = false;
+        pendingContentWrites--;
         localText = text;
         if (selection >= 0) setEditorSelection(selection, focusSelection, selectionEnd);
+        if (pendingContentWrites == 0 && focusAfterContentSync) {
+          focusAfterContentSync = false;
+          nextTick((): void => focusFromRequest());
+        }
       },
     });
   }
@@ -179,7 +237,7 @@
         editorReady = true;
         localText = props.modelValue;
         setPlainText(props.modelValue);
-        if (props.focusRequest) nextTick((): void => focusEditor());
+        if (props.focusRequest) nextTick((): void => focusFromRequest());
       },
       fail: (_error: UniError): void => {},
     });
@@ -188,25 +246,37 @@
   function handleInput(event: UniEditorInputEvent): void {
     const text = editorText(event);
     localText = text;
-    if (syncingContent) return;
+    if (pendingContentWrites > 0) return;
     // 内容没变的事件（setContents 收尾后迟到的回投等）不再当「用户键入」上报：宿主用
     // input 事件判定面板→键盘切换（handleInputTyped），空转事件会误清表情/加号面板。
     if (text == props.modelValue) return;
+    modelSelection = -1;
     emit("update:modelValue", text);
     emit("input");
   }
 
   function handleFocus(): void {
+    cancelSelectionFocus();
+    if (props.focusRequest && modelSelection >= 0) {
+      setEditorSelection(modelSelection, false);
+    }
+    // #ifdef APP-HARMONY
+    if (props.focusRequest) requestSoftKeyboardForFocusedEditor();
+    // #endif
+    modelSelection = -1;
     emit("focus");
   }
 
   function handleBlur(): void {
+    cancelSelectionFocus();
+    cancelSoftKeyboardRequest();
     emit("blur");
   }
 
   watch((): string => props.modelValue, (value: string): void => {
     if (value == localText) return;
     localText = value;
+    modelSelection = value.length;
     // 外部程序化改写（表情点选/浮层退格/@提及/草稿与编辑回填）都是整段 setContents，
     // 鸿蒙 Quill 落内容后会把 selection 复位到正文最前——真机症状：点输入框 → 开表情
     // 面板 → 选一个表情，光标停在表情左边（再输入会插到表情前）。输入坞切表情/加号
@@ -216,8 +286,13 @@
   });
 
   watch((): boolean => props.focusRequest, (focus: boolean): void => {
-    if (focus != true || editorReady != true) return;
-    nextTick((): void => focusEditor());
+    if (focus != true) {
+      cancelSelectionFocus();
+      cancelSoftKeyboardRequest();
+      focusAfterContentSync = false;
+      return;
+    }
+    nextTick((): void => focusFromRequest());
   });
 
   /** 会话名或语言变化时同步文案。样式未就绪时先记下文案，避免显示默认样式。 */
@@ -231,6 +306,8 @@
   });
 
   onUnmounted((): void => {
+    cancelSelectionFocus();
+    cancelSoftKeyboardRequest();
     if (styleRetryTimer != 0) {
       clearTimeout(styleRetryTimer);
       styleRetryTimer = 0;
@@ -255,10 +332,12 @@
     focus: (): void => focusEditor(),
     blur: (): void => blurEditor(),
     setTextAndSelection: (text: string, selection: number): void => {
+      modelSelection = -1;
       localText = text;
       setPlainText(text, selection);
     },
     setTextAndSelectionRange: (text: string, start: number, end: number): void => {
+      modelSelection = -1;
       localText = text;
       setPlainText(text, start, true, end);
     },

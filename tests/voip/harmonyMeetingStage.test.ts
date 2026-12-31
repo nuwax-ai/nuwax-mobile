@@ -14,13 +14,25 @@ function nativeStage() {
     release: vi.fn(async (_owner: string) => {}),
     acceptsNotification: vi.fn((_want: unknown) => false),
   };
+  const callSession = {
+    activate: vi.fn(async () => {}),
+    setAVCallState: vi.fn(async (_state: { state: number; muted: boolean }) => {}),
+    destroy: vi.fn(async () => {}),
+  };
+  const createCallSession = vi.fn(async () => callSession);
   const nativeAudio = {
     enabled: false,
     available: vi.fn(() => nativeAudio.enabled),
+    screenAvailable: vi.fn(() => false),
+    nativeStartScreen: vi.fn(() => true),
+    nativeScreenStatus: vi.fn(() => 1),
+    nativeStopScreen: vi.fn(),
     start: vi.fn(async (_generation: number, _url: string, _token: string, _mic: boolean,
       _event: (generation: number, event: string) => void) => {}),
     stop: vi.fn(async () => {}),
     mute: vi.fn((_muted: boolean) => {}),
+    prepareMicrophone: vi.fn((_generation: number, _needed: () => boolean, _requestPermission?: boolean) => {}),
+    releaseMicrophone: vi.fn((_generation: number) => {}),
     setRemoteAudioMuted: vi.fn((_muted: boolean) => {}),
   };
   const permissions = {
@@ -71,6 +83,7 @@ function nativeStage() {
     buildMeetingStage: vi.fn(),
     EntryVoipBackgroundTask: task,
     MeetingNativeAudio: nativeAudio,
+    avSession: { createAVSession: createCallSession, CallState: { CALL_STATE_ACTIVE: 2 } },
     PiPWindow: { PiPTemplateType: { VIDEO_MEETING: 2 } },
     HarmonyVideoPiP: class {
       setEnabled = vi.fn();
@@ -98,9 +111,15 @@ function nativeStage() {
       return nextTimer;
     },
     clearTimeout(id: number) { timers.delete(id); },
+    setInterval(callback: () => void, delay: number) {
+      timers.set(++nextTimer, { callback, delay });
+      return nextTimer;
+    },
+    clearInterval(id: number) { timers.delete(id); },
   });
   const session = vm.runInContext(stripTypeScriptTypes(hostSource) + '\nMeetingStageSession;', context);
-  return { session, stages, request, destroy, timers, task, nativeAudio, permissions, routing, audioSession };
+  return { session, stages, request, destroy, timers, task, nativeAudio, permissions, routing, audioSession,
+    callSession, createCallSession };
 }
 
 describe('Harmony meeting native stage', () => {
@@ -182,7 +201,8 @@ describe('Harmony meeting native stage', () => {
 
 });
 
-const releaseURL = 'https://testagent.xspaceagi.com/api/instant-message/meetings/public/rooms/room-1/share-holder/release';
+const releasePath = '/api/instant-message/meetings/public/rooms/room-1/share-holder/release';
+const releaseURL = `https://testagent.xspaceagi.com${releasePath}`;
 
 function connectedStage() {
   const fixture = nativeStage();
@@ -230,9 +250,12 @@ it('routes ArkWeb meeting audio through the app-level audio session', async () =
 });
 
 describe('Harmony meeting share lease', () => {
-  it('releases the seat on OS capture stop even with all business views detached', async () => {
+  it.each([
+    releaseURL,
+    `https://agent.nuwax.com${releasePath}`,
+  ])('releases the seat on OS capture stop with all business views detached (%s)', async (endpoint) => {
     const { session, mount, request, destroy } = connectedStage();
-    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'release-seat-token')).toBe(true);
+    expect(session.prepareShare('Share', 'Cancel', endpoint, 'release-seat-token')).toBe(true);
     const browser = session.host.controller.runJavaScript;
     expect(browser.mock.lastCall?.[0]).not.toContain('release-seat-token');
     session.releaseView(mount.id);
@@ -241,11 +264,11 @@ describe('Harmony meeting share lease', () => {
     session.stopShare();
     expect(request).toHaveBeenCalledOnce();
     const [url, options] = request.mock.lastCall!;
-    expect(url).toBe(releaseURL);
+    expect(url).toBe(endpoint);
     expect(options.method).toBe('POST');
     expect(JSON.parse(options.extraData)).toEqual({ token: 'release-seat-token' });
     expect(session.isShareReleaseRunning()).toBe(true);
-    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'release-seat-token')).toBe(false);
+    expect(session.prepareShare('Share', 'Cancel', endpoint, 'release-seat-token')).toBe(false);
     await settle();
     expect(destroy).toHaveBeenCalledOnce();
     expect(session.isShareReleaseRunning()).toBe(false);
@@ -254,6 +277,108 @@ describe('Harmony meeting share lease', () => {
 });
 
 describe('Harmony meeting background lifecycle', () => {
+  it('activates one call AVSession before lock and keeps it through both audio handoffs', async () => {
+    const { session, nativeAudio, callSession, createCallSession } = connectedStage();
+    const { host, id } = session;
+    nativeAudio.enabled = true;
+    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
+    await settle();
+    expect(createCallSession).toHaveBeenCalledWith(expect.anything(), 'nuwax-meeting', 'voice_call');
+    expect(callSession.activate).toHaveBeenCalledOnce();
+    expect(callSession.setAVCallState).toHaveBeenLastCalledWith({ state: 2, muted: false });
+    expect(nativeAudio.prepareMicrophone).toHaveBeenCalledWith(id, expect.any(Function));
+    expect(nativeAudio.prepareMicrophone.mock.lastCall?.[1]()).toBe(true);
+
+    session.setAppForeground(false);
+    await settle();
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    await settle();
+    expect(nativeAudio.start).toHaveBeenCalledWith(id, 'wss://room.test', 'seat-token', true, expect.any(Function));
+    expect(callSession.destroy).not.toHaveBeenCalled();
+
+    session.setAppForeground(true);
+    await settle();
+    session.receive({ type: 'state', id, connection: 'connected', mic: false, micAllowed: true });
+    await settle();
+    expect(createCallSession).toHaveBeenCalledOnce();
+    expect(callSession.destroy).not.toHaveBeenCalled();
+    void session.disconnect();
+    await settle();
+    expect(callSession.destroy).toHaveBeenCalledOnce();
+    expect(nativeAudio.releaseMicrophone).toHaveBeenCalledWith(id);
+  });
+
+  it('keeps the same native room and active screen across both lifecycle transitions', async () => {
+    const { session, nativeAudio, request, timers } = connectedStage();
+    const { host, id } = session;
+    nativeAudio.enabled = true;
+    nativeAudio.screenAvailable.mockReturnValue(true);
+    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
+
+    const takeover = session.prepareNativeShareAudio();
+    await settle();
+    expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"handoff"');
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    expect(await takeover).toBe(true);
+    expect(nativeAudio.start).toHaveBeenCalledWith(id, 'wss://room.test', 'seat-token', true, expect.any(Function));
+    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'release-seat-token')).toBe(true);
+    timers.forEach(({ callback, delay }) => { if (delay === 150) callback(); });
+    expect(session.sharing).toBe(true);
+    host.controller.runJavaScript.mockClear();
+    nativeAudio.stop.mockClear();
+
+    session.setAppForeground(false);
+    session.setAppForeground(true);
+    await settle();
+    expect(session.sharing).toBe(true);
+    expect(nativeAudio.start).toHaveBeenCalledOnce();
+    expect(nativeAudio.stop).not.toHaveBeenCalled();
+    expect(host.controller.runJavaScript).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+
+    nativeAudio.prepareMicrophone.mockClear();
+    session.control('mic', false);
+    expect(nativeAudio.releaseMicrophone).toHaveBeenLastCalledWith(id);
+    session.control('mic', true);
+    expect(nativeAudio.prepareMicrophone).toHaveBeenCalledOnce();
+    expect(nativeAudio.prepareMicrophone).toHaveBeenCalledWith(id, expect.any(Function), true);
+    expect(nativeAudio.prepareMicrophone.mock.lastCall?.[1]()).toBe(true);
+    expect(nativeAudio.mute).toHaveBeenLastCalledWith(false);
+    expect(session.sharing).toBe(true);
+    expect(nativeAudio.stop).not.toHaveBeenCalled();
+
+    session.stopShare();
+    await settle();
+    expect(nativeAudio.nativeStopScreen).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledOnce();
+    expect(nativeAudio.stop).toHaveBeenCalledOnce();
+    expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"connect"');
+  });
+
+  it('releases an active ArkWeb screen share on an audio-only build before native handoff', async () => {
+    const { session, nativeAudio, request } = connectedStage();
+    const { host, id } = session;
+    nativeAudio.enabled = true;
+    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'release-seat-token')).toBe(true);
+    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true,
+      shareId: 1, sharing: true });
+    expect(session.sharing).toBe(true);
+
+    session.setAppForeground(false);
+    await settle();
+    expect(session.sharing).toBe(false);
+    expect(request).toHaveBeenCalledOnce();
+    expect(request.mock.lastCall?.[0]).toBe(releaseURL);
+    expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"handoff"');
+    expect(request.mock.invocationCallOrder[0]).toBeLessThan(host.controller.runJavaScript.mock.invocationCallOrder.at(-1));
+    expect(nativeAudio.start).not.toHaveBeenCalled();
+
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    await settle();
+    expect(nativeAudio.start).toHaveBeenCalledWith(id, 'wss://room.test', 'seat-token', true, expect.any(Function));
+    expect(session.isConnected()).toBe(true);
+  });
+
   it('hands the same meeting seat to native audio in background and restores ArkWeb in foreground', async () => {
     const { session, nativeAudio } = connectedStage();
     const host = session.host;
@@ -285,6 +410,32 @@ describe('Harmony meeting background lifecycle', () => {
     expect(commands.some((command: string) => command.includes('"type":"mic"') && command.includes('"on":true'))).toBe(true);
     expect(commands.some((command: string) => command.includes('"type":"camera"') && command.includes('"on":true'))).toBe(true);
   });
+
+  it.each([true, false])('respects foreground microphone publish permission (%s) after native capture fails',
+    async (micAllowed) => {
+      const { session, nativeAudio } = connectedStage();
+      const { host, id } = session;
+      nativeAudio.enabled = true;
+      nativeAudio.start.mockImplementation(async (generation, _url, _token, _mic, event) => {
+        event(generation, 'mic_failed');
+      });
+      session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
+      session.setAppForeground(false);
+      await settle();
+      host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+      await settle();
+      expect(session.mic).toBe(false);
+      expect(session.isConnected()).toBe(true);
+
+      session.setAppForeground(true);
+      await settle();
+      host.controller.runJavaScript.mockClear();
+      session.receive({ type: 'state', id, connection: 'connected', mic: false, micAllowed });
+      await settle();
+      const commands = host.controller.runJavaScript.mock.calls.map((call: string[]) => call[0]);
+      expect(commands.some((command: string) => command.includes('"type":"mic"') &&
+        command.includes('"on":true'))).toBe(micAllowed);
+    });
 
 });
 

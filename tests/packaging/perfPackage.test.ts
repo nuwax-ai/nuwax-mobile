@@ -191,7 +191,7 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CI_GITEA_BASE=
 `]);
 });
 
-it('keeps release packages and bases distinct and refuses a stale tag or duplicate attachment', () => {
+it('names release attachments after the artifact, encodes the upload name and refuses a stale tag or duplicate attachment', () => {
   execFileSync(/* @test-inputs scripts/packaging/release.py */ 'python3', ['-c', `
 import hashlib, json, sys, tempfile
 from pathlib import Path
@@ -200,18 +200,44 @@ sys.path.insert(0, 'scripts/packaging')
 import release
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
-    (root/'app.ipa').write_bytes(b'ipa')
-    r=dict(kind='release', platform='ios', signing='ios-development', artifact='app.ipa', bytes=3,
+    name = 'nuwax-v1.5.0+152-ios-release.ipa'
+    (root/name).write_bytes(b'ipa')
+    r=dict(kind='release', platform='ios', signing='ios-development', artifact=name, bytes=3,
            sha256=hashlib.sha256(b'ipa').hexdigest(), commit='app', tag='v1.5.0+152', run='9')
     (root/'build.json').write_text(json.dumps(r))
-    assert release.asset(r)[0]=='IPA.ipa' and release.asset(dict(r,kind='base'))[0]=='iOS-base.ipa'
-    assert release.asset(dict(r,kind='appstore'))[0]=='AppStore.ipa'
-    for target, files in [('wrong', []), ('app', [dict(name='IPA.ipa')])]:
+    assert release.asset(r)==(name,'IPA 直接下载') and release.asset(dict(r,kind='base'))==(name,'iOS 调试基座')
+    assert release.asset(dict(r,kind='appstore'))==(name,'App Store 分发签名包（非真机验包）')
+    for target, files in [('wrong', []), ('app', [dict(name=name)])]:
         with patch.object(release, 'api', side_effect=[dict(commit=dict(sha=target)),dict(id=1,assets=files)]) as api:
             try: release.publish(root)
             except ValueError: pass
             else: raise AssertionError('expected rejection')
             assert all(call.args[0]=='GET' for call in api.call_args_list)
+    calls = []
+    def api(method, path, data=None, content_type='application/json'):
+        calls.append((method, path, data))
+        if path == '/tags/v1.5.0%2B152': return dict(commit=dict(sha='app'))
+        if path == '/releases/tags/v1.5.0%2B152': return None
+        if path == '/releases': return dict(id=1, assets=[])
+        if method == 'POST': return dict(id=5, name=name, size=3)
+        if method == 'GET': return dict(assets=[dict(id=5, size=3)], body='移动端验包 · v1.5.0+152',
+                                        html_url='http://gitea/ci/nuwax-mobile/releases/tag/v1.5.0+152')
+        return None
+    url = 'http://gitea/ci/nuwax-mobile/releases/tag/v1.5.0+152'
+    assert release.site_url({'html_url': url}) == 'http://gitea/ci/nuwax-mobile'
+    with patch.dict(release.os.environ, NUWAX_GITEA_PUBLIC_URL='http://192.168.1.24:3301/'):
+        assert release.site_url({'html_url': url}) == 'http://192.168.1.24:3301/ci/nuwax-mobile'
+        for bad in ['ftp://gitea', 'http://user:pw@gitea', 'http://gitea/?x=1', 'http://gitea/#x']:
+            with patch.dict(release.os.environ, NUWAX_GITEA_PUBLIC_URL=bad):
+                try: release.site_url({'html_url': url})
+                except ValueError: pass
+                else: raise AssertionError('expected rejection')
+    with patch.object(release, 'api', api), patch.dict(release.os.environ, NUWAX_GITEA_PUBLIC_URL='http://192.168.1.24:3301'):
+        release.publish(root)
+    assert ('POST', '/releases/1/assets?name=nuwax-v1.5.0%2B152-ios-release.ipa') in [(m, p) for m, p, _ in calls]
+    body = [d for m, _, d in calls if m == 'PATCH'][0]['body']
+    assert '](http://192.168.1.24:3301/ci/nuwax-mobile/releases/download/v1.5.0+152/' + name + ')' in body
+    assert '[构建记录 #9](http://192.168.1.24:3301/ci/nuwax-mobile/actions/runs/9)' in body
 `]);
 });
 
@@ -251,14 +277,14 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, NUWAX_CI_HOME=
     folder = Path(tmp)/'artifacts'/tag/f'nuwax-{tag}-harmony-release'
     folder.mkdir(parents=True)
     record = dict(req, artifact=folder.name+'.hap', commit='old', sha256=hm.digest(b'hap'), bytes=3)
-    assert release.asset(record)[0] == 'Harmony.hap'
+    assert release.asset(record) == (folder.name+'.hap', '鸿蒙指定设备发布 HAP（仅下载归档）')
     (folder/'build.json').write_text(json.dumps(record))
     hap = folder/record['artifact']
     hap.write_bytes(b'hap')
     current = Path(tmp)/'distribution/current.json'
     def api(method, path):
         if path.startswith('/tags/'): return dict(commit=dict(sha='old'))
-        return dict(draft=False, assets=[dict(name='Harmony.hap', size=3)])
+        return dict(draft=False, assets=[dict(name=folder.name+'.hap', size=3)])
     with patch.object(release, 'api', api), patch.object(release, 'download_digest', return_value=record['sha256']) as download, patch.object(hm, 'verify', return_value={}) as verify:
         hm.select_version(req)
         old = current.read_bytes()

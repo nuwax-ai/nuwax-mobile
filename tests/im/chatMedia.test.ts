@@ -9,7 +9,7 @@ import { loadUtsClass } from "./runtimeHarness";
 function mediaScope(scope: Record<string, unknown>) {
   return {
     getImSessionStamp: () => "session", getApiBaseUrl: () => "", localMediaResourceKey, CHAT_THUMBNAIL_VARIANT: "chat-thumb-v1-448",
-    peekLocalChatImage: () => "", peekLocalChatPreview: () => "", lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
+    peekLocalChatAvatar: () => "", peekLocalChatImage: () => "", peekLocalChatPreview: () => "", lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     resolveCachedDisplayImageUrl: async () => "",
     isBundledStaticPath: (url: string) => url.startsWith("/static/"),
@@ -1012,6 +1012,7 @@ it("restores a cached Harmony attachment after a miss and reuses it for a single
   const hit = Object.assign(new ImMsgAtt(), { url: original });
   const row = Object.assign(new ImMsgRow(), { imageAtts: [miss, hit] });
   const media = new Media(view);
+  vi.spyOn(media, "avatarRawOfRow").mockReturnValue("");
   media.restoreCachedChatWindowRow(row);
   expect([miss.thumbnailUrl, hit.thumbnailUrl]).toEqual(["", source]);
   expect(hit.url).toBe(original);
@@ -1155,7 +1156,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("行高估算前只补缺失�
   expect(lookup).toHaveBeenCalledTimes(2);
 });
 
-it("Android 滚动保护期间直接绑定已缓存头像，文件失效后停稳只修复一次", async () => {
+it.each(["APP-ANDROID", "APP-IOS"])("%s 滚动保护期间直接绑定已缓存头像，文件失效后停稳只修复一次", async platform => {
   const ref = <T>(value: T) => ({ value });
   const raw = "/api/user/avatar/1/user";
   const row = Object.assign(new ImMsgRow(), { msgId: "a", senderAvatar: raw });
@@ -1167,7 +1168,7 @@ it("Android 滚动保护期间直接绑定已缓存头像，文件失效后停�
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, peekLocalChatAvatar: peek, invalidateLocalMediaFile: invalidate,
     resolveDisplayImageUrl: load,
-  }, "APP-ANDROID");
+  }, platform);
   const timeline = { chatScrolling: ref(true), chatRenderProtected: ref(true), historyDiagnostics: { listInstance: "test" },
     chatRowIndices: new Map([["a", 0], ["b", 1]]), messages: ref([row, duplicate]) };
   const media = new Media({ timeline, session: { convId: ref("room"), isChatCurrent: () => true, isChatActive: () => true } });
@@ -1277,4 +1278,152 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("冷却中的头像不发起�
   expect(avatar.begin(raw)).toBe(false);
   expect(avatar.display(raw)).toBe("");
   expect(avatar.begin("/api/user/avatar/1/new")).toBe(true);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("单聊预取和群成员首帧先用本人已缓存的头像，不等待异步回填 %s", platform => {
+  const ref = <T>(value: T) => ({ value });
+  const urls = ["/api/f/s3/flower.svg", "/api/user/avatar/2/rabbit"];
+  const paths = new Map([[urls[0] + "?w=192", "/cache/flower"], [urls[1], "/cache/rabbit"]]);
+  const peek = vi.fn((url: string) => paths.get(url) ?? "");
+  const load = vi.fn(async () => "/remote");
+  const scope = {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    ChatThumbnailCache, createImWorkSampler: () => () => {}, peekLocalChatAvatar: peek, resolveDisplayImageUrl: load,
+    isRemoteSvgUrl: (url: string) => url.includes(".svg"),
+  };
+  const Media = loadChatMedia(scope, platform);
+  const session = { convId: ref("room"), isChatCurrent: () => true, isChatActive: () => true,
+    isGroupLike: ref(true), peerAvatar: ref("/group") };
+  const timeline = { chatScrolling: ref(false), chatRenderProtected: ref(false), historyDiagnostics: {listInstance: "test"} };
+  const media = new Media({timeline, session, presentation: {isMine: () => false}});
+  const rows = [...urls, urls[0], ""].map((senderAvatar, i) => Object.assign(new ImMsgRow(), { msgId: String(i), senderAvatar }));
+  media.avatars.failures.fail(urls[1]);
+  expect(media.avatars.blocked(urls[1])).toBe(true);
+  media.resolveChatAvatarUrl(urls[0]);
+  for (const row of rows) media.restoreCachedChatWindowRow(row);
+  expect(media.avatarFailedOf(rows[1])).toBe(false);
+  expect(rows.map(row => media.avatarSrcOf(row))).toEqual(["/cache/flower", "/cache/rabbit", "/cache/flower", ""]);
+  expect(peek).toHaveBeenCalledTimes(2);
+  expect(load).not.toHaveBeenCalled();
+  if (platform === "APP-HARMONY") expect(media.chatThumbnailCacheSize()).toBe(2);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 停稳后交替预取两侧图片，跳过本地命中并遵守内存保护", async platform => {
+  const ref = <T>(value: T) => ({ value });
+  const Media = loadChatMedia({
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
+    peekLocalChatImage: (url: string) => url.includes("/8.jpg") ? "/cached" : "",
+  }, platform);
+  const rows = Array.from({ length: 36 }, (_, i) => Object.assign(new ImMsgRow(), { imageUrl: "/api/f/s3/" + i + ".jpg" }));
+  const timeline = {
+    historyDiagnostics: { listInstance: "test" }, chatScrolling: ref(false), chatRenderProtected: ref(true),
+    messages: ref(rows), chatRenderWindow: ref({ start: 10, end: 15 }),
+  };
+  const media = new Media({ session: { isChatActive: () => true, convId: ref("c") }, timeline });
+  const fetch = vi.spyOn(media, "resolveChatImage").mockResolvedValue("");
+  media.prefetchChatPictures();
+  expect(fetch).not.toHaveBeenCalled();
+  timeline.chatRenderProtected.value = false;
+  media.prefetchChatPictures();
+  media.prefetchChatPictures();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await flushPromises();
+  const urls = fetch.mock.calls.map(call => call[0]);
+  expect(urls.slice(0, 3)).toEqual([9, 15, 16].map(i => "/api/f/s3/" + i + ".jpg?w=448"));
+  expect(urls).not.toContain("/api/f/s3/8.jpg?w=448");
+  expect(urls).toHaveLength(11); // 两侧共 12 行，1 行已缓存
+  expect(urls).not.toContain("/api/f/s3/21.jpg?w=448");
+  expect(new Set(urls).size).toBe(urls.length);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 贴底进入九图消息优先恢复末三张，历史重挂恢复全组", platform => {
+  const ref = <T>(value: T) => ({ value });
+  const Media = loadChatMedia({
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatThumbnailCache,
+    ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    peekLocalChatImage: (url: string) => "/nuwax-media/" + url.split("/").pop(),
+  }, platform);
+  let first = true;
+  const media = new Media({
+    session: { convId: ref("chat"), isChatCurrent: () => true },
+    timeline: { enteringLatest: () => first, historyDiagnostics: {listInstance:"test"},
+      chatRenderProtected: ref(false), chatScrolling: ref(false) },
+  });
+  vi.spyOn(media, "avatarRawOfRow").mockReturnValue("");
+  const atts = Array.from({length: 9}, (_, i) => Object.assign(new ImMsgAtt(), { url: "/api/f/s3/b/" + i + ".jpg" }));
+  const row = Object.assign(new ImMsgRow(), {msgId:"gallery", imageAtts:atts});
+  const bound = () => atts.map(a => (a.thumbnailUrl || a.url).startsWith("/nuwax-media/"));
+  media.restoreCachedChatWindowRow(row, {start:0, end:1});
+  expect(bound()).toEqual([false, false, false, false, false, false, true, true, true]);
+  first = false;
+  media.restoreCachedChatWindowRow(row, {start:0, end:1});
+  expect(bound().every(Boolean)).toBe(true);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 向历史方向多预取，边界不重复，停稳才读本地尺寸且不覆盖已有尺寸", platform => {
+  const ref = <T>(value: T) => ({ value });
+  const probe = vi.fn();
+  const save = vi.fn();
+  const Media = loadChatMedia({
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
+    uni: { getImageInfo: probe }, peekLocalChatImage: (url: string) => "/files/nuwax-media/" + url.split("/").pop(),
+    peekLocalChatImageSize: () => null, rememberLocalChatImageSize: save,
+  }, platform);
+  const rows = Array.from({ length: 22 }, (_, i) => Object.assign(new ImMsgRow(), { msgId: String(i) }));
+  rows[8].imageUrl = "/api/f/s3/8.jpg";
+  rows[9].imageAtts = [Object.assign(new ImMsgAtt(), { url: "/api/f/s3/9.jpg" })];
+  rows[7].imageUrl = "/api/f/s3/7.jpg"; rows[7].imageNaturalWidth = 80; rows[7].imageNaturalHeight = 60;
+  const range = { start: 10, end: 12 };
+  const timeline = {
+    historyDiagnostics: { listInstance: "test" }, chatScrolling: ref(true), chatRenderProtected: ref(false),
+    messages: ref(rows), chatRenderWindow: ref(range), mediaDirection: -1,
+    chatRowIndices: new Map(rows.map((r, i) => [r.msgId, i])), refreshOffscreenMediaHeight: vi.fn(),
+  };
+  const media = new Media({ session: { isChatActive: () => true, isChatCurrent: () => true, convId: ref("c") }, timeline });
+  for (const direction of [1, -1]) {
+    timeline.mediaDirection = direction;
+    const order = Array.from({ length: 20 }, (_, i) => media.adjacentMediaIndex(range, 22, i));
+    expect(order.slice(0, 3)).toEqual(direction === -1 ? [9, 8, 12] : [12, 13, 9]);
+    expect(new Set(order)).toEqual(new Set(rows.map((_r, i) => i).filter(i => i < 10 || i >= 12)));
+  }
+  media.measureAdjacentPicture();
+  expect(probe).not.toHaveBeenCalled();
+  timeline.chatScrolling.value = false;
+  media.measureAdjacentPicture();
+  const first = probe.mock.calls[0][0];
+  expect(first.src).toContain("/nuwax-media/9.jpg");
+  first.success({ width: 180, height: 420 }); first.complete();
+  expect(rows[9].imageAtts[0]).toMatchObject({ width: 180, height: 420 });
+  expect(save).toHaveBeenCalledOnce();
+  const second = probe.mock.calls[1][0];
+  const previous = rows[8];
+  rows[8] = new ImMsgRow();
+  second.success({ width: 100, height: 100 }); second.complete();
+  expect(previous.imageNaturalHeight).toBe(0);
+  expect(rows[8].imageNaturalWidth).toBe(0);
+  expect(probe).toHaveBeenCalledTimes(2);
+  expect(timeline.refreshOffscreenMediaHeight).toHaveBeenCalledOnce();
+});
+
+it('iOS 等待首屏贴底时先复用本地图，展示后才启动预取，用户滚动时不再等待', () => {
+  const ref = <T>(value: T) => ({ value });
+  const Media = loadChatMedia({
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
+  }, 'APP-IOS');
+  const timeline = {
+    historyDiagnostics: { listInstance: 'chat' }, entryFollowLatest: true, entryMediaPending: false,
+    chatScrolling: ref(true), listSettled: ref(false), chatRenderWindow: ref({ start: 15, end: 20 }),
+    enteringLatest: () => true,
+  };
+  const media = new Media({ timeline, gestures: { pullEntryDialog: false }, session: { isChatActive: () => true } });
+  media.prefetchChatPictures = vi.fn();
+  media.refreshChatWindowMedia();
+  expect(timeline.entryMediaPending).toBe(true);
+  expect(media.prefetchChatPictures).not.toHaveBeenCalled();
+  timeline.listSettled.value = true;
+  media.refreshChatWindowMedia();
+  expect(media.prefetchChatPictures).toHaveBeenCalledWith(true);
 });

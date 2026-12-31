@@ -1,12 +1,18 @@
 <template>
   <!--
     用户个人资料页（微信式）：聊天页点左右两列头像进入；智能体共用本页（subject=agent）。
-    - 内容：大头像 + 姓名 + 用户名（人）/ 简介（智能体；查不到则该行不渲染）
+    - 顶部资料区参考微信：头像在左，右侧依次展示备注名称（标题行）/昵称/用户名（人）
+      或简介（智能体；查不到则该行不渲染）；「昵称」行只在设置了备注、标题行显示备注名
+      时补出（否则标题行本身就是昵称，不重复）
     - 修改备注行：仅互为联系人（status=1）出（用户/智能体同等），点击弹消息页同款
       底部弹窗，留空保存=清除
-    - 投诉下方展示发消息和通话入口；加为联系人等操作保留在页底
+    - 发消息 / 发起群聊 / 通话合并为一个普通整行分组（无图标，右箭头同「我的」页）；
+      本人资料也出「发消息」（自环会话），不出通话与发起群聊
+    - 会话设置合并分组：消息免打扰 / 置顶聊天（双开关同组，中间分割线）
+    - 头像支持点击全屏预览
+    - 加为联系人等操作保留在页底
     - 已是联系人（status=1）不出加为联系人；对方申请待我确认（status=2）出「同意」；
-      我已申请待对方同意（status=3）只出灰字提示；本人资料仅展示无按钮
+      我已申请待对方同意（status=3）只出灰字提示
     - 无按 userId 直取资料的接口：入参带聊天页已知姓名/头像先出首帧，通讯录命中补全
       status/姓名；用户名/简介缺则按姓名搜索回落（人：searchContacts；智能体：
       searchAgents——均 QR 扫码流同款客户端按 id 对齐）
@@ -21,108 +27,170 @@
         <back-chevron :size="20" color="#141416" />
       </view>
       <view class="ui-header__title-wrap">
-        <text class="ui-header__title">{{
-          isAgent ? t("Mobile.Message.buddyTabAgent") : t("Mobile.Mine.personalInfo")
-        }}</text>
+        <text class="ui-header__title">{{ headerTitle }}</text>
       </view>
-      <view class="ui-header__btn ui-header__btn--ghost" />
+      <!-- 四种个人助理/Bot 角色且在当前用户「我的 Bot」列表里：右上角出设置入口 -->
+      <view
+        v-if="showRoleSettings"
+        class="ui-header__btn"
+        hover-class="ui-header__btn--active"
+        @click="handleRoleSettings"
+      >
+        <svg-icon name="icon-settings" size="20" unit="px" color="#141416" />
+      </view>
+      <view v-else class="ui-header__btn ui-header__btn--ghost" />
     </view>
 
     <scroll-view class="ui-body" direction="vertical" :show-scrollbar="false">
-      <view v-if="loading" class="ui-state">
-        <text class="ui-state__text">{{ t("Mobile.Common.loading") }}</text>
-      </view>
-      <view v-else-if="loadFailed" class="ui-state" @click="resolveData">
+      <!-- 首帧：缓存可完整预填（本人信息/通讯录/会话态）直接出真实内容；否则出骨架，
+           数据一次到位再替换，避免各行跟接口分批冒出导致页面闪动 -->
+      <view v-if="loadFailed" class="ui-state" @click="resolveData">
         <text class="ui-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
       </view>
-      <view v-else class="ui-card">
-        <!-- 整数 px + 半径取半 + overflow 放容器：App <image> 自身 border-radius 对
-             解析后的 temp/SVG 渲染路径不生效会方形透出（im-add-buddy 头像同款兜底） -->
-        <view class="ui-ava-box">
-          <image
-            v-if="avatarDisplay.length > 0 && avatarFailed != true"
-            class="ui-ava"
-            :src="avatarDisplay"
-            mode="aspectFill"
-            @error="handleAvatarError"
-          />
-          <view v-else class="ui-ava" :style="{ backgroundImage: avatarGradient(displayName) }">
-            <text class="ui-ava-letter">{{ avatarLetter(displayName) }}</text>
+      <view v-else-if="skeleton" class="ui-list ui-list--skeleton">
+        <view class="ui-section ui-section--profile">
+          <view class="sk sk-avatar" />
+          <view class="ui-profile">
+            <view class="sk sk-line sk-name" />
+            <view class="sk sk-line sk-username" />
           </view>
         </view>
-        <text class="ui-name text-ellipsis">{{ displayName.length > 0 ? displayName : userName }}</text>
-        <text v-if="isAgent != true && userName.length > 0" class="ui-username text-ellipsis">
-          {{ t("Mobile.Profile.userName") }}：{{ userName }}
-        </text>
-        <text v-if="isAgent && description.length > 0" class="ui-username ui-username--desc text-ellipsis-2">
-          {{ description }}
-        </text>
-      </view>
-      <!-- 修改备注入口行：仅互为联系人(status=1)展示——备注是联系人域功能（接口挂在
-           /contacts/{userId}/remark，非联系人 data=false），用户/智能体联系人都适用
-           （智联录长按两类行操作集里也都有修改备注）；本人/申请流转中(2/3)/非联系人不出 -->
-      <view
-        v-if="showRemarkRow"
-        class="ui-remark"
-        hover-class="ui-remark--active"
-        @click="handleRemarkTap"
-      >
-        <text class="ui-remark__label">{{ t("Mobile.Message.editRemark") }}</text>
-        <text class="ui-remark__value text-ellipsis">{{ remark }}</text>
-        <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#c0bec8" />
-      </view>
-      <!-- 会话工具：搜索聊天记录 / 标签管理（原会话详情浮窗底部入口迁入本页；
-           仅从聊天页进入、带 fromConvId 时可用） -->
-      <view v-if="hasConvContext" class="ui-entry-card">
-        <view class="ui-entry-row ui-entry-row--first" hover-class="ui-remark--active" @click="openChatSearch">
-          <text class="ui-remark__label">{{ t("Mobile.Message.searchChatHistory") }}</text>
-          <view class="ui-remark__space" />
-          <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#c0bec8" />
+        <view class="ui-section">
+          <view class="ui-row">
+            <view class="sk sk-line sk-row-label" />
+            <view class="ui-row__space" />
+            <view class="sk sk-line sk-row-value" />
+          </view>
+          <view class="ui-divider" />
+          <view class="ui-row">
+            <view class="sk sk-line sk-row-label" />
+            <view class="ui-row__space" />
+            <view class="sk sk-line sk-row-value" />
+          </view>
         </view>
-        <view class="ui-entry-divider" />
-        <view class="ui-entry-row ui-entry-row--last" hover-class="ui-remark--active" @click="openChatTabsManager">
-          <text class="ui-remark__label">{{ t("Mobile.Message.chatTabTitle") }}</text>
-          <view class="ui-remark__space" />
-          <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#c0bec8" />
+        <view class="ui-section">
+          <view class="ui-row">
+            <view class="sk sk-line sk-row-label" />
+          </view>
+          <view class="ui-divider" />
+          <view class="ui-row">
+            <view class="sk sk-line sk-row-label" />
+          </view>
+        </view>
+        <view class="ui-section">
+          <view class="ui-row">
+            <view class="sk sk-line sk-row-label" />
+          </view>
         </view>
       </view>
-      <!-- 投诉入口行：非本人资料均出（陌生人/申请流转中也可投诉）；与修改备注行的
-           status=1 条件相互独立，谁满足谁渲染 -->
-      <view
-        v-if="showComplaintRow"
-        class="ui-remark"
-        hover-class="ui-remark--active"
-        @click="handleComplaintTap"
-      >
-        <text class="ui-remark__label">{{ t("Mobile.Message.complaintEntry") }}</text>
-        <view class="ui-remark__space" />
-        <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#c0bec8" />
+      <view v-else class="ui-list">
+        <!-- 个人资料区：圆形头像（可点击预览）+ 名称/用户名（简介），通栏白底 -->
+        <view class="ui-section ui-section--profile">
+          <view @click="handleAvatarPreview">
+            <im-cached-avatar :owner-key="userId" :source="avatarRaw" :name="displayName" :size="60" />
+          </view>
+          <view class="ui-profile">
+            <text class="ui-name text-ellipsis">{{ displayName.length > 0 ? displayName : userName }}</text>
+            <text v-if="showNickNameLine" class="ui-username text-ellipsis">
+              {{ t("Mobile.Profile.nickName") }}：{{ nickName }}
+            </text>
+            <text v-if="isAgent != true && userName.length > 0" class="ui-username text-ellipsis">
+              {{ t("Mobile.Profile.userName") }}：{{ userName }}
+            </text>
+            <text v-if="isAgent && description.length > 0" class="ui-username ui-username--desc text-ellipsis-2">
+              {{ description }}
+            </text>
+          </view>
+        </view>
+
+        <!-- 修改备注入口：仅互为联系人(status=1)展示 -->
+        <view v-if="showRemarkRow" class="ui-section">
+          <view class="ui-row" hover-class="ui-row--active" @click="handleRemarkTap">
+            <text class="ui-row__label">{{ t("Mobile.Message.editRemark") }}</text>
+            <text class="ui-row__value text-ellipsis">{{ remark }}</text>
+            <text class="ui-row__arrow">›</text>
+          </view>
+        </view>
+
+        <!-- 会话工具：搜索聊天记录 / 标签管理（仅从聊天页进入、带 fromConvId 时可用） -->
+        <view v-if="hasConvContext" class="ui-section">
+          <view class="ui-row" hover-class="ui-row--active" @click="openChatSearch">
+            <text class="ui-row__label">{{ t("Mobile.Message.searchChatHistory") }}</text>
+            <view class="ui-row__space" />
+            <text class="ui-row__arrow">›</text>
+          </view>
+          <view class="ui-divider" />
+          <view class="ui-row" hover-class="ui-row--active" @click="openChatTabsManager">
+            <text class="ui-row__label">{{ t("Mobile.Message.chatTabTitle") }}</text>
+            <view class="ui-row__space" />
+            <text class="ui-row__arrow">›</text>
+          </view>
+        </view>
+
+        <!-- 会话设置合并分组：消息免打扰 / 置顶聊天 -->
+        <view v-if="showConvSettingsRow" class="ui-section">
+          <view class="ui-row">
+            <text class="ui-row__label">{{ t("Mobile.Message.msgDndLabel") }}</text>
+            <view class="ui-row__space" />
+            <switch class="ui-switch" :checked="dndFlag" :color="NUWAX_SELECTION_COLOR" @change="handleDndChange" />
+          </view>
+          <view class="ui-divider" />
+          <view class="ui-row">
+            <text class="ui-row__label">{{ t("Mobile.Message.pinChatLabel") }}</text>
+            <view class="ui-row__space" />
+            <switch class="ui-switch" :checked="topFlag" :color="NUWAX_SELECTION_COLOR" @change="handleTopChange" />
+          </view>
+        </view>
+
+        <!-- 动作合并分组：发消息 / 发起群聊 / 语音通话或音视频通话 -->
+        <view v-if="showMessageRow || showCreateGroupRow" class="ui-section">
+          <!-- 发消息：本人资料也出，走自环会话 -->
+          <view
+            v-if="showMessageRow"
+            class="ui-row"
+            :class="{ 'ui-btn--disabled': busy }"
+            hover-class="ui-row--active"
+            @click="handleSendMsg"
+          >
+            <text class="ui-row__label">{{ t("Mobile.Message.sendMessage") }}</text>
+            <view class="ui-row__space" />
+            <text class="ui-row__arrow">›</text>
+          </view>
+          <view v-if="showMessageRow && showCreateGroupRow" class="ui-divider" />
+          <!-- 发起群聊：非本人资料展示 -->
+          <view v-if="showCreateGroupRow" class="ui-row" hover-class="ui-row--active" @click="handleCreateGroupTap">
+            <text class="ui-row__label">{{ t("Mobile.Message.startGroupChat") }}</text>
+            <view class="ui-row__space" />
+            <text class="ui-row__arrow">›</text>
+          </view>
+          <!-- #ifdef APP -->
+          <view v-if="showCreateGroupRow && showCallRow" class="ui-divider" />
+          <!-- 语音通话 / 音视频通话 -->
+          <view
+            v-if="showCallRow"
+            class="ui-row"
+            :class="{ 'ui-btn--disabled': busy }"
+            hover-class="ui-row--active"
+            @click="handleCallTap"
+          >
+            <text class="ui-row__label">{{ t(callLabelKey) }}</text>
+            <view class="ui-row__space" />
+            <text class="ui-row__arrow">›</text>
+          </view>
+          <!-- #endif -->
+        </view>
+
+        <!-- 投诉入口：非本人资料均出（页面最底部，动作分组之后） -->
+        <view v-if="showComplaintRow" class="ui-section">
+          <view class="ui-row" hover-class="ui-row--active" @click="handleComplaintTap">
+            <text class="ui-row__label">{{ t("Mobile.Message.complaintEntry") }}</text>
+            <view class="ui-row__space" />
+            <text class="ui-row__arrow">›</text>
+          </view>
+        </view>
+
+        <view class="ui-tail" />
       </view>
-      <view
-        v-if="showMessageRow"
-        class="ui-remark"
-        :class="{ 'ui-btn--disabled': busy }"
-        hover-class="ui-remark--active"
-        @click="handleSendMsg"
-      >
-        <text class="ui-remark__label">{{ t("Mobile.Message.sendMessage") }}</text>
-        <view class="ui-remark__space" />
-        <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#c0bec8" />
-      </view>
-      <!-- #ifdef APP -->
-      <view
-        v-if="showCallRow"
-        class="ui-remark"
-        :class="{ 'ui-btn--disabled': busy }"
-        hover-class="ui-remark--active"
-        @click="handleCallTap"
-      >
-        <text class="ui-remark__label">{{ t(callLabelKey) }}</text>
-        <view class="ui-remark__space" />
-        <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#c0bec8" />
-      </view>
-      <!-- #endif -->
-      <view class="ui-tail" />
     </scroll-view>
 
     <!-- 修改备注底部弹窗（消息页同款组件：自带 PUT /contacts/{userId}/remark 提交，
@@ -141,13 +209,13 @@
       @afterleave="finishCallSelection"
     >
       <view class="ui-call-sheet">
-        <view class="ui-call-sheet__row" hover-class="ui-remark--active" @click="selectVideoCall">
+        <view class="ui-call-sheet__row" hover-class="ui-row--active" @click="selectVideoCall">
           <text class="ui-call-sheet__label">{{ t("Mobile.Chat.videoCall") }}</text>
         </view>
-        <view class="ui-call-sheet__row" hover-class="ui-remark--active" @click="selectVoiceCall">
+        <view class="ui-call-sheet__row" hover-class="ui-row--active" @click="selectVoiceCall">
           <text class="ui-call-sheet__label">{{ t("Mobile.Chat.voiceCall") }}</text>
         </view>
-        <view class="ui-call-sheet__row ui-call-sheet__cancel" hover-class="ui-remark--active" @click="closeCallSheet">
+        <view class="ui-call-sheet__row ui-call-sheet__cancel" hover-class="ui-row--active" @click="closeCallSheet">
           <text class="ui-call-sheet__label">{{ t("Mobile.Common.cancel") }}</text>
         </view>
         <view :style="callSheetSafeBottomStyle" />
@@ -179,12 +247,20 @@
       </view>
     </view>
   </view>
+  <im-notice-bar />
+  <meeting-invite-banner />
+  <!-- #ifdef APP-HARMONY -->
+  <meeting-active-banner />
+  <!-- #endif -->
 </template>
 
 <script setup lang="uts">
-  import { defaultAvatarInitial, defaultAvatarToneFill } from "@/utils/im/defaultAvatar.uts";
+  import ImCachedAvatar from "@/components/im-cached-avatar/im-cached-avatar.uvue";
+  import { NUWAX_SELECTION_COLOR } from "@/constants/ui-colors.uts";
   import { switchMainTab } from "@/utils/mainTabNavigation";
   import { jumpComplaintPage } from "@/utils/commonBusiness";
+  import { previewImageCompat } from "@/utils/appWebViewImagePreview";
+  import { resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
 
   import { computed, ref, type ComponentPublicInstance } from "vue";
   import { onLoad } from "@dcloudio/uni-app";
@@ -197,18 +273,23 @@
   import { isTenantFeatureEnabled } from "@/utils/tenantFeatures";
   // #endif
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
-  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { apiUserInfo } from "@/servers/account";
-  import { getCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { apiPersonalAgentList } from "@/servers/personalAgent";
+  import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
   import { setCachedContactRemarks } from "@/utils/im/contactRemarkCache";
-  import { saveImContactsCache } from "@/utils/im/imListCache";
+  import { readImConvCache, readCachedContactItem, saveImContactsCache } from "@/utils/im/imListCache";
+  import { readCloudAssistantInfo } from "@/utils/im/cloudAssistant";
   import { refreshImUnreadBadge } from "@/utils/imUnreadBadge";
   import {
     apiImAddContact,
     apiImContactAccept,
     apiImContacts,
+    apiImConversations,
+    apiImConvDetail,
+    apiImConvSetDnd,
+    apiImConvSetTop,
     apiImCreateP2pConversation,
     apiImSearchAgents,
     apiImSearchContacts,
@@ -259,28 +340,56 @@
     }
   }
 
+  /** 四种个人助理/Bot 角色标签 → 标题文案 i18n key；其余（含 ChatBot/TaskAgent/空串）返回空串。 */
+  function roleTitleKey(tag: string): string {
+    if (tag == "CloudAssistant") return "Mobile.Message.tagCloudAssistant";
+    if (tag == "LocalAssistant") return "Mobile.Message.tagLocalAssistant";
+    if (tag == "CloudBot") return "Mobile.Message.tagCloudBot";
+    if (tag == "LocalBot") return "Mobile.Message.tagLocalBot";
+    return "";
+  }
+
   // ===== 入参（首帧数据源） =====
   let userId = "";
   let fromConvId = "";
+  /** 入口带来的对端身份标签（聊天页 session.peerTag）：首帧即可定角色标题。 */
+  let peerTagParam = "";
+  /** 会话侧解析出的平台智能体 ID（peerAgentId）：设置入口据此定位「我的 Bot」对应行。 */
+  let resolvedAgentId = 0;
   let nameParam = "";
   let avatarParam = "";
 
   // ===== 展示态 =====
   const loading = ref<boolean>(true);
+  /** 首帧缓存未命中（无法同步完整预填）时先出骨架，等接口一次到位再渲染真实内容 */
+  const skeleton = ref<boolean>(false);
   const loadFailed = ref<boolean>(false);
   const busy = ref<boolean>(false);
   const displayName = ref<string>("");
   const userName = ref<string>("");
+  /** 平台昵称（与展示名分开存：设了备注时右侧要补一行「昵称：xxx」，微信式三行） */
+  const nickName = ref<string>("");
   /** 原始头像地址（页间传递/建会话带参取它，勿用解析出的 blob 地址） */
   const avatarRaw = ref<string>("");
-  const avatarDisplay = ref<string>("");
-  const avatarFailed = ref<boolean>(false);
   /** 本人资料：仅展示，无操作按钮 */
   const isSelf = ref<boolean>(false);
   /** 智能体资料形态：简介行替代用户名、搜索回落走 contactSearchAgents、发消息不
    *  gating（加联系人即时生效，im-add-buddy 智能体 tab 同口径）。入参 subject=agent
    *  先定形态，通讯录命中 subjectType!=1 也会置位（双信号取或）。 */
   const isAgent = ref<boolean>(false);
+  /** 对端身份标签（入口 peerTag / 通讯录 tag）：四种个人助理/Bot 角色据此显示各自名称与设置入口 */
+  const identityTag = ref<string>("");
+  /** 记录四角色标签：命中时同步算作智能体形态（简介行 / 通话文案 / 发消息门控与智能体一致）。 */
+  function applyRoleTag(tag: string): void {
+    if (roleTitleKey(tag).length == 0) {
+      return;
+    }
+    identityTag.value = tag;
+    isAgent.value = true;
+  }
+  /** 当前角色是否在「我的 Bot」列表（智联录「我的 Bot」，数据源 /api/personal/agent/list）里：
+   *  命中才展示右上角设置入口；未命中/查询失败一律不出。 */
+  const roleInMyBots = ref<boolean>(false);
   /** 智能体简介（AgentSearchItem.description；人无此概念，仅智能体形态渲染） */
   const description = ref<string>("");
   /** 联系人关系：""=非联系人（通讯录没查到） 1=互为联系人 2=对方申请待我确认 3=我已申请待对方同意 */
@@ -295,6 +404,12 @@
   const contactsTruncated = ref<boolean>(false);
   /** 是否带会话上下文进入（fromConvId 非空）：决定搜索聊天记录 / 标签管理入口是否展示 */
   const hasConvContext = ref<boolean>(false);
+  /** 与对方的单聊会话 ID（找不到时为空：首次切换会话设置时才懒建） */
+  const peerConvId = ref<string>("");
+  /** 会话设置（免打扰 / 置顶）当前状态 */
+  const dndFlag = ref<boolean>(false);
+  const topFlag = ref<boolean>(false);
+  let convStateToken = 0;
 
   /**
    * 底部安全距离：App 端样式表 env(safe-area-inset-bottom) 不可靠，内联把底部
@@ -314,35 +429,6 @@
     return style;
   });
 
-  function avatarLetter(name: string): string {
-    // 与 PC 对齐：显示名首码点、原样（不转大写），空名 `?`（utils/im/defaultAvatar.uts）
-    return defaultAvatarInitial(name);
-  }
-
-  function avatarGradient(name: string): string {
-    // 与 PC 对齐：8 色确定性哈希（同一色首尾渐变 = 纯色，沿用 backgroundImage 绑定）
-    return defaultAvatarToneFill(name);
-  }
-
-  function handleAvatarError(): void {
-    avatarFailed.value = true;
-  }
-
-  /** 头像展示地址解析（受保护/SVG）：同步缓存直取首帧 + 异步解析写回复位失败态。 */
-  function resolveAvatar(): void {
-    const raw = avatarRaw.value;
-    avatarDisplay.value = imAvatarDisplayUrl(raw, 160);
-    if (raw.length == 0) {
-      return;
-    }
-    resolveImAvatarDisplay(raw, 160).then((resolved: string): void => {
-      if (resolved != raw && resolved != avatarDisplay.value) {
-        avatarDisplay.value = resolved;
-        avatarFailed.value = false;
-      }
-    });
-  }
-
   /** 本人资料：getLoginInfo 补全姓名/用户名/头像（入参首帧兜底，接口失败保留）。 */
   async function resolveSelfInfo(): Promise<void> {
     try {
@@ -358,14 +444,19 @@
       if (readString(dataObj, "id") != userId) {
         return;
       }
-      const nickName = readString(dataObj, "nickName");
+      const nick = readString(dataObj, "nickName");
       const name = readString(dataObj, "userName");
       userName.value = name;
-      displayName.value = nickName.length > 0 ? nickName : name;
+      if (nick.length > 0) {
+        nickName.value = nick;
+      }
+      displayName.value = nick.length > 0 ? nick : name;
       const ava = readString(dataObj, "avatar");
       if (ava.length > 0) {
         avatarRaw.value = ava;
       }
+      // 回写本人缓存（补上 userName）：再次进入本页首帧不再等接口才出用户名
+      setCachedMyInfo(userId, displayName.value, avatarRaw.value, name);
     } catch (_e) {
       // 拉取失败保留入参首帧
     }
@@ -414,6 +505,41 @@
     }
   }
 
+  /** 把联系人行原文映射到页面展示态（通讯录接口命中与本地缓存首帧预填共用）。 */
+  function applyContactItem(item: UTSJSONObject): void {
+    status.value = readString(item, "status");
+    subjectType.value = readNumber(item, "subjectType", 1);
+    if (subjectType.value != 1) {
+      isAgent.value = true;
+    }
+    // 联系人行身份标签（同智联录胶囊口径）：四种个人助理/Bot 角色显示各自名称
+    const hitTag = readString(item, "tag");
+    if (hitTag.length > 0) {
+      applyRoleTag(hitTag);
+    }
+    remark.value = readString(item, "remark");
+    const display = readString(item, "displayName");
+    const nick = readString(item, "nickName");
+    const name = display.length > 0 ? display : nick;
+    if (name.length > 0) {
+      displayName.value = name;
+    }
+    nickName.value = nick;
+    userName.value = readString(item, "userName");
+    const ava = readString(item, "avatar");
+    if (ava.length > 0) {
+      avatarRaw.value = ava;
+    }
+  }
+
+  /** 首帧用本地通讯录缓存预填：避免「修改备注」行/用户名等等通讯录接口回来才冒出（页面跳动）。 */
+  function hydratePeerFromCache(): void {
+    const cachedItem = readCachedContactItem(userId);
+    if (cachedItem != null) {
+      applyContactItem(cachedItem);
+    }
+  }
+
   /**
    * 对方资料解析：通讯录按 userId 查（status/姓名/头像，displayName 服务端已按
    * 备注>昵称>账号算好直接用）；用户名缺则按姓名搜平台用户回落——ContactSearchItem
@@ -422,7 +548,19 @@
    * 命中：用户名/简介行不渲染。
    */
   async function resolvePeer(): Promise<void> {
+    if (status.value.length == 0) {
+      hydratePeerFromCache();
+    }
     let hit: UTSJSONObject | null = null;
+    // 云助理不在通讯录联系人里：本地缓存的个人助理 uid/id 命中即认 CloudAssistant 角色。
+    const cloudAssistant = readCloudAssistantInfo();
+    if (cloudAssistant != null && userId.length > 0) {
+      const cloudUid = cloudAssistant.uid;
+      const cloudId = cloudAssistant.id;
+      if ((cloudUid.length > 0 && cloudUid == userId) || (cloudId > 0 && `${cloudId}` == userId)) {
+        applyRoleTag("CloudAssistant");
+      }
+    }
     try {
       const res = await apiImContacts();
       if (apiResCode(res) == SUCCESS_CODE) {
@@ -457,6 +595,11 @@
           }
         }
         contactsFetched.value = true;
+        if (hit == null) {
+          // 本地预填的联系人态以接口为准：通讯录未命中则清掉，避免残留「修改备注」行
+          status.value = "";
+          remark.value = "";
+        }
         // 回写通讯录缓存：本页改完备注后这次回包是最新真值，消息页冷启动水合展示名
         // 索引、智联录水合联系人表都靠它——不写的话杀进程重开又回到旧备注。
         saveImContactsCache(res);
@@ -467,23 +610,7 @@
     // 可空判空先落局部常量（Kotlin smart-cast 纪律，同聊天页 avatarPressTarget）
     const item = hit;
     if (item != null) {
-      status.value = readString(item, "status");
-      subjectType.value = readNumber(item, "subjectType", 1);
-      if (subjectType.value != 1) {
-        isAgent.value = true;
-      }
-      remark.value = readString(item, "remark");
-      const display = readString(item, "displayName");
-      const nickName = readString(item, "nickName");
-      const name = display.length > 0 ? display : nickName;
-      if (name.length > 0) {
-        displayName.value = name;
-      }
-      userName.value = readString(item, "userName");
-      const ava = readString(item, "avatar");
-      if (ava.length > 0) {
-        avatarRaw.value = ava;
-      }
+      applyContactItem(item);
     }
     if (isAgent.value) {
       await resolveAgentFallback();
@@ -506,6 +633,9 @@
               for (let i = 0; i < items.length; i++) {
                 if (readString(items[i], "userId") == userId) {
                   userName.value = readString(items[i], "userName");
+                  if (nickName.value.length == 0) {
+                    nickName.value = readString(items[i], "nickName");
+                  }
                   if (displayName.value.length == 0) {
                     const nick = readString(items[i], "nickName");
                     displayName.value = nick.length > 0 ? nick : userName.value;
@@ -525,10 +655,219 @@
     }
   }
 
+  /** 从会话行 / 会话详情补齐角色标签与平台智能体 ID（字段：peerTag、peerAgentId，旧版可能叫 agentId）。 */
+  function applyConvRoleInfo(obj: UTSJSONObject): void {
+    const tag = readString(obj, "peerTag");
+    if (tag.length > 0) {
+      applyRoleTag(tag);
+    }
+    if (resolvedAgentId <= 0) {
+      let raw = obj["peerAgentId"];
+      if (raw == null) {
+        raw = obj["agentId"];
+      }
+      if (raw != null) {
+        const parsed = parseInt(`${raw}`);
+        if (parsed == parsed && parsed > 0) {
+          resolvedAgentId = parsed;
+        }
+      }
+    }
+  }
+
+  /**
+   * 判断当前角色是否命中「我的 Bot」列表：匹配口径与 my-bots 定位编辑行一致——
+   * 行的 uid 或 id 对上本页 IM userId（resolvedAgentId 是会话侧平台智能体 ID，
+   * 另按 id 兜底）。仅四种个人助理/Bot 角色才查，普通人/本人不发请求。
+   */
+  async function resolveRoleInMyBots(): Promise<void> {
+    roleInMyBots.value = false;
+    if (isSelf.value || roleTitleKey(identityTag.value).length == 0) {
+      return;
+    }
+    try {
+      const res = await apiPersonalAgentList(null);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      if (dataRaw == null || !Array.isArray(dataRaw)) {
+        return;
+      }
+      const list = dataRaw as any[];
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (item == null) {
+          continue;
+        }
+        const obj = item as UTSJSONObject;
+        const idText = readString(obj, "id");
+        if (idText.length == 0) {
+          continue;
+        }
+        const uid = readString(obj, "uid");
+        if (userId.length > 0 && ((uid.length > 0 && uid == userId) || idText == userId)) {
+          roleInMyBots.value = true;
+          return;
+        }
+        if (resolvedAgentId > 0 && idText == `${resolvedAgentId}`) {
+          roleInMyBots.value = true;
+          return;
+        }
+      }
+    } catch (_e) {
+      // 查询失败按「不在我的 Bot 列表」处理：不出设置入口
+    }
+  }
+
+  /** 头像点击：解析出展示地址后全屏预览（受保护头像走本地缓存/下载）。 */
+  async function handleAvatarPreview(): Promise<void> {
+    if (avatarRaw.value.length == 0) {
+      return;
+    }
+    let previewUrl = avatarRaw.value;
+    try {
+      const resolved = await resolveImAvatarDisplay(avatarRaw.value, 120);
+      if (resolved.length > 0) {
+        previewUrl = resolved;
+      }
+    } catch (_e) {
+      // 解析失败按原址预览
+    }
+    previewImageCompat([previewUrl], previewUrl);
+  }
+
+  /**
+   * 首帧同步落会话初态（免打扰/置顶/会话 ID/角色标签）：从会话列表缓存取。
+   * 必须由 resolveData 在任何 await 之前调用——接口回来前用旧值渲染，
+   * 避免开关先画成关闭再跳成开启（原实现挂在 resolvePeer 之后，缓存也算晚）。
+   */
+  function hydrateConvStateFromCache(): void {
+    if (isSelf.value || loadFailed.value) {
+      return;
+    }
+    const cached = readImConvCache();
+    if (cached == null) {
+      return;
+    }
+    const cachedRecords = cached.records;
+    for (let i = 0; i < cachedRecords.length; i++) {
+      if (readNumber(cachedRecords[i], "convType", 0) == 1 && readString(cachedRecords[i], "peerUserId") == userId) {
+        peerConvId.value = readString(cachedRecords[i], "convId");
+        dndFlag.value = readBool(cachedRecords[i], "dnd");
+        topFlag.value = readBool(cachedRecords[i], "topFlag");
+        applyConvRoleInfo(cachedRecords[i]);
+        break;
+      }
+    }
+  }
+
+  /**
+   * 找与对方的单聊会话并读取免打扰/置顶态：带 fromConvId 且是单聊时先用它，
+   * 否则在会话列表按 peerUserId 匹配；都未命中则留空（首次切换设置时懒建会话）。
+   */
+  async function resolvePeerConvState(): Promise<void> {
+    if (isSelf.value || loadFailed.value) {
+      return;
+    }
+    const token = ++convStateToken;
+    if (fromConvId.length > 0) {
+      try {
+        const res = await apiImConvDetail(fromConvId);
+        if (token != convStateToken) {
+          return;
+        }
+        if (apiResCode(res) == SUCCESS_CODE) {
+          const dataRaw = apiResData<any>(res);
+          const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+          if (dataObj != null && readNumber(dataObj, "convType", 0) == 1) {
+            const peer = readString(dataObj, "peerUserId");
+            if (peer.length == 0 || peer == userId) {
+              peerConvId.value = fromConvId;
+              dndFlag.value = readBool(dataObj, "dnd");
+              topFlag.value = readBool(dataObj, "topFlag");
+              applyConvRoleInfo(dataObj);
+              return;
+            }
+          }
+        }
+      } catch (_e) {
+        // 详情失败继续走会话列表匹配
+      }
+    }
+    try {
+      const res = await apiImConversations("", 100, true);
+      if (token != convStateToken) {
+        return;
+      }
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        if (dataObj != null) {
+          const recordsRaw = dataObj["records"];
+          if (recordsRaw != null) {
+            const records = recordsRaw as UTSJSONObject[];
+            for (let i = 0; i < records.length; i++) {
+              if (readNumber(records[i], "convType", 0) == 1 && readString(records[i], "peerUserId") == userId) {
+                peerConvId.value = readString(records[i], "convId");
+                dndFlag.value = readBool(records[i], "dnd");
+                topFlag.value = readBool(records[i], "topFlag");
+                applyConvRoleInfo(records[i]);
+                break;
+              }
+            }
+          }
+        }
+      }
+    } catch (_e) {
+      // 匹配失败保持默认未开启态，首次切换时懒建会话
+    }
+  }
+
+  /**
+   * 首帧是否能用同步缓存把整页渲染到最终形态：
+   * - 本人：需缓存里有 userName（否则用户名行要等接口才出）；
+   * - 对方：需通讯录缓存命中且是普通联系人（有 userName、无角色 tag、subjectType=1），
+   *   并且会话缓存里能找到该单聊（否则免打扰/置顶开关要先画关闭再跳开启）；
+   * - 智能体/四角色还需简介搜索与「我的 Bot」查询，缓存拿不到这些字段，一律走骨架。
+   * 未命中返回 false → 整页骨架等到 resolveData 全部完成。
+   */
+  function canRenderFromCache(): boolean {
+    if (isSelf.value) {
+      const myInfo = getCachedMyInfo();
+      return myInfo != null && myInfo.userId == userId && myInfo.userName.length > 0;
+    }
+    const item = readCachedContactItem(userId);
+    if (item == null) {
+      return false;
+    }
+    if (isAgent.value || readNumber(item, "subjectType", 1) != 1) {
+      return false;
+    }
+    if (readString(item, "tag").length > 0) {
+      return false;
+    }
+    if (readString(item, "userName").length == 0) {
+      return false;
+    }
+    const convCache = readImConvCache();
+    if (convCache == null) {
+      return false;
+    }
+    const records = convCache.records;
+    for (let i = 0; i < records.length; i++) {
+      if (readNumber(records[i], "convType", 0) == 1 && readString(records[i], "peerUserId") == userId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** 总解析（首开/失败重试同一入口）：本人走 getLoginInfo，对方走通讯录+搜索回落。 */
   async function resolveData(): Promise<void> {
     if (userId.length == 0) {
       loading.value = false;
+      skeleton.value = false;
       loadFailed.value = true;
       return;
     }
@@ -537,16 +876,41 @@
     status.value = "";
     subjectType.value = 1;
     remark.value = "";
+    nickName.value = "";
     contactsFetched.value = false;
     contactsTruncated.value = false;
+    convStateToken++;
+    peerConvId.value = "";
+    dndFlag.value = false;
+    topFlag.value = false;
+    roleInMyBots.value = false;
+    hydrateConvStateFromCache();
+    skeleton.value = !canRenderFromCache();
     if (isSelf.value) {
       await resolveSelfInfo();
     } else {
       await resolvePeer();
     }
+    await resolvePeerConvState();
+    await resolveRoleInMyBots();
     loading.value = false;
-    resolveAvatar();
+    skeleton.value = false;
   }
+
+  /** 页头标题：四种个人助理/Bot 显示各自角色名；其余智能体仍显示「智能体」，普通人显示「个人信息」。 */
+  const headerTitle = computed((): string => {
+    const roleKey = roleTitleKey(identityTag.value);
+    if (roleKey.length > 0) {
+      return t(roleKey);
+    }
+    return isAgent.value ? t("Mobile.Message.buddyTabAgent") : t("Mobile.Mine.personalInfo");
+  });
+
+  /** 标题行最右侧设置入口：仅四种个人助理/Bot 角色且在当前用户「我的 Bot」列表里才出。 */
+  const showRoleSettings = computed((): boolean => {
+    return loadFailed.value != true && isSelf.value != true &&
+      roleTitleKey(identityTag.value).length > 0 && roleInMyBots.value;
+  });
 
   // ===== 按钮可见性（互斥：status 2 出同意、3 出灰字、其余按关系出加联系人/发消息） =====
 
@@ -568,7 +932,11 @@
    *  通讯录比对不可靠时 fail-open（宁可放行，也不错禁——服务端仍是权威兜底）；
    *  比对可靠且明确非联系人则引导先加联系人。 */
   const showSend = computed((): boolean => {
-    if (isSelf.value || status.value == "2" || status.value == "3") {
+    // 本人资料也出「发消息」：进自环单聊（DEV-312 ⑫ 后端已放开 userId==toUserId）
+    if (isSelf.value) {
+      return true;
+    }
+    if (status.value == "2" || status.value == "3") {
       return false;
     }
     if (status.value == "1" || isAgent.value) {
@@ -581,11 +949,11 @@
   });
 
   const showMessageRow = computed((): boolean => {
-    return loading.value != true && loadFailed.value != true && showSend.value;
+    return loadFailed.value != true && showSend.value;
   });
 
   // #ifdef APP
-  const showCallRow = computed((): boolean => showMessageRow.value && isTenantFeatureEnabled("videoEnabled"));
+  const showCallRow = computed((): boolean => showMessageRow.value && isSelf.value != true && isTenantFeatureEnabled("videoEnabled"));
   const callLabelKey = computed((): string => isAgent.value ? "Mobile.Chat.voiceCall" : "Mobile.Chat.audioVideoCall");
   const callSheetRef = ref<ComponentPublicInstance | null>(null);
   const callSheetDuration = 180;
@@ -596,19 +964,39 @@
   // #endif
 
   const footerVisible = computed((): boolean => {
-    return loading.value != true && loadFailed.value != true && (showAccept.value || showAdd.value || showWait.value);
+    return loadFailed.value != true && skeleton.value != true && (showAccept.value || showAdd.value || showWait.value);
+  });
+
+  /** 昵称行（微信式）：仅设置了备注（标题行显示备注名）时在下方补「昵称：xxx」；
+   *  未设备注时标题行本身就是昵称，不重复展示。智能体无昵称概念不出。 */
+  const showNickNameLine = computed((): boolean => {
+    return loadFailed.value != true &&
+      isAgent.value != true &&
+      remark.value.length > 0 &&
+      nickName.value.length > 0 &&
+      nickName.value != displayName.value;
   });
 
   /** 修改备注行：仅互为联系人（status=1）出——接口挂在联系人域（非联系人 data=false），
    *  用户/智能体联系人都适用；本人/申请流转中(2/3)/非联系人/加载与失败态不出。 */
   const showRemarkRow = computed((): boolean => {
-    return loading.value != true && loadFailed.value != true && isSelf.value != true && status.value == "1";
+    return loadFailed.value != true && isSelf.value != true && status.value == "1";
   });
 
   /** 投诉行：非本人资料均出（投诉对象不限于已加联系人，微信式口径）；
    *  本人/加载与失败态不出。 */
   const showComplaintRow = computed((): boolean => {
-    return loading.value != true && loadFailed.value != true && isSelf.value != true;
+    return loadFailed.value != true && isSelf.value != true;
+  });
+
+  /** 发起群聊行：非本人资料展示。 */
+  const showCreateGroupRow = computed((): boolean => {
+    return loadFailed.value != true && isSelf.value != true;
+  });
+
+  /** 会话设置合并分组（消息免打扰 / 置顶聊天）：能发起单聊的对象才出。 */
+  const showConvSettingsRow = computed((): boolean => {
+    return loadFailed.value != true && isSelf.value != true && showSend.value;
   });
 
   async function getPeerConversationId(): Promise<string> {
@@ -617,6 +1005,90 @@
     const dataRaw = apiResData<any>(res);
     const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
     return dataObj != null ? readString(dataObj, "convId") : "";
+  }
+
+  /** 取单聊会话 ID：已解析到直接用，否则 get-or-create 懒建并回填。 */
+  async function ensurePeerConvId(): Promise<string> {
+    if (peerConvId.value.length > 0) {
+      return peerConvId.value;
+    }
+    const convId = await getPeerConversationId();
+    if (convId.length > 0) {
+      peerConvId.value = convId;
+    }
+    return convId;
+  }
+
+  /** 消息免打扰开关：成功保留新态，失败/异常回滚开关。 */
+  async function handleDndChange(event: any): Promise<void> {
+    const switchEvent = event as UniSwitchChangeEvent;
+    const next = switchEvent.detail.value;
+    if (busy.value) {
+      dndFlag.value = !next;
+      return;
+    }
+    const prev = dndFlag.value;
+    dndFlag.value = next;
+    busy.value = true;
+    try {
+      const convId = await ensurePeerConvId();
+      if (convId.length == 0) {
+        dndFlag.value = prev;
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        return;
+      }
+      const res = await apiImConvSetDnd(convId, next);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        dndFlag.value = prev;
+        uni.showToast({ title: apiResMessage(res), icon: "none" });
+        return;
+      }
+      uni.showToast({
+        title: next ? t("Mobile.Message.muteSuccess") : t("Mobile.Message.unmuteSuccess"),
+        icon: "none",
+      });
+    } catch (_e) {
+      dndFlag.value = prev;
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    } finally {
+      busy.value = false;
+    }
+  }
+
+  /** 置顶聊天开关：成功保留新态，失败/异常回滚开关。 */
+  async function handleTopChange(event: any): Promise<void> {
+    const switchEvent = event as UniSwitchChangeEvent;
+    const next = switchEvent.detail.value;
+    if (busy.value) {
+      topFlag.value = !next;
+      return;
+    }
+    const prev = topFlag.value;
+    topFlag.value = next;
+    busy.value = true;
+    try {
+      const convId = await ensurePeerConvId();
+      if (convId.length == 0) {
+        topFlag.value = prev;
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        return;
+      }
+      const res = await apiImConvSetTop(convId, next);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        topFlag.value = prev;
+        uni.showToast({ title: apiResMessage(res), icon: "none" });
+        return;
+      }
+      uni.showToast({
+        title: next ? t("Mobile.Conversation.pinSuccess") : t("Mobile.Conversation.unpinSuccess"),
+        icon: "none",
+      });
+    } catch (_e) {
+      topFlag.value = prev;
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    } finally {
+      busy.value = false;
+    }
   }
 
   /** 发消息：convCreateP2p（幂等）建/取会话——从本会话点进来的退回即回该会话
@@ -809,6 +1281,18 @@
     uni.navigateBack({ delta: 1 });
   }
 
+  /** 设置：进「我的 Bot」并定位打开当前角色（云助理/本地助理/云Bot/本地Bot）的配置表单。 */
+  function handleRoleSettings(): void {
+    if (busy.value || userId.length == 0) {
+      return;
+    }
+    let url = `/subpackages/pages/my-bots/my-bots?editUserId=${encodeURIComponent(userId)}`;
+    if (resolvedAgentId > 0) {
+      url += `&editAgentId=${resolvedAgentId}`;
+    }
+    uni.navigateTo({ url });
+  }
+
   /** 修改备注：打开底部弹窗（消息页同款组件，预填现有备注，留空保存=清除）。
    *  弹窗名传 displayName——改完备注展示名随 remark 变化，与服务端 displayName 口径一致。 */
   function handleRemarkTap(): void {
@@ -823,6 +1307,18 @@
   function handleComplaintTap(): void {
     const name = displayName.value.length > 0 ? displayName.value : userName.value;
     jumpComplaintPage(userId, name);
+  }
+
+  /** 发起群聊：进创建群组页并预选当前用户为初始成员。 */
+  function handleCreateGroupTap(): void {
+    const name = displayName.value.length > 0 ? displayName.value : userName.value;
+    let url =
+      `/subpackages/pages/im-create-group/im-create-group?userId=${encodeURIComponent(userId)}` +
+      `&name=${encodeURIComponent(name)}&avatar=${encodeURIComponent(avatarRaw.value)}`;
+    if (isAgent.value) {
+      url += "&subject=agent";
+    }
+    uni.navigateTo({ url: url });
   }
 
   /** 搜索聊天记录：当前会话内搜索（原会话详情浮窗底部搜索键）。 */
@@ -878,11 +1374,14 @@
     hasConvContext.value = fromConvId.length > 0;
     nameParam = readOption(options, "name");
     avatarParam = readOption(options, "avatar");
+    peerTagParam = readOption(options, "peerTag");
     // 聊天页对 senderType!=1 的消息带 subject=agent：先定智能体形态（通讯录
     // subjectType!=1 为第二信号，取或——单凭入参即可在通讯录未收录时走智能体回落）
     if (readOption(options, "subject") == "agent") {
       isAgent.value = true;
     }
+    // 入口带对端身份标签（聊天页 session.peerTag）：首帧即定四种角色标题，无需等通讯录
+    applyRoleTag(peerTagParam);
     if (userId.length == 0) {
       loading.value = false;
       loadFailed.value = true;
@@ -892,6 +1391,16 @@
     avatarRaw.value = avatarParam;
     const cached = getCachedMyInfo();
     isSelf.value = cached != null && cached.userId == userId;
+    // 本人资料：路由只带 name/avatar，用户名先用缓存首帧展示，getLoginInfo 回来再刷新
+    const selfCached = cached;
+    if (isSelf.value && selfCached != null) {
+      if (selfCached.userName.length > 0) {
+        userName.value = selfCached.userName;
+      }
+      if (displayName.value.length == 0 && selfCached.displayName.length > 0) {
+        displayName.value = selfCached.displayName;
+      }
+    }
     resolveData();
   });
 </script>
@@ -920,7 +1429,6 @@
     flex-direction: row;
     align-items: center;
     background-color: rgba(250, 249, 253, 0.92);
-    border-bottom: 1px solid rgba(20, 87, 240, 0.1);
   }
 
   .ui-header__btn {
@@ -961,7 +1469,19 @@
   .ui-body {
     flex: 1;
     min-height: 0;
-    padding: 14px 16px;
+  }
+
+  .ui-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* 通栏白底分组：白底 + 10px 灰间隔，不套边框卡片 */
+  .ui-section {
+    margin-bottom: 10px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: column;
   }
 
   .ui-state {
@@ -977,95 +1497,109 @@
     line-height: 18px;
   }
 
-  /* ===== 资料主卡片：大头像 + 姓名 + 用户名（微信式居中排版） ===== */
-  .ui-card {
-    padding: 28px 14px 24px;
-    background-color: #ffffff;
-    border: 1px solid #ecebf1;
-    border-radius: 10px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-  }
-
-
-  /* 头像整数 px + 半径取半（同 im-add-buddy 头像纪律）：rpx 亚像素 + 圆角在部分
-     机型/iOS 会切图标边；圆角+overflow 放容器上兜底 App SVG 渲染路径 */
-  .ui-ava-box {
-    width: 80px;
-    height: 80px;
-    border-radius: 40px;
-    overflow: hidden;
-    flex-shrink: 0;
-  }
-
-  .ui-ava {
-    width: 80px;
-    height: 80px;
-    border-radius: 40px;
-    display: flex;
+  /* ===== 资料区（微信式）：头像在左，右侧依次名称 / 昵称 / 用户名（简介） ===== */
+  .ui-section--profile {
+    padding: 16px;
     flex-direction: row;
     align-items: center;
-    justify-content: center;
   }
 
-  .ui-ava-letter {
-    color: #ffffff;
-    font-size: 32px;
-    line-height: 40px;
-    font-weight: 600;
+  .ui-profile {
+    flex: 1;
+    min-width: 0;
+    margin-left: 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
   }
 
   .ui-name {
-    margin-top: 16px;
-    max-width: 280px;
-    font-size: 19px;
-    line-height: 27px;
+    width: 100%;
+    text-align: left;
+    font-size: 17px;
+    line-height: 24px;
     font-weight: 600;
     color: #17171a;
-    text-align: center;
   }
 
   .ui-username {
-    margin-top: 5px;
-    max-width: 280px;
-    font-size: 12px;
-    line-height: 17px;
-    color: #9a98a5;
-    text-align: center;
-  }
-
-  /* 智能体简介行：两行阅读态，左对齐 + 行距放宽（text-ellipsis-2 截两行） */
-  .ui-username--desc {
-    margin-top: 7px;
-    line-height: 19px;
+    margin-top: 4px;
+    width: 100%;
     text-align: left;
+    font-size: 13px;
+    line-height: 18px;
+    color: #9a98a5;
   }
 
-  /* ===== 修改备注入口行（资料卡下方独立白卡：标签 + 当前值 + 右箭头） ===== */
-  .ui-remark {
-    margin-top: 10px;
-    padding: 15px 16px;
-    background-color: #ffffff;
-    border: 1px solid #ecebf1;
-    border-radius: 10px;
+  /* ===== 首帧骨架（缓存未命中时占位，避免各行随接口分批冒出） ===== */
+  .sk {
+    background-color: #ecebf0;
+  }
+
+  .sk-avatar {
+    width: 60px;
+    height: 60px;
+    border-radius: 30px;
+    flex-shrink: 0;
+  }
+
+  .sk-line {
+    height: 14px;
+    border-radius: 7px;
+  }
+
+  .sk-name {
+    width: 112px;
+    height: 18px;
+    border-radius: 9px;
+  }
+
+  .sk-username {
+    width: 84px;
+    height: 12px;
+    margin-top: 8px;
+    border-radius: 6px;
+  }
+
+  .sk-row-label {
+    width: 92px;
+  }
+
+  .sk-row-value {
+    width: 48px;
+  }
+
+  /* 智能体简介行：两行阅读态，行距放宽（text-ellipsis-2 截两行） */
+  .ui-username--desc {
+    margin-top: 6px;
+    line-height: 18px;
+  }
+
+  /* ===== 通用行：整行按压铺满（与群信息页一致） ===== */
+  .ui-row {
+    height: 56px;
+    padding: 0 16px;
     display: flex;
     flex-direction: row;
     align-items: center;
   }
 
-  .ui-remark--active {
+  .ui-row--active {
     background-color: #f7f6fb;
   }
 
-  .ui-remark__label {
+  .ui-row__label {
     font-size: 15px;
     line-height: 21px;
     color: #17171a;
     flex-shrink: 0;
   }
 
-  .ui-remark__value {
+  .ui-row__space {
+    flex: 1;
+  }
+
+  .ui-row__value {
     flex: 1;
     min-width: 0;
     margin-left: 12px;
@@ -1076,43 +1610,24 @@
     text-align: right;
   }
 
-  /* 投诉行无右侧值：占位撑开把箭头推到右缘（同 remark 行 value 的布局位） */
-  .ui-remark__space {
-    flex: 1;
+  /* 进入类右箭头与「我的」页面同风格：字符 ›、20px、#c0c0c0 细体、行高 1 */
+  .ui-row__arrow {
+    font-size: 20px;
+    line-height: 1;
+    color: #c0c0c0;
+    font-weight: 300;
+    padding-left: 4px;
   }
 
-  /* 会话工具卡片（搜索聊天记录 / 标签管理，两行共用一张卡片，同截图）。
-     左右内距下放进行本体：按压态整行满宽铺底（与修改备注行同款） */
-  .ui-entry-card {
-    margin-top: 10px;
-    padding: 0;
-    background-color: #ffffff;
-    border: 1px solid #ecebf1;
-    border-radius: 10px;
-    display: flex;
-    flex-direction: column;
+  .ui-switch {
+    flex-shrink: 0;
+    transform: scale(0.9);
   }
 
-  .ui-entry-row {
-    padding: 15px 16px;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-  }
-
-  .ui-entry-row--first {
-    border-top-left-radius: 9px;
-    border-top-right-radius: 9px;
-  }
-
-  .ui-entry-row--last {
-    border-bottom-left-radius: 9px;
-    border-bottom-right-radius: 9px;
-  }
-
-  .ui-entry-divider {
+  .ui-divider {
     height: 1px;
-    background-color: #f1f0f6;
+    margin: 0 16px;
+    background-color: #f7f6fb;
   }
 
   .ui-tail {

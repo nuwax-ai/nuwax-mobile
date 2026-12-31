@@ -39,7 +39,7 @@ it("鸿蒙长按头像在抬手后提及一次，并拦住派生点击", async (
   gestures.handleAvatarTap(sender, event);
   await vi.advanceTimersByTimeAsync(0);
   expect(event.stopPropagation).toHaveBeenCalledOnce();
-  expect(appendMentionText).toHaveBeenCalledExactlyOnceWith("昵称");
+  expect(appendMentionText).toHaveBeenCalledExactlyOnceWith("昵称", false);
   expect(focusChatInput).toHaveBeenCalledOnce();
 });
 

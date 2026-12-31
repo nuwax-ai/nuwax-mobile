@@ -120,18 +120,7 @@
             hover-class="fw-row--active"
             @click="toggleRow(row)"
           >
-            <view
-              v-if="row.avatar.length > 0 && row.avatarFailed != true"
-              class="fw-ava fw-ava--clip"
-            >
-              <image
-                class="fw-ava__img"
-                :src="row.avatar"
-                mode="aspectFill"
-                @error="handleAvatarError(row)"
-              />
-            </view>
-            <im-default-avatar v-else :name="row.name" :group="row.isGroup" :size="40" />
+            <im-cached-avatar :owner-key="row.key" :source="row.avatarRaw" :name="row.name" :size="forwardAvatarSize" :group="row.isGroup" />
             <view class="fw-row__main">
               <text class="fw-row__name text-ellipsis">{{ row.name }}</text>
               <text v-if="row.sub.length > 0" class="fw-row__sub text-ellipsis">{{ row.sub }}</text>
@@ -192,17 +181,22 @@
       </view>
     </view>
   </view>
+  <im-notice-bar />
+  <meeting-invite-banner />
+  <!-- #ifdef APP-HARMONY -->
+  <meeting-active-banner />
+  <!-- #endif -->
 </template>
 
 <script setup lang="uts">
+  import ImCachedAvatar from "@/components/im-cached-avatar/im-cached-avatar.uvue";
+  import { conversationAvatarUrl } from "@/utils/im/listAvatar";
   import { sendImPlace } from "@/servers/imLocation";
-  import ImDefaultAvatar from "@/components/im-default-avatar/im-default-avatar.uvue";
   import { switchMainTab } from "@/utils/mainTabNavigation";
 
   import { computed, ref, watch } from "vue";
   import { onBackPress, onLoad, onUnload } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import {
     apiImContacts,
     apiImConversations,
@@ -229,6 +223,15 @@
   // 单聊会话行展示名覆写（备注 > 昵称 > 账号）：与消息列表 displayConvName 同一索引
   import { getCachedContactNames } from "@/utils/im/contactNameCache";
   import { grantRepoDocAccessAfterSend } from "@/utils/repoDocGrant";
+
+  // Android 的图片缓存区分解码尺寸，转发首屏复用会话列表的缩略图。
+  // #ifdef APP-ANDROID
+  import { AVATAR_DISPLAY_PX } from "@/pages/message/components/im-row-helpers";
+  const forwardAvatarSize = AVATAR_DISPLAY_PX;
+  // #endif
+  // #ifndef APP-ANDROID
+  const forwardAvatarSize = 40;
+  // #endif
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
@@ -261,8 +264,6 @@
     name: string = "";
     sub: string = "";
     avatarRaw: string = "";
-    avatar: string = "";
-    avatarFailed: boolean = false;
     /** 群语义（前 4 字两行）；联系人用户恒 false。 */
     isGroup: boolean = false;
   }
@@ -491,70 +492,6 @@
     return isNaN(parsed) ? fallback : parsed;
   }
 
-  function copyTarget(row: FwTarget): FwTarget {
-    const out = new FwTarget();
-    out.kind = row.kind;
-    out.key = row.key;
-    out.convId = row.convId;
-    out.userId = row.userId;
-    out.peerUserId = row.peerUserId;
-    out.convType = row.convType;
-    out.name = row.name;
-    out.sub = row.sub;
-    out.avatarRaw = row.avatarRaw;
-    out.avatar = row.avatar;
-    out.avatarFailed = row.avatarFailed;
-    out.isGroup = row.isGroup;
-    return out;
-  }
-
-  /** 换行身份写回头像展示态：Android 上类实例字段原地改不触发渲染刷新（my-bots 同款），
-   *  失败回退默认头像、异步解析救回都必须整表换新数组才会上屏。 */
-  function applyRowAvatarState(key: string, avatar: string, failed: boolean): void {
-    const live = rows.value;
-    const next: FwTarget[] = [];
-    for (let i = 0; i < live.length; i++) {
-      const current = live[i];
-      if (current.key != key) {
-        next.push(current);
-        continue;
-      }
-      if (current.avatar == avatar && current.avatarFailed == failed) {
-        next.push(current);
-        continue;
-      }
-      const updated = copyTarget(current);
-      updated.avatar = avatar;
-      updated.avatarFailed = failed;
-      next.push(updated);
-    }
-    rows.value = next;
-  }
-
-  function handleAvatarError(row: FwTarget): void {
-    applyRowAvatarState(row.key, row.avatar, true);
-  }
-
-  // ===== 目标行构建 =====
-
-  /** 批量解析头像展示地址（/api/f/ 受保护与远程 SVG；H5 裸连 <img> 会被 ORB 拦）。 */
-  function resolveRowAvatars(): void {
-    const live = rows.value;
-    for (let i = 0; i < live.length; i++) {
-      const row = live[i];
-      const raw = row.avatarRaw;
-      if (raw.length == 0 || row.avatar.length > 0) {
-        continue;
-      }
-      const key = row.key;
-      resolveImAvatarDisplay(raw, 72).then((resolved: string) => {
-        if (resolved != raw) {
-          applyRowAvatarState(key, resolved, false); // 首帧失败可能已标死字母兜底，解析成功救回
-        }
-      });
-    }
-  }
-
   /** 会话行（最近对话 + 会话搜索共用）：显示名 群名 > 联系人展示名 > 会话自带名。
    *  ★单聊必须先按联系人展示名覆写（备注 > 昵称 > 账号）：/conversations 的
    *  peerName 只回对方平台昵称、不含我方备注，直接取的话资料页刚改完备注，转发页
@@ -602,8 +539,7 @@
       name = readString(obj, "peerName");
     }
     row.name = name;
-    row.avatarRaw = readString(obj, "avatar").length > 0 ? readString(obj, "avatar") : readString(obj, "peerAvatar");
-    row.avatar = imAvatarDisplayUrl(row.avatarRaw, 72);
+    row.avatarRaw = conversationAvatarUrl(convType, readString(obj, "peerAvatar"), readString(obj, "avatar"));
     return row;
   }
 
@@ -620,7 +556,6 @@
     const userName = readString(obj, "userName");
     row.name = nickName.length > 0 ? nickName : userName;
     row.avatarRaw = readString(obj, "avatar");
-    row.avatar = imAvatarDisplayUrl(row.avatarRaw, 72);
     if (p2pConvId.length > 0) {
       row.kind = "conv";
       row.key = `c:${p2pConvId}`;
@@ -739,7 +674,6 @@
         }
       }
       rows.value = out;
-      resolveRowAvatars();
       searching.value = false;
     } catch (_error) {
       searching.value = false;
@@ -799,7 +733,6 @@
     // 仅当前关键词和请求序号匹配时写入，避免过期结果覆盖新搜索。
     if (seq == searchSeq && kw == keyword.value.trim()) {
       rows.value = mergeRows(contacts, convs);
-      resolveRowAvatars();
       searching.value = false;
       loadFailed.value = anyOk != true;
     }
@@ -1030,7 +963,7 @@
       if (row.name.length > 0) {
         url += `&name=${encodeURIComponent(row.name)}`;
       }
-      const avatar = row.avatarRaw.length > 0 ? row.avatarRaw : row.avatar;
+      const avatar = row.avatarRaw;
       if (avatar.length > 0) {
         url += `&avatar=${encodeURIComponent(avatar)}`;
       }
@@ -1890,7 +1823,13 @@
     display: flex;
     flex-direction: row;
     align-items: center;
+    /* #ifdef APP-ANDROID */
+    /* 头像向四周各扩 3px，行高和姓名位置保持不变。 */
+    padding: 6px 10px 6px 7px;
+    /* #endif */
+    /* #ifndef APP-ANDROID */
     padding: 9px 10px;
+    /* #endif */
     margin-bottom: 2px;
     border-radius: 10px;
     background-color: rgba(0, 0, 0, 0);
@@ -1900,39 +1839,15 @@
     background-color: #eeedff;
   }
 
-  .fw-ava {
-    width: 40px;
-    height: 40px;
-    border-radius: 20px;
-    flex-shrink: 0;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  /* 真图裁切：App <image> 自身 border-radius 对解析后的 temp/SVG 渲染路径不生效
-     （消息页 chat-item__avatar-clip 同款 overflow 兜底），与消息列表裁圆一致 */
-  .fw-ava--clip {
-    overflow: hidden;
-  }
-
-  .fw-ava__img {
-    width: 100%;
-    height: 100%;
-  }
-
-  .fw-ava__letter {
-    font-size: 16px;
-    line-height: 21px;
-    font-weight: 600;
-    color: #ffffff;
-  }
-
   .fw-row__main {
     flex: 1;
     min-width: 0;
+    /* #ifdef APP-ANDROID */
+    margin-left: 7px;
+    /* #endif */
+    /* #ifndef APP-ANDROID */
     margin-left: 10px;
+    /* #endif */
     display: flex;
     flex-direction: column;
   }

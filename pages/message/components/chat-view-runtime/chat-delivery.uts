@@ -190,6 +190,26 @@ export class ChatDelivery {
     }
   }
 
+  // #ifdef APP
+  // 只带上上传期间已有的取帧结果，不为发消息额外打开视频或等待解码。
+  private sendingVideoDuration(row: ImMsgRow): number {
+    const seconds = row.videoDuration;
+    return seconds > 0 && Number.isFinite(seconds) ? Math.max(1, Math.floor(seconds)) : -1;
+  }
+
+  // 快速发送时暂存条可能还没读到宽高。复用上传期间量得的封面尺寸，不阻塞上传。
+  private async prepareSendingVideo(row: ImMsgRow, poster: string, width: number, height: number): Promise<VideoPreview> {
+    const preview = await prepareVideoPreview(poster, width, height);
+    if (row.videoAspect <= 0 && poster.length > 0 && this.view.session.isChatCurrent()) {
+      const pending = this.chatOutbox.findRowByClientMsgId(row.clientMsgId);
+      if (pending != null && pending.local && pending.msgId == row.msgId && pending.videoUrl == row.videoUrl) {
+        this.view.media.backfillVideoCoverAspect(pending, poster, videoAspectRatio(preview.width, preview.height));
+      }
+    }
+    return preview;
+  }
+  // #endif
+
   /**
    * 媒体发送核心（与 PC 端 sendAttachment 单附件链路对齐）：
    * uploadSingleFile 拿远端 url/size/mime → 定 msgType（保留相册选择的图片/视频类型，
@@ -205,7 +225,7 @@ export class ChatDelivery {
     row.status = 0;
     try {
       // #ifdef APP
-      const previewTask = row.videoUrl.length > 0 ? prepareVideoPreview(row.videoCoverUrl, mediaWidth, mediaHeight) : null;
+      const previewTask = row.videoUrl.length > 0 ? this.prepareSendingVideo(row, row.videoCoverUrl, mediaWidth, mediaHeight) : null;
       // #endif
       const up = await uploadSingleFile(localPath, row.clientMsgId, null, displayName);
       if (!this.view.session.isImSessionCurrent()) {
@@ -214,12 +234,10 @@ export class ChatDelivery {
       }
       if (up.success != true || up.file == null) {
         this.chatOutbox.markRowFailed(row.clientMsgId, true);
-        const reason = up.error != null ? `${up.error}` : "";
+        // 上传失败统一给中文发送失败提示：原生 errMsg（如 harmony 的
+        // "uploadFile:fail Failed to send data to the peer"）不直接暴露给用户。
         if (this.view.session.isChatCurrent()) {
-          uni.showToast({
-            title: reason.length > 0 ? reason : t("Mobile.Message.sendFailed"),
-            icon: "none",
-          });
+          uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
         }
         return;
       }
@@ -270,12 +288,14 @@ export class ChatDelivery {
       let width = row.imageNaturalWidth;
       let height = row.imageNaturalHeight;
       let preview = "";
+      let videoSeconds = -1;
       // #ifdef APP
       if (kind == "video" && previewTask != null) {
         const info = await previewTask;
         width = info.width;
         height = info.height;
         preview = info.jpeg;
+        videoSeconds = this.sendingVideoDuration(row);
         if (!this.view.session.isImSessionCurrent()) {
           this.chatOutbox.endMediaSend(row.clientMsgId);
           return;
@@ -291,7 +311,7 @@ export class ChatDelivery {
         mediaMime,
         row.clientMsgId,
         row.replyId.length > 0 ? row.replyId : "",
-        -1,
+        videoSeconds,
         row.bizType,
         width,
         height,
@@ -344,16 +364,18 @@ export class ChatDelivery {
           confirmed.videoLocalSource = up.uploadPath;
           confirmed.videoCoverUrl = row.videoCoverUrl;
           confirmed.videoDuration = row.videoDuration;
-          confirmed.videoAspect = row.videoAspect;
+          confirmed.videoAspect = row.videoAspect > 0 ? row.videoAspect : videoAspectRatio(width, height);
           // 服务端不向发送设备推送自己的视频。发完即退出、随后收到回复时，
           // 这条已确认的消息也要能补齐缓存。只复用上行的远端资源，不能保留本机路径。
           if (confirmed.seq > 0 && confirmed.msgId.length > 0 && confirmed.senderId.length > 0 && row.replyId.length == 0) {
+            const body = { url: file.url, fileName: file.name, size: file.size, mime: mediaMime,
+              width: width, height: height, videoPreview: preview } as UTSJSONObject;
+            if (videoSeconds > 0) body["duration"] = videoSeconds;
             rememberReceivedChatRecord({
               convId: this.view.session.convId.value, msgId: confirmed.msgId, seq: confirmed.seq,
               clientMsgId: confirmed.clientMsgId, sendTime: confirmed.sendTime, msgType: kind, bizType: row.bizType,
               senderId: confirmed.senderId, senderName: confirmed.senderName, senderAvatar: confirmed.senderAvatar,
-              body: { url: file.url, fileName: file.name, size: file.size, mime: mediaMime,
-                width: width, height: height, videoPreview: preview },
+              body: body,
             } as UTSJSONObject);
           }
           // #endif
@@ -430,12 +452,13 @@ export class ChatDelivery {
       // 每条混排消息只有一个内联播放器，额外视频按原规则单独发送。
       let previewTask: Promise<VideoPreview> | null = null;
       let previewIndex = -1;
+      let previewAspect = 0;
       // #endif
       for (let i = 0; i < media.length; i++) {
         // #ifdef APP
         if (media[i].kind == "video" && previewIndex < 0) {
           previewIndex = i;
-          previewTask = prepareVideoPreview(media[i].poster, media[i].width, media[i].height);
+          previewTask = this.prepareSendingVideo(row, media[i].poster, media[i].width, media[i].height);
         }
         // #endif
         // 保留选择器的类型，无扩展名本地 URI 也能按正确媒体类型上传。
@@ -446,12 +469,9 @@ export class ChatDelivery {
         }
         if (up.success != true || up.file == null) {
           this.chatOutbox.markRowFailed(row.clientMsgId, true);
-          const reason = up.error != null ? `${up.error}` : "";
+          // 上传失败统一给发送失败提示，不透出原生 errMsg。
           if (this.view.session.isChatCurrent()) {
-            uni.showToast({
-              title: reason.length > 0 ? reason : t("Mobile.Message.sendFailed"),
-              icon: "none",
-            });
+            uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
           }
           return;
         }
@@ -483,7 +503,10 @@ export class ChatDelivery {
           }
           width = preview.width;
           height = preview.height;
+          previewAspect = videoAspectRatio(width, height);
           if (preview.jpeg.length > 0) attsJson += `,"videoPreview":${JSON.stringify(preview.jpeg)}`;
+          const seconds = this.sendingVideoDuration(row);
+          if (seconds > 0) attsJson += `,"duration":${seconds}`;
         }
         // #endif
         if ((media[i].kind == "image" || media[i].kind == "video") && width > 0 && height > 0) {
@@ -551,7 +574,7 @@ export class ChatDelivery {
             confirmed.videoLocalSource = videoSource;
             confirmed.videoCoverUrl = row.videoCoverUrl;
             confirmed.videoDuration = row.videoDuration;
-            confirmed.videoAspect = row.videoAspect;
+            confirmed.videoAspect = row.videoAspect > 0 ? row.videoAspect : previewAspect;
             // #endif
             // #ifndef APP
             confirmed.videoPlayUrl = localPreview;
@@ -635,11 +658,8 @@ export class ChatDelivery {
       if (!this.view.session.isChatCurrent()) return;
       if (up.success != true || up.file == null) {
         this.chatOutbox.markRowFailed(row.clientMsgId);
-        const reason = up.error != null ? `${up.error}` : "";
-        uni.showToast({
-          title: reason.length > 0 ? reason : t("Mobile.Message.sendFailed"),
-          icon: "none",
-        });
+        // 上传失败统一给发送失败提示，不透出原生 errMsg。
+        uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
         return;
       }
       const file = up.file;

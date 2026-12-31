@@ -1,10 +1,10 @@
 import { abilityAccessCtrl, common, Permissions, Want } from '@kit.AbilityKit'
 import { webview } from '@kit.ArkWeb'
 import { audio } from '@kit.AudioKit'
+import { avSession } from '@kit.AVSessionKit'
 import { util } from '@kit.ArkTS'
 import { http } from '@kit.NetworkKit'
 import { BuilderNode, FrameNode, NodeController, PiPWindow, UIContext } from '@kit.ArkUI'
-import { BusinessError } from '@kit.BasicServicesKit'
 import { EntryVoipBackgroundTask } from './EntryVoipBackgroundTask.ets'
 import { MeetingNativeAudio } from './MeetingNativeAudio.ets'
 import { HarmonyVideoPiP, HarmonyVideoPiPSurface } from './HarmonyVideoPiP.ets'
@@ -76,6 +76,7 @@ interface BrowserEvent {
   message?: MeetingMessage
   identity?: string
   thumbnail?: boolean
+  screenShare?: boolean
 }
 
 export class MeetingStageSession {
@@ -95,6 +96,8 @@ export class MeetingStageSession {
   /** Join 凭证只保留在进程内存，用于同一 identity 在 ArkWeb 与原生音频间接力。 */
   private static credential: MeetingCredential | undefined
   private static audioOwner: string = 'web'
+  private static nativeShareRequested: boolean = false
+  private static nativeSharePoll: number = -1
   private static handoffWork: Promise<void> = Promise.resolve()
   private static disconnectWork: Promise<boolean> | undefined
   private static restoreRetryTimer: number = -1
@@ -277,12 +280,15 @@ export class MeetingStageSession {
         MeetingStageSession.disconnectWork) return MeetingStageSession.disconnectWork
     const host = MeetingStageSession.host
     host?.pip.setEnabled(false)
+    host?.closeCallSession()
     const connection = MeetingStageSession.connection
     let leaving = host?.leaving
     if (!leaving && host && MeetingStageSession.audioOwner === 'web' && connection.length > 0 &&
         connection !== 'disconnected' && !MeetingStageSession.pending) {
       leaving = host.leave(MeetingStageSession.id)
     }
+    MeetingNativeAudio.releaseMicrophone(MeetingStageSession.id)
+    MeetingStageSession.nativeShareRequested = false
     const nativeLeaving = MeetingNativeAudio.stop()
     if (MeetingStageSession.restoreRetryTimer >= 0) clearTimeout(MeetingStageSession.restoreRetryTimer)
     MeetingStageSession.restoreRetryTimer = -1
@@ -356,7 +362,9 @@ export class MeetingStageSession {
     const lifecycleChanged = MeetingStageSession.foreground !== foreground
     MeetingStageSession.foreground = foreground
     MeetingStageSession.host?.pip.setForeground(foreground)
-    if (MeetingNativeAudio.available() && MeetingStageSession.credential && MeetingStageSession.isConnected()) {
+    if (MeetingStageSession.nativeShareRequested) return
+    const nativeAvailable = MeetingNativeAudio.available()
+    if (nativeAvailable && MeetingStageSession.credential && MeetingStageSession.isConnected()) {
       if (!lifecycleChanged) return
       // 回前台要立即打断尚未完成的原生启动，避免串行队列等满连接超时后才恢复页面。
       if (foreground) {
@@ -380,7 +388,8 @@ export class MeetingStageSession {
     const generation = MeetingStageSession.id
     let restoring = false
     const work = MeetingStageSession.handoffWork.then(async (): Promise<void> => {
-      if (generation !== MeetingStageSession.id || !MeetingStageSession.credential) return
+      if (generation !== MeetingStageSession.id || !MeetingStageSession.credential ||
+          MeetingStageSession.nativeShareRequested) return
       restoring = MeetingStageSession.foreground
       if (restoring) await MeetingStageSession.restoreWebAudio(generation)
       else await MeetingStageSession.startNativeAudio(generation)
@@ -479,6 +488,7 @@ export class MeetingStageSession {
    * 缓存 connect 指令，等新页面 ready 后消费。调用方不直接读写凭证与 owner。
    */
   static retainHandoffForWeb(): void {
+    if (MeetingStageSession.nativeShareRequested) return
     const credential = MeetingStageSession.credential
     if (!credential) return
     MeetingStageSession.audioOwner = 'toWeb'
@@ -492,8 +502,20 @@ export class MeetingStageSession {
   }
 
   private static nativeAudioEvent(generation: number, event: string): void {
-    if (generation !== MeetingStageSession.id || event !== 'disconnected' ||
-        MeetingStageSession.audioOwner !== 'native') return
+    if (generation !== MeetingStageSession.id) return
+    if (event === 'mic_failed') {
+      MeetingStageSession.mic = false
+      MeetingStageSession.host?.updateCallSession(generation, true)
+      // 原生采集失败只改变实际状态。回前台仍按退后台前的开麦状态尝试恢复。
+      MeetingStageSession.controlError = 'mic'
+      return
+    }
+    if (event !== 'disconnected' || MeetingStageSession.audioOwner !== 'native') return
+    if (MeetingStageSession.nativeShareRequested) {
+      MeetingStageSession.nativeShareRequested = false
+      MeetingStageSession.shareError = 'stopped'
+      MeetingStageSession.releaseShare()
+    }
     MeetingStageSession.controlError = 'native_audio'
     MeetingStageSession.audioOwner = 'nativeFailed'
     MeetingStageSession.scheduleAudioHandoff()
@@ -520,15 +542,13 @@ export class MeetingStageSession {
         // startBackgroundRunning 与窗口 onInactive 存在竞态。任务真正建立后再激活一次，
         // 否则会出现房间仍连接、但 ArkWeb 双向音频同时停掉的假在线状态。
         MeetingStageSession.host?.keepActive()
-        console.info('[MeetingStage] background task running')
       } else {
         MeetingStageSession.backgroundOwner = ''
       }
-    }).catch((error: BusinessError) => {
+    }).catch(() => {
       if (MeetingStageSession.backgroundOwner !== owner) return
       MeetingStageSession.backgroundOwner = ''
       MeetingStageSession.backgroundRetryAt = Date.now() + 5000
-      console.warn('[MeetingStage] background task failed code=' + error.code)
     })
   }
 
@@ -539,9 +559,7 @@ export class MeetingStageSession {
     // A detached meeting still needs time to send its leave and return screen-share ownership.
     const afterLeave = leaving ?? Promise.resolve(true)
     const shareRelease = MeetingStageSession.shareRelease ?? Promise.resolve()
-    afterLeave.then(() => shareRelease).finally(() => EntryVoipBackgroundTask.release(owner)).catch((error: BusinessError) => {
-      console.warn('[MeetingStage] background task release failed code=' + error.code)
-    })
+    afterLeave.then(() => shareRelease).finally(() => EntryVoipBackgroundTask.release(owner)).catch(() => {})
   }
 
   static isAppForeground(): boolean {
@@ -565,13 +583,23 @@ export class MeetingStageSession {
       if (type === 'mic') {
         MeetingStageSession.mic = on
         MeetingStageSession.restoreMicOn = on
+        MeetingStageSession.host?.updateCallSession(MeetingStageSession.id, !on)
+        if (on && MeetingStageSession.nativeShareRequested && MeetingStageSession.foreground &&
+            MeetingStageSession.audioOwner === 'native') {
+          const generation = MeetingStageSession.id
+          MeetingNativeAudio.prepareMicrophone(generation, () => MeetingStageSession.id === generation &&
+            MeetingStageSession.foreground && MeetingStageSession.audioOwner === 'native' &&
+            MeetingStageSession.mic && MeetingStageSession.micAllowed, true)
+        }
         MeetingNativeAudio.mute(!on)
+        if (!on) MeetingNativeAudio.releaseMicrophone(MeetingStageSession.id)
       } else {
         MeetingStageSession.camera = on
         MeetingStageSession.restoreCameraOn = on
       }
       return
     }
+    if (type === 'mic' && !on) MeetingNativeAudio.releaseMicrophone(MeetingStageSession.id)
     const command = new Command()
     command.type = type
     command.on = on
@@ -589,15 +617,92 @@ export class MeetingStageSession {
     MeetingStageSession.host?.send(command)
   }
 
+  static async prepareNativeShareAudio(): Promise<boolean> {
+    if (!MeetingNativeAudio.screenAvailable()) return true
+    if (!MeetingStageSession.foreground || !MeetingStageSession.isConnected() ||
+        MeetingStageSession.nativeShareRequested || MeetingStageSession.shareLease) return false
+    const generation = MeetingStageSession.id
+    MeetingStageSession.nativeShareRequested = true
+    const work = MeetingStageSession.handoffWork.then(async (): Promise<boolean> => {
+      const host = MeetingStageSession.host
+      const credential = MeetingStageSession.credential
+      if (generation !== MeetingStageSession.id || !host || !credential ||
+          !MeetingStageSession.foreground || !MeetingStageSession.nativeShareRequested) return false
+      if (MeetingStageSession.audioOwner === 'native') return true
+      if (MeetingStageSession.audioOwner !== 'web') return false
+      MeetingStageSession.audioOwner = 'toNative'
+      MeetingStageSession.restoreMicOn = MeetingStageSession.mic
+      MeetingStageSession.restoreCameraOn = MeetingStageSession.camera
+      if (!await host.handoff(generation)) throw new Error('MEETING_WEB_HANDOFF_FAILED')
+      if (generation !== MeetingStageSession.id) return false
+      MeetingNativeAudio.setRemoteAudioMuted(MeetingStageSession.remoteAudioMuted)
+      await MeetingNativeAudio.start(generation, credential.url, credential.token,
+        MeetingStageSession.restoreMicOn, MeetingStageSession.nativeAudioEvent)
+      if (generation !== MeetingStageSession.id) return false
+      MeetingStageSession.audioOwner = 'native'
+      MeetingStageSession.camera = false
+      MeetingStageSession.shared = false
+      MeetingStageSession.videos = ''
+      host.pip.setEnabled(false)
+      MeetingStageSession.releaseBackgroundTask()
+      return MeetingStageSession.foreground && MeetingStageSession.nativeShareRequested
+    }).catch((): boolean => {
+      if (generation === MeetingStageSession.id) MeetingStageSession.audioOwner = 'nativeFailed'
+      return false
+    })
+    MeetingStageSession.handoffWork = work.then((): void => {})
+    const ready = await work
+    if (!ready && generation === MeetingStageSession.id) MeetingStageSession.finishNativeShare()
+    return ready
+  }
+
+  static cancelNativeShareAudio(): void {
+    if (MeetingStageSession.nativeShareRequested && !MeetingStageSession.shareLease &&
+        !MeetingStageSession.shareRelease) {
+      MeetingStageSession.finishNativeShare()
+    }
+  }
+
+  private static finishNativeShare(): void {
+    MeetingStageSession.nativeShareRequested = false
+    MeetingStageSession.scheduleAudioHandoff()
+  }
+
   static prepareShare(label: string, cancel: string, releaseURL: string, seatToken: string): boolean {
-    if (!MeetingStageSession.isConnected() || !MeetingStageSession.host?.screenSupported ||
-        MeetingStageSession.shareRelease || MeetingStageSession.shareLease) return false
-    const base = 'https://testagent.xspaceagi.com/api/instant-message/meetings/public/rooms/'
-    if (!releaseURL.startsWith(base) || !releaseURL.endsWith('/share-holder/release') || seatToken.length === 0) return false
+    const native = MeetingNativeAudio.screenAvailable()
+    if (!MeetingStageSession.isConnected() || MeetingStageSession.shareRelease || MeetingStageSession.shareLease) return false
+    if (native ? !MeetingStageSession.nativeShareRequested || MeetingStageSession.audioOwner !== 'native' ||
+        !MeetingStageSession.foreground : !MeetingStageSession.host?.screenSupported) return false
+    const roomPath = '/api/instant-message/meetings/public/rooms/'
+    const trustedEndpoint = releaseURL.startsWith('https://agent.nuwax.com' + roomPath) ||
+      releaseURL.startsWith('https://testagent.xspaceagi.com' + roomPath)
+    if (!trustedEndpoint || !releaseURL.endsWith('/share-holder/release') || seatToken.length === 0) return false
     MeetingStageSession.nextShareId += 1
     const shareId = MeetingStageSession.nextShareId
     MeetingStageSession.shareLease = { id: shareId, url: releaseURL, token: seatToken }
     MeetingStageSession.shareError = ''
+    if (native) {
+      if (MeetingNativeAudio.nativeStartScreen?.() !== true) {
+        MeetingStageSession.shareLease = undefined
+        MeetingStageSession.shareError = 'screen_capture_failed'
+        return false
+      }
+      MeetingStageSession.nativeSharePoll = setInterval((): void => {
+        const status = MeetingNativeAudio.nativeScreenStatus?.() ?? -1
+        if (status === 1) {
+          MeetingStageSession.sharing = true
+          MeetingStageSession.clearShareStartTimer()
+        } else if (status < 0) {
+          const error = status === -2 ? 'cancelled' : status === -3 ? 'stopped' :
+            status === -4 ? 'screen_capture_permission' : status === -5 ? 'screen_share_publish' : 'screen_capture_failed'
+          MeetingStageSession.shareFailed(shareId, error)
+        }
+      }, 150)
+      MeetingStageSession.shareStartTimer = setTimeout(() => {
+        MeetingStageSession.shareFailed(shareId, 'screen_capture_timeout')
+      }, 45000)
+      return true
+    }
     MeetingStageSession.captureArmed = true
     const command = new Command()
     command.type = 'prepareShare'
@@ -640,6 +745,11 @@ export class MeetingStageSession {
   }
 
   private static releaseShare(): void {
+    if (MeetingStageSession.nativeSharePoll !== -1) {
+      clearInterval(MeetingStageSession.nativeSharePoll)
+      MeetingStageSession.nativeSharePoll = -1
+      MeetingNativeAudio.nativeStopScreen?.()
+    }
     MeetingStageSession.clearShareStartTimer()
     MeetingStageSession.captureArmed = false
     MeetingStageSession.captureAllowed = false
@@ -648,8 +758,12 @@ export class MeetingStageSession {
     const lease = MeetingStageSession.shareLease
     if (!lease) return
     MeetingStageSession.shareLease = undefined
+    const generation = MeetingStageSession.id
     MeetingStageSession.shareRelease = MeetingStageSession.releaseShareAtServer(lease).finally(() => {
       MeetingStageSession.shareRelease = undefined
+      if (generation === MeetingStageSession.id && MeetingStageSession.nativeShareRequested) {
+        MeetingStageSession.finishNativeShare()
+      }
     })
   }
 
@@ -677,12 +791,12 @@ export class MeetingStageSession {
       }
       if (attempt === 0) await new Promise<void>((resolve) => { setTimeout(resolve, 500) })
     }
-    console.warn('[MeetingStage] share release did not complete')
   }
 
   static receive(event: BrowserEvent): void {
     if (event.id !== MeetingStageSession.id) return
     if (event.type === 'state') {
+      if (MeetingStageSession.nativeShareRequested && MeetingStageSession.audioOwner !== 'web') return
       // 接力期间 ArkWeb 的 Disconnected 是预期状态，不能把仍在原生通话的会议判成退会。
       // `toWeb` 也必须忽略：回前台时 Web 连接失败会先发 disconnected，随后由恢复重试
       // 重新连接；若此处提前落成 disconnected，页面会清空宫格并弹出「连接会议失败」。
@@ -701,12 +815,34 @@ export class MeetingStageSession {
         MeetingStageSession.control('remoteAudio', true)
       }
       if (becameConnected) MeetingStageSession.host?.readSpeaker()
-      if (MeetingStageSession.connection === 'disconnected') MeetingStageSession.releaseShare()
+      if (MeetingStageSession.connection === 'disconnected') {
+        MeetingStageSession.releaseShare()
+        MeetingStageSession.host?.closeCallSession()
+        MeetingNativeAudio.releaseMicrophone(event.id)
+      }
       MeetingStageSession.people = event.people ?? 0
-      MeetingStageSession.mic = event.mic === true
+      if (MeetingStageSession.audioOwner === 'web') {
+        const mic = event.mic === true
+        if (event.connection === 'connected' && (becameConnected || returningToWeb || mic !== MeetingStageSession.mic)) {
+          MeetingStageSession.host?.updateCallSession(event.id, !mic)
+        }
+        MeetingStageSession.mic = mic
+      }
       MeetingStageSession.camera = event.camera === true
       MeetingStageSession.micAllowed = event.micAllowed === true
       MeetingStageSession.cameraAllowed = event.cameraAllowed === true
+      if (MeetingStageSession.audioOwner === 'web' && MeetingStageSession.foreground &&
+          event.connection === 'connected') {
+        const restoringMic = returningToWeb && MeetingStageSession.restoreMicOn
+        if (MeetingStageSession.micAllowed && MeetingStageSession.mic && MeetingNativeAudio.available()) {
+          const generation = event.id
+          MeetingNativeAudio.prepareMicrophone(generation, () => MeetingStageSession.id === generation &&
+            MeetingStageSession.foreground && MeetingStageSession.audioOwner === 'web' &&
+            MeetingStageSession.mic && MeetingStageSession.micAllowed)
+        } else if (!restoringMic || !MeetingStageSession.micAllowed) {
+          MeetingNativeAudio.releaseMicrophone(event.id)
+        }
+      }
       // 初始开麦仍走 control：由 ArkTS 先校验发布权限并申请系统麦克风授权，
       // 不让 ArkWeb 直接绕过原生权限链路。清标记后，断线重连不会擅自重开麦。
       if (becameConnected && MeetingStageSession.initialMicOn) {
@@ -778,6 +914,9 @@ export class MeetingStageHost {
   private handoffTimer: number = -1
   private finishHandoff: ((left: boolean) => void) | undefined
   private tasks: Promise<void> = Promise.resolve()
+  private callSessionWork: Promise<void> = Promise.resolve()
+  private callSession: avSession.AVSession | undefined
+  private callSessionMuted: boolean | undefined
   private activeRetryTimer: number = -1
 
   constructor(context: common.UIAbilityContext) {
@@ -816,6 +955,7 @@ export class MeetingStageHost {
   }
 
   dispose(): void {
+    this.closeCallSession()
     if (this.activeRetryTimer >= 0) clearTimeout(this.activeRetryTimer)
     this.activeRetryTimer = -1
     this.ready = false
@@ -827,6 +967,42 @@ export class MeetingStageHost {
 
   acquireBackgroundTask(owner: string, needed: () => boolean): Promise<boolean> {
     return EntryVoipBackgroundTask.acquire(owner, this.context, needed)
+  }
+
+  updateCallSession(id: number, muted: boolean): void {
+    this.callSessionWork = this.callSessionWork.then(async (): Promise<void> => {
+      if (MeetingStageSession.host !== this || MeetingStageSession.id !== id || !MeetingStageSession.isConnected()) return
+      try {
+        if (!this.callSession) {
+          // 保留同一个系统通话会话，覆盖 ArkWeb 离席与原生 RTC 接管之间的空窗。
+          if (!MeetingStageSession.isAppForeground()) return
+          const session = await avSession.createAVSession(this.context, 'nuwax-meeting', 'voice_call')
+          this.callSession = session
+          await session.setAVCallState({ state: avSession.CallState.CALL_STATE_ACTIVE, muted })
+          await session.activate()
+          this.callSessionMuted = muted
+        } else if (this.callSessionMuted !== muted) {
+          await this.callSession.setAVCallState({ state: avSession.CallState.CALL_STATE_ACTIVE, muted })
+          this.callSessionMuted = muted
+        }
+      } catch (_) {
+        if (this.callSessionMuted === undefined) await this.destroyCallSession()
+      }
+    })
+  }
+
+  closeCallSession(): void {
+    this.callSessionWork = this.callSessionWork.then(() => this.destroyCallSession())
+  }
+
+  private async destroyCallSession(): Promise<void> {
+    const session = this.callSession
+    this.callSession = undefined
+    this.callSessionMuted = undefined
+    if (!session) return
+    try {
+      await session.destroy()
+    } catch (_) {}
   }
 
   leave(id: number): Promise<boolean> {

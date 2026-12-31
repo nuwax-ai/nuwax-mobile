@@ -1,0 +1,52 @@
+import { apiCalendarDetail } from "@/servers/calendar/calendar";
+import { validateImVoteId } from "@/servers/imVote/imVote";
+import { CalendarIdReq } from "@/types/interfaces/calendar";
+import type { CalendarEventDto } from "@/types/interfaces/calendar";
+import type { RequestResponse } from "@/types/interfaces/request";
+import { apiResData, isApiSuccess } from "@/utils/apiResponse";
+import { ensureMyUserIdReady } from "./currentUserId";
+import { readChatSnapshot, saveChatSnapshot } from "./chatSnapshots";
+import { getImSessionStamp } from "./imSessionScope";
+
+// 全局最多一个相邻日程请求。挂载接管后由组件做版本校验、错误处理及快照写入。
+let pendingId = "";
+let pendingSession = "";
+let pending: Promise<RequestResponse<CalendarEventDto>> | null = null;
+
+export function takeCalendarPrefetch(id: string): Promise<RequestResponse<CalendarEventDto>> | null {
+  if (pendingId != id || pendingSession != getImSessionStamp()) return null;
+  const task = pending;
+  pendingId = "";
+  pending = null;
+  return task;
+}
+
+export async function warmChatCalendar(id: string, current: () => boolean): Promise<void> {
+  if (!validateImVoteId(id) || pending != null || readChatSnapshot("calendar", id) != null) return;
+  const stamp = getImSessionStamp();
+  try {
+    await ensureMyUserIdReady();
+    if (!current() || pending != null || stamp != getImSessionStamp()) return;
+    const query = new CalendarIdReq();
+    query.id = id;
+    const task = apiCalendarDetail(query, true);
+    pending = task;
+    pendingId = id;
+    pendingSession = stamp;
+    try {
+      const res = await task;
+      if (pending !== task || !current() || stamp != getImSessionStamp() || !isApiSuccess(res)) return;
+      const data = apiResData<any>(res);
+      if (data == null || typeof data != "object" || Array.isArray(data)) return;
+      const record = data as UTSJSONObject;
+      if (`${record["id"]}` == id) saveChatSnapshot("calendar", id, record);
+    } finally {
+      if (pending === task) {
+        pending = null;
+        pendingId = "";
+      }
+    }
+  } catch (_ignored) {
+    // 可见卡片仍走自己的重试和权限校验。
+  }
+}

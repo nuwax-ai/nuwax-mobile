@@ -1612,6 +1612,43 @@ export default class AgentDetailService {
     this.data.chatSuggestList.value = parsed != null ? parsed.slice(0, 5) : [];
   }
 
+  // 只预取当前首条之前的一页，不提前改动 DOM、滚动锚点或加载指示器。
+  private historyPrefetch: Promise<RequestResponse<MessageInfo[]> | null> | null = null;
+  private historyPrefetchId = 0;
+  private historyPrefetchIndex = 0;
+  private historyPrefetchHead: MessageInfo | null = null;
+  private historyPrefetchAt = 0;
+
+  clearHistoryPrefetch(): void {
+    this.historyPrefetch = null;
+    this.historyPrefetchHead = null;
+  }
+
+  private matchesHistoryPrefetch(id: number, index: number): boolean {
+    return this.historyPrefetch != null && this.historyPrefetchId == id && this.historyPrefetchIndex == index &&
+      this.historyPrefetchHead == this.data.messageList.value[0] && Date.now() - this.historyPrefetchAt < 30000;
+  }
+
+  prefetchOlderMessages(): void {
+    const id = this.data.conversationId.value;
+    if (id == null || id <= 0 || !this.data.hasMoreMessages.value || this.data.isLoadingMoreMessages.value ||
+        this.data.messageList.value.length == 0) return;
+    const first = this.data.messageList.value[0];
+    const index = first.index ?? 0;
+    if (index <= 0 || this.matchesHistoryPrefetch(id, index)) return;
+    const params = new ConversationMessageListParams();
+    params.conversationId = id;
+    params.index = index;
+    params.size = MESSAGE_LIST_SIZE;
+    this.historyPrefetchId = id;
+    this.historyPrefetchIndex = index;
+    this.historyPrefetchHead = first;
+    this.historyPrefetchAt = Date.now();
+    this.historyPrefetch = apiAgentConversationMessageList(params).then((response): RequestResponse<MessageInfo[]> | null => {
+      return apiResCode(response) == SUCCESS_CODE ? response : null;
+    }).catch((_error): RequestResponse<MessageInfo[]> | null => null);
+  }
+
   /**
    * 加载更多历史消息
    * 用户上滑到顶部时触发，向消息列表头部追加更多历史消息
@@ -1657,7 +1694,14 @@ export default class AgentDetailService {
       msgParams.conversationId = conversationId;
       msgParams.index = currentIndex;
       msgParams.size = MESSAGE_LIST_SIZE;
-      const res = await apiAgentConversationMessageList(msgParams);
+      const pending = this.matchesHistoryPrefetch(conversationId, currentIndex) ? this.historyPrefetch : null;
+      this.clearHistoryPrefetch();
+      const ready = pending == null ? null : await pending;
+      if (conversationId != this.data.conversationId.value || this.data.messageList.value.length == 0 ||
+          this.data.messageList.value[0].index != currentIndex) return;
+      const res = ready != null ? ready : await apiAgentConversationMessageList(msgParams);
+      if (conversationId != this.data.conversationId.value || this.data.messageList.value.length == 0 ||
+          this.data.messageList.value[0].index != currentIndex) return;
 
       const codeOk = apiResCode(res) == SUCCESS_CODE;
       const dataRaw = apiResData<MessageInfo[]>(res);

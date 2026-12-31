@@ -1,5 +1,5 @@
 <template>
-  <view class="vote-card" :class="loading ? 'vote-card--loading' : ''" @touchstart="pressStart" @touchend="pressEnd" @touchcancel="pressEnd">
+  <view class="vote-card" :style="loading && (placeholderHeight ?? 0) > 0 ? 'min-height:' + placeholderHeight + 'px' : ''" :class="loading ? 'vote-card--loading' : ''" @touchstart="pressStart" @touchend="pressEnd" @touchcancel="pressEnd">
     <view class="vote-head">
       <text class="vote-badge">{{ view.ended ? t("Mobile.ImVote.statusEnded") : t("Mobile.ImVote.cardTitle") }}</text>
       <text v-if="!loading && !failed" class="vote-muted">{{ votedText }}</text>
@@ -36,22 +36,55 @@ import { t } from "@/pages/message/components/chat-view-runtime/chat-text";
 import { useReleaseDetachedDom } from "@/utils/harmonyDomRelease.uts";
 import ChatCardLoadError from "./chat-card-load-error.uvue";
 
-const props = defineProps<{ dataId: string; convId: string; canActivate: () => boolean; preview?: UTSJSONObject | null; releaseAnchorId?: string; deferLoad?: boolean }>();
-const emit = defineEmits(["openLink", "loaded"]);
+const props = defineProps<{ dataId: string; placeholderHeight?: number; convId: string; canActivate: () => boolean; preview?: UTSJSONObject | null; releaseAnchorId?: string; deferLoad?: boolean; deferCheck?: (() => boolean) | null }>();
+const emit = defineEmits(["layoutReady", "openLink", "loaded"]);
 // 卡片独立更新时，外层消息行不会重新跟踪它新增又移除的节点。
 useReleaseDetachedDom(props.releaseAnchorId ?? "");
 const preview = props.preview;
-const card = preview == null ? acquireImVoteCard(props.dataId, props.deferLoad == true) : null;
+const deferCheckFn = props.deferCheck ?? null;
+const deferAtMount = props.deferLoad == true || (deferCheckFn != null && deferCheckFn());
+const card = preview == null ? acquireImVoteCard(props.dataId, deferAtMount) : null;
+let cardDisposed = false;
+let deferPollTimer = 0;
+function stopDeferPoll(): void {
+  if (deferPollTimer != 0) {
+    clearTimeout(deferPollTimer);
+    deferPollTimer = 0;
+  }
+}
+function pollDeferCheck(): void {
+  if (cardDisposed || card == null || deferCheckFn == null) return;
+  if (!deferCheckFn()) {
+    card.startDetail();
+    return;
+  }
+  deferPollTimer = setTimeout((): void => {
+    deferPollTimer = 0;
+    pollDeferCheck();
+  }, 200);
+}
 if (card != null && props.deferLoad == true) {
   watch((): boolean => props.deferLoad == true, (defer: boolean): void => {
     if (!defer) card?.startDetail();
   });
+}
+if (card != null && deferAtMount && deferCheckFn != null) {
+  deferPollTimer = setTimeout((): void => {
+    deferPollTimer = 0;
+    pollDeferCheck();
+  }, 200);
 }
 const view = card != null ? card.view : ref<ImVoteCardView>(parseImVoteCard(preview as UTSJSONObject, Date.now()));
 const selected = card != null ? card.selected : ref<number[]>(view.value.myVotes.slice());
 const loading = card != null ? card.loading : ref(false);
 const failed = card != null ? card.failed : ref(false);
 const failureMessage = card != null ? card.failureMessage : ref("");
+// 只记录自然收起的内容。骨架、错误和用户展开态不覆盖正常高度。
+if (props.placeholderHeight != null) {
+  watch((): boolean => !loading.value && !failed.value, (ready: boolean): void => {
+    emit("layoutReady", ready);
+  }, { immediate: true });
+}
 watch(loading, (value: boolean, previous: boolean): void => {
   if (previous && !value && !failed.value) emit("loaded");
 });
@@ -84,7 +117,7 @@ function cast(no: number): void {
   const choices = imVoteCardSelection(view.value, no, selected.value);
   if (choices.length > 0) selected.value = choices;
 }
-onUnmounted((): void => { card?.release(); });
+onUnmounted((): void => { cardDisposed = true; stopDeferPoll(); card?.release(); });
 </script>
 <style scoped lang="scss">
 .vote-card { width: 100%; max-width: 250px; box-sizing: border-box; padding: 12px; border: 1px solid #e3e9f7; border-radius: 12px; background-color: #ffffff; }

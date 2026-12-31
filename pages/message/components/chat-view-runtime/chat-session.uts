@@ -133,7 +133,7 @@ export class ChatSession {
 
   /** 群聊成员数（convDetail.memberCount 回填，0=不显示副标题）。
    *  组件 chat-group-meta 零绑定，读 utils/chatGroupMeta 的模块级 ref。 */
-  private readonly groupMemberCount = ref<number>(0);
+  readonly groupMemberCount = ref<number>(0);
 
   /** 把本页群人数同步给标题副标题（单聊/未齐料一律写 0，隐藏）。 */
   private applyGroupMemberCount(): void {
@@ -155,6 +155,11 @@ export class ChatSession {
 
   // #endif
   pageVisible = false;
+  private backStartedAt = 0;
+
+  private returningToList(): boolean {
+    return this.backStartedAt > 0 && Date.now() - this.backStartedAt < 500;
+  }
 
   /** 本页首次 onPageShow 时页面 onShow 钩子的时刻，供进页记录取「页面显示」作起点。 */
   private pageShownAt = 0;
@@ -206,6 +211,7 @@ export class ChatSession {
 
   isChatActive(): boolean {
     // 首屏装配期间大量窗口和媒体检查都在首次 show 前，隐藏页无需反复读登录态。
+    if (this.returningToList()) return false;
     return this.pageVisible && this.isChatCurrent() && !isAppInBackground();
   }
 
@@ -268,7 +274,7 @@ export class ChatSession {
   // （status=1）里——智能体常常不在，异步判定会把它判成 false。单用 isAgentP2p 回填会
   // 把入口的权威判定反向清掉（返回本页后提示消失），故只做 OR，绝不因 isAgentP2p=false 清
   // 真值；只有两者都为假才会写 false（缺参入口的常态，异步翻真后再补显示）。
-  private peerSubjectSaysAgent = false;
+  private readonly peerSubjectSaysAgent = ref<boolean>(false);
 
   /** 按本页判据重写模块级 ref（幂等；写着「本页当前该不该显示」）。
    *
@@ -285,7 +291,7 @@ export class ChatSession {
     if (!this.pageVisible && (this.view.gestures.pullEntryDialog || this.pageHiddenAfterShow)) {
       return;
     }
-    setAiContentHintVisible(this.peerSubjectSaysAgent || this.isAgentP2p.value);
+    setAiContentHintVisible(this.peerSubjectSaysAgent.value || this.isAgentP2p.value);
   }
 
   /** 通话入口的「对端是智能体」判据：与合规提示 / 顶栏按钮档位同源——入口带来的
@@ -297,7 +303,7 @@ export class ChatSession {
     if (this.convType.value != 1) {
       return false;
     }
-    return this.peerSubjectSaysAgent || this.isAgentP2p.value || this.agentIdFromDetail.value > 0;
+    return this.peerSubjectSaysAgent.value || this.isAgentP2p.value || this.agentIdFromDetail.value > 0;
   }
 
   /** 会话关联的已发布智能体 ID；尚未从会话详情拿到时返回 0。 */
@@ -351,7 +357,7 @@ export class ChatSession {
     if (this.convType.value != 1 || this.isSystemConvLike.value) {
       return 0;
     }
-    if (this.peerSubjectSaysAgent || this.isAgentP2p.value || this.agentIdFromDetail.value > 0) {
+    if (this.peerSubjectSaysAgent.value || this.isAgentP2p.value || this.agentIdFromDetail.value > 0) {
       return 2;
     }
     return 1;
@@ -742,7 +748,7 @@ export class ChatSession {
           if (detailAgentId > 0) this.agentIdFromDetail.value = detailAgentId;
           // 智能体会话名称回写缓存：伙伴页下拉提示语「进入{name}会话」用
           //（首次下拉只有 agentId 没有名字，建会话/会话详情回包后才补上）
-          if (this.peerSubjectSaysAgent || this.isAgentP2p.value) {
+          if (this.peerSubjectSaysAgent.value || this.isAgentP2p.value) {
             const agentForName = this.agentIdFromDetail.value > 0 ? this.agentIdFromDetail.value : parseInt(this.peerUserIdFromDetail.value, 10);
             if (!isNaN(agentForName) && agentForName > 0) {
               cacheDefaultAgentName(agentForName, readString(dataObj, "peerName"));
@@ -807,18 +813,22 @@ export class ChatSession {
     }
   }
 
-  /** 当前用户信息：区分我方/对方消息 + 我方头像昵称（IM senderId 即平台用户 id）。 */
-  private async loadMyInfo(): Promise<void> {
-    // ★先同步回填上次拉取的用户信息（会话戳失效，不串账号）：首屏消息缓存免网络
-    //   立即渲染，若 myUserId 仍空，我方消息会先按对方侧渲染、接口返回后再翻到
-    //   右侧（约一个网络往返的用户可感闪动）。resolveChatAvatarUrl 幂等可重复调
+  /** 先取当前会话的完整资料。进程重启后，通知模块仍能校验登录凭证并读回本人 ID。 */
+  private restoreMyIdentity(): void {
+    if (this.myUserId.value.length > 0) return;
     const cachedInfo = getCachedMyInfo();
-    if (cachedInfo != null && this.myUserId.value.length == 0) {
-      this.myUserId.value = cachedInfo.userId;
-      this.myDisplayName.value = cachedInfo.displayName;
-      this.myAvatar.value = cachedInfo.avatar;
-      this.view.media.resolveChatAvatarUrl(this.myAvatar.value);
+    if (cachedInfo == null) {
+      this.myUserId.value = getMyUserIdSync();
+      return;
     }
+    this.myUserId.value = cachedInfo.userId;
+    this.myDisplayName.value = cachedInfo.displayName;
+    this.myAvatar.value = cachedInfo.avatar;
+    this.view.media.resolveChatAvatarUrl(this.myAvatar.value);
+  }
+
+  private async loadMyInfo(): Promise<void> {
+    this.restoreMyIdentity();
     try {
       const res = await apiUserInfo();
       if (!this.isChatCurrent()) return;
@@ -826,17 +836,22 @@ export class ChatSession {
         const dataRaw = apiResData<any>(res);
         const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
         if (dataObj != null) {
-          this.myUserId.value = readString(dataObj, "id");
+          const userId = readString(dataObj, "id").trim();
+          if (userId.length == 0) return;
+          this.myUserId.value = userId;
           const nickName = readString(dataObj, "nickName");
           const userName = readString(dataObj, "userName");
           this.myDisplayName.value = nickName.length > 0 ? nickName : userName;
           this.myAvatar.value = readString(dataObj, "avatar");
           this.view.media.resolveChatAvatarUrl(this.myAvatar.value);
-          setCachedMyInfo(this.myUserId.value, this.myDisplayName.value, this.myAvatar.value);
+          setCachedMyInfo(this.myUserId.value, this.myDisplayName.value, this.myAvatar.value, userName);
         }
       }
     } catch (_error) {
-      // 拉取失败时 myUserId 为空：全部按对方侧渲染，不影响收发
+      // 资料刷新失败时保留已确认的身份。
+    } finally {
+      // 消息列表和通知模块也会并行加载身份。首次没有命中时，在历史消息放行前再取一次。
+      if (this.isChatCurrent() && this.myUserId.value.length == 0) this.restoreMyIdentity();
     }
   }
 
@@ -953,7 +968,7 @@ export class ChatSession {
     // 缺参的入口先按「不显示」，异步判定齐料后由 applyAiContentHint 补齐。
     // ★必须无条件写：模块 ref 跨页实例存活，前一个会话的值不能带进来。
     const peerSubjectRaw = parseFloat(this.readOption(options, "peerSubject"));
-    this.peerSubjectSaysAgent = this.convType.value == 1 && !isNaN(peerSubjectRaw) && peerSubjectRaw > 0 && peerSubjectRaw != 1;
+    this.peerSubjectSaysAgent.value = this.convType.value == 1 && !isNaN(peerSubjectRaw) && peerSubjectRaw > 0 && peerSubjectRaw != 1;
     const entryAgentIdRaw = parseFloat(this.readOption(options, "agentId"));
     this.agentIdFromDetail.value = isNaN(entryAgentIdRaw) || entryAgentIdRaw <= 0 ? 0 : Math.floor(entryAgentIdRaw);
     this.applyAiContentHint();
@@ -1006,7 +1021,11 @@ export class ChatSession {
         this.view.timeline.pendingJumpSeq = jumpSeqNum;
         this.view.timeline.pendingJumpAwaitShow = false;
       }
+      // #ifdef APP
+      this.view.timeline.pushEntry = jumpMsgId.length > 0 && this.readOption(options, "pushEntry") == "1";
+      // #endif
       this.view.timeline.initHistory().then((): void => {
+        if (!this.isChatCurrent()) return;
         if (jumpMsgId.length > 0) {
           this.view.timeline.jumpToMsg(jumpMsgId, jumpSeqNum);
         } else if (this.view.timeline.unreadViewportRead) {
@@ -1168,6 +1187,14 @@ export class ChatSession {
     // #endif
     // Stage 背层由父级收起；普通详情页交回系统默认页面栈返回。
     if (this.view.gestures.closePullEntryDialog("system-back")) return true;
+    // #ifdef APP
+    // 返回动画期间仍可能派发惯性滚动和历史翻页回调。先让本页退出活跃态，
+    // 再释放锚点，避免回调对已解绑的原生页测量。路由若取消，短暂保护会自动到期。
+    if (this.pageVisible || this.chatInitialized) {
+      this.backStartedAt = Date.now();
+      this.view.timeline.pauseChatWindowForBack();
+    }
+    // #endif
     return false;
   }
 
@@ -1288,6 +1315,7 @@ export class ChatSession {
   private localMediaRevision = 0;
 
   onPageShow(): void {
+    this.backStartedAt = 0;
     if (!this.isChatCurrent() || !this.chatInitialized) return;
     this.pageVisible = true;
     this.pageHiddenAfterShow = false;
@@ -1336,6 +1364,10 @@ export class ChatSession {
     this.view.preview.downloadTick.value = this.view.preview.downloadTick.value + 1;
     this.view.timeline.updateChatWindow();
     this.view.timeline.scheduleChatWindowMeasure();
+    // #ifdef APP
+    // 下方的窗口刷新统一调度，回页只恢复重试资格。
+    this.view.media.resumeVideoCoverRetries(false);
+    // #endif
     this.view.media.refreshChatWindowMedia();
     this.view.timeline.resumeDeferredAnchor();
     this.view.timeline.restoreVisibleRow();
@@ -1366,7 +1398,12 @@ export class ChatSession {
       if (this.view.composer.voiceMode.value != true && this.convDisbanded.value != true) {
         this.scheduleChatUiTimeout((): void => {
           if (this.pageVisible == true) {
+            // #ifdef APP-HARMONY
+            this.view.keyboard.focusChatInput(true);
+            // #endif
+            // #ifndef APP-HARMONY
             this.view.keyboard.focusChatInput();
+            // #endif
           }
         }, 300);
       }
@@ -1437,7 +1474,7 @@ export class ChatSession {
     // 退后台也可能发生在视频全屏中。先通过公共退出回调停播，再复位共享状态。
     exitChatVideoFullscreenOnBack();
     setChatVideoFullscreen(false);
-    this.view.timeline.suspendHistoryForHide();
+    if (!this.returningToList()) this.view.timeline.suspendHistoryForHide();
     this.view.timeline.releasePrependAnchor();
     // #ifdef APP-IOS
     this.view.timeline.releaseHistoryLock("hide");
@@ -1480,7 +1517,7 @@ export class ChatSession {
     this.view.keyboard.cancelIosKbDebounce();
     this.view.keyboard.cancelIosKbShortHold();
     // 返回/进子页/切后台时记忆阅读位置（下次进页恢复）
-    this.view.timeline.saveScrollMemo();
+    if (!this.returningToList()) this.view.timeline.saveScrollMemo();
     // 草稿即时落盘（进子页/切后台同款兜底，去抖窗内的最后一次输入不丢）
     this.view.composer.flushChatDraft();
   }

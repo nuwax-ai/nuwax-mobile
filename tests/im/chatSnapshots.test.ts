@@ -143,3 +143,102 @@ it("投票热缓存跟随会话、撤销和过期失效，重复挂载不再读�
     expect(s.readChatSnapshot("vote", "v")).toBeNull();
   } finally { get.mockRestore(); }
 });
+
+it.each(["vote", "calendar", "task", "meeting"])("%s 在落盘前和重挂时均直接使用最新卡片，撤销后不再显示", kind => {
+  const s = storage();
+  s.saveChatSnapshot(kind, "1", { status: 2 });
+  vi.runAllTimers();
+  s.saveChatSnapshot(kind, "1", { status: 3 });
+  const get = vi.spyOn(disk, "get");
+  try {
+    expect(s.readChatSnapshot(kind, "1")).toEqual({ status: 3 });
+    expect(get).not.toHaveBeenCalled();
+    vi.runAllTimers();
+    const restarted = storage();
+    expect(restarted.readChatSnapshot(kind, "1")).toEqual({ status: 3 });
+    get.mockClear();
+    expect(restarted.readChatSnapshot(kind, "1")).toEqual({ status: 3 });
+    expect(get).not.toHaveBeenCalled();
+    restarted.dropChatSnapshot(kind, "1");
+    expect(restarted.readChatSnapshot(kind, "1")).toBeNull();
+  } finally { get.mockRestore(); }
+});
+
+it("多种卡片共用内存上限，淘汰后仍能从当前会话的磁盘恢复", () => {
+  const s = storage();
+  s.saveChatSnapshot("vote", "1", { title: "投票" });
+  for (let i = 0; i < 32; i++) s.saveChatSnapshot("task", String(i), { title: "任务" });
+  vi.runAllTimers();
+  const get = vi.spyOn(disk, "get");
+  try {
+    expect(s.readChatSnapshot("vote", "1")).toEqual({ title: "投票" });
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(s.readChatSnapshot("task", "1")).toEqual({ title: "任务" });
+    expect(get).toHaveBeenCalledTimes(1);
+  } finally { get.mockRestore(); }
+});
+
+it("群信息重进复用最近网格，截断的预览不覆盖全量名单，切账号及失效后不再展示", () => {
+  const api = loadUtsClass("utils/im/convMembersCache.uts",
+    "({ readMemberGridPreview, saveMemberGridPreview, invalidateCachedConvMembers, setCachedConvMembers, getCachedConvMembers })",
+    { ...storage(), getImSessionStamp: () => owner });
+  const records = Array.from({ length: 100 }, (_, i) =>
+    ({ userId: String(i), avatar: "/api/user/avatar/" + i, name: "A", nickName: "B", role: 3 }));
+  api.saveMemberGridPreview("g", records, 19, owner);
+  expect(api.readMemberGridPreview("g", 19)).toHaveLength(19);
+  expect(api.readMemberGridPreview("g", 15)[0]).toEqual({ userId: "0", avatar: "/api/user/avatar/0", name: "A", nickName: "B" });
+  expect(api.getCachedConvMembers("g")).toBeNull();
+  expect(api.readMemberGridPreview("other", 19)).toEqual([]);
+  api.setCachedConvMembers("g", records.slice(1));
+  expect(api.readMemberGridPreview("g", 15)[0].userId).toBe("1");
+  api.saveMemberGridPreview("g", records, 19, owner);
+  expect(api.getCachedConvMembers("g")).toHaveLength(99);
+  api.invalidateCachedConvMembers("g");
+  expect(api.readMemberGridPreview("g", 19)).toEqual([]);
+  api.saveMemberGridPreview("g", records, 19, owner);
+  vi.advanceTimersByTime(300001);
+  expect(api.readMemberGridPreview("g", 19)).toEqual([]);
+  api.saveMemberGridPreview("g", records, 19, owner);
+  owner = "user-b";
+  api.saveMemberGridPreview("g", records, 19, "user-a");
+  expect(api.readMemberGridPreview("g", 19)).toEqual([]);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("退出只整库清一次并取消待写，单独切站仍删旧快照 %s", platform => {
+  const uni = {
+    getStorageInfoSync: vi.fn(() => ({ keys: [...disk.keys()] })),
+    getStorageSync: (key: string) => disk.get(key),
+    setStorageSync: (key: string, value: string) => disk.set(key, value),
+    removeStorageSync: vi.fn((key: string) => disk.delete(key)),
+    clearStorageSync: vi.fn(() => disk.clear()),
+  };
+  const snapshots = loadUtsClass("utils/im/chatSnapshots.uts", "({saveChatSnapshot, clearChatSnapshots, readChatSnapshot})",
+    { uni, getPersistentAuthSessionId: () => owner, readStorageString: (key: string) => disk.get(key) ?? "" }, platform);
+  const clearLists = loadUtsClass("utils/im/imListCache.uts", "clearImListCache", { uni }, platform);
+  const scoped = loadUtsClass("utils/installScopedStorage.uts", "({snapshotInstallScopedStorage, restoreInstallScopedStorage})", { uni }, platform);
+  const invalidateImSession = loadUtsClass("utils/im/imSessionScope.uts", "invalidateImSession", {
+    clearNativePushSession: vi.fn(),
+    eventBus: { emit: (_event: string, clearing: boolean) => {
+      snapshots.clearChatSnapshots(clearing);
+      clearLists(clearing);
+    } },
+  }, platform);
+  disk.set("NUWAX_API_BASE_URL", "https://site.test");
+  disk.set("im_notify_permission_asked", "1");
+  const logout = loadUtsClass("constants/config.uts", "clearStoragePreservingApiBaseUrl", { uni, ...scoped, invalidateImSession }, platform);
+  for (let i = 0; i < 10000; i++) disk.set("IM_CHAT_V1_old_" + i, "data");
+  disk.set("ACCESS_TOKEN", "old");
+  snapshots.saveChatSnapshot("task", "a", { title: "old" });
+  logout();
+  vi.runAllTimers();
+  expect(uni.clearStorageSync).toHaveBeenCalledOnce();
+  expect(uni.getStorageInfoSync).not.toHaveBeenCalled();
+  expect(uni.removeStorageSync).not.toHaveBeenCalled();
+  expect(snapshots.readChatSnapshot("task", "a")).toBeNull();
+  expect(Object.fromEntries(disk)).toEqual({ NUWAX_API_BASE_URL: "https://site.test", im_notify_permission_asked: "1" });
+  disk.set("IM_CHAT_V1_page_1", "stale");
+  disk.set("IM_LIST_CACHE_V1_CONTACTS", "stale");
+  invalidateImSession();
+  expect(disk.size).toBe(2);
+  expect(uni.clearStorageSync).toHaveBeenCalledOnce();
+});

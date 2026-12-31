@@ -1,6 +1,23 @@
 import { expect, it } from "vitest";
 import { applyChatRichText, buildFullRichLines, plainBodyForCopy } from "../../pages/message/components/chat-view-model/message-rich-text.uts";
-import { ImMember, ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
+import { loadUtsClass } from "./runtimeHarness";
+import { ImMember, ImMsgRow, ImRichLine, ImSeg } from "../../pages/message/components/chat-view-model/message-types.uts";
+
+it("鸿蒙合并相邻正文排版，保留链接命中范围、列表标记和独立块", () => {
+  const text = "# 标题\n第一行\n第二行\n- **重点**\n1. [链接](https://example.com)\n结尾\n> 引用\n```\ncode\n```";
+  const lines = buildFullRichLines(text, []);
+  const snapshot = JSON.stringify(lines);
+  const group = loadUtsClass("pages/message/components/chat-view-model/message-rich-text.uts", "groupChatBubbleLines",
+    { ImRichLine, ImSeg }, "APP-HARMONY");
+  const grouped: ImRichLine[] = group(lines);
+  expect(grouped.map(line => line.kind)).toEqual(["h1", "p", "quote", "code"]);
+  const spans = grouped[1].segs;
+  expect(spans.map(s => s.text).join("")).toBe("第一行\n第二行\n· 重点\n1. 链接\n结尾");
+  expect(spans.filter(s => s.listMark).map(s => s.text)).toEqual(["· ", "1. "]);
+  expect(spans.filter(s => s.bold).map(s => s.text)).toEqual(["重点"]);
+  expect(spans.filter(s => s.link).map(s => [s.text, s.url])).toEqual([["链接", "https://example.com"]]);
+  expect(JSON.stringify(lines)).toBe(snapshot);
+});
 
 it("renders escaped stars literally inside and outside real emphasis like PC IM", () => {
   const members = [Object.assign(new ImMember(), { token: "同事" })];
@@ -96,7 +113,7 @@ it("trims a trailing middle dot after a bare URL", () => {
   ]);
 });
 
-it("builds full rich lines so the view-all sheet can open links", () => {
+it("builds full rich lines so the full message page can open links", () => {
   const lines = buildFullRichLines("看[这里](https://example.com/a) 或 https://www.baidu.com", []);
 
   const links = lines.reduce<string[]>((all, line) => all.concat(line.segs.filter(seg => seg.link).map(seg => seg.url)), []);

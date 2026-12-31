@@ -45,6 +45,30 @@ function clientFixture(options: { storageToken?: unknown; embedded?: boolean; af
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 describe("IM connection recovery", () => {
+  it("keeps retrying through a long outage and resets the delay on recovery", () => {
+    const f = clientFixture();
+    f.client.start();
+
+    const delays = [1000, 2000, 4000, 8000, ...Array<number>(240).fill(15000)];
+    for (const [attempt, delay] of delays.entries()) {
+      f.callbacks.close(1006, "service unavailable");
+      vi.advanceTimersByTime(delay - 1);
+      expect(f.adapter.connect).toHaveBeenCalledTimes(attempt + 1);
+      vi.advanceTimersByTime(1);
+      expect(f.adapter.connect).toHaveBeenCalledTimes(attempt + 2);
+    }
+
+    f.callbacks.open();
+    f.callbacks.message(JSON.stringify({ op: 1001, body: {} }));
+    expect(f.client.isOpen()).toBe(true);
+
+    f.callbacks.close(1006, "service unavailable");
+    vi.advanceTimersByTime(999);
+    expect(f.adapter.connect).toHaveBeenCalledTimes(delays.length + 1);
+    vi.advanceTimersByTime(1);
+    expect(f.adapter.connect).toHaveBeenCalledTimes(delays.length + 2);
+  });
+
   it.each(["", "must-not-be-used"])("uses only same-origin cookie auth in browser H5 with stored token %j", storageToken => {
     const f = clientFixture({ storageToken, embedded: false });
     f.client.start();

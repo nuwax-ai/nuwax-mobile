@@ -1,6 +1,7 @@
 <template>
   <view
     class="chat-page"
+    :class="{ 'chat-page--lifted': liftPx > 0 }"
     @touchstart="handlePageTouchStart($event)"
     @touchmove="handlePageTouchMove($event)"
     @touchend="handlePageTouchEnd($event)"
@@ -84,12 +85,13 @@
          值），上滑收起时父层卡片就在两组距离之间来回跳（真机实测 dy 在 -220 与 -145 间交替）。
          起手/收手仍保留在列表上（幂等，兼作原生吞事件时的兜底），move 统一由根 view 处理。
          H5 例外：scroll-view 还能滚动时会拦住冒泡，上滑收键盘改在列表上接 @touchmove.stop。
+         鸿蒙也在列表上接一次 move，尽早判定横滑，位移统一取屏幕坐标。
          条件编译只能独占一行，不能再套一层注释，否则 H5 会把后续属性当成正文渲染。 -->
     <scroll-view
       id="im-chat-body"
       class="chat-body"
-      direction="vertical"
-      <!-- #ifdef APP-HARMONY -->
+      :direction="chat.gestures.moreDrawerBodyDirection"
+      <!-- #ifdef APP-HARMONY || APP-IOS -->
       :bounces="false"
       <!-- #endif -->
       :show-scrollbar="false"
@@ -103,7 +105,7 @@
       @scrolltoupper="handleLoadOlder(true)"
       @click="handleBodyTap"
       @touchstart.stop="handleBodyTouchStart($event)"
-      <!-- #ifdef H5 || WEB -->
+      <!-- #ifdef H5 || WEB || APP-HARMONY -->
       @touchmove.stop="handlePageTouchMove($event)"
       <!-- #endif -->
       @touchend="handleBodyTouchEnd($event)"
@@ -113,10 +115,10 @@
       <view
         v-if="messageCount > 0 && showGroupWelcome != true"
         class="chat-foot"
-        :class="listSettled ? '' : 'chat-foot--veiled'"
+        :class="listSettled && !loadingOlder ? '' : 'chat-foot--veiled'"
         @click="handleLoadOlder(false)"
       >
-        <text v-if="loadingOlder != true" class="chat-foot__text">{{ t(hasMore ? "Mobile.Common.loadMore" : "Mobile.Message.noMore") }}</text>
+        <text class="chat-foot__text">{{ t(hasMore ? "Mobile.Common.loadMore" : "Mobile.Message.noMore") }}</text>
       </view>
 
       <view
@@ -191,9 +193,10 @@
     <!-- #endif -->
 
     <!-- 「回到底部」浮钮：滚上去看历史时出现（白圆底双下箭头），点击滚到最新并消失；
+         三端复用同一组箭头，随聊天页一起释放。反复拆建会让鸿蒙原生图标点击回调保留已卸载的聊天页。
          不设 z-index——底部面板槽/展开蒙层按 DOM 序与层级自然盖住；多选态隐藏 -->
     <view
-      v-if="showJumpLatest && multiSelectMode != true"
+      v-show="showJumpLatest && multiSelectMode != true"
       class="chat-jump-latest"
       hover-class="chat-jump-latest--active"
       @click="handleJumpLatest"
@@ -279,7 +282,7 @@
     </view>
 
     <!-- 底部输入坞（飞书消息对话框两行布局）：第一行语音/键盘切换 + 输入框（语音态为
-         键盘键 + 按住说话）；第二行工具条 表情 / @ / 话筒 / 相册 / Aa / 加号 / 发送
+         键盘键 + 按住说话）；第二行工具条 表情 / @ / 话筒 / 相册 / 拍摄或通话 / 加号 / 发送
          （多选态卸载，由多选工具条接管底部） -->
     <view
       v-if="multiSelectMode != true"
@@ -487,10 +490,10 @@
             </view>
           </view>
         </view>
-        <!-- 第二行工具键（飞书六键等距）：表情 / @成员 / 语音切换 / 相册 / 字体 / 加号（横条展开时让位）
+        <!-- 第二行工具键（飞书六键等距）：表情 / @成员 / 语音切换 / 相册 / 拍摄或通话 / 加号（横条展开时让位）
              ★加号面板的格位按会话类型配置，入口
                回到第二行；相册/拍摄只留本行相册键（面板里已去掉重复项）；
-               @/相册/Aa 三键走参数化入口 handleToolKeyTap，不各占一个模板符号
+               @/相册/末位格三键走参数化入口 handleToolKeyTap，不各占一个模板符号
                （本页渲染 lambda 已顶 255 硬限）。 -->
         <view v-if="panelMode != 'font'" class="chat-tools">
           <!-- 工具行六键统一走 chat-dock-tool-icon：图标图形取自 nuwax-icons-v2
@@ -540,16 +543,17 @@
           >
             <chat-dock-tool-icon tool="image" :active="toolPressedKey == 'image'" />
           </view>
-          <!-- Aa 键：无选中背景（仅图标高亮），开格式横条并保持系统键盘 -->
+          <!-- 末位工具键（替换原 Aa 键）：按会话通话能力动态切换——
+               无通话能力→拍摄（点击直拍）；有通话能力→语音/视频通话（同加号面板 call 格交互） -->
           <view
             class="chat-tool"
             hover-class="chat-tool--active"
-            @click="handleToolKeyTap('aa')"
-            @touchstart="pressTool('aa')"
+            @click="handleToolKeyTap('extra')"
+            @touchstart="pressTool('extra')"
             @touchend="releaseTool"
             @touchcancel="releaseTool"
           >
-            <chat-dock-tool-icon tool="aa" :active="panelMode == 'font' || toolPressedKey == 'aa'" />
+            <chat-dock-tool-icon :tool="dockExtraTool" :active="toolPressedKey == 'extra'" />
           </view>
           <!-- 加号键：开面板时变蓝、加号旋 45° 成 X（旋转与配色都在组件内按 platform 处理） -->
           <view
@@ -844,7 +848,7 @@
       </view>
 
     <!-- 展开输入面板（输入框 ⤢ 从底部拉起，飞书式）：大输入区（与输入坞共享 inputText）
-         + 底部工具行（与输入坞第二行一致但无加号：表情 / @ / 话筒 / 相册 / Aa）+ 右下纸飞机发送；
+         + 底部工具行（与输入坞第二行一致但无加号：表情 / @ / 话筒 / 相册 / 拍摄或通话）+ 右下纸飞机发送；
          右上 ⤢ 收起、点蒙层收起、按住头部/工具行下滑收起；无边框，背面半透明蒙层。
          下滑手势只挂头部+工具行两个热区（不挂 sheet 根）：内嵌表情面板是滚动区，App 端
          scroll-view 触摸派发对 vdom 冒泡不可靠，挂根节点会漏拦滚动导致整板跟手甚至误收起 -->
@@ -919,7 +923,7 @@
         <!-- #endif -->
       </view>
 
-      <!-- 底部工具行：与输入坞第二行一致但无加号键（表情 / @ / 话筒 / 相册 / Aa，
+      <!-- 底部工具行：与输入坞第二行一致但无加号键（表情 / @ / 话筒 / 相册 / 拍摄或通话，
            展示与交互同款：话筒收面板进语音态，@/相册收面板走主坞链路）；五键 + 发送键
            （sendslot 槽位）六槽等分全行；Aa 开格式行时整行换成主坞完全同款的 chat-fontbar
            白底横条（左蓝下箭头收起 + 六键 + 右蓝发送，space-between 全行均匀分布） -->
@@ -973,15 +977,16 @@
           >
             <chat-dock-tool-icon tool="image" :active="toolPressedKey == 'image'" />
           </view>
+          <!-- 末位工具键（替换原 Aa 键）：同主坞动态图标；点击先收起展开面板再拉拍摄/通话 -->
           <view
             class="chat-tool"
             hover-class="chat-tool--active"
-            @click="toggleExpandFont"
-            @touchstart="pressTool('aa')"
+            @click="handleToolKeyTap('extra')"
+            @touchstart="pressTool('extra')"
             @touchend="releaseTool"
             @touchcancel="releaseTool"
           >
-            <chat-dock-tool-icon tool="aa" :active="expandPanel == 'font' || toolPressedKey == 'aa'" />
+            <chat-dock-tool-icon :tool="dockExtraTool" :active="toolPressedKey == 'extra'" />
           </view>
           <!-- 发送键：与主坞工具行发送键完全同款（28px 圆 + 16px 纸飞机） -->
           <view class="chat-tools__sendslot" hover-class="chat-dock-send--active" @click="handleExpandSend">
@@ -1257,6 +1262,7 @@
   import MsgSelectCopySheet from "./msg-select-copy-sheet/msg-select-copy-sheet.uvue";
   import { ChatViewRuntime } from "./chat-view-runtime/chat-view-runtime";
   import { t as translate, tCount as translateCount } from "./chat-view-runtime/chat-text";
+  import { readDockCallHint } from "@/utils/chatDockCallHint.uts";
 
   const emit = defineEmits<{
     /** 请求父级收起会话浮层（顶部返回 / 系统返回）。 */
@@ -1275,6 +1281,10 @@
     (distance: number, velocity: number): void => { emit("stage-swipe-end", distance, velocity); },
     (): void => { emit("stage-swipe-cancel"); },
   );
+  // 首帧前定死租户开关与入口通话形态：initFromOptions 要等 nextTick，按默认值先画
+  // 会先出视频通话图标再切语音/拍摄（进会话页底部工具栏图标闪一下）。
+  chat.composer.refreshTenantFeatureFlags();
+  chat.composer.dockEntryHint.value = readDockCallHint();
   provide("chatGuidePromptComposer", chat.composer);
   provide("chatViewRuntime", chat);
   // #ifdef APP-HARMONY
@@ -1340,6 +1350,7 @@
   }
   function onPageShow(): void {
     chat.composer.refreshCreationAssistant();
+    chat.composer.refreshTenantFeatureFlags();
     chat.session.onPageShow();
     // #ifdef APP-IOS
     chat.gestures.syncComposerSwipeBack(chat.session.pageVisible && composerConsumesSwipeBack.value);
@@ -1419,12 +1430,18 @@
   }
   const historyLock = chat.timeline.historyLock;
   function handleChatScroll(e: UniScrollEvent): void {
+    // #ifdef APP-HARMONY
+    if (chat.gestures.keepHarmonyDrawerBodyPosition()) return;
+    // #endif
     // #ifdef APP-IOS
     scrollGesture.scroll();
     // #endif
     chat.timeline.handleChatScroll(e);
   }
   function handleLoadOlder(fromScroll: boolean): Promise<void> {
+    // #ifdef APP-HARMONY
+    if (chat.gestures.keepHarmonyDrawerBodyPosition()) return Promise.resolve();
+    // #endif
     // 首屏锚点尚未落定时，原生 scrolltoupper 可能由程序定位触发，不能中断揭幕并拉历史。
     if (chat.timeline.listSettled.value != true) return Promise.resolve();
     return chat.timeline.handleLoadOlder(fromScroll);
@@ -1445,6 +1462,7 @@
     chat.composer.syncComposerFromDraft();
   }
   const panelMode = chat.composer.panelMode;
+  const dockExtraTool = chat.composer.dockExtraTool;
   const focusRequest = chat.composer.focusRequest;
   const chatMessageEditorRef = chat.composer.chatMessageEditorRef;
   const inputCaret = chat.composer.inputCaret;

@@ -9,6 +9,10 @@ extern void NwMute(uint32_t handle, int muted);
 extern void NwWrite(uint32_t handle, void *bytes, int size);
 extern int NwRead(uint32_t handle, void *bytes, int size);
 
+extern int NwStartScreen(uint32_t handle, int width, int height);
+extern int NwScreenStatus(uint32_t handle);
+extern void NwStopScreen(uint32_t handle);
+
 static napi_value integer(napi_env env, int value) {
     napi_value result;
     napi_create_int32(env, value, &result);
@@ -82,6 +86,36 @@ static napi_value audioBuffer(napi_env env, napi_callback_info info, bool read) 
 static napi_value readPcm(napi_env env, napi_callback_info info) { return audioBuffer(env, info, true); }
 static napi_value writePcm(napi_env env, napi_callback_info info) { return audioBuffer(env, info, false); }
 
+static napi_value startScreen(napi_env env, napi_callback_info info) {
+    napi_value args[3];
+    size_t argc = 3;
+    uint32_t handle;
+    int32_t width, height;
+    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    if (argc != 3 || napi_get_value_uint32(env, args[0], &handle) != napi_ok ||
+        napi_get_value_int32(env, args[1], &width) != napi_ok ||
+        napi_get_value_int32(env, args[2], &height) != napi_ok) return integer(env, -1);
+    return integer(env, NwStartScreen(handle, width, height));
+}
+
+static napi_value screenStatus(napi_env env, napi_callback_info info) {
+    napi_value arg;
+    size_t argc = 1;
+    uint32_t handle;
+    napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+    if (argc != 1 || napi_get_value_uint32(env, arg, &handle) != napi_ok) return integer(env, -1);
+    return integer(env, NwScreenStatus(handle));
+}
+
+static napi_value stopScreen(napi_env env, napi_callback_info info) {
+    napi_value arg;
+    size_t argc = 1;
+    uint32_t handle;
+    napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+    if (argc == 1 && napi_get_value_uint32(env, arg, &handle) == napi_ok) NwStopScreen(handle);
+    return integer(env, 0);
+}
+
 static napi_value initialize(napi_env env, napi_value exports) {
     napi_property_descriptor functions[] = {
         { "start", NULL, start, NULL, NULL, NULL, napi_default, NULL },
@@ -90,6 +124,9 @@ static napi_value initialize(napi_env env, napi_value exports) {
         { "mute", NULL, mute, NULL, NULL, NULL, napi_default, NULL },
         { "readPcm", NULL, readPcm, NULL, NULL, NULL, napi_default, NULL },
         { "writePcm", NULL, writePcm, NULL, NULL, NULL, napi_default, NULL },
+        { "startScreen", NULL, startScreen, NULL, NULL, NULL, napi_default, NULL },
+        { "screenStatus", NULL, screenStatus, NULL, NULL, NULL, napi_default, NULL },
+        { "stopScreen", NULL, stopScreen, NULL, NULL, NULL, napi_default, NULL },
     };
     napi_define_properties(env, exports, sizeof(functions) / sizeof(functions[0]), functions);
     return exports;

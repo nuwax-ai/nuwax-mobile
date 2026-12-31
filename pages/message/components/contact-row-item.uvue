@@ -5,10 +5,12 @@
       <im-buffered-avatar
         :owner-key="props.ownerKey"
         :source-key="props.avatarUrl"
-        :src="props.avatarDisplay"
+        :src="display"
+        :show-first-image="showFirst"
+        :delayed-fallback="true"
         :failed="props.avatarFailed"
         :active="props.avatarActive"
-        :show-fallback-while-loading="props.requestStatus == 2 || props.requestStatus == 3 || keepFallbackWhileLoading"
+        :show-fallback-while-loading="!showFirst && (props.requestStatus == 2 || props.requestStatus == 3 || keepFallbackWhileLoading)"
         release-anchor-id="im-contact-window-origin"
         @avatar-loaded="handleAvatarLoaded"
         @avatar-error="handleAvatarError"
@@ -24,9 +26,12 @@
   <view class="chat-item__body">
     <view class="chat-item__title-row">
       <view class="chat-item__title-main">
-        <text class="chat-item__title text-ellipsis" :style="titleStyle">{{ props.displayName }}</text>
-        <!-- 身份标签：云助理/云Bot/本地助理/本地Bot；TaskAgent/ChatBot 不展示。
-             后端未下发 tag 时回落旧的 subjectType 推断（Bot 胶囊） -->
+        <view :class="titleWrapShrink ? 'chat-item__title-wrap chat-item__title-wrap--shrink' : 'chat-item__title-wrap'">
+          <text class="chat-item__title text-ellipsis">{{ titleText }}</text>
+        </view>
+        <!-- 身份标签：智能体/聊天/云助理/云Bot/本地助理/本地Bot（与消息列表同口径）。
+             后端未下发 tag 时回落旧的 subjectType 推断（Bot 胶囊），同样走 identity-tag，
+             保证短名称/长名称下标签都紧随名称而不是贴右。 -->
         <view v-if="props.requestStatus == 2" class="contact-tag contact-tag--warn">
           <text class="contact-tag__text contact-tag__text--warn">{{ t("Mobile.Message.statusWaitConfirm") }}</text>
         </view>
@@ -36,11 +41,6 @@
         <view v-else-if="identityTagText.length > 0" :class="'identity-tag identity-tag--' + identityTagTone">
           <text :class="'identity-tag__text identity-tag__text--' + identityTagTone">{{ identityTagText }}</text>
         </view>
-        <view v-else-if="props.tag.length == 0 && isExpertContact" class="contact-tag contact-tag--bot">
-          <text class="contact-tag__text contact-tag__text--bot">{{
-            t("Mobile.Message.contactBot")
-          }}</text>
-        </view>
       </view>
     </view>
     <text v-if="props.requestStatus == 2 && props.applyMsg.length > 0" class="group-row__count text-ellipsis">{{ props.applyMsg }}</text>
@@ -49,8 +49,11 @@
 
 <script setup lang="uts">
   import { computed } from "vue";
+  import { cachedImAvatar } from "@/utils/imAvatarDisplay";
+  import { showFirstListAvatar } from "@/utils/im/listAvatar";
   import ImBufferedAvatar from "@/components/im-buffered-avatar/im-buffered-avatar.uvue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { breakableTitleText } from "@/utils/im/breakableTitle.uts";
   // 智联录联系人行为 38px（消息会话行仍用 46px 的 avatarBoxStyle，不要混用）
   import {
     contactAvatarBoxStyle as avatarBoxStyleOf,
@@ -78,7 +81,7 @@
     avatarActive: boolean;
     /** subjectType：1=普通用户（无标签），其余=Bot（灰色 Bot 胶囊；tag 缺省时兜底）。 */
     subjectType: number;
-    /** 后端身份标签（CloudAssistant/CloudBot/LocalAssistant/LocalBot 展示胶囊）。 */
+    /** 后端身份标签（TaskAgent/ChatBot/CloudAssistant/CloudBot/LocalAssistant/LocalBot 展示胶囊）。 */
     tag?: string;
     requestStatus?: number;
     applyMsg?: string;
@@ -96,18 +99,37 @@
     applyMsg: "",
   });
 
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   /** 与 im-row-helpers.isExpertContact 同口径（contact.subjectType != 1）。 */
   const isExpertContact = computed((): boolean => props.subjectType != 1);
-  const identityTagText = computed((): string => imIdentityTagLabelOf(props.tag));
+  // 后端 tag 优先；未下发 tag 且为 Bot 时回落「Bot」胶囊（与旧 subjectType 推断同口径）。
+  /** 鸿蒙端给长昵称逐字符插入零宽断行点，避免省略号后留白把标签推远（详见工具函数注释）。 */
+  const titleText = computed((): string => breakableTitleText(props.displayName));
+  const identityTagText = computed((): string => {
+    const label = imIdentityTagLabelOf(props.tag);
+    if (label.length > 0) return label;
+    if (props.tag.length == 0 && isExpertContact.value) return t("Mobile.Message.contactBot");
+    return "";
+  });
   const identityTagTone = computed((): string => imIdentityTagToneOf(props.tag));
-  // 无身份标签时标题维持 flex:1（申请状态胶囊仍靠右，保持原有布局）；
-  // 有身份标签时标题收缩，标签紧随名称（截图口径）。
-  // 有标签时名称不再吃满剩余宽度（grow=0），标签紧随名称；无标签时维持原布局。
-  const titleStyle = computed((): string => identityTagText.value.length > 0 ? "flex-grow: 0; flex-shrink: 1;" : "");
-  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+  // 仅渲染行内身份标签时标题外壳按内容宽度收缩，标签紧随名称；
+  // 申请状态胶囊（requestStatus 2/3）仍保持靠右原布局。
+  // 用 class 而不是内联 style 字符串切换 flex-grow：鸿蒙端内联样式串的
+  // kebab-case 属性不稳定生效，曾导致外壳仍 flex-grow:1 把标签推到最右侧。
+  const titleWrapShrink = computed((): boolean => {
+    if (props.requestStatus == 2 || props.requestStatus == 3) return false;
+    return identityTagText.value.length > 0;
+  });
   // ★uvue 模板不能直接调用导入函数（invoke 解析失败）——本地 const 包装（conv-row-item 同款）
   const avatarBoxStyle = avatarBoxStyleOf;
   const avatarGradient = (name: string): string => avatarGradientOf(name);
+
+  // 只查已挂载行，滚动期间不等父页的下载防抖，也不为整本通讯录读文件。
+  const display = computed((): string => {
+    if (!props.avatarActive || props.avatarFailed || props.avatarDisplay.length > 0) return props.avatarDisplay;
+    return cachedImAvatar(props.avatarUrl);
+  });
+  const showFirst = computed((): boolean => showFirstListAvatar(display.value));
 
   // #ifdef APP-ANDROID
   const keepFallbackWhileLoading = false;
@@ -174,6 +196,7 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
+    align-items: stretch;
   }
 
   .chat-item__title-row {
@@ -191,20 +214,42 @@
     align-items: center;
   }
 
-  /* 不用 flex:1 简写（它把 flex-basis 设成 0%，带标签时覆盖 grow 后名称会消失）；
-     显式 longhand 让 basis 保持 auto */
-  .chat-item__title {
+  /* 标题外壳负责随内容伸缩：无身份标签时 grow=1 维持原布局，
+     有标签时由行内样式改为 grow=0 贴近标签；内层 text 在列向 flex 中
+     拉伸截断，避免 text 自身 flex-shrink 导致省略号与标签之间留空白 */
+  .chat-item__title-wrap {
     flex-grow: 1;
     flex-shrink: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    /* 鸿蒙 ArkUI 的列向容器默认不拉伸子项，必须显式 stretch，
+       内层名称 text 才会铺满收缩后的外壳宽度并在省略号处截断，
+       否则文字按自身宽度绘制，与外壳右侧标签之间留出大片空白 */
+    align-items: stretch;
+  }
+
+  /* 有行内身份标签时外壳不再吃满剩余宽度，长度随内容收缩，标签紧跟省略号 */
+  .chat-item__title-wrap--shrink {
+    flex-grow: 0;
+    flex-shrink: 1;
+  }
+
+  .chat-item__title {
     min-width: 0;
     /* 联系人名称 16px：与消息列表 / 发现 / 我的列表主文案统一（400 / #141416） */
     font-size: 16px;
     line-height: 22px;
     font-weight: 400;
     color: #141416;
+    /* 与 person-picker 同口径：端上单行截断显式落样式，不依赖全局 .text-ellipsis */
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  /* 身份标签胶囊（云助理/云Bot/本地助理/本地Bot） */
+  /* 身份标签胶囊（智能体/聊天/云助理/云Bot/本地助理/本地Bot） */
   .identity-tag {
     margin-left: 8px;
     padding: 2px 8px;
@@ -254,13 +299,6 @@
     line-height: 15px;
   }
 
-  .contact-tag--bot {
-    background-color: #f5f5f7;
-  }
-
-  .contact-tag__text--bot {
-    color: #ababb4;
-  }
   .group-row__count {
     margin-top: 4px;
     font-size: 13.5px;

@@ -1,0 +1,84 @@
+import { ImRowOffsets, ImRowWindow } from "@/utils/im/rowWindow";
+
+/** 定位首屏共用行窗口。鸿蒙单独控制原生滚动，其他平台沿用 scroll-into-view。 */
+export class ChatEntryJump {
+  readonly anchor: string;
+  // #ifdef APP-HARMONY
+  originOffset = -1;
+  position = 0;
+  private requested = -1;
+  private probes = 0;
+  // #endif
+
+  constructor(anchor: string) {
+    this.anchor = anchor;
+  }
+
+  /** 只挂命中行起的一屏，前文保留为占位。尾部不足一屏时向前补齐。 */
+  window(rows: ImRowOffsets, offset: number, viewport: number, count: number, previous: ImRowWindow | null = null): ImRowWindow {
+    const total = rows.at(count);
+    const first = Math.max(0, Math.min(offset, total - viewport));
+    let from = Math.min(count - 1, rows.indexAt(first));
+    let to = Math.min(count, rows.indexAt(first + viewport) + 1);
+    // 通知首屏实测行高替换估高时，不把刚挂好的邻行换成占位再重建。
+    // 只保留重叠窗口内、距本屏不超过半屏的边缘行，不扩大到整页。
+    if (previous != null && previous.end <= count && previous.start < to && previous.end > from) {
+      if (previous.start < from && first - rows.at(previous.start) <= viewport / 2) from = previous.start;
+      if (previous.end > to && rows.at(previous.end) - first <= viewport * 1.5) to = previous.end;
+    }
+    return new ImRowWindow(from, to, rows.at(from), total - rows.at(to));
+  }
+
+  // #ifdef APP-HARMONY
+  /** 原生位置与 DOM 可能差一帧。按行相对列表原点的绝对坐标写入，避免把偏差重复叠加。
+   * 长文只需对齐行顶，短消息到达列表末端时允许留在屏内。 */
+  place(nodes: Map<string, UniElement> | null): string {
+    if (++this.probes > 24) return "fallback";
+    const body = nodes?.get("im-chat-body");
+    const scroller = (body as any)?.scroller;
+    if (body == null || scroller == null || typeof scroller.scrollTo != "function" ||
+        typeof scroller.currentOffset != "function") {
+      return "fallback";
+    }
+    const row = nodes?.get(this.anchor);
+    const origin = nodes?.get("chat-window-origin");
+    const end = nodes?.get("chat-bottom");
+    if (row == null || origin == null || end == null) return "waiting";
+    const viewport = body.getBoundingClientRect();
+    const rect = row.getBoundingClientRect();
+    const originTop = origin.getBoundingClientRect().top;
+    const tail = end.getBoundingClientRect();
+    // 新行可能已有估高但还没挂到滚动容器，原点与末端仍是空列表的位置。
+    // 必须先确认完整的行在这次布局范围内，才能记住原点或发送滚动。
+    if (viewport.height <= 0 || rect.height <= 0 || tail.height <= 0 ||
+        rect.top < originTop - 1 || rect.top + rect.height > tail.top + 1) return "waiting";
+    const y = rect.top - viewport.top;
+    const bottom = tail.top + tail.height - viewport.top;
+    try {
+      const live = scroller.currentOffset()?.yOffset;
+      if (typeof live != "number" || !Number.isFinite(live) || live < 0) return "waiting";
+      // 顶部的「加载更多」可能比消息行晚一次布局。滚动前确认两次原点相同，
+      // 写入后不再混用异步回报的原生位置和上一帧的行坐标。
+      if (this.requested < 0) {
+        const offset = Math.max(0, live + originTop - viewport.top);
+        const changed = this.originOffset < 0 || Math.abs(this.originOffset - offset) >= 1;
+        this.originOffset = offset;
+        if (changed) return "waiting";
+      }
+      if (Math.abs(y) <= 2 || (y > 0 && y < viewport.height - 24 && bottom <= viewport.height + 2)) {
+        this.position = live;
+        return "placed";
+      }
+      const target = Math.max(0, this.originOffset + rect.top - originTop);
+      if (Number.isFinite(target) && (this.requested < 0 || Math.abs(target - this.requested) >= 1 ||
+          (this.probes % 4 == 0 && Math.abs(live - target) >= 2))) {
+        scroller.scrollTo({ xOffset: 0, yOffset: target, animation: false });
+        this.requested = target;
+      }
+    } catch (_detached) {
+      return "fallback";
+    }
+    return "waiting";
+  }
+  // #endif
+}

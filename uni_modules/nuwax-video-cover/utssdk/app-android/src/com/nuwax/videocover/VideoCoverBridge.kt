@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
@@ -65,6 +66,10 @@ private class LoopbackMediaSource(private val address: String) : MediaDataSource
                 }
                 windowStart = start
                 window = bytes
+            } catch (_: IOException) {
+                // 封面预读到达上限时，本地代理可能已发 206 再断流。和短读一样报告 EOF，
+                // 让系统继续使用已读的索引和首帧。不能把未读完的分块写进窗口。
+                return -1
             } finally { connection.disconnect() }
         }
         val at = (position - windowStart).toInt()
@@ -108,7 +113,7 @@ object VideoCoverBridge {
                 // 部分视频的零时刻没有可用同步帧。失败后只让系统再选一次代表帧。
                 fun readFrame(time: Long): Bitmap? = try {
                     if (Build.VERSION.SDK_INT >= 27) {
-                        retriever.getScaledFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320)
+                        retriever.getScaledFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 800, 800)
                     } else {
                         // API 26 没有缩略图接口，重试也不能放宽原图的内存上限。
                         val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toLongOrNull() ?: 0

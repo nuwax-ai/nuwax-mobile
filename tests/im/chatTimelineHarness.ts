@@ -1,7 +1,9 @@
 import { loadUtsClass } from "./runtimeHarness";
 import { ImRowOffsets, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow.uts";
 import { videoBoxHeight } from "@/pages/message/components/chat-view-model/video-layout.uts";
-import { pictureContentHeight } from "@/pages/message/components/chat-view-model/picture-layout.uts";
+import { parseImAmapLinks } from "@/utils/im/imLocationCard.uts";
+import { estimateChatTextHeight } from "@/pages/message/components/chat-view-model/message-rich-text.uts";
+import { chatBubbleMaxWidth, bubbleContentWidth, pictureContentHeight } from "@/pages/message/components/chat-view-model/picture-layout.uts";
 
 export const chatOrder = loadUtsClass("pages/message/components/chat-view-model/message-record.uts",
   "({ msgRowPosKey, compareChatRows, chatInsertIndex, chatSortTime, anchorLaterSends, removeConfirmedPlaceholder, carrySentVideoPreview })", {});
@@ -29,14 +31,16 @@ export const chatTimelineImports = {
     readBool: (record, key) => record[key] === true,
   }),
   ChatHistoryCache: class {
+    restoreEnteringRows() {}
     update() {}
     reset() {}
     rememberRecords() {}
     forgetRecord() {}
   },
   chatForegroundPressure: { value: false },
-  pictureContentHeight,
+  chatBubbleMaxWidth, pictureContentHeight, bubbleContentWidth, estimateChatTextHeight, parseImAmapLinks,
   videoBoxHeight,
+  noteLocalMediaScroll: () => {},
   peekLocalVideoAspect: () => 0,
   isFileCardAtt: (name: string, _url: string) => name.length > 0,
   // IM sync 水位线（真实实现在 utils/im/imSeqWatermarks.uts，页面合并后推进）

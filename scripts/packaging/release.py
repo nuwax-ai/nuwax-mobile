@@ -13,22 +13,37 @@ REPO = 'ci/nuwax-mobile'
 
 
 def asset(record):
+    """附件名沿用产物文件名（带版本号和 Build 号），说明文字按平台和类型给。"""
     if record['platform'] == 'harmony':
-        return 'Harmony.hap', '鸿蒙指定设备发布 HAP（仅下载归档）'
-    if record['kind'] == 'appstore':
-        return 'AppStore.ipa', 'App Store 分发签名包（非真机验包）'
-    if record['platform'] == 'ios':
-        return ('IPA.ipa', 'IPA 直接下载') if record['kind'] == 'release' else ('iOS-base.ipa', 'iOS 调试基座')
-    if record['kind'] == 'release':
-        return 'APK.apk', 'APK 直接下载'
-    if record['signing'] == 'android-debug':
-        return 'Android-base-debug.apk', 'Android 基座（调试证书）'
-    return 'Android-base.apk', 'Android 调试基座'
+        label = '鸿蒙指定设备发布 HAP（仅下载归档）'
+    elif record['kind'] == 'appstore':
+        label = 'App Store 分发签名包（非真机验包）'
+    elif record['platform'] == 'ios':
+        label = 'IPA 直接下载' if record['kind'] == 'release' else 'iOS 调试基座'
+    elif record['kind'] == 'release':
+        label = 'APK 直接下载'
+    elif record['signing'] == 'android-debug':
+        label = 'Android 基座（调试证书）'
+    else:
+        label = 'Android 调试基座'
+    return record['artifact'], label
 
 
 def token():
     home = Path(os.environ['NUWAX_CI_HOME'])
     return (home.parent/'keys/release-token').read_text().strip()
+
+
+def site_url(release):
+    """Release 下载页的公开基地址。Gitea API 的 html_url 取自服务端 ROOT_URL，可能仍是换网前的地址。"""
+    value = os.environ.get('NUWAX_GITEA_PUBLIC_URL', '').strip().rstrip('/')
+    if not value:
+        return release['html_url'].split('/releases/tag/')[0]
+    url = urllib.parse.urlsplit(value)
+    if (url.scheme not in ('http', 'https') or not url.netloc or url.username or url.password
+            or url.query or url.fragment):
+        raise ValueError('NUWAX_GITEA_PUBLIC_URL 须为不含凭据、查询参数和片段的 http(s) 基地址')
+    return f'{value}/{REPO}'
 
 
 def download_digest(tag, filename):
@@ -64,7 +79,7 @@ def publish(folder):
     tag = record['tag']
     filename, label = asset(record)
     package = folder / record['artifact']
-    if package.parent != folder or package.is_symlink() or package.suffix != Path(filename).suffix:
+    if package.parent != folder or package.is_symlink():
         raise ValueError('安装包路径或平台不符')
     data = package.read_bytes()
     if len(data) != record['bytes'] or hashlib.sha256(data).hexdigest() != record['sha256']:
@@ -84,14 +99,15 @@ def publish(folder):
     boundary = 'mobile-' + secrets.token_hex(16)
     header = (f'--{boundary}\r\nContent-Disposition: form-data; name="attachment"; filename="{filename}"\r\n'
               'Content-Type: application/octet-stream\r\n\r\n').encode()
-    result = api('POST', endpoint + '/assets?name=' + filename,
+    # Gitea 以 name 参数为附件名，查询串里的 + 会被解析成空格，必须编码。
+    result = api('POST', endpoint + '/assets?name=' + urllib.parse.quote(filename, safe=''),
                  header + data + f'\r\n--{boundary}--\r\n'.encode(), 'multipart/form-data; boundary=' + boundary)
     if result['name'] != filename or result['size'] != len(data):
         raise ValueError('Release 附件回读不符')
     release = api('GET', endpoint)
     if not any(a['id'] == result['id'] and a['size'] == len(data) for a in release['assets']):
         raise ValueError('Release 附件未保存')
-    site = release['html_url'].split('/releases/tag/')[0]
+    site = site_url(release)
     block = (f"### [{label}]({site}/releases/download/{tag}/{filename})\n\n"
              f"{filename} · {len(data)/1e6:.2f} MB · [构建记录 #{record['run']}]({site}/actions/runs/{record['run']})\n\n"
              f"SHA-256 `{record['sha256']}`")

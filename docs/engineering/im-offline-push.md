@@ -135,6 +135,7 @@ X-Push-Sign: <push-send-test 的 PUSH_SIGN_KEY>
 | `payload` | ⬜ | **点击跳转依据**，原样透传到客户端 `onPushMessage` 的 `res.data`。官方限制 **800 字符**，超长时云函数只保留 `convId`/`convType` |
 | `badge` | ⬜ | 应用图标角标，Number 或 String（`5` 置为 5；`"+1"` 累加；`"-1"` 递减仅 iOS）。**填该接收者的未读总数** |
 | `category` | ⬜ | 消息分类，默认 `{"harmony":"IM","huawei":"IM","vivo":"IM"}`。★**鸿蒙通道必填**，不配会被判为营销类限量推送；一般不用传 |
+| `options.android.HO` | ⬜ | 荣耀消息分类：云函数固定下发 `/android/notification/importance: "NORMAL"`。★个推荣耀通道文档标注**必填**：不传时按资讯营销类处理（静默、仅通知栏、每日 2 条，超出收不到）。前提是荣耀开放平台已开通「消息自分类权益」 |
 | `force_notification` | ⬜ | 默认 true：离线时由系统通知栏展示 |
 | `request_id` | ⬜ | 幂等键，10~32 位，重复会导致消息丢失 |
 
@@ -222,7 +223,7 @@ options: {
 | 厂商 | 数字角标 | 说明 |
 |---|---|---|
 | 华为 | ✅ | `badge.{class,set_num}`；未上架华为应用市场的包可能不显示 |
-| 荣耀 | ⏳ | `badge.{badgeClass,setNum}`（Magic UI 4.0+），通道 key 与字段未在本项目真机验证，云函数里 `enabled:false` 留位 |
+| 荣耀 | ✅ | `options.android.HO` 下发 `/android/notification/badge/{badgeClass,setNum}`（Magic UI 4.0+；setNum 取 1~99，未读数为 0 时不下发角标字段以避免厂商校验拒绝） |
 | 小米 | ❌ | MIUI 角标 = 通知栏条数，系统自动增减，无 API 指定数字 |
 | OPPO | ❌ | 仅红点 |
 | vivo | ⚠️ | 红点/数字取决于系统开关与 `BADGE_ICON` 权限，无法稳定指定 |

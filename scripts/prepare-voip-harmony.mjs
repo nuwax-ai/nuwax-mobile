@@ -8,6 +8,7 @@ import { build } from 'esbuild';
 import { prepareVoipMedia } from './prepare-voip-media.mjs';
 import { pinVoiceQaBridge, stageVoiceQa, verifyVoiceQaTarget, wireMeetingTaskReturn } from './voip-native/harmony-voice-qa/stage.mjs';
 import { stageMeetingNativeAudio } from './meeting-native/harmony-audio/stage.mjs';
+import { verifyLocalRtcBuild } from './meeting-native/harmony-audio/rtc-integrity.mjs';
 import { ensureSharePermission, ensureShareSkill, stageSharePlugin, wireShareTarget } from './prepare-harmony-share.mjs';
 
 async function writeJsonAtomically(path, value) {
@@ -80,9 +81,29 @@ if (!distribution) {
   }
 }
 const voiceQaLibrary = process.env.NUWAX_HARMONY_VOICE_LIBRARY;
-const meetingAudioLibrary = resolve(root, process.env.NUWAX_HARMONY_RTC_LIBRARY ||
-  'out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so');
-if (!voiceQaLibrary && (distribution || standardDevelopment) && !process.env.NUWAX_HARMONY_RTC_LIBRARY &&
+const requestedRtcLibrary = process.env.NUWAX_HARMONY_RTC_LIBRARY;
+const localRtcLibrary = resolve(root, 'out/harmony-native-audio-rtc/development/libnuwax_harmony_rtc.so');
+const bundledRtcLibrary = resolve(root, 'native-libs/harmony/arm64-v8a/libnuwax_harmony_rtc.so');
+const explicitLocalRtcBuild = process.env.NUWAX_HARMONY_LOCAL_RTC_BUILD === '1';
+if (explicitLocalRtcBuild && distribution) {
+  throw new Error('[meeting] 发行工程必须使用通过锁文件校验的鸿蒙 RTC 库。');
+}
+let useDefaultLocalRtc = !voiceQaLibrary && !distribution && !requestedRtcLibrary &&
+  (explicitLocalRtcBuild || (standardDevelopment &&
+    (await stat(localRtcLibrary + '.build.json').catch(() => null))?.isFile()));
+if (useDefaultLocalRtc && !explicitLocalRtcBuild) {
+  try {
+    await verifyLocalRtcBuild(root, localRtcLibrary);
+  } catch {
+    console.warn('[meeting] 本地调试 RTC 库已过期或无效，改用锁定的 RTC 库。');
+    useDefaultLocalRtc = false;
+  }
+}
+const localRtcBuild = explicitLocalRtcBuild || useDefaultLocalRtc;
+const hasBundledRtc = (await stat(bundledRtcLibrary).catch(() => null))?.isFile() === true;
+const meetingAudioLibrary = resolve(root, requestedRtcLibrary || (useDefaultLocalRtc ? localRtcLibrary :
+  hasBundledRtc ? bundledRtcLibrary : 'out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so'));
+if (!voiceQaLibrary && (distribution || standardDevelopment) && !requestedRtcLibrary && !useDefaultLocalRtc &&
     !(await stat(meetingAudioLibrary).catch(() => null))?.isFile()) {
   console.log('[meeting] 鸿蒙 RTC 库缺失，按锁文件自动获取…');
   const fetch = spawnSync('bash', [resolve(root, 'scripts/fetch-harmony-rtc-s3.sh')], {
@@ -133,6 +154,8 @@ if (!callAbility) {
 }
 // The system call UI launches this Ability after answer; it must be externally launchable.
 callAbility.exported = true;
+// 通话结束时同步移除最近任务的通话卡片，保留消息主页的任务。
+callAbility.removeMissionAfterTerminate = true;
 // 通话 Ability 是独立的全屏页。沿用主 Ability 的白色启动窗 + 图标，每次拨号都会先闪一下白屏；
 // 改成通话页底色作启动窗背景，图标换成 1×1 透明图（Harmony schema 要求 startWindowIcon 必填），
 // 这样启动窗只剩与通话页同色的底，进入拨打/接听界面不再白闪。
@@ -198,7 +221,7 @@ if (voiceQaLibrary) {
 } else await writeFile(abilityPath, preparedAbility);
 if (meetingAudioEnabled) {
   const stagedAbility = await readFile(abilityPath, 'utf8');
-  await stageMeetingNativeAudio(project, meetingAudioLibrary, abilityPath, stagedAbility);
+  await stageMeetingNativeAudio(project, meetingAudioLibrary, abilityPath, stagedAbility, localRtcBuild);
   // HBuilderX can run ohpm before this hook adds the Entry dependency on a clean export.
   if ((distribution || standardDevelopment) && !(await stat(`${project}/entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts`).catch(() => null))?.isFile()) {
     const studio = process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents';

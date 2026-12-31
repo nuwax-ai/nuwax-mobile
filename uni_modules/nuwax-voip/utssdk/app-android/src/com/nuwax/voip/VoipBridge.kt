@@ -50,6 +50,7 @@ import io.livekit.android.events.collect
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.room.Room
 import io.livekit.android.room.track.CameraPosition
+import io.livekit.android.room.track.DataPublishReliability
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoTrack
 import io.livekit.android.room.track.LocalVideoTrack
@@ -58,6 +59,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -123,7 +126,8 @@ object VoipBridge {
         if (!diagnosticEnabled) return
         diagnosticQueue.add(JSONObject().put("type", "nativeDiagnostic").put("scope", config.optString("scope"))
             .put("stage", stage).put("result", result).put("action", action).put("category", category).put("background", hidden)
-            .put("observedAt", System.currentTimeMillis()).put("value", value).put("comparison", comparison))
+            .put("observedAt", System.currentTimeMillis()).put("value", value).put("comparison", comparison)
+            .apply { if (stage == "microphone") put("mediaAttempt", microphoneCallSerial) })
         while (diagnosticQueue.size > 128) { if (diagnosticQueue.poll() != null) diagnosticDropped.incrementAndGet() }
     }
 
@@ -212,6 +216,13 @@ object VoipBridge {
     private var reconnecting = false
     private var readySent = false
     private var microphone = true
+    private var microphoneRequested = true
+    private var microphonePaused = false
+    private var systemMicrophoneMuted = false
+    private var microphoneCallSerial = 0
+    private var microphoneTrackReady = false
+    private var microphoneJob: Job? = null
+    private val microphoneLock = Mutex()
     private var camera = false
     private var cameraHandoffJob: Job? = null
     private var remoteVideo = false
@@ -1009,7 +1020,10 @@ object VoipBridge {
                             command.optString("passcode"), command.optString("mediaType"))
                     }
                     "action" -> act(command.optString("action"), command.optString("answerMediaType", "audio"))
-                    "microphone" -> setMicrophone(command.optBoolean("enabled"))
+                    "microphone" -> {
+                        microphoneRequested = command.optBoolean("enabled")
+                        updateMicrophone(if (microphoneRequested) "user_enable" else "user_mute", replacePending = true)
+                    }
                     "camera" -> setCamera(command.optBoolean("enabled"))
                     "speaker" -> setSpeaker(command.optBoolean("enabled"))
                     "ringback" -> {
@@ -1692,7 +1706,11 @@ object VoipBridge {
                 project("connecting", if (call.optString("mediaType") == "video") media else "audio")
             }
             "ready" -> if (connected && peerReady) project("active")
-            "end", "cancel", "reject", "busy" -> finish(if (action == "busy") "busy" else VoipCallPolicy.endReason(call.optString("state"), call.optString("calleeId") == config.optString("userId")))
+            "end", "cancel", "reject", "busy" -> {
+                val state = call.optString("state")
+                val reason = if (action == "busy") "busy" else VoipCallPolicy.endReason(state, call.optString("calleeId") == config.optString("userId"))
+                finish(reason, hangup = VoipCallPolicy.hangupData(action, state, call.optString("callId")))
+            }
         }
     }
     private fun notifyBusinessEnd(call: JSONObject, reason: String, captured: JSONObject? = null) {
@@ -1723,7 +1741,9 @@ object VoipBridge {
         if (snapshot.optString("state") == "ringing" && snapshot.optLong("expiresAt") <= System.currentTimeMillis()) return
         val first = old == null || old.optString("callId") != id
         if (first) {
-            microphone = true; camera = snapshot.optString("mediaType") == "video"; speaker = false; onEarpiece = false; audioRouteChosen = false; defaultAudioRoutePending = false; mediaIssues.clear()
+            microphoneCallSerial += 1
+            microphone = true; microphoneRequested = true; microphonePaused = false; systemMicrophoneMuted = false
+            camera = snapshot.optString("mediaType") == "video"; speaker = false; onEarpiece = false; audioRouteChosen = false; defaultAudioRoutePending = false; mediaIssues.clear()
             adoptedWallAt = System.currentTimeMillis(); adoptedUptimeAt = android.os.SystemClock.uptimeMillis()
             overdueDiagStage = ""; overdueDiagAt = 0L; pausedDiagCallId = ""; notificationDiagCallId = ""
         }
@@ -1781,8 +1801,25 @@ object VoipBridge {
                 calls!!.addCall(attrs,
                     onAnswer = { type -> if (ownsCall()) act("accept", if (type == CallAttributesCompat.CALL_TYPE_VIDEO_CALL) "video" else "audio") },
                     onDisconnect = { _ -> if (ownsCall()) act(if (current?.optString("state") == "ringing") (if (incoming) "reject" else "cancel") else "end") },
-                    onSetActive = { if (ownsCall()) setMicrophone(microphone) },
-                    onSetInactive = { if (ownsCall()) room?.localParticipant?.setMicrophoneEnabled(false); Unit }) {
+                    onSetActive = {
+                        withContext(Dispatchers.Main.immediate) {
+                            if (ownsCall()) {
+                                val wasPaused = microphonePaused
+                                microphonePaused = false
+                                updateMicrophone("telecom_active", replacePending = wasPaused)
+                            }
+                            Unit
+                        }
+                    },
+                    onSetInactive = {
+                        withContext(Dispatchers.Main.immediate) {
+                            if (ownsCall()) {
+                                microphonePaused = true
+                                updateMicrophone("telecom_inactive", replacePending = true)?.join()
+                            }
+                            Unit
+                        }
+                    }) {
                     val owner = this
                     ready.complete(owner)
                     // An invitation may end while Telecom is still creating its session.
@@ -1793,7 +1830,14 @@ object VoipBridge {
                     // Telecom must own the call before asking for background phone-call execution.
                     if (incoming && ownsCall()) requestBackgroundCallUi(id)
                     publishCall()
-                    launch { isMuted.collect { muted -> if (control === owner) setMicrophone(!muted) } }
+                    launch {
+                        isMuted.collect { muted ->
+                            if (control === owner && ownsCall() && systemMicrophoneMuted != muted) {
+                                systemMicrophoneMuted = muted
+                                updateMicrophone(if (muted) "system_muted" else "system_unmuted", replacePending = true)
+                            }
+                        }
+                    }
                     // Core-Telecom 1.0 delivers each endpoint event to just one collector.
                     launch { availableEndpoints.collect { if (control === owner) availableCallEndpoints.value = it } }
                     launch {
@@ -2106,10 +2150,27 @@ object VoipBridge {
                                 if (event.track.kind == Track.Kind.AUDIO && (!business() || isCallPeer(event.participant.identity?.value))) markPeerReady()
                                 refreshViews()
                             }
-                            is RoomEvent.TrackUnsubscribed, is RoomEvent.TrackUnpublished,
-                            is RoomEvent.TrackMuted, is RoomEvent.TrackUnmuted -> refreshViews()
+                            is RoomEvent.TrackPublished -> {
+                                if (event.participant === next.localParticipant && event.publication.source == Track.Source.MICROPHONE &&
+                                    !wantsMicrophone()) updateMicrophone("mute_published_track")
+                            }
+                            is RoomEvent.TrackUnpublished -> {
+                                if (event.participant === next.localParticipant && event.publication.source == Track.Source.MICROPHONE &&
+                                    microphoneTrackReady && !hasMicrophoneTrack(next)) {
+                                    microphoneTrackReady = false
+                                    diagnostic("microphone", "track_lost")
+                                    updateMicrophone("republish")
+                                }
+                                refreshViews()
+                            }
+                            is RoomEvent.TrackUnsubscribed, is RoomEvent.TrackMuted, is RoomEvent.TrackUnmuted -> refreshViews()
                             is RoomEvent.ParticipantConnected -> { observeRemotePresence(next, id, run); refreshViews(); announceMediaReady() }
                             is RoomEvent.DataReceived -> {
+                                if (event.topic == VoipCallPolicy.HANGUP_TOPIC && business() && current?.optString("callId") == id &&
+                                    VoipCallPolicy.isPeerHangup(event.topic, event.data, id, isCallPeer(event.participant?.identity?.value))) {
+                                    finish("remoteEnded", notifyRemote = false)
+                                    return@collect
+                                }
                                 if (event.participant != null && event.topic == "nuwax.voip.media-ready.v1" && event.data.size <= 256) {
                                     val payload = runCatching { JSONObject(String(event.data, Charsets.UTF_8)) }.getOrNull()
                                     if (payload?.optInt("v") == 1 && payload.optString("type") == "ready" && payload.optString("callId") == id &&
@@ -2120,8 +2181,22 @@ object VoipBridge {
                                     }
                                 }
                             }
-                            is RoomEvent.Reconnecting -> { reconnecting = true; emit("reconnecting"); observeRemotePresence(next, id, run) }
-                            is RoomEvent.Reconnected -> { reconnecting = false; emit("connected"); refreshViews(); observeRemotePresence(next, id, run); announceMediaReady() }
+                            is RoomEvent.Connected -> {
+                                // connect() can return before the room is ready to publish.
+                                if (connected && wantsMicrophone() && !microphoneTrackReady) {
+                                    updateMicrophone("room_connected")
+                                }
+                            }
+                            is RoomEvent.Reconnecting -> {
+                                reconnecting = true
+                                if (wantsMicrophone()) cancelMicrophoneUpdate()
+                                emit("reconnecting"); observeRemotePresence(next, id, run)
+                            }
+                            is RoomEvent.Reconnected -> {
+                                reconnecting = false
+                                emit("connected"); refreshViews(); observeRemotePresence(next, id, run); announceMediaReady()
+                                updateMicrophone("reconnected", settleMs = 750)
+                            }
                             is RoomEvent.ParticipantDisconnected -> { refreshViews(); observeRemotePresence(next, id, run) }
                             is RoomEvent.Disconnected -> if (!terminal.contains(id)) {
                                 finish(if (current?.optString("state") == "active") "disconnected" else "mediaFailed")
@@ -2134,9 +2209,7 @@ object VoipBridge {
                 if (room !== next || run != generation || terminal.contains(id)) { next.release(); return@launch }
                 observeRemotePresence(next, id, run)
                 connected = true; emit("connected"); refreshViews(); announceMediaReady()
-                launch {
-                    if (run == generation && room === next && !terminal.contains(id) && microphone) setMicrophone(true)
-                }
+                updateMicrophone("joined")
                 launch {
                     if (run == generation && room === next && !terminal.contains(id) && camera && cameraVisible()) setCamera(true)
                 }
@@ -2243,21 +2316,124 @@ object VoipBridge {
             if (error is SecurityException) "denied" else "failed"
         }
     }
-    private suspend fun setMicrophone(enabled: Boolean) {
-        val target = room; val id = current?.optString("callId") ?: return; val run = generation
-        val issue = if (enabled && !microphonePermission()) "denied"
-        else if (target != null) captureIssue(PackageManager.FEATURE_MICROPHONE) {
-            // Android 14+ needs a microphone foreground service for capture.
-            (!enabled || withTimeoutOrNull(5000) {
+    private fun wantsMicrophone() = microphoneRequested && !microphonePaused && !systemMicrophoneMuted
+
+    private fun hasMicrophoneTrack(target: Room): Boolean {
+        val publication = target.localParticipant.getTrackPublication(Track.Source.MICROPHONE) ?: return false
+        return publication.track != null && !publication.muted
+    }
+
+    private fun cancelMicrophoneUpdate() {
+        microphoneJob?.cancel()
+        microphoneJob = null
+    }
+
+    private fun updateMicrophone(source: String, replacePending: Boolean = false, settleMs: Long = 0): Job? {
+        val id = current?.optString("callId") ?: return null
+        if (terminal.contains(id)) return null
+        val enabled = wantsMicrophone()
+        if (!replacePending && microphoneJob?.isActive == true) return microphoneJob
+        cancelMicrophoneUpdate()
+        diagnostic("microphone", source)
+        val target = room
+        if (target == null || !connected) {
+            microphone = enabled
+            emit("microphone", "enabled", enabled)
+            return null
+        }
+        if (enabled && (reconnecting || target.state != Room.State.CONNECTED)) return null
+        if (enabled) {
+            // Keep the mute action available while opening the microphone.
+            microphone = true
+            emit("microphone", "enabled", true)
+        } else microphoneTrackReady = false
+        val run = generation
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            microphoneLock.withLock {
+                fun ownsRoom() = run == generation && room === target && current?.optString("callId") == id && !terminal.contains(id)
+                if (enabled && settleMs > 0) delay(settleMs)
+                if (!ownsRoom()) return@withLock
+                if (!enabled) {
+                    val issue = captureIssue(PackageManager.FEATURE_MICROPHONE) {
+                        !hasMicrophoneTrack(target) || target.localParticipant.setMicrophoneEnabled(false)
+                    }
+                    coroutineContext.ensureActive()
+                    if (!ownsRoom()) return@withLock
+                    diagnostic("microphone", if (issue.isEmpty()) "disabled" else "disable_failed")
+                    if (issue.isNotEmpty()) emit("error", "code", "CALL_MEDIA_FAILED")
+                    else microphone = false
+                    if (!microphoneRequested) {
+                        setMediaIssue("localMicIssue", "")
+                        announceMediaReady()
+                    }
+                    emit("microphone", "enabled", microphone)
+                    return@withLock
+                }
+                var issue = "failed"
+                for ((index, backoff) in listOf(0L, 500L, 1_500L).withIndex()) {
+                    if (backoff > 0) delay(backoff)
+                    if (!ownsRoom() || !wantsMicrophone() || reconnecting || target.state != Room.State.CONNECTED) return@withLock
+                    val attempt = index + 1L
+                    issue = if (!microphonePermission()) {
+                        diagnostic("microphone", "permission_denied", value = attempt)
+                        "denied"
+                    } else if (hasMicrophoneTrack(target)) {
+                        diagnostic("microphone", "track_present", value = attempt)
+                        ""
+                    } else enableMicrophone(target, id, attempt)
+                    coroutineContext.ensureActive()
+                    if (!ownsRoom()) return@withLock
+                    if (issue != "failed") break
+                }
+                if (!ownsRoom() || !wantsMicrophone() || reconnecting || target.state != Room.State.CONNECTED) return@withLock
+                microphone = issue.isEmpty()
+                microphoneTrackReady = microphone
+                diagnostic("microphone", if (microphone) "ready" else "unavailable")
+                setMediaIssue("localMicIssue", issue)
+                announceMediaReady()
+                emit("microphone", "enabled", microphone)
+            }
+        }
+        microphoneJob = job
+        job.start()
+        return job
+    }
+
+    private suspend fun enableMicrophone(target: Room, id: String, attempt: Long): String {
+        diagnostic("microphone", "enable_attempt", value = attempt)
+        // Android 14+ needs the microphone foreground-service type before capture.
+        var foregroundTimedOut = false
+        val foregroundIssue = captureIssue(PackageManager.FEATURE_MICROPHONE) {
+            foregroundTimedOut = withTimeoutOrNull(5_000) {
                 while (!VoipCallService.setCapture(id, microphone = true)) delay(50)
                 true
-            } == true) && target.localParticipant.setMicrophoneEnabled(enabled)
-        } else ""
-        if (run != generation || current?.optString("callId") != id || room !== target) return
-        if (issue.isEmpty() || enabled) microphone = enabled && issue.isEmpty()
-        else emit("error", "code", "CALL_MEDIA_FAILED")
-        if (enabled) { setMediaIssue("localMicIssue", issue); announceMediaReady() }
-        emit("microphone", "enabled", microphone)
+            } == null
+            !foregroundTimedOut
+        }
+        currentCoroutineContext().ensureActive()
+        if (foregroundIssue.isNotEmpty()) {
+            val result = when {
+                foregroundTimedOut -> "foreground_timeout"
+                foregroundIssue == "denied" -> "foreground_denied"
+                else -> "foreground_failed"
+            }
+            diagnostic("microphone", result, value = attempt)
+            return if (foregroundIssue == "denied" && microphonePermission()) "failed" else foregroundIssue
+        }
+        diagnostic("microphone", "foreground_ready", value = attempt)
+        val sdkIssue = captureIssue(PackageManager.FEATURE_MICROPHONE) { target.localParticipant.setMicrophoneEnabled(true) }
+        currentCoroutineContext().ensureActive()
+        val sdkResult = when (sdkIssue) {
+            "" -> "sdk_enabled"
+            "denied" -> "sdk_denied"
+            "missing" -> "sdk_device_missing"
+            else -> "sdk_failed"
+        }
+        diagnostic("microphone", sdkResult, value = attempt)
+        if (sdkIssue.isNotEmpty()) return sdkIssue
+        val published = hasMicrophoneTrack(target)
+        diagnostic("microphone", if (published) "track_published" else "track_missing", value = attempt)
+        return if (published) "" else "failed"
     }
     private suspend fun setCamera(enabled: Boolean) {
         if (current?.optString("mediaType") != "video") return
@@ -2452,7 +2628,9 @@ object VoipBridge {
             }
         }
     }
-    private fun releaseMedia() {
+    private fun releaseMedia(hangup: ByteArray?) {
+        cancelMicrophoneUpdate()
+        microphoneTrackReady = false
         cancelCameraHandoff()
         remoteLeftJob?.cancel(); remoteLeftJob = null; everHadRemote = false
         remoteVideoLossJob?.cancel(); remoteVideoLossJob = null
@@ -2465,9 +2643,21 @@ object VoipBridge {
             host.removeView(renderer)
             renderer.release()
         }
-        renderers.clear(); bindings.clear(); old?.release(); connected = false; peerReady = false; reconnecting = false
+        renderers.clear(); bindings.clear(); connected = false; peerReady = false
+        if (old == null) return
+        if (hangup == null) { old.release(); return }
+        // 只在旧房间发送，独立于即将取消的 mediaJob。发送失败时仍由对端的离房保护兜底。
+        scope.launch {
+            try {
+                withTimeoutOrNull(200) {
+                    old.localParticipant.publishData(hangup, DataPublishReliability.RELIABLE, VoipCallPolicy.HANGUP_TOPIC)
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { trace("hangup data unavailable") }
+            finally { old.release() }
+        }
     }
-    private fun finish(reason: String = "", notifyRemote: Boolean = true) {
+    private fun finish(reason: String = "", notifyRemote: Boolean = true, hangup: ByteArray? = null) {
         val id = current?.optString("callId") ?: ""
         if (id.isNotEmpty()) {
             if (!terminal.add(id)) return
@@ -2499,7 +2689,7 @@ object VoipBridge {
         clearIncomingUiWait()
         clearIncomingAvatar()
         clearOutgoingAvatar()
-        releaseMedia(); mediaJob?.cancel(); mediaJob = null; mediaId = ""
+        releaseMedia(hangup); mediaJob?.cancel(); mediaJob = null; mediaId = ""
         val c = control; control = null
         currentEndpointType.value = null; availableCallEndpoints.value = emptyList()
         val job = telecomJob; telecomJob = null

@@ -1,5 +1,5 @@
 <template>
-  <view class="calendar-card" :class="view.status == 'COMPLETED' && !loading && !failed ? 'calendar-card--done' : ''" @click.stop="handleCardTap">
+  <view class="calendar-card" :style="loading && (placeholderHeight ?? 0) > 0 ? 'min-height:' + placeholderHeight + 'px' : ''" :class="view.status == 'COMPLETED' && !loading && !failed ? 'calendar-card--done' : ''" @click.stop="handleCardTap">
     <view class="calendar-head">
       <text class="calendar-badge">{{ view.kind == 'todo' ? t("Mobile.Discover.todo") : t("Mobile.Discover.calendar") }}</text>
       <text v-if="!loading && !failed" class="calendar-status" :class="statusTone">{{ statusText }}</text>
@@ -35,7 +35,8 @@
   </view>
 </template>
 <script setup lang="uts">
-import { computed, onUnmounted, ref } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
+import { takeCalendarPrefetch } from "@/utils/im/chatCalendarPrefetch";
 import { apiCalendarDetail, apiCalendarParticipantReply } from "@/servers/calendar/calendar";
 import { CalendarIdReq, CalendarParticipantOpReq } from "@/types/interfaces/calendar";
 import { apiResData, apiResMessage, isApiSuccess } from "@/utils/apiResponse";
@@ -51,8 +52,8 @@ import eventBus from "@/utils/eventBus";
 import { t } from "@/pages/message/components/chat-view-runtime/chat-text";
 import ChatCardLoadError from "./chat-card-load-error.uvue";
 
-const props = defineProps<{ dataId: string; wireKind: string; canActivate: () => boolean; preview?: UTSJSONObject | null; previewConflicts?: number | null }>();
-const emit = defineEmits(["openTodo"]);
+const props = defineProps<{ dataId: string; placeholderHeight?: number; wireKind: string; canActivate: () => boolean; preview?: UTSJSONObject | null; previewConflicts?: number | null; deferCheck?: (() => boolean) | null }>();
+const emit = defineEmits(["layoutReady", "openTodo"]);
 const initialView = new ImCalendarCardView();
 initialView.kind = props.wireKind == "schedule" ? "schedule" : "todo";
 const view = ref<ImCalendarCardView>(initialView);
@@ -75,6 +76,12 @@ if (props.preview == null && validateImVoteId(props.dataId)) {
   }
 }
 
+// 只记录自然收起的内容。骨架、错误和用户展开态不覆盖正常高度。
+if (props.placeholderHeight != null) {
+  watch((): boolean => !loading.value && !failed.value && !expanded.value, (ready: boolean): void => {
+    emit("layoutReady", ready);
+  }, { immediate: true });
+}
 function textWithNumber(key: string, name: string, value: string | number): string {
   const params = new Map<string, string | number>();
   params.set(name, value);
@@ -182,7 +189,8 @@ async function load(): Promise<void> {
     await ensureMyUserIdReady();
     if (disposed || seq != generation || stamp != getImSessionStamp()) return;
     const query = new CalendarIdReq(); query.id = props.dataId;
-    const res = await apiCalendarDetail(query, true);
+    const prefetched = seq == 1 ? takeCalendarPrefetch(props.dataId) : null;
+    const res = await (prefetched ?? apiCalendarDetail(query, true));
     if (disposed || seq != generation || stamp != getImSessionStamp()) return;
     const data = apiResData<any>(res);
     if (!isApiSuccess(res)) {
@@ -253,13 +261,42 @@ function onCustomEvent(raw: any): void {
   const id = (payload as UTSJSONObject)["todoId"];
   if (id != null && `${id}` == props.dataId) void load();
 }
+const deferCheckFn = props.deferCheck ?? null;
+const deferAtMount = deferCheckFn != null && deferCheckFn();
+let deferPollTimer = 0;
+function stopDeferPoll(): void {
+  if (deferPollTimer != 0) {
+    clearTimeout(deferPollTimer);
+    deferPollTimer = 0;
+  }
+}
+function pollDeferCheck(): void {
+  if (disposed || deferCheckFn == null) return;
+  if (!deferCheckFn()) {
+    void load();
+    return;
+  }
+  deferPollTimer = setTimeout((): void => {
+    deferPollTimer = 0;
+    pollDeferCheck();
+  }, 200);
+}
 eventBus.on(`${EVENT_TYPE.ImCustomEvent}`, onCustomEvent);
-void load();
-onUnmounted((): void => { disposed = true; generation++; eventBus.off(`${EVENT_TYPE.ImCustomEvent}`, onCustomEvent); });
+if (deferAtMount) {
+  deferPollTimer = setTimeout((): void => {
+    deferPollTimer = 0;
+    pollDeferCheck();
+  }, 200);
+} else {
+  void load();
+}
+onUnmounted((): void => { disposed = true; generation++; stopDeferPoll(); eventBus.off(`${EVENT_TYPE.ImCustomEvent}`, onCustomEvent); });
 </script>
 <style lang="scss" scoped>
 /* 卡片宽度跟随外层气泡；气泡为状态列让出空间时，卡片也要一起收窄。 */
 .calendar-card { width: 100%; box-sizing: border-box; padding: 14px 16px 12px; border: 1px solid #d9e6ff; border-radius: 12px; background-color: #fbfbfd; flex-direction: column; }
+/* 骨架和内容共用最小高度，日程展开不设上限。 */
+.calendar-card { min-height: 148px; }
 .calendar-card--done { background-color: #f7f7f9; border-color: #e8e8ec; }
 .calendar-head { flex-direction: row; justify-content: space-between; align-items: center; }
 .calendar-badge { padding: 2px 8px; border-radius: 6px; background-color: $nuwax-card-tag-bg; color: $nuwax-selection-color; font-size: 12px; }

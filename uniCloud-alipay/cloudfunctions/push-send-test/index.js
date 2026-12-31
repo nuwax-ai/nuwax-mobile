@@ -116,6 +116,15 @@ function buildXiaomiChannelOptions(channel, sender, content) {
   return { android: { XM: xm } }
 }
 
+// ==================== 荣耀消息分类（自分类） ====================
+//
+// ★荣耀通道必须显式下发 importance：个推第三方通道文档标注 `/android/notification/importance`
+//   为必填；不传时即使应用已开通自分类，消息仍按「资讯营销」处理——静默通知、仅下拉通知栏
+//   展示，且每天仅 2 条，超出后直接收不到。聊天/通话/会议邀请都属于「服务与通讯」，统一 NORMAL。
+// ★前提：荣耀开放平台已申请并开通「消息自分类权益」，未开通时该字段不生效或被厂商拒绝。
+// ★通道 key 是 HO（与华为 HW、小米 XM 一样，个推只取当前设备所属通道那份）。
+const HONOR_IMPORTANCE = { android: { HO: { '/android/notification/importance': 'NORMAL' } } }
+
 /** 群聊标题原本是群名，模板变量语义是发送者；payload 没带昵称时退回原标题。 */
 function templateSenderName(body, payload, fallback) {
   const p = payload && typeof payload === 'object' ? payload : {}
@@ -293,13 +302,15 @@ function buildHarmonyHuaweiBadge(unreadCount) {
 }
 
 /**
- * 【荣耀】HonorBadgeAdapter（未启用）
- * 荣耀 Magic UI 4.0+ 支持数字角标，字段路径与华为不同：
- *   /android/notification/badge/badgeClass  必填
- *   /android/notification/badge/setNum
- * ⚠️ 通道 key（推定为 "HO"）与字段名均未在本项目真机验证，贸然下发有整批被拒风险。
+ * 【荣耀】HonorBadgeAdapter
+ * 荣耀 Magic UI 4.0+ 支持数字角标（个推第三方通道文档：HO 通道）：
+ *   /android/notification/badge/badgeClass  必填，应用入口 Activity 全路径
+ *   /android/notification/badge/setNum      固定数字，要求 0 < setNum < 100
+ * setNum 必须大于 0；未读数 0 时不下发角标字段（否则会被厂商校验拒绝）。
+ * @param {number} unreadCount
  */
 function buildHonorBadge(unreadCount) {
+  if (unreadCount <= 0) return {}
   return {
     '/android/notification/badge/badgeClass': HW_LAUNCHER_ACTIVITY,
     '/android/notification/badge/setNum': unreadCount
@@ -316,7 +327,7 @@ function buildHonorBadge(unreadCount) {
  */
 const VENDOR_BADGE_ADAPTERS = [
   { vendor: 'Huawei', channel: 'HW', enabled: true, build: buildHuaweiBadge },
-  { vendor: 'Honor', channel: 'HO', enabled: false, build: buildHonorBadge }
+  { vendor: 'Honor', channel: 'HO', enabled: true, build: buildHonorBadge }
 ]
 
 /**
@@ -888,8 +899,11 @@ async function sendOrdinaryPush(body, ids, voip, meeting, invocationId) {
   // ★小米通知类别 + 模板：缺 channel_id/template_id 会被小米 27001/10016 拒收；
   //   template_param 用改写前的原始昵称/正文，变量名与模板一致。
   const sendOptions = mergeOptions(
-    mergeOptions(mergeOptions(vendorBadgeOptions, channelOptions), iosInvitationOptions),
-    buildXiaomiChannelOptions(xiaomiChannel, titleSource, body.content)
+    mergeOptions(
+      mergeOptions(mergeOptions(vendorBadgeOptions, channelOptions), iosInvitationOptions),
+      buildXiaomiChannelOptions(xiaomiChannel, titleSource, body.content)
+    ),
+    HONOR_IMPORTANCE
   )
 
   // 运维日志：证明「后端确实调了云函数」，并回显本次下发的关键参数
@@ -989,6 +1003,7 @@ async function sendOrdinaryPush(body, ids, voip, meeting, invocationId) {
         vendorBadge: vendorBadgeOptions,
         // 小米通知类别 + 模板实际下发值：排查「小米收不到」时先看这里
         xiaomiChannel: xiaomiChannel ? { channelId: xiaomiChannel.channelId, templateId: xiaomiChannel.templateId } : null,
+        honorImportance: 'NORMAL',
         category: category
       },
       results

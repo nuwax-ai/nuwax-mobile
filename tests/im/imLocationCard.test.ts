@@ -59,10 +59,31 @@ it("地图瓦片使用高德坐标居中且跨日期变更线时经度安全回�
   const { imLocationTiles } = await import("@/utils/im/imLocationCard");
   const location = parseImLocationCard({ latitude: 30.537333, longitude: 104.098958 })!;
   const tiles = imLocationTiles(location);
-  expect(tiles).toHaveLength(9);
+  expect(tiles.length).toBeGreaterThan(0);
+  expect(tiles.length).toBeLessThanOrEqual(4);
+  const offsets = tiles.map(tile => tile.style.match(/-?[\d.]+/g)!.map(Number));
+  for (const x of [0, 124, 249]) for (const y of [0, 47, 95]) {
+    expect(offsets.some(([left, top]) => x >= left && x < left + 256 && y >= top && y < top + 256)).toBe(true);
+  }
   expect(tiles.every((tile) => /^https:\/\/webrd0[1-4]\.is\.autonavi\.com\/appmaptile\?/.test(tile.url))).toBe(true);
   expect(tiles.every((tile) => /left:-?\d/.test(tile.style) && /top:-?\d/.test(tile.style))).toBe(true);
   const edge = imLocationTiles(parseImLocationCard({ latitude: 0, longitude: 180 })!);
   expect(edge.some((tile) => tile.url.includes("&x=0&"))).toBe(true);
   expect(edge.some((tile) => tile.url.includes("&x=65535&"))).toBe(true);
+});
+
+it("限流滑动保留同一位置的地图，复用卡片时不显示上一条的位置", async () => {
+  const { ImLocationTilePreview } = await import("@/utils/im/imLocationCard");
+  const preview = new ImLocationTilePreview();
+  const first = parseImLocationCard({ latitude: 30.537333, longitude: 104.098958 })!;
+  const next = parseImLocationCard({ latitude: 30.65, longitude: 104.08 })!;
+  expect(preview.resolve(first, false)).toEqual([]);
+  const loaded = preview.resolve(first, true);
+  expect(loaded.length).toBeGreaterThan(0);
+  for (let i = 0; i < 4; i++) {
+    expect(preview.resolve(first, false)).toBe(loaded);
+    expect(preview.resolve(first, true)).toBe(loaded);
+  }
+  expect(preview.resolve(next, false)).toEqual([]);
+  expect(preview.resolve(next, true)).not.toEqual(loaded);
 });

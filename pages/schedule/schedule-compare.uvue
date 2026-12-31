@@ -43,7 +43,7 @@
               v-if="nameAvatar.length > 0 && contactAvatarFailed != true"
               class="cmp__avatar-img"
               :src="nameAvatar"
-              mode="aspectFill"
+              mode="aspectFill" :fade-show="false"
               @error="onContactAvatarError"
             />
           </view>
@@ -56,7 +56,7 @@
               v-if="mineAvatar.length > 0 && mineAvatarFailed != true"
               class="cmp__avatar-img"
               :src="mineAvatar"
-              mode="aspectFill"
+              mode="aspectFill" :fade-show="false"
               @error="onMineAvatarError"
             />
           </view>
@@ -126,67 +126,47 @@
       >
         <view class="contacts">
           <view class="contacts__bar">
-            <text class="contacts__cancel" @click="closeContacts">{{ t("Mobile.Common.cancel") }}</text>
+            <text class="contacts__cancel contacts__cancel-text" @click="closeContacts">{{ t("Mobile.Common.cancel") }}</text>
             <view class="contacts__title">
               <text class="contacts__title-text" :lines="1">{{ t("Mobile.Discover.schedulePickContact") }}</text>
             </view>
-            <view class="contacts__cancel contacts__cancel--ghost"></view>
+            <view class="contacts__cancel"></view>
           </view>
-          <view v-if="contactLoading && contacts.length == 0" class="contacts__state">
-            <text class="contacts__state-text">{{ t("Mobile.Page.loadingMore") }}</text>
+          <!-- 联系人列表：复用人员选择公共组件，含搜索、字母分组与右侧字母锚点 -->
+          <view class="contacts__picker">
+            <person-picker
+              :candidates="pickerCandidates"
+              :selected="pickerSelected"
+              :loading="contactLoading"
+              :load-failed="contactFailed"
+              :avatar-ready="contactAvatarReady"
+              :empty-text="t('Mobile.Message.emptyContact')"
+              :no-match-text="t('Mobile.Discover.todoAssigneePickNoMatch')"
+              :show-picked-bar="false"
+              :tap-only="true"
+              @item-tap="onPickerItemTap"
+              @retry="loadContacts"
+            />
           </view>
-          <view v-else-if="contactFailed && contacts.length == 0" class="contacts__state" @click="loadContacts">
-            <text class="contacts__state-text">{{ t("Mobile.Message.loadFailed") }}</text>
-          </view>
-          <view v-else-if="contacts.length == 0" class="contacts__state">
-            <text class="contacts__state-text">{{ t("Mobile.Message.emptyContact") }}</text>
-          </view>
-          <scroll-view v-else class="contacts__list" direction="vertical" :show-scrollbar="false">
-            <view
-              v-for="(person, index) in contacts"
-              :key="index"
-              class="contacts__row"
-              @click="pickContact(person.userId)"
-            >
-              <!-- 与消息页鸿蒙头像一致：加载中只垫中性底占位；渐变字母兜底只在真失败/无头像时出现 -->
-              <view
-                class="contacts__avatar"
-                :style="person.avatarFailed == true || person.avatarRaw.length == 0 ? avatarStyle(person.name) : ''"
-              >
-                <text
-                  v-if="person.avatarFailed == true || person.avatarRaw.length == 0"
-                  class="contacts__letters"
-                >{{ avatarLetters(person.name) }}</text>
-                <image
-                  v-if="person.avatar.length > 0 && person.avatarFailed != true"
-                  class="contacts__avatar-img"
-                  :src="person.avatar"
-                  mode="aspectFill"
-                  @load="onContactAvatarLoaded"
-                  @error="onPickerAvatarError(person.userId)"
-                />
-              </view>
-              <view class="contacts__main">
-                <text class="contacts__name" :lines="1">{{ person.name }}</text>
-                <text v-if="person.remark.length > 0" class="contacts__remark" :lines="1">{{ person.remark }}</text>
-              </view>
-              <view :class="person.userId == targetUserId ? 'contacts__radio contacts__radio--on' : 'contacts__radio'">
-                <svg-icon v-if="person.userId == targetUserId" name="icon-Check" size="12" unit="px" color="#ffffff" />
-              </view>
-            </view>
-          </scroll-view>
           <safety-zone />
         </view>
       </uni-modal-popup>
     </view>
+  <im-notice-bar />
+  <meeting-invite-banner />
+  <!-- #ifdef APP-HARMONY -->
+  <meeting-active-banner />
+  <!-- #endif -->
 </template>
 
 <script setup lang="uts">
-  import { ref, type ComponentPublicInstance } from "vue";
+  import { computed, ref, type ComponentPublicInstance } from "vue";
   import { onLoad } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { setCurrentPageNavigationBarTitle } from "@/utils/system";
   import { apiImContacts } from "@/servers/im";
+  import PersonPicker from "@/components/person-picker/person-picker.uvue";
+  import { PersonPickerItem } from "@/components/person-picker/person-picker-model.uts";
   import { gmtLabel, pad2, shiftDate, toIso } from "@/utils/scheduleBoard";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
   import { apiCalendarBusy } from "@/servers/calendar/calendar.uts";
@@ -540,7 +520,7 @@
       const nickName = readInfoText(data, "nickName");
       const userName = readInfoText(data, "userName");
       const displayName = nickName.length > 0 ? nickName : userName;
-      setCachedMyInfo(userId, displayName, readInfoText(data, "avatar"));
+      setCachedMyInfo(userId, displayName, readInfoText(data, "avatar"), userName);
       return userId;
     } catch (_error) {
       return "";
@@ -657,13 +637,16 @@
   const contacts = ref<PickerContact[]>([]);
   const contactLoading = ref<boolean>(false);
   const contactFailed = ref<boolean>(false);
-  let pendingContactAvatarFailures: string[] = [];
-  let contactRowsRefreshTimer = 0;
-  let contactsAvatarRebindTimer = 0;
-  let contactsAvatarRebindDone = false;
-  let lastContactAvatarLoadAt = 0;
-  /** 弹层打开次数：首次打开原生绘制正常，兜底重挂只在重开时启用。 */
-  let contactsPopupOpenCount = 0;
+  /** 鸿蒙：弹层首帧挂载的头像真图可能不补绘，等弹层 enter 后再放行；其余平台恒 true。 */
+  function avatarImgInitiallyOn(): boolean {
+    // #ifdef APP-HARMONY
+    return false;
+    // #endif
+    // #ifndef APP-HARMONY
+    return true;
+    // #endif
+  }
+  const contactAvatarReady = ref<boolean>(avatarImgInitiallyOn());
 
   function copyContacts(rows: PickerContact[]): PickerContact[] {
     const next: PickerContact[] = [];
@@ -680,70 +663,37 @@
     return next;
   }
 
-  function avatarLetters(name: string): string {
-    let cleaned = "";
-    for (let i = 0; i < name.length; i++) {
-      const ch = name.charAt(i);
-      if (ch != " " && ch != "\t" && ch != "　") {
-        cleaned += ch;
-      }
-    }
-    if (cleaned.length == 0) {
-      return "#";
-    }
-    let hasCjk = false;
-    for (let i = 0; i < cleaned.length; i++) {
-      const code = cleaned.charCodeAt(i);
-      if (code != null && code > 0x2e80) {
-        hasCjk = true;
-        break;
-      }
-    }
-    if (hasCjk && cleaned.length >= 2) {
-      return cleaned.substring(cleaned.length - 2);
-    }
-    return cleaned.charAt(0);
+  function toPickerItem(row: PickerContact): PersonPickerItem {
+    const item = new PersonPickerItem();
+    item.userId = row.userId;
+    item.name = row.name;
+    item.avatarRaw = row.avatarRaw;
+    return item;
   }
 
-  function avatarStyle(name: string): string {
-    return "background-image: " + avatarGradient(name) + ";";
-  }
-
-  function onContactAvatarLoaded(): void {
-    lastContactAvatarLoadAt = Date.now();
-  }
-
-  function onPickerAvatarError(userId: string): void {
-    if (userId.length == 0) {
-      return;
+  const pickerCandidates = computed((): PersonPickerItem[] => {
+    const rows = contacts.value;
+    const out: PersonPickerItem[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      out.push(toPickerItem(rows[i]));
     }
-    pendingContactAvatarFailures.push(userId);
-    if (contactRowsRefreshTimer != 0) {
-      return;
+    return out;
+  });
+
+  /** 回显当前对比联系人；单选用顶部已选横滑栏会干扰选择，已在组件侧关闭。 */
+  const pickerSelected = computed((): PersonPickerItem[] => {
+    const id = targetUserId.value;
+    if (id.length == 0) {
+      return [];
     }
-    contactRowsRefreshTimer = setTimeout((): void => {
-      contactRowsRefreshTimer = 0;
-      const failed = pendingContactAvatarFailures;
-      pendingContactAvatarFailures = [];
-      const list = contacts.value;
-      let changed = false;
-      for (let i = 0; i < list.length; i++) {
-        if (list[i].avatarFailed) {
-          continue;
-        }
-        for (let j = 0; j < failed.length; j++) {
-          if (list[i].userId == failed[j]) {
-            list[i].avatarFailed = true;
-            changed = true;
-            break;
-          }
-        }
+    const rows = contacts.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].userId == id) {
+        return [toPickerItem(rows[i])];
       }
-      if (changed) {
-        contacts.value = copyContacts(list);
-      }
-    }, 50);
-  }
+    }
+    return [];
+  });
 
   function resolveContactAvatars(): void {
     const rows = contacts.value;
@@ -844,86 +794,13 @@
     proxy.$callMethod(method);
   }
 
-  /** 打开前清空头像展示地址（图片节点不建），弹层可见后再回填。 */
-  function blankContactAvatars(): void {
-    const rows = contacts.value;
-    if (rows.length == 0) {
-      return;
-    }
-    const next = copyContacts(rows);
-    for (let i = 0; i < next.length; i++) {
-      next[i].avatar = "";
-      next[i].avatarFailed = false;
-    }
-    contacts.value = next;
-  }
-
-  /** 弹层可见后回填头像地址：此时创建的图片节点才能在鸿蒙上正常绘制。 */
-  function rebindContactsAvatars(): void {
-    if (contactsAvatarRebindDone) {
-      return;
-    }
-    contactsAvatarRebindDone = true;
-    if (contactsAvatarRebindTimer != 0) {
-      clearTimeout(contactsAvatarRebindTimer);
-      contactsAvatarRebindTimer = 0;
-    }
-    const rows = contacts.value;
-    if (rows.length == 0) {
-      return;
-    }
-    const next = copyContacts(rows);
-    for (let i = 0; i < next.length; i++) {
-      next[i].avatar = imAvatarDisplayUrl(next[i].avatarRaw, CONTACT_AVATAR_SIZE);
-      next[i].avatarFailed = false;
-    }
-    contacts.value = next;
-    resolveContactAvatars();
-    if (contactsPopupOpenCount <= 1) {
-      return;
-    }
-    const rebindAt = Date.now();
-    setTimeout((): void => {
-      if (lastContactAvatarLoadAt >= rebindAt) {
-        return;
-      }
-      const live = contacts.value;
-      if (live.length == 0) {
-        return;
-      }
-      const blank = copyContacts(live);
-      for (let i = 0; i < blank.length; i++) {
-        blank[i].avatar = "";
-      }
-      contacts.value = blank;
-      setTimeout((): void => {
-        const restored = copyContacts(contacts.value);
-        for (let i = 0; i < restored.length; i++) {
-          restored[i].avatar = imAvatarDisplayUrl(restored[i].avatarRaw, CONTACT_AVATAR_SIZE);
-          restored[i].avatarFailed = false;
-        }
-        contacts.value = restored;
-        resolveContactAvatars();
-      }, 80);
-    }, 900);
-  }
-
+  /** 弹层可见后放行公共组件头像真图（鸿蒙首帧不补绘）。 */
   function onContactsEntered(): void {
-    rebindContactsAvatars();
+    contactAvatarReady.value = true;
   }
 
   function openContacts(): void {
-    contactsPopupOpenCount++;
-    blankContactAvatars();
-    contactsAvatarRebindDone = false;
-    if (contactsAvatarRebindTimer != 0) {
-      clearTimeout(contactsAvatarRebindTimer);
-      contactsAvatarRebindTimer = 0;
-    }
-    contactsAvatarRebindTimer = setTimeout((): void => {
-      contactsAvatarRebindTimer = 0;
-      rebindContactsAvatars();
-    }, 700);
+    contactAvatarReady.value = avatarImgInitiallyOn();
     callContactPopup("open");
     if (contacts.value.length == 0) {
       loadContacts();
@@ -931,11 +808,6 @@
   }
 
   function closeContacts(): void {
-    if (contactsAvatarRebindTimer != 0) {
-      clearTimeout(contactsAvatarRebindTimer);
-      contactsAvatarRebindTimer = 0;
-    }
-    contactsAvatarRebindDone = false;
     callContactPopup("close");
   }
 
@@ -962,6 +834,11 @@
     closeContacts();
     syncPeople();
     loadDay();
+  }
+
+  /** 公共组件行点击（单选）：沿用原 pickContact 逻辑。 */
+  function onPickerItemTap(item: PersonPickerItem): void {
+    pickContact(item.userId);
   }
 
   function hasPercentEscape(value: string): boolean {
@@ -1358,6 +1235,7 @@
 
   .contacts__bar {
     height: 52px;
+    flex-shrink: 0;
     padding: 0 16px;
     display: flex;
     flex-direction: row;
@@ -1366,12 +1244,11 @@
 
   .contacts__cancel {
     width: 48px;
-    font-size: 16px;
-    color: #1f2329;
   }
 
-  .contacts__cancel--ghost {
-    color: rgba(0, 0, 0, 0);
+  .contacts__cancel-text {
+    font-size: 16px;
+    color: #1f2329;
   }
 
   .contacts__title {
@@ -1394,104 +1271,12 @@
     white-space: nowrap;
   }
 
-  .contacts__state {
+  /* 公共人员选择组件：占满标题栏与底部安全区之间的剩余高度，保证右侧字母锚点落在可视区 */
+  .contacts__picker {
     flex: 1;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .contacts__state-text {
-    font-size: 14px;
-    color: #86909c;
-  }
-
-  .contacts__list {
-    flex: 1;
-  }
-
-  .contacts__row {
-    padding: 10px 16px;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-  }
-
-  .contacts__avatar {
-    position: relative;
-    width: 44px;
-    height: 44px;
-    border-radius: 22px;
-    background-color: #f0eff5;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-    flex-shrink: 0;
-  }
-
-  .contacts__avatar-img {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 44px;
-    height: 44px;
-  }
-
-  .contacts__letters {
-    font-size: 15px;
-    font-weight: 600;
-    color: #ffffff;
-  }
-
-  .contacts__main {
-    flex: 1;
-    min-width: 0;
-    margin-left: 12px;
-    margin-right: 12px;
+    height: 0;
+    min-height: 0;
     display: flex;
     flex-direction: column;
-  }
-
-  .contacts__name {
-    width: 100%;
-    font-size: 16px;
-    font-weight: 600;
-    line-height: 22px;
-    color: #1f2329;
-    lines: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .contacts__remark {
-    width: 100%;
-    margin-top: 2px;
-    font-size: 13px;
-    line-height: 18px;
-    color: #86909c;
-    lines: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .contacts__radio {
-    width: 22px;
-    height: 22px;
-    border-radius: 11px;
-    border-width: 1.5px;
-    border-style: solid;
-    border-color: #d0d3d8;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-
-  .contacts__radio--on {
-    border-color: #1457f0;
-    background-color: #1457f0;
   }
 </style>

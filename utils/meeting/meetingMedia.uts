@@ -66,6 +66,8 @@ import {
   isRemoteScreenVisible as livekitRemoteScreenVisible,
   isScreenCaptureSupported as livekitScreenCaptureSupported,
   isAwaitingScreenCapture as livekitAwaitingScreenCapture,
+  prepareNativeShareAudio as livekitPrepareNativeShareAudio,
+  cancelNativeShareAudio as livekitCancelNativeShareAudio,
   prepareScreenCapture as livekitPrepareScreenCapture,
   consumeMeetingControlError as livekitConsumeControlError,
   disconnectConfirmed as livekitDisconnectConfirmed,
@@ -387,7 +389,6 @@ export function meetingMediaConfirmPageVisible(room: string): void {
   // #ifdef APP-ANDROID
   try { acknowledgeMeetingRestoreRequest(); } catch (_e) {}
   // #endif
-  console.error("[MeetingResume] confirmed meeting page visible");
 }
 export function meetingMediaSetAppForeground(foreground: boolean): void {
   appForeground = foreground;
@@ -422,7 +423,7 @@ function startConnectPoll(): void {
       state.connected = true;
       state.connecting = false;
       state.errorText = "";
-      // 麦克风保留连接前按角色设定的初始值；摄像头仍统一关闭。
+      // 摄像头统一关闭；鸿蒙麦克风由 ArkWeb 发布状态同步。
       state.cameraOn = false;
       configureConnectedBackgroundSession();
       meetingMediaReconcile();
@@ -592,7 +593,6 @@ function flushMeetingResume(): void {
   // 点击回会只能向前打开会议。后台/任务重建后的页面列表可能残留旧会议页，
   // 不能按它计算 navigateBack(delta)：原生栈不一致时会退掉当前宿主甚至退到桌面。
   // meetingMediaConnect 已按 activeRoom 复用原生 Room，不会重复签票或新增参会席位。
-  console.error(`[MeetingResume] navigate depth=${pages.length}`);
   uni.navigateTo({ url: resumeURL,
     // navigateTo 成功不代表会议页已经显示。保留请求，直到顶部路由确认是会议。
     fail: (_res) => {
@@ -732,7 +732,10 @@ export async function meetingMediaConnect(options: MeetingMediaOptions): Promise
     // 入会麦克风由上层按角色决定（主持人开、其他参会人关），摄像头统一关闭。
     // ★不传回调（UTS 回调跨到 Swift 会变成 UTSCallback 编不过），改为轮询状态
     activeMeetingToken = token;
+    // #ifndef APP-HARMONY
     state.micOn = options.micOn;
+    // #endif
+    // 鸿蒙在连接后才开麦，连接期间保持关闭，等 ArkWeb 确认音轨已发布。
     livekitConnect(wsUrl, token, options.room, options.displayName, options.micOn, false);
     startConnectPoll();
     // #endif
@@ -1073,6 +1076,17 @@ export async function meetingMediaStartScreenShare(room: string, label: string =
   shareRequested = true;
   shareAttemptStartedAt = Date.now();
   try {
+    // #ifdef APP-HARMONY
+    if (!await livekitPrepareNativeShareAudio()) {
+      lastShareStartError = "native_audio";
+      shareRequested = false;
+      return false;
+    }
+    if (generation != connectGeneration || activeRoom != room || attempt != shareGeneration) {
+      lastShareStartError = "left";
+      return false;
+    }
+    // #endif
     const response = await apiImMeetingTakeShareHolder(room, meetingMediaPlatform());
     if (generation != connectGeneration || activeRoom != room || attempt != shareGeneration) {
       // 申请占位过程中退出，迟到的成功结果也要归还原席位。
@@ -1126,6 +1140,9 @@ export async function meetingMediaStartScreenShare(room: string, label: string =
     console.error(`[Meeting] takeShareHolder threw: ${_e}`);
     return false;
   } finally {
+    // #ifdef APP-HARMONY
+    if (generation == connectGeneration && !shareNativeRequested) livekitCancelNativeShareAudio();
+    // #endif
     shareRequestInFlight = false;
   }
 }

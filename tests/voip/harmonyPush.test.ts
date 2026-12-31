@@ -132,6 +132,7 @@ beforeEach(() => {
   VoipBridge.mediaContentLoaded = false;
   VoipBridge.context = null;
   VoipBridge.mediaContext = null;
+  VoipBridge.closingMediaContext = null;
   VoipBridge.nativeVoiceStart = null;
   VoipBridge.nativeVoiceStop = null;
   VoipBridge.nativeVoiceMute = null;
@@ -694,6 +695,51 @@ describe('PC-aligned business lifecycle', () => {
   const outgoing = () => ({ callId: 'c1', convId: 'chat', version: 1, state: 'ringing',
     callerId: 'alice', callerDeviceId: 'fixture-device', calleeId: 'bob', acceptedDeviceId: '',
     msgId: '', roomName: 'call-c1', mediaType: 'audio', expiresAt: Date.now() + 60000, connectedAt: 0 } as any);
+  function activeWindow(foreground: boolean) {
+    setup();
+    vi.useFakeTimers();
+    vi.mocked(VoipBridge.finish).mockImplementation(actualFinish);
+    VoipBridge.current = { ...outgoing(), state: 'active' };
+    VoipBridge.mediaForeground = foreground;
+    VoipBridge.connected = true;
+    VoipBridge.readySent = true;
+    const window = { terminateSelf: vi.fn().mockResolvedValue(undefined), startAbility: vi.fn() };
+    VoipBridge.mediaContext = window as any;
+    return window;
+  }
+  it.each(['local', 'remote'])('closes the foreground call window once after %s hangup', async side => {
+    const window = activeWindow(true);
+    if (side === 'local') await VoipBridge.action('end');
+    else VoipBridge.mediaEvent(JSON.stringify({ type: 'remoteEnded', callId: 'c1' }));
+    expect(VoipBridge.current).toBeNull();
+    expect(window.terminateSelf).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(350);
+    VoipBridge.closeEndedMedia();
+    expect(window.terminateSelf).toHaveBeenCalledOnce();
+    expect(window.startAbility).not.toHaveBeenCalled();
+  });
+  it('keeps the minimized call during reconnection, then closes it on peer hangup without foregrounding the app', () => {
+    const window = activeWindow(false);
+    VoipBridge.mediaEvent(JSON.stringify({ type: 'reconnecting', callId: 'c1' }));
+    VoipBridge.closeEndedMedia();
+    VoipBridge.mediaEvent(JSON.stringify({ type: 'remoteEnded', callId: 'other' }));
+    expect(VoipBridge.reconnecting).toBe(true);
+    expect(window.terminateSelf).not.toHaveBeenCalled();
+    VoipBridge.mediaEvent(JSON.stringify({ type: 'remoteEnded', callId: 'c1' }));
+    expect(window.terminateSelf).toHaveBeenCalledOnce();
+    expect(window.startAbility).not.toHaveBeenCalled();
+  });
+  it.each(['new call', 'new window', 'pending answer'])('ignores a stale automatic close after a %s', async change => {
+    const window = activeWindow(true);
+    await VoipBridge.action('end');
+    const next = { terminateSelf: vi.fn() };
+    if (change === 'new call') VoipBridge.current = { ...outgoing(), callId: 'c2' };
+    if (change === 'new window') VoipBridge.mediaContext = next as any;
+    if (change === 'pending answer') VoipBridge.pendingIncoming = { invite: { callId: 'c2' }, timer: -1 } as any;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(window.terminateSelf).not.toHaveBeenCalled();
+    expect(next.terminateSelf).not.toHaveBeenCalled();
+  });
   it('cancels the remote invitation when hanging up before the peer joins', () => {
     setup();
     VoipBridge.current = { ...outgoing(), msgId: 'm1' };

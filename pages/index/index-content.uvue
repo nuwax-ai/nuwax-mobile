@@ -23,16 +23,37 @@
         <view class="create-hub__header">
           <view class="create-hub__hero">
             <view class="create-hub__title" :style="homeTitleStyle">
+              <!-- #ifdef APP-HARMONY -->
+              <!-- 鸿蒙 rich-text 原生排版异步：用透明占位文本预留标题高度，标题就绪后再与下方分类一起显示，避免闪烁与位移 -->
+              <text class="create-hub__title-placeholder">{{ homeTitlePlainText }}</text>
+              <rich-text
+                class="create-hub__title-rich"
+                :class="{ 'create-hub__title-rich--pending': homeTitleRichReady != true }"
+                :nodes="homeHeroNodes"
+              />
+              <!-- #endif -->
+              <!-- #ifndef APP-HARMONY -->
               <rich-text class="create-hub__title-rich" :nodes="homeHeroNodes" />
+              <!-- #endif -->
             </view>
 
             <!-- 分类+推荐均拉取失败时的重试入口（合法空配置不显示）；此前该区域一直空白无法恢复 -->
-            <view v-if="homeNavFailedVisible" class="create-hub__nav-failed" @tap.stop="handleHomeNavRetry">
+            <view
+              v-if="homeNavFailedVisible"
+              class="create-hub__nav-failed"
+              :class="{ 'create-hub__header-section--pending': homeHeaderContentVisible != true }"
+              @tap.stop="handleHomeNavRetry"
+            >
               <text class="create-hub__nav-failed-text">{{ t("Mobile.CreateHub.loadFailed") }}</text>
             </view>
 
             <!-- 分类和推荐均由接口下发；点击类别后每次展示三条推荐。 -->
-            <view v-if="categoryNavList.length > 0" class="create-hub__category-wrap" @touchstart.stop="onEdgeSwipeTouchCancel">
+            <view
+              v-if="categoryNavList.length > 0"
+              class="create-hub__category-wrap"
+              :class="{ 'create-hub__header-section--pending': homeHeaderContentVisible != true }"
+              @touchstart.stop="onEdgeSwipeTouchCancel"
+            >
               <view class="create-hub__category-track">
                 <scroll-view
                   class="create-hub__category-scroll"
@@ -71,7 +92,11 @@
                 </scroll-view>
               </view>
             </view>
-            <view v-if="visibleCategoryItems.length > 0 && activeGuideQuestions.length == 0" class="create-hub__recommend-list">
+            <view
+              v-if="visibleCategoryItems.length > 0 && activeGuideQuestions.length == 0"
+              class="create-hub__recommend-list"
+              :class="{ 'create-hub__header-section--pending': homeHeaderContentVisible != true }"
+            >
               <view
                 v-for="item in visibleCategoryItems"
                 :key="item.id"
@@ -261,9 +286,6 @@
     <!-- #ifdef MP-WEIXIN -->
     <auth-login-popup ref="loginPopupRef" />
     <!-- #endif -->
-
-    <!-- 新消息顶部横幅（fixed 覆盖层，不在手势区内，避免误触边缘滑动） -->
-    <im-notice-bar />
   </view>
 </template>
 
@@ -308,9 +330,14 @@
   import AuthLoginPopup from "@/components/auth-login-popup/auth-login-popup.uvue";
   // #endif
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { TENANT_CONFIG_INFO } from "@/constants/home.constants";
+  import { HOME_BRANDING_CACHE, TENANT_CONFIG_INFO } from "@/constants/home.constants";
+  import {
+    HomeBrandingSnapshot,
+    parseHomeBrandingCache,
+    serializeHomeBrandingCache,
+  } from "@/utils/homeBrandingCache.uts";
   import { apiTenantConfig } from "@/servers/account";
-  import { parseHomeSloganNodes } from "@/utils/homeSlogan";
+  import { homeSloganNodesPlainText, parseHomeSloganNodes } from "@/utils/homeSlogan";
   import { apiPublishedAgentInfo, apiDisplayRecommendList } from "@/servers/agentDev";
   import { apiAgentConversationCreate } from "@/servers/conversation";
   import { apiSpaceList } from "@/servers/space";
@@ -378,6 +405,38 @@
   /** UTSJSONObject 字段 → number */
   function numField(obj: UTSJSONObject, key: string, fallback: number): number {
     return numFromAny(obj[key], fallback);
+  }
+
+  /** 读取首页租户品牌缓存（接口成功时回写，首帧直接回显）。 */
+  function readCachedHomeBranding(): HomeBrandingSnapshot | null {
+    try {
+      const raw = uni.getStorageSync(HOME_BRANDING_CACHE);
+      if (raw == null || `${raw}`.length == 0) return null;
+      return parseHomeBrandingCache(`${raw}`);
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  /** 写入首页租户品牌缓存；接口成功返回后调用。 */
+  function persistHomeBrandingCache(siteName: string, homeSlogan: string): void {
+    try {
+      uni.setStorageSync(HOME_BRANDING_CACHE, serializeHomeBrandingCache(siteName, homeSlogan));
+    } catch (_e) {
+      // 缓存写入失败不影响页面展示
+    }
+  }
+
+  /** 读取租户配置本地缓存；空或损坏返回 null。 */
+  function readCachedTenantConfigObject(): UTSJSONObject | null {
+    try {
+      const cachedRaw = uni.getStorageSync(TENANT_CONFIG_INFO);
+      if (cachedRaw == null || `${cachedRaw}`.length == 0) return null;
+      const cached = JSON.parse<UTSJSONObject>(`${cachedRaw}`);
+      return cached;
+    } catch (_e) {
+      return null;
+    }
   }
 
   /** 接口响应 data → UTSJSONObject（Android 上 data 可能是 UTSArray/包装值，JSON 往返统一，仓库已验证模式） */
@@ -472,9 +531,45 @@
 
   const { t: tFn } = useI18n();
   const t = (key: string): string => tFn(key, emptyI18nParams(), "");
-  const homeSiteName = ref<string>("");
+  // 首帧即用租户配置缓存初始化品牌信息：优先专用品牌缓存（接口成功时回写，
+  // 避免通用的 TENANT_CONFIG_INFO 被登录页/其他场景覆盖后缺少品牌字段），
+  // 没有时再回退整包租户配置缓存。
+  const initialTenantConfig = readCachedTenantConfigObject();
+  const initialBranding = readCachedHomeBranding();
+  const initialHomeSlogan = initialBranding != null && initialBranding.homeSlogan.trim().length > 0
+    ? initialBranding.homeSlogan
+    : (initialTenantConfig != null ? strOf(initialTenantConfig["homeSlogan"]) : "");
+  const initialHomeSloganNodes = parseHomeSloganNodes(initialHomeSlogan, "left");
+  const initialSiteName = initialBranding != null && initialBranding.siteName.trim().length > 0
+    ? initialBranding.siteName.trim()
+    : (initialTenantConfig != null ? strOf(initialTenantConfig["siteName"]).trim() : "");
+  const homeSiteName = ref<string>(initialSiteName);
   /** 对齐 PC：首页主标题由租户 homeSlogan 配置驱动；接口缺省时保留平台默认文案。 */
-  const homeHeroNodes = ref<UTSJSONObject[]>(parseHomeSloganNodes(t("Mobile.CreateHub.heroTitle"), "left"));
+  const homeHeroNodes = ref<UTSJSONObject[]>(
+    initialHomeSloganNodes.length > 0
+      ? initialHomeSloganNodes
+      : parseHomeSloganNodes(t("Mobile.CreateHub.heroTitle"), "left"),
+  );
+  /** 已渲染节点字段快照：接口返回后只比较实际渲染字段，无变化则跳过赋值，避免 rich-text 重复排版闪动。 */
+  let appliedHomeSloganNodesKey = JSON.stringify(homeHeroNodes.value);
+  /**
+   * 鸿蒙端 rich-text 原生排版异步完成：先以透明占位文本预留高度，标题就绪前暂不显示分类/推荐，
+   * 就绪后标题与下方内容同帧出现，避免标题闪现和分类上下位移。
+   */
+  let initialHomeTitleReady = true;
+  // #ifdef APP-HARMONY
+  initialHomeTitleReady = false;
+  // #endif
+  const homeTitleRichReady = ref<boolean>(initialHomeTitleReady);
+  const homeHeaderContentVisible = computed((): boolean => {
+    // #ifdef APP-HARMONY
+    return homeTitleRichReady.value;
+    // #endif
+    // #ifndef APP-HARMONY
+    return true;
+    // #endif
+  });
+  const homeTitlePlainText = computed((): string => homeSloganNodesPlainText(homeHeroNodes.value));
   const homeTitleStyle = computed((): UTSJSONObject => {
     const style = new UTSJSONObject();
     const info = uni.getWindowInfo();
@@ -578,7 +673,9 @@
   const recommendPlaceholder = ref<string>("");
 
   // 租户默认智能体（会话对象三态的最后兜底）
-  const defaultAgentId = ref<number>(0);
+  const defaultAgentId = ref<number>(
+    initialTenantConfig != null ? numFromAny(initialTenantConfig["defaultAgentId"], 0) : 0,
+  );
   const defaultAgentName = ref<string>("");
   const defaultAgentType = ref<string>("ChatBot");
   const defaultEnableVersionControl = ref<number>(0);
@@ -901,6 +998,35 @@
       recommendWidthMeasureTimer = 0;
       measureRecommendWidth(attempt);
     }, 120) as number;
+  }
+
+  // 鸿蒙 rich-text 首帧原生排版异步完成：轮询实测其高度，就绪后同帧显示标题与分类，避免闪动。
+  let homeTitleReadyTimer = 0;
+  function scheduleHomeTitleReadyCheck(attempt: number): void {
+    // #ifdef APP-HARMONY
+    if (homeTitleRichReady.value) return;
+    if (homeTitleReadyTimer != 0) clearTimeout(homeTitleReadyTimer);
+    homeTitleReadyTimer = setTimeout(() => {
+      homeTitleReadyTimer = 0;
+      if (pageInstance == null || pageInstance.proxy == null) return;
+      uni.createSelectorQuery()
+        .in(pageInstance.proxy)
+        .select(".create-hub__title-rich")
+        .boundingClientRect()
+        .exec((results: Array<any>) => {
+          let height = 0;
+          if (results.length > 0 && results[0] != null) {
+            const rect = results[0] as NodeInfo;
+            height = rect.height != null ? parseFloat(`${rect.height}`) : 0;
+          }
+          if (height > 0 || attempt >= 12) {
+            homeTitleRichReady.value = true;
+          } else {
+            scheduleHomeTitleReadyCheck(attempt + 1);
+          }
+        });
+    }, 32) as number;
+    // #endif
   }
 
   /** 测量收起态工具行是否溢出：逐 chip 实测求和（行盒宽在 iOS 不反映内容宽） */
@@ -1514,37 +1640,46 @@
 
   /** 首页品牌配置（对齐 PC tenantConfigInfo：站点标题 + homeSlogan）。 */
   function applyHomeBranding(config: UTSJSONObject): void {
-    const nodes = parseHomeSloganNodes(strOf(config["homeSlogan"]), "left");
-    homeHeroNodes.value = nodes.length > 0
-      ? nodes
+    const sloganRaw = strOf(config["homeSlogan"]);
+    const parsedNodes = parseHomeSloganNodes(sloganRaw, "left");
+    const nextNodes = parsedNodes.length > 0
+      ? parsedNodes
       : parseHomeSloganNodes(t("Mobile.CreateHub.heroTitle"), "left");
+    const nextNodesKey = JSON.stringify(nextNodes);
+    if (nextNodesKey != appliedHomeSloganNodesKey) {
+      homeHeroNodes.value = nextNodes;
+      appliedHomeSloganNodesKey = nextNodesKey;
+      // #ifdef APP-HARMONY
+      homeTitleRichReady.value = false;
+      scheduleHomeTitleReadyCheck(0);
+      // #endif
+    }
 
     const siteName = strOf(config["siteName"]).trim();
-    homeSiteName.value = siteName;
+    if (siteName != homeSiteName.value) {
+      homeSiteName.value = siteName;
+    }
     if (siteName.length > 0) {
       uni.setNavigationBarTitle({ title: siteName });
     }
   }
 
   /** 租户默认智能体与首页品牌（对齐 PC：本地缓存先行，接口刷新覆盖） */
-  function applyDefaultAgentConfig(config: UTSJSONObject): void {
-    applyHomeBranding(config);
+  function applyDefaultAgentConfig(config: UTSJSONObject, applyBranding: boolean = true): void {
+    if (applyBranding) {
+      applyHomeBranding(config);
+    }
     const id = numFromAny(config["defaultAgentId"], 0);
     defaultAgentId.value = id;
   }
 
   async function loadDefaultAgentEntry(): Promise<void> {
     try {
-      const cachedRaw = uni.getStorageSync(TENANT_CONFIG_INFO);
-      if (cachedRaw != null && `${cachedRaw}`.length > 0) {
-        try {
-          const cached = JSON.parse<UTSJSONObject>(`${cachedRaw}`);
-          if (cached != null) {
-            applyDefaultAgentConfig(cached);
-          }
-        } catch (_e) {
-          // 缓存不可用时继续读取服务端配置。
-        }
+      const cached = readCachedTenantConfigObject();
+      if (cached != null) {
+        // 品牌信息在 setup 阶段已由专用缓存/整包缓存完成首帧初始化，
+        // 这里只同步默认智能体 ID，避免整包缓存缺少品牌字段时把已回显标题重置为默认文案。
+        applyDefaultAgentConfig(cached, false);
       }
 
       const configRes = await apiTenantConfig();
@@ -1555,6 +1690,10 @@
           const config = resObject(configData);
           if (config != null) {
             applyDefaultAgentConfig(config);
+            persistHomeBrandingCache(
+              strOf(config["siteName"]).trim(),
+              strOf(config["homeSlogan"]),
+            );
           }
         }
       }
@@ -2182,6 +2321,14 @@
     }, 120);
   });
 
+  /** 鸿蒙标题就绪后显示头部内容：补测一次分类宽度，避免隐藏期间测量得到 0 导致分类挤压换行。 */
+  watch(homeHeaderContentVisible, (visible: boolean) => {
+    if (visible != true) return;
+    setTimeout(() => {
+      measureCategoryOverflow(0);
+    }, 60);
+  });
+
   /** 锁定云端时复位电脑选择与工作目录（对齐 PC：目录仅个人电脑有效） */
   watch(disablePersonalComputer, (disabled: boolean) => {
     if (disabled) {
@@ -2189,10 +2336,11 @@
     }
   });
 
+  // 缓存命中时默认智能体 ID 在 setup 已就绪，同 ID 刷新不会触发变更，首次也要加载详情（否则电脑选择器/任务类型缺失）。
   /** 会话对象切换 → 重拉详情派生门控（对齐 PC currentAgentId → agentDetail；快速切换旧响应不覆盖） */
   watch(activeAgentDetailKey, (_key: string) => {
     loadActiveAgentDetail(activeAgentId.value, activeRecId.value);
-  });
+  }, { immediate: true });
 
   // ════════════════ 7. 平台条件块 ════════════════
 
@@ -2259,11 +2407,19 @@
 
   // ════════════════ 8. 生命周期 ════════════════
 
-  onMounted(() => scheduleRecommendWidthMeasure(0));
+  onMounted(() => {
+    scheduleRecommendWidthMeasure(0);
+    // #ifdef APP-HARMONY
+    scheduleHomeTitleReadyCheck(0);
+    // #endif
+  });
   onHide((): void => { onEdgeSwipeTouchCancel(); });
   onResize((_event: OnResizeOptions): void => scheduleRecommendWidthMeasure(0));
   onUnmounted(() => {
     if (recommendWidthMeasureTimer != 0) clearTimeout(recommendWidthMeasureTimer);
+    // #ifdef APP-HARMONY
+    if (homeTitleReadyTimer != 0) clearTimeout(homeTitleReadyTimer);
+    // #endif
   });
 
   /** 发现页侧边栏跳转任务页时随 URL 下发的专家/技能选择（避免跨页共享态被其它实例抢消费）。 */
@@ -2555,6 +2711,9 @@
   .create-hub__title {
     width: 100%;
     overflow: hidden;
+    /* #ifdef APP-HARMONY */
+    position: relative;
+    /* #endif */
   }
 
   .create-hub__title-rich {
@@ -2564,7 +2723,35 @@
     line-height: 36px;
     color: #111111;
     text-align: left;
+    /* #ifdef APP-HARMONY */
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    /* #endif */
   }
+
+  /* #ifdef APP-HARMONY */
+  .create-hub__title-rich--pending {
+    opacity: 0;
+  }
+
+  /* 标题未就绪时仅隐藏、不卸载，保证分类行宽度/溢出测量与正常渲染一致。 */
+  .create-hub__header-section--pending {
+    opacity: 0;
+  }
+
+  /* 仅用于首帧预留高度，不参与显示，避免与 rich-text 切换产生闪动。 */
+  .create-hub__title-placeholder {
+    width: 100%;
+    font-size: 24px;
+    font-weight: 400;
+    line-height: 36px;
+    color: #111111;
+    text-align: left;
+    opacity: 0;
+  }
+  /* #endif */
 
   /* 加载失败重试入口：与分类栏同位（两列表皆空时的占位），点按整行重拉。 */
   .create-hub__nav-failed {

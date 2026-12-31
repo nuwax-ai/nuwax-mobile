@@ -41,6 +41,15 @@ enum NuwaxVoipCallPolicy {
         let value = error as NSError
         return value.domain == "com.apple.CallKit.error.incomingcall" && value.code == 2
     }
+    // 主题区分主动挂断和普通离房，身份来自 LiveKit 的实际发送方。
+    static let hangupTopic = "nuwax.voip.hangup.v1"
+    static func hangupData(action: String, state: String, callID: String) -> Data? {
+        guard action == "end", state == "active", !callID.isEmpty else { return nil }
+        return Data(callID.utf8)
+    }
+    static func isPeerHangup(_ data: Data, topic: String, callID: String, fromPeer: Bool) -> Bool {
+        fromPeer && topic == hangupTopic && !callID.isEmpty && data == Data(callID.utf8)
+    }
     static let readyTopic = "nuwax.voip.media-ready.v1"
     static func isPeerReady(_ data: Data, topic: String, callID: String) -> Bool {
         guard topic == readyTopic, !callID.isEmpty, data.count <= 256,

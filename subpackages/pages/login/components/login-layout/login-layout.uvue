@@ -1,5 +1,5 @@
 <template>
-  <view class="container page-container">
+  <view class="container page-container" @tap="handleLayoutTap">
     <image class="login-background" src="/static/images/login-bg.png" mode="scaleToFill" />
     <safety-zone />
     <!-- #ifdef MP-WEIXIN -->
@@ -71,7 +71,7 @@
     logo?: string;
     showNavBar?: boolean;
     showBack?: boolean;
-    inputActive?: boolean;
+    activeField?: string;
     compactOnKeyboard?: boolean;
   }
 
@@ -88,6 +88,23 @@
   // 多一行图形验证码时，优先为表单和操作按钮留出键盘上方的空间。
   const compactKeyboard = computed((): boolean => props.compactOnKeyboard == true && keyboardHeight.value > 0);
   const topBarStyle = computed((): string => `transform: translateY(-${keyboardHeight.value}px);`);
+  function handleLayoutTap(): void {
+    // #ifdef APP
+    const field = props.activeField ?? "";
+    if (field.length == 0 || field == "domain") return;
+    // #ifdef APP-HARMONY
+    // 保持键盘时仅 hideKeyboard 仍会保留原生焦点。
+    const input = (field == "code"
+      ? uni.getElementById("login-sms-code") ?? uni.getElementById("login-email-code")
+      : uni.getElementById("login-" + field)) as UniInputElement | null;
+    input?.blur();
+    // #endif
+    // #ifndef APP-HARMONY
+    uni.hideKeyboard();
+    // #endif
+    // #endif
+  }
+
   // #ifdef APP
   // adjustResize 在部分全面屏设备上只调整 insets、不收缩窗口；只补窗口未收缩的差额。
   const keyboardSpacerStyle = computed((): string => `height: ${keyboardInset.value}px;`);
@@ -105,6 +122,50 @@
     const resized = baseWindowHeight > 0 && currentHeight > 0
       ? Math.max(0, baseWindowHeight - currentHeight) : 0;
     keyboardInset.value = Math.max(0, height - resized);
+  }
+
+  // iOS 切安全键盘时可能先矮一截再恢复，部分设备则会先报 0。
+  // 仅暂缓让位减少，期间不重置窗口基准；键盘真的变矮或关闭时采用最后一次高度。
+  // #ifdef APP-HARMONY
+  // 安全键盘切回普通键盘时，真机可能在两次正高度之间持续报零约 350ms。
+  const focusTransferMs = 420;
+  // #endif
+  // #ifndef APP-HARMONY
+  const focusTransferMs = 160;
+  // #endif
+  let lastFieldBlur = 0;
+  let shrinkTimer = 0;
+  let pendingHeight = 0;
+  function isFormField(field: string): boolean {
+    return field == "account" || field == "password" || field == "phone" ||
+      field == "email" || field == "code" || field == "image";
+  }
+  function cancelPendingShrink(): void {
+    if (shrinkTimer != 0) clearTimeout(shrinkTimer);
+    shrinkTimer = 0;
+  }
+  function updateKeyboardHeight(height: number): void {
+    // #ifdef APP-HARMONY
+    // 普通键盘通常更矮，正高度到达就结束交接，不要再等一次计时器。
+    if (height > 0) {
+      cancelPendingShrink();
+      applyKeyboardHeight(height);
+      return;
+    }
+    // #endif
+    if (height < keyboardHeight.value &&
+        (isFormField(props.activeField ?? "") || Date.now() - lastFieldBlur < focusTransferMs)) {
+      pendingHeight = height;
+      if (shrinkTimer == 0) {
+        shrinkTimer = setTimeout((): void => {
+          shrinkTimer = 0;
+          applyKeyboardHeight(pendingHeight);
+        }, focusTransferMs);
+      }
+      return;
+    }
+    cancelPendingShrink();
+    applyKeyboardHeight(height);
   }
 
   // #ifdef APP-ANDROID
@@ -134,22 +195,26 @@
     stopKeyboardPoll();
     keyboardPoll = setInterval((): void => {
       const height = readAndroidKeyboardHeight();
-      if (height != keyboardHeight.value) applyKeyboardHeight(height);
+      if (height != keyboardHeight.value || shrinkTimer != 0) updateKeyboardHeight(height);
       // 返回键可能只收起键盘而保留输入焦点；保持低频检查以覆盖再次点击。
-      if (height <= 0 && props.inputActive != true) stopKeyboardPoll();
+      if (height <= 0 && (props.activeField ?? "") == "") stopKeyboardPoll();
     }, 300);
   }
-  watch((): boolean => props.inputActive == true, (active: boolean): void => {
-    if (active) startKeyboardPoll();
-    else if (keyboardHeight.value <= 0) stopKeyboardPoll();
-  });
   // #endif
+  watch((): string => props.activeField ?? "", (field: string, previous: string): void => {
+    if (isFormField(previous)) lastFieldBlur = Date.now();
+    // #ifdef APP-ANDROID
+    if (field.length > 0) startKeyboardPoll();
+    else if (keyboardHeight.value <= 0) stopKeyboardPoll();
+    // #endif
+  });
 
   onMounted((): void => {
     baseWindowHeight = uni.getWindowInfo().windowHeight;
-    keyboardListener = uni.onKeyboardHeightChange((res) => { applyKeyboardHeight(res.height); });
+    keyboardListener = uni.onKeyboardHeightChange((res) => { updateKeyboardHeight(res.height); });
   });
   onUnmounted((): void => {
+    cancelPendingShrink();
     // #ifdef APP-ANDROID
     stopKeyboardPoll();
     // #endif

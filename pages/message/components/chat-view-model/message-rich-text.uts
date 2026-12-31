@@ -1,5 +1,6 @@
 import { findCjkAutolinkBoundary, isCjkTextCharacter, isUrlUnicodeChar } from "@/utils/markdownAutolink.uts";
 import { unescapeMarkdownEscapes } from "@/utils/markdown.uts";
+import { stripImAtTags } from "@/utils/im/imAtTag.uts";
 import { ImMember, ImMsgRow, ImRichLine, ImSeg, MENTION_ALL_TOKEN } from "./message-types";
 
 // ===== 富文本渲染模型（PC 端 Markdown 存储格式的移动端渲染，嵌套 text 分段） =====
@@ -378,7 +379,7 @@ function parseRichLines(text: string, members: ImMember[]): ImRichLine[] {
   return parseRichLinesInner(text, members, false);
 }
 
-/** 同上，但空行保留为空行占位（查看全部这类「看全文」弹层要保住段落间距）。 */
+/** 同上，但空行保留为空行占位（全文查看要保住段落间距）。 */
 function parseRichLinesKeepBlank(text: string, members: ImMember[]): ImRichLine[] {
   return parseRichLinesInner(text, members, true);
 }
@@ -554,10 +555,11 @@ function plainLineForCopy(raw: string, members: ImMember[]): string {
 /** 整文剥标记：``` 围栏行本身不出文案（内容原样保留、不再剥行内标记，未闭合围栏吃到尾）；
  *  无富文本特征（richNeeded 同口径）只做转义还原（与纯文本气泡显示同口径）。 */
 export function plainBodyForCopy(text: string, members: ImMember[]): string {
-  if (text.length == 0 || richNeeded(text, members) != true) {
-    return unescapeMarkdownEscapes(text);
+  const clean = stripImAtTags(text);
+  if (clean.length == 0 || richNeeded(clean, members) != true) {
+    return unescapeMarkdownEscapes(clean);
   }
-  const rawLines = text.split("\n");
+  const rawLines = clean.split("\n");
   const out: string[] = [];
   let inCode = false;
   for (let i = 0; i < rawLines.length; i++) {
@@ -586,7 +588,35 @@ const TRUNCATED_MAX_SEGMENTS = 96;
 /** 截断点落在链接内时的补全上限（字符）：超出视为超长直链，不补、按纯文本展示。 */
 const TRUNCATED_LINK_EXTEND = 200;
 
-function chatInlineEnd(text: string, maxChars: number): number {
+/** 屏外行还没有原生尺寸。按实际气泡的 16px 正文和 25px 行高估算，
+ * 只扫描会显示的前缀，避免延迟解析的长文把折叠部分也算进顶部占位。 */
+export function estimateChatTextHeight(row: ImMsgRow, contentWidth: number): number {
+  const text = row.bodyPreview.length > 0 ? row.bodyPreview : row.bodyText;
+  const end = row.bodyPreviewDeferred ? chatInlineEnd(text, CHAT_INLINE_MAX_CHARS) : text.length;
+  const width = Math.max(16, contentWidth);
+  let line = 0;
+  let lines = 1;
+  for (let i = 0; i < end; i++) {
+    const code = text.charCodeAt(i) ?? 0;
+    if (code == 10) {
+      lines++;
+      line = 0;
+      continue;
+    }
+    if (code == 13 || (code >= 0xdc00 && code <= 0xdfff)) continue;
+    const advance = code < 128 ? 8 : 16;
+    if (line + advance > width) {
+      lines++;
+      line = 0;
+    }
+    line += advance;
+  }
+  // 垂直内边距 24，行间距 18，折叠预览下还有「查看全部」。
+  const more = row.bodyPreview.length > 0 || row.bodyPreviewDeferred;
+  return 42 + lines * 25 + (more ? 24 : 0);
+}
+
+export function chatInlineEnd(text: string, maxChars: number = CHAT_INLINE_MAX_CHARS): number {
   let end = Math.min(text.length, maxChars);
   let lineCount = 1;
   for (let i = 0; i < end; i++) {
@@ -602,13 +632,67 @@ function chatInlineEnd(text: string, maxChars: number): number {
   return end;
 }
 
+// #ifdef APP-HARMONY
+/** 鸿蒙气泡中普通段落与列表使用相同的行高和容器。合并排版，避免每行
+ * 独立创建 view 和 text。换行不属于链接，原来的段和全文行模型保持不变。 */
+export function groupChatBubbleLines(lines: ImRichLine[]): ImRichLine[] {
+  if (lines.length < 2) return lines;
+  const result: ImRichLine[] = [];
+  let group: ImRichLine | null = null;
+  let plain: ImSeg | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if ((line.kind != "p" && line.kind != "ul" && line.kind != "ol") || line.segs.length == 0) {
+      result.push(line);
+      group = null;
+      plain = null;
+      continue;
+    }
+    if (group == null) {
+      group = new ImRichLine();
+      result.push(group);
+    } else {
+      if (plain == null) {
+        plain = new ImSeg();
+        group.segs.push(plain);
+      }
+      plain.text += "\n";
+    }
+    for (let j = 0; j < line.segs.length; j++) {
+      const seg = line.segs[j];
+      if (seg.link || seg.listMark || seg.mention || seg.code || seg.bold || seg.italic || seg.strike || seg.underline) {
+        group.segs.push(seg);
+        plain = null;
+      } else {
+        if (plain == null) {
+          plain = new ImSeg();
+          group.segs.push(plain);
+        }
+        plain.text += seg.text;
+      }
+    }
+  }
+  return result;
+}
+// #endif
+
+function chatBubbleLines(lines: ImRichLine[]): ImRichLine[] {
+  unescapeLinesForDisplay(lines);
+  // #ifdef APP-HARMONY
+  return groupChatBubbleLines(lines);
+  // #endif
+  // #ifndef APP-HARMONY
+  return lines;
+  // #endif
+}
+
 /** 列表只渲染有界的气泡预览。原始正文仍供查看全文、编辑、复制和转发使用。 */
 export function applyChatRichText(row: ImMsgRow, members: ImMember[], deferSegments: boolean = false): void {
   row.lines = [];
   row.bodyFormatted = false;
   row.bodyPreview = "";
   row.bodyPreviewDeferred = false;
-  const text = row.bodyText;
+  const text = stripImAtTags(row.bodyText);
   if (text.length == 0) return;
   let end = chatInlineEnd(text, CHAT_INLINE_MAX_CHARS);
   if (end < text.length) {
@@ -641,18 +725,18 @@ export function applyChatRichText(row: ImMsgRow, members: ImMember[], deferSegme
       return;
     }
   }
-  unescapeLinesForDisplay(lines);
-  row.lines = lines;
+  row.lines = chatBubbleLines(lines);
   row.bodyFormatted = lines.length > 0;
 }
 
-/** 全文富文本行模型（不截断）：查看全部这类「看全文」弹层用，链接段直接可点。
+/** 全文富文本行模型（不截断）：全文页面使用，链接段直接可点。
  *  正文没有富文本特征时返回空数组，调用方回落到纯文本画布。 */
 export function buildFullRichLines(text: string, members: ImMember[]): ImRichLine[] {
-  if (text.length == 0 || !richNeeded(text, members)) {
+  const clean = stripImAtTags(text);
+  if (clean.length == 0 || !richNeeded(clean, members)) {
     return [] as ImRichLine[];
   }
-  const lines = parseRichLinesKeepBlank(text, members);
+  const lines = parseRichLinesKeepBlank(clean, members);
   unescapeLinesForDisplay(lines);
   return lines;
 }
@@ -694,8 +778,7 @@ function applyTruncatedRich(row: ImMsgRow, text: string, end: number, members: I
       pushSeg(last.segs, "…", false, false, false, false, false, false);
     }
   }
-  unescapeLinesForDisplay(lines);
-  row.lines = lines;
+  row.lines = chatBubbleLines(lines);
   row.bodyFormatted = true;
 }
 

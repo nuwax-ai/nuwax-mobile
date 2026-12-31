@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   releaseTask: vi.fn(),
   createCapturer: vi.fn(),
   createRenderer: vi.fn(),
+  checkAccessToken: vi.fn(),
   rtcStart: vi.fn(),
   rtcStop: vi.fn(),
   rtcStatus: vi.fn(),
@@ -14,13 +15,15 @@ const mocks = vi.hoisted(() => ({
   rtcWrite: vi.fn(),
 }));
 
-vi.mock('@kit.AbilityKit', () => ({}));
+vi.mock('@kit.AbilityKit', () => ({ abilityAccessCtrl: {
+  createAtManager: () => ({ checkAccessTokenSync: mocks.checkAccessToken }),
+} }));
 vi.mock('@kit.BasicServicesKit', () => ({}));
 vi.mock('@kit.AudioKit', () => ({ audio: {
   createAudioCapturer: mocks.createCapturer,
   createAudioRenderer: mocks.createRenderer,
   AudioSamplingRate: { SAMPLE_RATE_48000: 48000 },
-  AudioChannel: { CHANNEL_1: 1 },
+  AudioChannel: { CHANNEL_1: 1, CHANNEL_2: 2 },
   AudioSampleFormat: { SAMPLE_FORMAT_S16LE: 1 },
   AudioEncodingType: { ENCODING_TYPE_RAW: 0 },
   SourceType: { SOURCE_TYPE_VOICE_COMMUNICATION: 1 },
@@ -40,6 +43,8 @@ vi.mock('libnuwax_harmony_rtc.so', () => ({ default: {
   writePcm: mocks.rtcWrite,
 } }));
 
+vi.mock('@kit.ArkUI', () => ({ display: { getDefaultDisplaySync: () => ({ width: 1080, height: 2400 }) } }));
+
 import { HarmonyMeetingAudio } from '../../scripts/meeting-native/harmony-audio/HarmonyMeetingAudio.ets';
 
 function audioResource() {
@@ -52,7 +57,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-const context = {} as Parameters<typeof HarmonyMeetingAudio.start>[0];
+const context = { applicationInfo: { accessTokenId: 42 } } as Parameters<typeof HarmonyMeetingAudio.start>[0];
 const event = vi.fn();
 
 beforeEach(async () => {
@@ -63,6 +68,7 @@ beforeEach(async () => {
   mocks.releaseTask.mockResolvedValue(undefined);
   mocks.createCapturer.mockResolvedValue(audioResource());
   mocks.createRenderer.mockResolvedValue(audioResource());
+  mocks.checkAccessToken.mockReturnValue(0);
   mocks.rtcStart.mockReturnValue(7);
   mocks.rtcStatus.mockReturnValue(1);
   mocks.rtcRead.mockReturnValue(0);
@@ -71,6 +77,8 @@ beforeEach(async () => {
 afterEach(async () => {
   mocks.rtcStatus.mockReturnValue(-1);
   await HarmonyMeetingAudio.stop();
+  for (const generation of [42, 43, 44, 45, 46]) HarmonyMeetingAudio.releaseMicrophone(generation);
+  await flushPromises();
   vi.useRealTimers();
 });
 
@@ -80,6 +88,8 @@ describe('Harmony production meeting audio host', () => {
     const renderer = audioResource();
     mocks.createCapturer.mockResolvedValueOnce(capturer);
     mocks.createRenderer.mockResolvedValueOnce(renderer);
+    HarmonyMeetingAudio.prepareMicrophone(context, 42, () => true);
+    await flushPromises();
     const starting = HarmonyMeetingAudio.start(context, 42, 'wss://rtc.example.test', 'seat-token', true, event);
     await vi.advanceTimersByTimeAsync(1);
     await starting;
@@ -91,6 +101,9 @@ describe('Harmony production meeting audio host', () => {
     mocks.rtcStatus.mockReturnValue(-1);
     await HarmonyMeetingAudio.stop();
     expect(mocks.rtcStop).toHaveBeenCalledWith(7);
+    expect(capturer.stop).not.toHaveBeenCalled();
+    HarmonyMeetingAudio.releaseMicrophone(42);
+    await flushPromises();
     expect(capturer.stop).toHaveBeenCalledOnce();
     expect(capturer.release).toHaveBeenCalledOnce();
     expect(renderer.stop).toHaveBeenCalledOnce();
@@ -111,5 +124,65 @@ describe('Harmony production meeting audio host', () => {
     await stopping;
     expect(mocks.rtcStart).not.toHaveBeenCalled();
     expect(mocks.releaseTask).toHaveBeenCalledExactlyOnceWith('meeting-native:43');
+  });
+
+  it('keeps a muted, ungranted participant connected and playing audio', async () => {
+    mocks.checkAccessToken.mockReturnValue(-1);
+    const renderer = audioResource();
+    mocks.createRenderer.mockResolvedValueOnce(renderer);
+    const starting = HarmonyMeetingAudio.start(context, 44, 'wss://rtc.example.test', 'seat-token', false, event);
+    await vi.advanceTimersByTimeAsync(1);
+    await starting;
+
+    expect(renderer.start).toHaveBeenCalledOnce();
+    expect(mocks.createCapturer).not.toHaveBeenCalled();
+    expect(mocks.rtcMute).toHaveBeenLastCalledWith(7, true);
+
+    expect(mocks.rtcStop).not.toHaveBeenCalled();
+  });
+
+  it('uses the same foreground microphone for locked-screen uplink', async () => {
+    const capturer = audioResource();
+    mocks.createCapturer.mockResolvedValueOnce(capturer);
+    let foreground = true;
+    HarmonyMeetingAudio.prepareMicrophone(context, 45, () => foreground);
+    await flushPromises();
+    expect(capturer.start).toHaveBeenCalledOnce();
+    const onRead = capturer.on.mock.lastCall?.[1];
+    const frames = new Int16Array([1000, -500]).buffer;
+    onRead(frames);
+    expect(mocks.rtcWrite).not.toHaveBeenCalled();
+
+    foreground = false;
+    const starting = HarmonyMeetingAudio.start(context, 45, 'wss://rtc.example.test', 'seat-token', true, event);
+    await vi.advanceTimersByTimeAsync(1);
+    await starting;
+    expect(mocks.createCapturer).toHaveBeenCalledOnce();
+    expect(mocks.rtcMute).toHaveBeenLastCalledWith(7, false);
+    onRead(frames);
+    expect(mocks.rtcWrite).toHaveBeenCalledWith(7, frames);
+    HarmonyMeetingAudio.mute(true);
+    onRead(frames);
+    expect(mocks.rtcWrite).toHaveBeenCalledOnce();
+  });
+
+  it('keeps listening without opening a microphone after the app locks during preparation', async () => {
+    const pending = deferred<ReturnType<typeof audioResource>>();
+    const capturer = audioResource();
+    mocks.createCapturer.mockReturnValueOnce(pending.promise);
+    let foreground = true;
+    HarmonyMeetingAudio.prepareMicrophone(context, 46, () => foreground);
+    await flushPromises();
+    foreground = false;
+    pending.resolve(capturer);
+    const starting = HarmonyMeetingAudio.start(context, 46, 'wss://rtc.example.test', 'seat-token', true, event);
+    await vi.advanceTimersByTimeAsync(1);
+    await starting;
+    expect(capturer.start).not.toHaveBeenCalled();
+    expect(capturer.release).toHaveBeenCalledOnce();
+    expect(mocks.createCapturer).toHaveBeenCalledOnce();
+    expect(mocks.rtcMute).toHaveBeenLastCalledWith(7, true);
+    expect(event).toHaveBeenCalledWith(46, 'mic_failed');
+    expect(mocks.rtcStop).not.toHaveBeenCalled();
   });
 });

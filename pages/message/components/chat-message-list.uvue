@@ -17,6 +17,10 @@
 
 <script setup lang="uts">
   import { ref, onMounted, onUnmounted, nextTick } from "vue";
+  // #ifdef APP-IOS
+  import { watch } from "vue";
+  import { configureIosChatMomentum } from "@/uni_modules/nuwax-ios-gestures";
+  // #endif
   // #ifdef APP-IOS || APP-HARMONY || WEB
   import { ReleasableResizeCallback } from "@/utils/releasable-resize-callback";
   // #endif
@@ -42,10 +46,16 @@
   let androidSizeTimer = 0;
   let androidListMounted = false;
   let androidLastHeight = 0;
+  let androidBottomFrame = 0;
   function attachAndroidSizeObserver(attempt: number): void {
     if (!androidListMounted) return;
     const element = listElement.value;
     if (element != null) {
+      // 到顶时系统拉伸会与前插补偿叠加。只关闭当前列表的边缘特效，保留惯性。
+      const body = element.parentElement;
+      if (body != null && body.getAttribute("id") == "im-chat-body") {
+        body.getAndroidView()?.setOverScrollMode(2);
+      }
       androidSizeObserver = observeAndroidElementSize(element, "list", (width: number, height: number): void => {
         runtime.timeline.updateChatListWidth(width);
         if (height > 0) {
@@ -53,6 +63,16 @@
           runtime.timeline.noteChatListLaidOut();
           // 原生布局回调发生在绘制之前，贴底已核实时同帧显示，避免再等一次模板刷新。
           if (veiled && runtime.timeline.listSettled.value) element.getAndroidView()?.setAlpha(1.0.toFloat());
+          // 子列表先完成布局时，父滚动容器的范围可能还是上一帧的值。
+          // 下一帧只复核一次缓存贴底，成功才显示，失败仍由原来的锚点探测接管。
+          if (androidLastHeight == 0 && runtime.timeline.entryFromCache.value && !runtime.timeline.listSettled.value) {
+            androidBottomFrame = requestAnimationFrame((): void => {
+              androidBottomFrame = 0;
+              if (androidListMounted && listElement.value === element && runtime.timeline.tryRevealCachedBottom()) {
+                element.getAndroidView()?.setAlpha(1.0.toFloat());
+              }
+            });
+          }
         }
         if (androidLastHeight > 0 && Math.abs(height - androidLastHeight) >= 1) runtime.timeline.handleChatContentResize();
         androidLastHeight = height;
@@ -71,6 +91,8 @@
   });
   onUnmounted(() => {
     androidListMounted = false;
+    if (androidBottomFrame != 0) cancelAnimationFrame(androidBottomFrame);
+    androidBottomFrame = 0;
     if (androidSizeTimer != 0) clearTimeout(androidSizeTimer);
     androidSizeTimer = 0;
     androidSizeObserver?.dispose();
@@ -82,10 +104,34 @@
   let resizeCallback: ReleasableResizeCallback | null = null;
   let listMounted = false;
   let lastListHeight = 0;
+  // #ifdef APP-IOS
+  // 以实际提交的窗口为准。先更新可见行，再告诉 UIKit 哪一段仍是空占位。
+  function syncIosChatWindow(): void {
+    const element = listElement.value;
+    if (!listMounted || element == null) return;
+    const body = element.parentElement;
+    if (body == null || body.getAttribute("id") != "im-chat-body") return;
+    const rows = chatRows.value;
+    const timeline = runtime.timeline;
+    configureIosChatMomentum(body, element, rows.leadingGap, rows.trailingGap,
+      timeline.historyLock.value, timeline.resumeScrollTop.value);
+  }
+  // 定位已经由页面确认。同步解除本列表遮蔽，避免 iOS 还要等媒体任务之后的下一次模板刷新。
+  // 复用的预热页重新定位时也同步复位，不能让行内样式覆盖下一轮遮蔽。
+  watch((): boolean => runtime.timeline.listSettled.value, (ready: boolean): void => {
+    const element = listElement.value;
+    if (listMounted && element != null) element.style.setProperty("opacity", ready ? "1" : "0");
+  }, { flush: "sync" });
+  watch(() => chatRows.value, () => { syncIosChatWindow(); }, { flush: "post" });
+  watch(() => runtime.timeline.historyLock.value, () => { syncIosChatWindow(); }, { flush: "post" });
+  // #endif
   function attachResizeObserver(): void {
     if (!listMounted) return;
     const element = listElement.value;
     if (element == null) return;
+    // #ifdef APP-IOS
+    syncIosChatWindow();
+    // #endif
     // #ifdef APP-HARMONY
     runtime.timeline.chatListElement = element;
     // #endif

@@ -1,3 +1,4 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { ImMsgAtt, ImMsgRow as Row } from "../../pages/message/components/chat-view-model/message-types.uts";
 import { failedPayloadToRow, failedRowToPayload } from "../../pages/message/components/chat-view-model/outbox.uts";
@@ -17,7 +18,7 @@ function media(path: string, kind = "image") {
   return item;
 }
 
-function chatHarness() {
+function chatHarness(platform = "APP-ANDROID") {
   let id = 0;
   const ref = <T>(value: T) => ({ value });
   const uni = {
@@ -28,6 +29,7 @@ function chatHarness() {
   const messages = ref<Row[]>([]);
   const media = {
     stopChatAudio: vi.fn(), pauseChatVideos: vi.fn(), chatMediaOrigins: new Map(),
+    backfillVideoCoverAspect: vi.fn((row: Row, _source: string, aspect: number) => { row.videoAspect = aspect; }),
     resolveRowMedia() {}, continueSentVideo: vi.fn(), resolveSentAttRemote: vi.fn(), preloadChatVideos() {},
     localSendPreviewOf: (path: string) => path, resolveSentImageRemote: vi.fn(),
   };
@@ -54,6 +56,7 @@ function chatHarness() {
   };
   const api = {
     rememberReceivedChatRecord: vi.fn(),
+    prepareVideoPreview: vi.fn(async (_poster: string, width: number, height: number) => ({ width, height, jpeg: "/9j/AAABBBCC/9k=" })),
     uploadSingleFile: vi.fn(async (path: string, _id: string, _progress: unknown, name: string) => ({
       success: true, uploadPath: path.startsWith("content://") ? "/cache/upload.mp4" : path,
       file: { url: `/api/f/${encodeURIComponent(path)}`, name, type: "application/octet-stream", size: 123 },
@@ -78,7 +81,6 @@ function chatHarness() {
     {
       ...shared, ...api, ImMsgRow: Row, ImMsgAtt, classifyKind, extOf, urlExtOf, stagedMediaName, stagedMediaMime,
       imMessageBizType, videoAspectRatio,
-      prepareVideoPreview: async (_poster: string, width: number, height: number) => ({ width, height, jpeg: "/9j/AAABBBCC/9k=" }),
       SUCCESS_CODE: "0", apiResCode: (res: { code: string }) => res.code,
       apiResData: () => null, apiResMessage: () => "",
       buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, msgId: "confirmed", seq: 21, senderId: "self", videoCoverUrl: "", videoAspect: 0, outgoingMedia: [], status: 1 }),
@@ -94,7 +96,7 @@ function chatHarness() {
         lastPublishMediaSettlement = false;
         findRowByClientMsgId() { return messages.value[0]; }
       },
-    }, "APP-ANDROID",
+    }, platform,
   );
   const attachments = new Attachments(view);
   view.attachments = attachments;
@@ -177,6 +179,25 @@ describe("composer send", () => {
 });
 
 describe("media send lifecycle", () => {
+  it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 单视频、混排只携带发送时已知的有效秒数", async platform => {
+    for (const caption of ["", "caption"]) {
+      for (const seconds of [8.75, 0, Infinity]) {
+        const h = chatHarness(platform);
+        h.attachments.stagedImages.value = [media("/cache/video.mp4", "video")];
+        h.delivery.dispatchStagedSend(caption);
+        h.messages.value[0].videoDuration = seconds;
+        await h.delivery.mediaSendChain;
+        const duration = seconds === 8.75 ? 8 : undefined;
+        if (caption) {
+          expect(JSON.parse(h.apiImSendRichTextMsg.mock.calls[0][2])[0].duration).toBe(duration);
+        } else {
+          expect(h.apiImSendMediaMsg.mock.calls[0][8]).toBe(duration ?? -1);
+          expect(h.rememberReceivedChatRecord.mock.calls[0][0].body.duration).toBe(duration);
+        }
+      }
+    }
+  });
+
   it.each(["", "with caption"])("keeps the selected video and its cover across confirmation (%s)", async (caption) => {
     const h = chatHarness();
     const video = media("content://media/external/video/123", "video");
@@ -209,6 +230,45 @@ describe("media send lifecycle", () => {
     }
     expect(sent).not.toContain(video.poster);
     expect(sent).not.toContain(confirmed.videoLocalSource);
+  });
+
+  it.each(["", "with caption"])("uses the poster measured during upload for both sender and recipient (%s)", async caption => {
+    const h = chatHarness();
+    const video = media("/cache/portrait.mp4", "video");
+    video.poster = "/cache/portrait.jpg";
+    h.attachments.stagedImages.value = [video];
+    // 刚选好就发送，暂存条还没读到宽高。上传时拿到尺寸，JPEG 压缩失败。
+    h.prepareVideoPreview.mockResolvedValue({ width: 149, height: 320, jpeg: "" });
+    let confirm!: () => void;
+    const response = new Promise<{code: string}>(resolve => { confirm = () => resolve({ code: "0" }); });
+    h.apiImSendMediaMsg.mockReturnValue(response);
+    h.apiImSendRichTextMsg.mockReturnValue(response);
+    expect(h.delivery.dispatchStagedSend(caption)).toBe(true);
+    const pending = h.messages.value[0];
+    expect(pending.videoAspect).toBe(0);
+    await flushPromises();
+    expect(pending.videoAspect).toBe(149 / 320);
+    if (caption) {
+      expect(JSON.parse(h.apiImSendRichTextMsg.mock.calls[0][2])[0]).toMatchObject({ width: 149, height: 320 });
+    } else {
+      expect(h.apiImSendMediaMsg.mock.calls[0].slice(10)).toEqual([149, 320, ""]);
+    }
+    confirm();
+    await h.delivery.mediaSendChain;
+    expect(h.messages.value[0]).toMatchObject({ status: 1, videoAspect: 149 / 320, videoCoverUrl: video.poster });
+  });
+
+  it.each(["", "with caption"])("preserves the measured aspect on confirmation even after leaving the page (%s)", async caption => {
+    const h = chatHarness();
+    const video = media("/cache/portrait.mp4", "video");
+    video.poster = "/cache/portrait.jpg";
+    h.attachments.stagedImages.value = [video];
+    h.prepareVideoPreview.mockResolvedValue({ width: 149, height: 320, jpeg: "" });
+    h.delivery.dispatchStagedSend(caption);
+    h.session.isChatCurrent = () => false;
+    await h.delivery.mediaSendChain;
+    expect(h.media.backfillVideoCoverAspect).not.toHaveBeenCalled();
+    expect(h.messages.value[0]).toMatchObject({ status: 1, videoAspect: 149 / 320 });
   });
 
   it("continues upload and sends the image after the chat page is unloaded", async () => {
@@ -278,6 +338,7 @@ describe("media drafts", () => {
         readDefaultIMAgentId: () => 0,
         readDefaultIMAgentUserId: () => "",
         readCloudAssistantInfo: () => ({ id: 22, uid: "assistant-1", name: "小云" }),
+        readQuickCreateAgent: () => ({ id: 22, uid: "assistant-1", name: "小云", fromDefaultConfig: false }),
         apiImCreateAgentConversation: async () => ({ code: "0000", data: { convId, convType: 1, peerName: "小云", peerUserId: "3001" } }),
         SUCCESS_CODE: "0000", apiResCode: (res: any) => res.code, apiResData: (res: any) => res.data,
         readString: (obj: any, key: string) => obj[key] != null ? String(obj[key]) : "",

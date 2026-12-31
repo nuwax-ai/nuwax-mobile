@@ -3,12 +3,16 @@ import { handleVoipInvitation, isNativeImVoipEnabled } from "@/features/voip/int
 import { getApiBaseUrl, getImPushEnvironment, getMeetingInviteCloudUrl } from "@/constants/config";
 import { showMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
+import { isStalePushMessage } from "@/utils/push/pushMessageFreshness";
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
 import { ACCESS_TOKEN } from "@/constants/home.constants";
 import { apiImDeviceRegister } from "@/servers/im";
 import { appEntryStage, isAppEntryMainReady } from "@/utils/appEntryState";
 import { isAppInBackground } from "@/utils/appLifecycle.uts";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { noticeMessageQuery } from "@/utils/im/noticeRouteGate";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiResCode } from "@/utils/apiResponse";
 import { NOTIFY_PERMISSION_ASKED_KEY } from "@/utils/installScopedStorage";
 import { syncAppIconBadge } from "@/utils/appIconBadge";
 // #ifdef APP-IOS
@@ -16,13 +20,16 @@ import { postIosMeetingInvitationNotice, syncVoipPushCid } from "@/uni_modules/n
 import eventBus from "@/utils/eventBus";
 import { IM_PUSH_PREFERENCE_CHANGED } from "@/utils/im/imPushPreference";
 // #endif
+// #ifdef APP-ANDROID || APP-HARMONY
+import { apiImMeetingInviteHandled } from "@/servers/imMeeting";
+import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
+// #endif
 // #ifdef APP-HARMONY
 import { buildMeetingInviteUrl } from "@/utils/meeting/meetingLink";
 import { openMeetingInvite } from "@/utils/meeting/meetingInviteNavigation";
 import { meetingMediaSupported } from "@/utils/meeting/meetingMedia";
 import { markNativeMeetingInviteHandled } from "@/features/voip/integration";
 import { getNativeMeetingInviteState } from "@/uni_modules/nuwax-voip";
-import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
 // ★勿改成 @kit.NotificationKit 具名导入：基座 JS 运行时模块表不提供 notificationManager
 //   具名导出（SyntaxError，2026-10-22 真机实锤），必须默认导入（官方 runtime 同款）。
 import notificationManager from "@ohos.notificationManager";
@@ -70,7 +77,7 @@ import { hasImPushPreferenceUser, readImPushEnabled } from "@/utils/im/imPushPre
 
 /** cid 本地缓存键（跨启动复用，冷启动页面栈未就绪时也能带 cid 注册设备）。 */
 const PUSH_CID_STORAGE_KEY = "im_push_client_id";
-/** 点击通知首次延迟：冷启动时登录态/页面栈尚未就绪（原生事件栈不补绘帧，见 harmony 三修记忆）。 */
+/** 普通通知首次延迟及会话导航重试间隔。带目标消息的前台点击可提前检查。 */
 const PUSH_CLICK_NAV_DELAY_MS = 300;
 /** 页面栈/启动页未就绪时最长重试次数（每次 300ms，合计约 6s）。 */
 const PUSH_CLICK_NAV_MAX_RETRY = 20;
@@ -95,6 +102,18 @@ let convRouteBusyUntil = 0;
 /** 是否已收到通知点击（见 pushClickReceived 注释）。 */
 export function hasPushClickSinceLaunch(): boolean {
   return pushClickReceived;
+}
+
+/**
+ * 最近一次前后台切换时刻（App.uvue onShow / onHide 刷新；进程内初值取模块加载时刻）。
+ * 用于识别个推延迟/重放的旧消息：早于该时刻发送的消息可能已在 App 内展示过、
+ * 通知栏也已清空，后台收到补推透传时不能再补本地通知（否则旧消息会重新出现在通知栏）。
+ */
+let pushForegroundStateAtMs = Date.now();
+
+/** 前后台切换时刷新基线（App.uvue onShow / onHide 调用）。 */
+export function notePushForegroundState(): void {
+  pushForegroundStateAtMs = Date.now();
 }
 
 /** 防重复绑定（App 生命周期内只绑一次）。 */
@@ -175,6 +194,9 @@ function showLocalNoticeForReceive(data: UTSJSONObject | null, ringMeeting: bool
   }
   const content = pushPayloadField(data, "content");
   if (content.length == 0) {
+    return;
+  }
+  if (isStalePushMessage(pushPayloadField(data, "msgId"), pushForegroundStateAtMs)) {
     return;
   }
   // ★桌面角标：在线透传**不走 APNs**，服务端下发的 aps.badge 在这一刻根本不生效，
@@ -396,7 +418,10 @@ function registerPushListener(): void {
       const evContent = evData != null ? pushPayloadField(evData, "content") : "";
       const evCallId = evData != null ? pushPayloadField(evData, "callId") : "";
       const evInviteId = evData != null ? pushPayloadField(evData, "inviteId") : "";
-      const eventKey = `${res.type}|${pushEnvironment}|${evConvId}|${evContent}|${evCallId}|${evInviteId}`;
+      const messageQuery = res.type == "click" && evData != null && evConvId.length > 0 &&
+        evCallId.length == 0 && evInviteId.length == 0 ? pushChatMessageQuery(evData, evConvId) : "";
+      // 同群同文案的两条通知可以指向不同消息。接收事件、通话和会议沿用原去重。
+      const eventKey = `${res.type}|${pushEnvironment}|${evConvId}|${evContent}|${evCallId}|${evInviteId}` + messageQuery;
       const eventNow = Date.now();
       const duplicated = eventKey == lastPushEventKey && eventNow - lastPushEventAt < 1500;
       lastPushEventKey = eventKey;
@@ -470,6 +495,7 @@ function registerPushListener(): void {
             pushPayloadField(evData, "inviteId"),
             pushPayloadField(evData, "msgId"),
             pushedCallee,
+            pushPayloadField(evData, "convId"),
           );
           return;
         }
@@ -542,7 +568,8 @@ function registerPushListener(): void {
         // 被直接邀请的人免填密码：邀请推送里带了密码就带给令牌接口
         const meetingPasscode = pushPayloadField(data, "passcode");
         openMeetingRoomWithRetry(meetingRoom, meetingTitle, meetingPasscode, 0, getImSessionStamp(),
-          pushPayloadField(data, "inviteId"), pushPayloadField(data, "msgId"), pushPayloadField(data, "calleeId"));
+          pushPayloadField(data, "inviteId"), pushPayloadField(data, "msgId"), pushPayloadField(data, "calleeId"),
+          pushPayloadField(data, "convId"));
         return;
       }
       // #endif
@@ -562,6 +589,7 @@ function registerPushListener(): void {
         convType,
         pushPayloadField(data, "name"),
         pushPayloadField(data, "avatar"),
+        messageQuery,
         0,
         getImSessionStamp(),
         convClickRevision,
@@ -581,13 +609,17 @@ function showLocalNoticeForAndroid(data: UTSJSONObject | null): void {
   if (content.length == 0) {
     return;
   }
+  // 旧消息延迟/重放：划掉任务后主进程仍可能存活，个推缓存的旧透传晚到时不再补通知。
+  if (isStalePushMessage(pushPayloadField(data, "msgId"), pushForegroundStateAtMs)) {
+    return;
+  }
   const badgeCount = readPushBadgeCount(data);
   if (badgeCount >= 0) {
     syncAppIconBadge(badgeCount);
   }
   const envelopeInner = data["payload"];
   const localPayload: UTSJSONObject =
-    envelopeInner != null && typeof envelopeInner == "object" && !Array.isArray(envelopeInner)
+    envelopeInner != null && typeof envelopeInner === "object" && !Array.isArray(envelopeInner)
       ? (envelopeInner as UTSJSONObject)
       : data;
   try {
@@ -694,17 +726,26 @@ export function syncImPushClientId(forceReport: boolean = false): void {
   preparePushReceiver();
   // #endif
   // ★ 云打包开关：同 bindImPushClient。
+  const startedAt = Date.now();
   try {
     uni.getPushClientId({
       success: (res: GetPushClientIdSuccess): void => {
+        const previous = getImPushCid();
+        trackDiagnostic("im.push.cid.resolve", {
+          status: res.cid.length > 0 ? 0 : 1,
+          durationMs: Date.now() - startedAt,
+          fields: `cached=${previous.length > 0 ? 1 : 0} changed=${res.cid.length > 0 && res.cid != previous ? 1 : 0} force=${forceReport ? 1 : 0}`,
+        });
         applyPushCid(res.cid, forceReport);
       },
       fail: (err: UniError): void => {
         // 常见原因：基座未含 uni-push 模块 / uni-push 未开通 / 厂商通道未配置 / 通知未授权
+        trackDiagnostic("im.push.cid.resolve", { status: 2, durationMs: Date.now() - startedAt });
         console.error(`[ImPush] getPushClientId fail: ${err.errMsg}`);
       },
     });
   } catch (e) {
+    trackDiagnostic("im.push.cid.resolve", { status: 3, durationMs: Date.now() - startedAt });
     console.error("[ImPush] getPushClientId threw:", e);
   }
 }
@@ -1211,16 +1252,40 @@ export function scheduleImPushAfterLogin(): void {
   }, PUSH_ASK_AFTER_LOGIN_DELAY_MS);
 }
 
-/**
- * 单独上报（设备注册 UPSERT 幂等，重复调无副作用）。
- * 失败不重试：下次 CONNECT_ACK 的设备注册会带缓存 cid 补报。
- */
-async function reportPushCid(cid: string): Promise<void> {
+const PUSH_CID_REPORT_RETRY_DELAY_MS = 2000;
+let pushCidReportRevision = 0;
+
+async function tryReportPushCid(cid: string, attempt: number): Promise<boolean> {
+  const startedAt = Date.now();
+  const fields = `attempt=${attempt} background=${isAppInBackground() ? 1 : 0}`;
+  let status = 2;
   try {
-    await apiImDeviceRegister(cid);
+    const res = await apiImDeviceRegister(cid, true);
+    status = apiResCode(res) == SUCCESS_CODE ? 0 : 1;
   } catch (_e) {
-    // 网络失败：下次 CONNECT_ACK 的设备注册会带缓存 cid 补报
+    // 请求异常和服务端拒绝分别记录，避免把业务失败当成注册成功。
   }
+  trackDiagnostic("im.push.cid.report", { status, fields, durationMs: Date.now() - startedAt });
+  return status == 0;
+}
+
+/** 复用设备注册队列；旧会话、旧域名或已被替代的 CID 不补报。 */
+async function reportPushCid(cid: string): Promise<void> {
+  pushCidReportRevision += 1;
+  const revision = pushCidReportRevision;
+  const stamp = getImSessionStamp();
+  const origin = getApiBaseUrl();
+  if (await tryReportPushCid(cid, 1)) return;
+
+  trackDiagnostic("im.push.cid.retry", { fields: "stage=scheduled" });
+  setTimeout((): void => {
+    if (revision != pushCidReportRevision || stamp != getImSessionStamp()
+      || origin != getApiBaseUrl() || !isLoggedIn() || cid != getImPushCid()) {
+      trackDiagnostic("im.push.cid.retry", { fields: "stage=skipped" });
+      return;
+    }
+    void tryReportPushCid(cid, 2);
+  }, PUSH_CID_REPORT_RETRY_DELAY_MS);
 }
 
 /** 推送 payload 取值统一转字符串（数字 convType 也能转）。 */
@@ -1311,17 +1376,43 @@ function showIosMeetingPush(data: UTSJSONObject, stamp: string, attempt: number 
 }
 // #endif
 
+/** 只认与会话同层的业务消息 ID，避免把推送信封自身的 ID 当成聊天消息。 */
+function pushChatMessageQuery(data: UTSJSONObject, convId: string): string {
+  let node = data;
+  for (let depth = 0; depth <= 3; depth++) {
+    if (pushField(node, "convId") == convId) {
+      const type = pushField(node, "type");
+      if (type == "voip" || type == "meeting_invite" || pushField(node, "kind") == "voip.invite") return "";
+      const id = node["msgId"];
+      if (typeof id != "string" && typeof id != "number") return "";
+      if (typeof id == "number") {
+        const numericId = id as number;
+        if (!Number.isSafeInteger(numericId) || numericId <= 0) return "";
+      }
+      return noticeMessageQuery(`${id}`, pushField(node, "seq"));
+    }
+    const inner = node["payload"];
+    if (inner == null || typeof inner != "object" || Array.isArray(inner)) return "";
+    node = inner as UTSJSONObject;
+  }
+  return "";
+}
+
 /** 每次重试重新判断前台、账号及栈顶。准备超时丢弃，避免在旧页面或登录页上开聊天。 */
 function openConvWithRetry(
   convId: string,
   convType: string,
   name: string,
   avatar: string,
+  messageQuery: string,
   attempt: number,
   stamp: string,
   revision: number,
   retriedLock: boolean = false,
 ): void {
+  let delay = PUSH_CLICK_NAV_DELAY_MS;
+  // 定位通知先让出当前原生回调，下一拍即可检查页面栈。未就绪、路由锁及重试仍走原间隔。
+  if (attempt == 0 && messageQuery.length > 0 && !isAppInBackground()) delay = 0;
   setTimeout((): void => {
     if (revision != convClickRevision || stamp != getImSessionStamp() || !isLoggedIn()) return;
     const pages = getCurrentPages();
@@ -1331,7 +1422,7 @@ function openConvWithRetry(
         topRoute == LAUNCH_PAGE_ROUTE || topRoute == LOGIN_PAGE_ROUTE ||
         (topRoute == "pages/tab-shell/tab-shell" && !isAppEntryMainReady())) {
       if (attempt < PUSH_CLICK_NAV_MAX_RETRY) {
-        openConvWithRetry(convId, convType, name, avatar, attempt + 1, stamp, revision, retriedLock);
+        openConvWithRetry(convId, convType, name, avatar, messageQuery, attempt + 1, stamp, revision, retriedLock);
       }
       return;
     }
@@ -1343,6 +1434,9 @@ function openConvWithRetry(
     if (avatar.length > 0) {
       url += `&avatar=${encodeURIComponent(avatar)}`;
     }
+    url += messageQuery;
+    // 仅根页点带消息 ID 的通知使用定位首屏，聊天页内替换及旧通知不变。
+    if (messageQuery.length > 0 && topRoute == "pages/tab-shell/tab-shell") url += "&pushEntry=1";
     convRouteOwner += 1;
     const owner = convRouteOwner;
     convRouteBusyUntil = Date.now() + PUSH_CHAT_NAV_TIMEOUT_MS;
@@ -1353,7 +1447,7 @@ function openConvWithRetry(
       finish();
       if (revision != convClickRevision) return;
       if (!retriedLock && attempt < PUSH_CLICK_NAV_MAX_RETRY && reason.indexOf("locked") >= 0) {
-        openConvWithRetry(convId, convType, name, avatar, attempt + 1, stamp, revision, true);
+        openConvWithRetry(convId, convType, name, avatar, messageQuery, attempt + 1, stamp, revision, true);
         return;
       }
       console.error("[ImPush] chat navigation failed");
@@ -1367,7 +1461,7 @@ function openConvWithRetry(
     } catch (error) {
       failHandler(`${error}`);
     }
-  }, PUSH_CLICK_NAV_DELAY_MS);
+  }, delay);
 }
 
 // #ifndef APP-IOS
@@ -1386,6 +1480,7 @@ function openMeetingRoomWithRetry(
   inviteId: string = "",
   msgId: string = "",
   calleeId: string = "",
+  convId: string = "",
 ): void {
   setTimeout((): void => {
     if (stamp != getImSessionStamp()) return;
@@ -1397,30 +1492,43 @@ function openMeetingRoomWithRetry(
     const top = pages.length > 0 ? pages[pages.length - 1] : null;
     const topRoute = top != null ? `${top.route}` : "";
     let notReady = pages.length == 0 || topRoute == LAUNCH_PAGE_ROUTE || topRoute == LOGIN_PAGE_ROUTE;
-    // #ifdef APP-HARMONY
     const userId = getMyUserIdSync();
     if (calleeId.length > 0 && userId.length > 0 && userId != calleeId) return;
-    notReady = notReady || (topRoute == "pages/tab-shell/tab-shell" && appEntryStage.value != "main");
     notReady = notReady || (calleeId.length > 0 && userId.length == 0);
+    // #ifdef APP-HARMONY
+    notReady = notReady || (topRoute == "pages/tab-shell/tab-shell" && appEntryStage.value != "main");
     // #endif
     if (notReady && attempt < PUSH_CLICK_NAV_MAX_RETRY) {
-      openMeetingRoomWithRetry(roomName, title, passcode, attempt + 1, stamp, inviteId, msgId, calleeId);
+      openMeetingRoomWithRetry(roomName, title, passcode, attempt + 1, stamp, inviteId, msgId, calleeId, convId);
       return;
     }
     if (topRoute == LOGIN_PAGE_ROUTE) {
       console.error("[ImPush] meeting click dropped: still on login page");
       return;
     }
-    // #ifdef APP-HARMONY
     if (notReady) return;
+    // #ifdef APP-ANDROID || APP-HARMONY
+    const reportHandled = (): void => {
+      if (inviteId.length == 0 && (convId.length == 0 || msgId.length == 0)) return;
+      void apiImMeetingInviteHandled(convId, msgId, inviteId, roomName).catch((_error) => {});
+    };
+    // #endif
+    // #ifdef APP-HARMONY
     if (isNativeImVoipEnabled() && meetingMediaSupported()) {
       try { if (getNativeMeetingInviteState(msgId) == "handled") return; } catch (_error) {}
       markNativeMeetingInviteHandled(msgId);
       hideHandledMeetingInviteBanner(msgId, inviteId);
+      reportHandled();
       openMeetingInvite(inviteId, roomName, title, passcode);
     } else {
       const h5 = buildMeetingInviteUrl(getApiBaseUrl(), roomName);
-      if (h5.length > 0) uni.navigateTo({ url: "/subpackages/pages/webview/webview?url=" + encodeURIComponent(h5) });
+      if (h5.length > 0) {
+        uni.navigateTo({ url: "/subpackages/pages/webview/webview?url=" + encodeURIComponent(h5), success: (_res): void => {
+          if (stamp != getImSessionStamp()) return;
+          hideHandledMeetingInviteBanner(msgId, inviteId);
+          reportHandled();
+        } });
+      }
     }
     return;
     // #endif
@@ -1430,7 +1538,14 @@ function openMeetingRoomWithRetry(
     if (passcode.length > 0) {
       url += "&pc=" + encodeURIComponent(passcode);
     }
-    uni.navigateTo({ url: url, fail: (err: any): void => {
+    // #ifdef APP-ANDROID
+    hideHandledMeetingInviteBanner(msgId, inviteId);
+    // #endif
+    uni.navigateTo({ url: url,
+      // #ifdef APP-ANDROID
+      success: (_res): void => { if (stamp == getImSessionStamp()) reportHandled(); },
+      // #endif
+      fail: (err: any): void => {
       console.error(`[ImPush] meeting nav fail: ${JSON.stringify(err)}`);
     } });
   }, attempt == 0 ? PUSH_CLICK_NAV_DELAY_MS : 300);

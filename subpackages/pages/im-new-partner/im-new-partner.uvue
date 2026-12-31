@@ -49,7 +49,11 @@
     <view v-if="pageLoading" class="np-loading">
       <text class="np-state__text">{{ t("Mobile.Common.loading") }}</text>
     </view>
-    <scroll-view v-show="pageLoading != true" class="np-body" direction="vertical" :show-scrollbar="false">
+    <scroll-view v-show="pageLoading != true" class="np-body" direction="vertical" :show-scrollbar="false"
+      @scroll="onRecordScroll">
+      <!-- #ifdef APP-HARMONY -->
+      <view id="np-record-origin" style="height: 0px; flex-shrink: 0;" />
+      <!-- #endif -->
       <!-- ===== 搜索模式 ===== -->
       <view v-if="searchMode">
         <view v-if="hits.length == 0" class="np-state">
@@ -123,13 +127,15 @@
           <text class="np-state__text">{{ t("Mobile.Message.newPartnerEmpty") }}</text>
         </view>
         <view v-else>
-          <view v-for="(g, gi) in dayGroups" :key="g.label">
-            <view class="np-day-title">
+          <view :style="recordWindow.beforeStyle" />
+          <view v-for="g in visibleDays" :key="g.label">
+            <view v-if="g.showTitle" class="np-day-title">
               <text class="np-day-title__text">{{ g.label }}</text>
             </view>
             <view
               v-for="(row, ri) in g.rows"
               :key="row.userId"
+              :id="'np-record-' + row.ordinal"
               :class="[
                 pressedUserId == row.userId ? 'np-row np-row--active' : 'np-row',
                 row.subtitle.length == 0 ? 'np-row--single' : '',
@@ -144,7 +150,7 @@
                   <!-- 兜底层常驻、真图层覆盖（显隐走字段判定）：与消息列表行同构，
                        真图失败/未加载时字母渐变底兜底，绝不留白 -->
                   <view
-                    v-if="row.avatarLoaded != true || row.avatarFailed == true"
+                    v-if="row.avatarFailed || (!row.avatarLoaded && !showFirstAvatar(row.avatarDisplay))"
                     class="np-avatar-fallback"
                     :style="{ backgroundImage: avatarGradient(row.displayName) }"
                   >
@@ -229,14 +235,20 @@
                 </view>
               </view>
               <!-- 行分割线：与智联录联系人行同口径，每日分组末行不画 -->
-              <view v-if="ri < g.rows.length - 1" class="np-row__divider" />
+              <view v-if="ri < g.rows.length - 1 || g.continues" class="np-row__divider" />
             </view>
           </view>
+          <view :style="recordWindow.afterStyle" />
         </view>
       </view>
       <view class="np-tail" :style="tailStyle" />
     </scroll-view>
   </view>
+  <im-notice-bar />
+  <meeting-invite-banner />
+  <!-- #ifdef APP-HARMONY -->
+  <meeting-active-banner />
+  <!-- #endif -->
 </template>
 
 <script setup lang="uts">
@@ -244,9 +256,14 @@
   import { switchMainTab } from "@/utils/mainTabNavigation";
 
   import { computed, getCurrentInstance, onUnmounted, ref, watch } from "vue";
-  import { onLoad } from "@dcloudio/uni-app";
+  import { onLoad, onResize } from "@dcloudio/uni-app";
+  import { ImRowOffsets, ImRowWindow } from "@/utils/im/rowWindow";
+  // #ifdef APP-HARMONY
+  import { useReleaseDetachedDom } from "@/utils/harmonyDomRelease.uts";
+  // #endif
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+  import { showFirstListAvatar } from "@/utils/im/listAvatar";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { refreshImUnreadBadge } from "@/utils/imUnreadBadge";
@@ -258,6 +275,8 @@
     apiImCreateP2pConversation,
     apiImSearchContacts,
   } from "@/servers/im";
+
+  function showFirstAvatar(path: string): boolean { return showFirstListAvatar(path); }
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
@@ -272,6 +291,8 @@
   /** 记录行（通讯录三态之一的扁平投影；subtitle 构建期算好——模板方法调用在
       Android 不收集依赖，派生文案一律预写字段）。 */
   class NpRecord {
+    ordinal: number = 0;
+    avatarRequested: boolean = false;
     userId: string = "";
     displayName: string = "";
     avatarRaw: string = "";
@@ -294,6 +315,8 @@
 
   /** 一天的分组（保持 time 降序扫描出来的顺序）。 */
   class NpDayGroup {
+    showTitle: boolean = true;
+    continues: boolean = false;
     label: string = "";
     rows: NpRecord[] = [];
   }
@@ -439,11 +462,42 @@
     return d.getFullYear() == n.getFullYear() ? md : `${d.getFullYear()}年${md}`;
   }
 
+  // 大通讯录只挂载视口附近的记录。保留全量数据用于待处理总数和搜索状态判断。
+  // #ifdef APP-HARMONY
+  useReleaseDetachedDom("np-record-origin");
+  // #endif
+  const recordOffsets = new ImRowOffsets();
+  const recordWindow = ref<ImRowWindow>(new ImRowWindow(0, 0, 0, 0));
+  let recordTop = 0;
+  let recordViewport = uni.getWindowInfo().windowHeight;
+
+  function recordSlice(groups: NpDayGroup[], range: ImRowWindow): NpDayGroup[] {
+    const result: NpDayGroup[] = [];
+    let offset = 0;
+    for (let i = 0; i < groups.length && offset < range.end; i++) {
+      const group = groups[i];
+      const end = offset + group.rows.length;
+      if (end > range.start) {
+        const part = new NpDayGroup();
+        part.label = group.label;
+        part.showTitle = offset >= range.start;
+        part.continues = end > range.end;
+        part.rows = group.rows.slice(Math.max(0, range.start - offset), Math.min(end, range.end) - offset);
+        result.push(part);
+      }
+      offset = end;
+    }
+    return result;
+  }
+
+  const visibleDays = computed((): NpDayGroup[] => recordSlice(dayGroups.value, recordWindow.value));
+
   /** 批量解析记录行头像展示地址（/api/f/ 受保护与远程 SVG）：行取自 ref 数组
       （响应式代理实例），异步写回才触发渲染——裸实例上写回不刷新（im-add-buddy 同款）。
       ★须声明在 loadRecords 之前：UTS 同级函数前向引用报 error18。 */
   function resolveRecordAvatars(): void {
-    const groups = dayGroups.value;
+    if (pageDisposed || searchMode.value) return;
+    const groups = visibleDays.value;
     for (let i = 0; i < groups.length; i++) {
       const rows = groups[i].rows;
       for (let j = 0; j < rows.length; j++) {
@@ -452,7 +506,10 @@
         if (raw.length == 0) {
           continue;
         }
+        if (row.avatarRequested) continue;
+        row.avatarRequested = true;
         resolveImAvatarDisplay(raw, AVATAR_PX).then((resolved: string): void => {
+          if (pageDisposed) return;
           if (resolved != raw && resolved != row.avatarDisplay) {
             row.avatarDisplay = resolved;
             row.avatarFailed = false; // 首帧失败可能已标死字母底，解析成功救回
@@ -461,6 +518,42 @@
       }
     }
   }
+
+  function updateRecordWindow(): void {
+    const range = recordOffsets.range(recordTop, Math.max(480, recordViewport));
+    if (recordWindow.value.matches(range)) return;
+    recordWindow.value = range;
+  }
+
+  // 标题 12+18+4；单行高 50，带附言的行含上下 16、标题 20（有按钮 26）、间距 8 和副标题 19。
+  const DAY_HEIGHT = 34;
+  function resetRecordOffsets(groups: NpDayGroup[]): void {
+    const heights: number[] = [];
+    for (let i = 0; i < groups.length; i++) {
+      const rows = groups[i].rows;
+      for (let j = 0; j < rows.length; j++) {
+        const row = rows[j];
+        const height = row.subtitle.length == 0 ? 50 : (row.status == 2 ? 69 : 63);
+        heights.push(height + (j == 0 ? DAY_HEIGHT : 0));
+      }
+    }
+    recordOffsets.replace(heights);
+    updateRecordWindow();
+  }
+
+  function onRecordScroll(event: UniScrollEvent): void {
+    if (searchMode.value || pageDisposed || recordsLoading.value) return;
+    recordTop = Math.max(0, event.detail.scrollTop);
+    const previous = recordWindow.value;
+    updateRecordWindow();
+    if (previous != recordWindow.value) resolveRecordAvatars();
+  }
+
+  onResize((event: OnResizeOptions): void => {
+    recordViewport = event.size.windowHeight;
+    updateRecordWindow();
+    resolveRecordAvatars();
+  });
 
   // App-Android 不追踪 ref 数组内实例属性的原地变更（team-list 同款平台缺陷）：
   // subtitleExpanded / subtitleOverflow 置位后 v-for 行不重渲，展开点了没反应——
@@ -532,8 +625,9 @@
     if (proxy == null) {
       return;
     }
+    if (searchMode.value) return;
     const pending: NpRecord[] = [];
-    const groups = dayGroups.value;
+    const groups = visibleDays.value;
     for (let i = 0; i < groups.length; i++) {
       const rows = groups[i].rows;
       for (let j = 0; j < rows.length; j++) {
@@ -551,9 +645,7 @@
       .selectAll(".np-row__measure-text")
       .boundingClientRect()
       .exec((results: Array<any>) => {
-        if (pageDisposed) {
-          return;
-        }
+        if (pageDisposed || searchMode.value || groups != visibleDays.value) return;
         let list: NodeInfo[] = [] as NodeInfo[];
         if (results.length > 0 && results[0] != null) {
           list = results[0] as NodeInfo[];
@@ -602,11 +694,35 @@
       });
   }
 
+  // 新进入窗口的附言也需要测量。拖动期间合并测量，旧窗口回调不能写到新行上。
+  let recordMeasureTimer = 0;
+  watch(recordWindow, (): void => {
+    if (recordMeasureTimer != 0) clearTimeout(recordMeasureTimer);
+    recordMeasureTimer = setTimeout((): void => {
+      recordMeasureTimer = 0;
+      measureRowSubtitles(0);
+    }, 60);
+  });
+
   /** 展开副标题全文（超过一行的 applyMsg）。与参考稿一致只做单向展开，暂不提供「收起」。
    *  Android 不追踪实例属性原地变更，置位后须整表重建一次才会上屏。 */
   function expandSubtitle(row: NpRecord): void {
     row.subtitleExpanded = true;
     scheduleRowsRefresh();
+    setTimeout((): void => {
+      if (pageDisposed || searchMode.value) return;
+      const el = uni.getElementById("np-record-" + row.ordinal);
+      // isConnected 仅在 iOS/鸿蒙的 UniElement 类型上声明，Android 编译报 error18；分离节点高度为 0 已由下面兜住
+      if (el == null) return;
+      const height = el.getBoundingClientRect().height;
+      if (height <= 0) return;
+      for (const group of visibleDays.value) {
+        if (group.rows.indexOf(row) < 0) continue;
+        recordOffsets.setHeight(row.ordinal, height + (group.showTitle && group.rows[0] == row ? DAY_HEIGHT : 0));
+        updateRecordWindow();
+        break;
+      }
+    }, 60);
   }
 
   // ===== 行内控件抬手守卫 =====
@@ -679,6 +795,7 @@
     recordsFailed.value = false;
     try {
       const res = await apiImContacts();
+      if (pageDisposed) return;
       recordsLoading.value = false;
       if (apiResCode(res) != SUCCESS_CODE) {
         recordsFailed.value = true;
@@ -728,6 +845,7 @@
       const groups: NpDayGroup[] = [];
       for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
+        row.ordinal = i;
         const label = dayLabelOf(row.time);
         // 与上一组同标签即并入，否则开新组（非空写法，避开 UTS smart-cast 坑）
         if (groups.length > 0 && groups[groups.length - 1].label == label) {
@@ -740,10 +858,10 @@
         }
       }
       dayGroups.value = groups;
+      resetRecordOffsets(groups);
       resolveRecordAvatars();
       refreshHitActions();
-      // 等一帧渲染出隐藏测量节点后再量副标题是否超过一行（同款退回重试在测量函数内）
-      setTimeout((): void => measureRowSubtitles(0), 60);
+      if (recordMeasureTimer == 0) setTimeout((): void => measureRowSubtitles(0), 60);
     } catch (e) {
       recordsLoading.value = false;
       recordsFailed.value = true;
@@ -874,6 +992,9 @@
     searchSeq++;
     searchLoading.value = false;
     hits.value = [];
+    recordTop = 0;
+    updateRecordWindow();
+    resolveRecordAvatars();
     // 搜索期间记录模板未渲染，测量节点可能没量到；切回记录模式补量一次
     setTimeout((): void => measureRowSubtitles(0), 60);
   }
@@ -1049,6 +1170,7 @@
 
   onUnmounted(() => {
     pageDisposed = true;
+    if (recordMeasureTimer != 0) clearTimeout(recordMeasureTimer);
     if (rowsRefreshTimer != 0) {
       clearTimeout(rowsRefreshTimer);
       rowsRefreshTimer = 0;

@@ -1,0 +1,95 @@
+import { getCurrentLanguage } from "@/utils/i18n";
+import { readChatSnapshot, saveChatSnapshot } from "@/utils/im/chatSnapshots";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { ImMsgRow } from "../chat-view-model/message-types";
+
+// 每个会话只读一份数字布局表。展示数据仍由卡片校验和刷新，不能根据高度判断权限或状态。
+export class ChatCardLayouts {
+  private scope = "";
+  private session = "";
+  private readonly heights = new Map<string, number>();
+  private keys: string[] = [];
+  private dirty = false;
+
+  reset(): void {
+    this.scope = "";
+    this.session = "";
+    this.heights.clear();
+    this.keys = [];
+    this.dirty = false;
+  }
+
+  prepare(convId: string, width: number): void {
+    const session = getImSessionStamp();
+    // iOS 的卡片按固定 px 排版。卡片字号或行距调整时连同布局版本一起更新。
+    let scale = 1;
+    // #ifdef APP-ANDROID
+    const context = UTSAndroid.getAppContext();
+    if (context != null) scale = context.getResources().getConfiguration().fontScale.toDouble();
+    // #endif
+    // #ifdef APP-HARMONY
+    scale = UTSHarmony.getUIAbilityContext().config?.fontSizeScale ?? 1;
+    // #endif
+    const scope = convId.length == 0 ? "" : `v1-12-15:${convId}:${Math.round(width)}:${getCurrentLanguage()}:${scale}:${uni.getWindowInfo().pixelRatio}`;
+    if (this.scope == scope && this.session == session) return;
+    this.reset();
+    this.scope = scope;
+    this.session = session;
+    const data = readChatSnapshot("layout", scope);
+    if (data == null || !Array.isArray(data["rows"])) return;
+    const rows = data["rows"] as UTSJSONObject[];
+    for (let i = 0; i < Math.min(64, rows.length); i++) {
+      const item = rows[i];
+      if (item == null || typeof item != "object") continue;
+      const id = item["id"];
+      const h = item["h"];
+      if (typeof id != "string" || typeof h != "number" || !this.valid(h as number) || this.heights.has(id as string)) continue;
+      this.keys.push(id as string);
+      this.heights.set(id as string, h as number);
+    }
+  }
+
+  private valid(height: number): boolean {
+    return Number.isFinite(height) && height >= 48 && height <= 4096;
+  }
+
+  private key(row: ImMsgRow): string {
+    const card = row.dataCard;
+    if (card == null || card.dataId.length == 0 || row.msgId.length == 0 || row.local || row.revoked ||
+        row.historyReservedHeight > 0 || (row.msgType != "vote" && row.msgType != "todo" && row.msgType != "schedule")) return "";
+    return `${row.msgId}:${row.revisionAt}:${row.msgType}:${card.dataId}`;
+  }
+
+  restore(row: ImMsgRow): void {
+    row.cardPlaceholderHeight = this.heights.get(this.key(row)) ?? 0;
+  }
+
+  record(row: ImMsgRow, height: number): void {
+    if (!row.cardLayoutReady || !this.valid(height) || this.scope.length == 0) return;
+    const key = this.key(row);
+    if (key.length == 0) return;
+    const value = Math.round(height);
+    row.cardPlaceholderHeight = value;
+    if (this.heights.get(key) == value) return;
+    const pos = this.keys.indexOf(key);
+    if (pos >= 0) this.keys.splice(pos, 1);
+    if (this.keys.length >= 64) {
+      this.heights.delete(this.keys[0]);
+      this.keys.splice(0, 1);
+    }
+    this.keys.push(key);
+    this.heights.set(key, value);
+    this.dirty = true;
+  }
+
+  flush(): void {
+    if (!this.dirty || this.session != getImSessionStamp()) return;
+    this.dirty = false;
+    const rows: UTSJSONObject[] = [];
+    for (let i = 0; i < this.keys.length; i++) {
+      const key = this.keys[i];
+      rows.push({ id: key, h: this.heights.get(key) ?? 0 } as UTSJSONObject);
+    }
+    saveChatSnapshot("layout", this.scope, { rows: rows } as UTSJSONObject);
+  }
+}

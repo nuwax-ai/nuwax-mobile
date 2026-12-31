@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
+import { transformSync } from "esbuild";
 import { expect, it, vi } from "vitest";
-import { loadUtsClass } from "./runtimeHarness";
+import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
 
 function setup() {
   let saved = "";
@@ -17,6 +19,54 @@ function setup() {
 }
 
 const url = "/api/user/avatar/1/abc?signature=old";
+
+const ref = (value: unknown) => ({ value });
+
+function fallbackFixture() {
+  const updates: Array<() => void> = [];
+  let dispose = () => {};
+  const fallback = loadUtsClass("utils/im/useAvatarFallback.uts", "({ useAvatarFallback, isLocalAvatarPath })", {
+    ref,
+    watch: (_source: unknown, update: () => void, options: any) => {
+      updates.push(update);
+      if (options?.immediate) update();
+    },
+    onBeforeUnmount: (cb: () => void) => { dispose = cb; },
+  });
+  return { fallback, tick: () => updates.forEach(update => update()), dispose: () => dispose() };
+}
+
+it("鸿蒙聊天首帧等待不触发字母头像，放行后本地命中直接显示，慢加载仍有兜底", () => {
+  vi.useFakeTimers();
+  try {
+    const { fallback, tick } = fallbackFixture();
+    const media = {
+      harmonyImgOn: ref(false), harmonyAvaSettleTick: ref(0), harmonyAvaHoldOf: () => false,
+      avatarResolveTick: ref(0), avatarFailedOf: () => false, avatarLoadedOf: () => false,
+      avatarRawOfRow: () => url, avatarSrcOf: vi.fn(() => "/data/cache/avatar"),
+    };
+    const runtime = { media, session: {}, messageActions: {}, timeline: {}, gestures: {}, preview: {}, realtime: {}, presentation: {} };
+    const scope = {
+      ...fallback, defineProps: () => ({ runtime, message: {} }), useReleaseDetachedDom: vi.fn(),
+      computed: (read: () => unknown) => ({ get value() { return read(); } }), watch: vi.fn(),
+    };
+    const source = readFileSync("pages/message/components/chat-message-row.uvue", "utf8")
+      .split('<script setup lang="uts">')[1].split("</script>")[0].replace(/^\s*import .*$/gm, "");
+    const script = transformSync(utsForPlatform(source, "APP-HARMONY"), { loader: "ts" }).code;
+    const row = new Function(...Object.keys(scope), script + "\nreturn {avatarFallbackVisible, avatarSources};")(...Object.values(scope));
+    vi.advanceTimersByTime(650);
+    expect(row.avatarFallbackVisible.value).toBe(false);
+    expect(row.avatarSources.value).toEqual([]);
+    media.harmonyImgOn.value = true;
+    tick();
+    expect(row.avatarFallbackVisible.value).toBe(false);
+    expect(row.avatarSources.value).toEqual(["/data/cache/avatar"]);
+    media.avatarSrcOf.mockReturnValue("");
+    tick();
+    vi.advanceTimersByTime(180);
+    expect(row.avatarFallbackVisible.value).toBe(true);
+  } finally { vi.useRealTimers(); }
+});
 
 it("会话列表和聊天共用失败记录，重启仍生效，换签名或登录不拦截", () => {
   vi.useFakeTimers();
@@ -61,18 +111,8 @@ it("快速命中不闪默认图，慢加载时先显示默认图，同址重试�
   try {
     let pending = url;
     let failed = false;
-    const updates: Array<() => void> = [];
-    let dispose = () => {};
-    const fallback = loadUtsClass("utils/im/useAvatarFallback.uts", "useAvatarFallback", {
-      ref: (value: boolean) => ({ value }),
-      watch: (_source: unknown, update: () => void, options: any) => {
-        updates.push(update);
-        if (options?.immediate) update();
-      },
-      onBeforeUnmount: (cb: () => void) => { dispose = cb; },
-    });
-    const visible = fallback(() => pending, () => failed);
-    const tick = () => updates.forEach(update => update());
+    const { fallback, tick, dispose } = fallbackFixture();
+    const visible = fallback.useAvatarFallback(() => pending, () => failed);
     vi.advanceTimersByTime(100);
     expect(visible.value).toBe(false);
     pending = "";

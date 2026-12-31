@@ -1,4 +1,3 @@
-import { releaseDisplayImageUrl } from "@/utils/authProtectedFileUrl";
 import { getImSessionStamp, IM_SESSION_READY } from "@/utils/im/imSessionScope";
 import { ref, type Ref } from "vue";
 import { ACCESS_TOKEN } from "@/constants/home.constants";
@@ -9,10 +8,10 @@ import { apiImConversations } from "@/servers/im";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import eventBus from "@/utils/eventBus";
 import { isAppInBackground } from "@/utils/appLifecycle.uts";
-import { isTabBarRoute } from "@/utils/imUnreadBadge";
 import { resolveMainTabPagePath } from "@/utils/mainTabNavigation";
+import { isImNoticeRouteAllowed, isNoticeSuppressedByActiveChat } from "@/utils/im/noticeRouteGate";
+import { chatTabsConvId } from "@/utils/im/chatTabsStore";
 import { t } from "@/utils/i18n";
-import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
 import { meetingMediaActiveRoom } from "@/utils/meeting/meetingMedia";
 import { isVoipBusy, showNativeMediaHint } from "@/features/voip/integration";
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
@@ -22,14 +21,17 @@ import { readImPushEnabled, IM_PUSH_PREFERENCE_CHANGED } from "@/utils/im/imPush
 /**
  * IM 新消息全局顶部横幅（模块单例，同 imUnreadBadge 模式）。
  *
- * 非「消息」tab 页收到新消息（WS im_message_received）→ 各 tab 页挂载的
+ * 除「消息」tab 外的任意页面/层级收到新消息（WS im_message_received）→ 页面模板挂载的
  * <im-notice-bar/> 顶部横幅显示（头像+名称+摘要），5s 自动消失，点击直达会话。
+ * uni-app x 的 App.uvue 不支持写 template（不能承载视图），所以由各页面模板各挂一个实例，
+ * 数据/显隐共用本模块单例；新增页面须同时挂 <im-notice-bar/>（tests/im/imNoticeBarPages.test.ts 兜底）。
  * 静默口径（对齐 IM Web 端 notify.ts，前后台两条链路共用同一套 gate）：
- * - 「消息」tab / 聊天页 / 二级页 → 不弹（横幅组件只挂 4 个非消息 tab 页）
+ * - 「消息」tab → 不弹/进入即收起（其它 tab、二级页、聊天页、通话页均弹出）
  * - App 后台 → Android 转系统本地通知（见下），其余端归离线推送/角标
  * - 自己在其他端发的多端同步消息（senderId == myUserId）→ 不弹/不通知
  * - 重连补拉重放（reqId == "sync-fallback"）→ 不弹（风暴源头）
  * - App 单对单音视频邀请（msgType == "voip"）→ 由通话界面提示，不弹普通消息横幅
+ * - App 会议邀请（msgType == "meeting_invite"）→ 由会议邀请横幅处理，静默群卡片只留在会话
  * - 正在会议中收到 1v1 音视频邀请（msgType == "voip"）→ 不弹；通话忙线逻辑独立处理
  * - 免打扰会话（dnd）且未 @到我 → 不弹/不通知
  * 单条横幅：新消息直接顶掉当前内容并重置计时（纯本地 UI，无请求放大，不去抖）。
@@ -45,9 +47,6 @@ const NOTICE_AUTO_HIDE_MS = 5000;
 const CONV_CACHE_TTL_MS = 5 * 60 * 1000;
 /** 会话缓存预拉条数（首页 50 条覆盖活跃会话；未命中走 fail-open 兜底）。 */
 const CONV_CACHE_PAGE_SIZE = 50;
-/** 横幅头像展示地址解析尺寸（rpx，与组件样式的头像 76rpx 对齐）。 */
-const NOTICE_AVATAR_RPX = 76;
-
 /** 横幅展示数据（组件只读；ref 内整替实例触发响应，勿 mutate 字段）。 */
 export class ImNoticeData {
   /** 会话 id（跳转参数）。 */
@@ -56,11 +55,11 @@ export class ImNoticeData {
   convType: number = 1;
   /** 标题：群聊=会话名；单聊=发送者名。 */
   title: string = "";
-  /** 头像（原始地址，模块内异步解析后整替为可展示地址）。 */
+  /** 头像原始地址，供横幅展示及点击跳转。 */
   avatar: string = "";
   /** 摘要：服务端 digest 原样（群聊已带「发送者: 」前缀，不重复拼名）。 */
   digest: string = "";
-  /** 消息 id（异步头像解析回来时校验横幅是否仍是本条）。 */
+  /** 消息 id。 */
   msgId: string = "";
 }
 
@@ -70,7 +69,6 @@ export const imNoticeData: Ref<ImNoticeData> = ref(new ImNoticeData());
 export const imNoticeVisible: Ref<boolean> = ref(false);
 
 /** 自动消失定时器（UTS setTimeout 返回 number）。 */
-let noticeImageUrl = "";
 let hideTimerId: number | null = null;
 /** 防重复绑定（App 生命周期内只绑一次）。 */
 let noticeEventsBound = false;
@@ -319,13 +317,14 @@ function handleNoticeMessage(payload: any): void {
   if (reqIdRaw != null && `${reqIdRaw}` == "sync-fallback") {
     return;
   }
+  const msgType = readStr(obj, "msgType");
   // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
-  // 单对单来电由通话界面处理，不重复显示普通消息横幅。
-  if (readStr(obj, "msgType") == "voip") return;
+  // 来电和会议邀请各有专用提示；静默群卡片只在会话内展示。
+  if (msgType == "voip" || msgType == "meeting_invite") return;
   // #endif
   // 通话邀请本身仍照常进入消息列表、未读与 VoIP 状态机；这里只禁止它在会中再走
   // 一遍“普通新消息”顶部横幅，避免用户看到一条 5 秒后消失、又无法接听的通知。
-  if (readStr(obj, "msgType") == "voip" && meetingMediaActiveRoom().length > 0) {
+  if (msgType == "voip" && meetingMediaActiveRoom().length > 0) {
     return;
   }
   // App 后台：不发本地通知（鸿蒙本地通知已删，进程冻结后执行不到），一律归
@@ -335,8 +334,7 @@ function handleNoticeMessage(payload: any): void {
   if (isAppInBackground() && !isVoipBusy()) {
     return;
   }
-  // 普通页面仍只在非消息 tab 提示；通话页/会议页是例外：用户会在这里长时间停留，
-  // 又不能为了看消息而中断媒体会话，所以允许顶部轻提示。
+  // 任意层级页面都弹，只有「消息」tab 例外（当前就在消息 tab 时收起并丢弃）。
   const pages = getCurrentPages();
   if (pages.length == 0) {
     return;
@@ -345,17 +343,16 @@ function handleNoticeMessage(payload: any): void {
   if (currentPage == null) {
     return;
   }
-  const route = resolveMainTabPagePath(`${currentPage.route}`).substring(1);
-  const mediaPage = route == "subpackages/pages/voip-call/voip-call" ||
-    route == "subpackages/pages/im-call/im-call" ||
-    route == "subpackages/pages/im-meeting/im-meeting-room";
-  if (!isTabBarRoute(route) && !mediaPage) {
-    return;
-  }
-  if (route == "pages/message/message") {
+  const resolved = resolveMainTabPagePath(`${currentPage.route}`);
+  if (!isImNoticeRouteAllowed(resolved)) {
     hideImNoticeBar();
     return;
   }
+  const route = resolved.substring(1);
+  // 通话页/会议页长时间停留且不能中断媒体会话：横幅之外再发一条原生轻提示。
+  const mediaPage = route == "subpackages/pages/voip-call/voip-call" ||
+    route == "subpackages/pages/im-call/im-call" ||
+    route == "subpackages/pages/im-meeting/im-meeting-room";
   // 自己在其他端发的多端同步消息不弹；myUserId 未就绪时 fail-closed（拉取后下一条生效）
   const senderIdRaw = obj["senderId"];
   const senderId = senderIdRaw != null ? `${senderIdRaw}` : "";
@@ -371,6 +368,11 @@ function handleNoticeMessage(payload: any): void {
   const convIdRaw = obj["convId"];
   const convId = convIdRaw != null ? `${convIdRaw}` : "";
   if (convId.length == 0) {
+    return;
+  }
+  // 正在看这个会话的聊天页：消息已经显示在眼前，不弹横幅。
+  // 聊天页可见时会把当前会话 id 注册进 chatTabsStore（onShow bind / onHide unbind）。
+  if (isNoticeSuppressedByActiveChat(route, convId, chatTabsConvId())) {
     return;
   }
   // 免打扰会话且未 @到我 → 不弹（对齐 Web notify.ts shouldNotify 第 5 判据）
@@ -411,45 +413,10 @@ function handleNoticeMessage(payload: any): void {
     digest = t("Mobile.Message.noticeFallbackDigest");
   }
   data.digest = digest;
-  releaseDisplayImageUrl(noticeImageUrl);
-  noticeImageUrl = "";
   imNoticeData.value = data;
   imNoticeVisible.value = true;
   resetHideTimer();
   if (mediaPage) showNativeMediaHint(data.title, data.digest);
-  // 头像异步解析（受保护 /api/f/ 与远程 SVG）：回来时仍是本条则整替为可展示地址
-  if (data.avatar.length > 0) {
-    const stamp = getImSessionStamp();
-    const msgId = data.msgId;
-    const rawAvatar = data.avatar;
-    resolveDisplayImageUrl(rawAvatar, NOTICE_AVATAR_RPX, NOTICE_AVATAR_RPX)
-      .then((resolved: string): void => {
-        const current = imNoticeData.value;
-        if (
-          stamp == getImSessionStamp() &&
-          resolved.length > 0 &&
-          resolved != rawAvatar &&
-          imNoticeVisible.value == true &&
-          current.msgId == msgId &&
-          current.avatar == rawAvatar
-        ) {
-          const updated = new ImNoticeData();
-          updated.convId = current.convId;
-          updated.convType = current.convType;
-          updated.title = current.title;
-          updated.digest = current.digest;
-          updated.msgId = current.msgId;
-          updated.avatar = resolved;
-          noticeImageUrl = resolved;
-          imNoticeData.value = updated;
-        } else {
-          releaseDisplayImageUrl(resolved);
-        }
-      })
-      .catch((_e: any | null): void => {
-        // 解析失败保留原地址，交给 <image> 原生渲染兜底（Cookie 命中等）
-      });
-  }
 }
 
 function resetHideTimer(): void {
@@ -472,6 +439,24 @@ export function hideImNoticeBar(): void {
     hideTimerId = null;
   }
   imNoticeVisible.value = false;
+}
+
+/**
+ * 按当前栈顶页面决定是否收起横幅：回到「消息」tab（如从二级页返回根页面）时收起。
+ * 自定义底栏内部切 Tab 不产生路由事件，由调用方同时监听 mainTabActivePath。
+ */
+export function syncImNoticeRouteVisibility(): void {
+  const pages = getCurrentPages();
+  if (pages.length == 0) {
+    return;
+  }
+  const currentPage = pages[pages.length - 1];
+  if (currentPage == null) {
+    return;
+  }
+  if (!isImNoticeRouteAllowed(resolveMainTabPagePath(`${currentPage.route}`))) {
+    hideImNoticeBar();
+  }
 }
 
 /**
@@ -507,8 +492,6 @@ export function bindImNoticeEvents(): void {
 
 export function clearImNoticeState(): void {
   hideImNoticeBar();
-  releaseDisplayImageUrl(noticeImageUrl);
-  noticeImageUrl = "";
   imNoticeData.value = new ImNoticeData();
   cachedMyUserId = "";
   myUserIdToken = "";

@@ -52,7 +52,7 @@ export function createMeetingMedia(post, render) {
     const shared = remotes.find((participant) => participant.identity === shareHolder);
     const share = shared?.getTrackPublication(Track.Source.ScreenShare);
     const audioPublications = remotes.flatMap((participant) => [...participant.audioTrackPublications.values()]);
-    render(
+    const sharedReady = render(
       cameras,
       share?.track && !share.isMuted ? { participant: shared, track: share.track } : undefined,
       audioPublications.flatMap((publication) => publication.track ? [publication.track] : []),
@@ -69,7 +69,7 @@ export function createMeetingMedia(post, render) {
       raised: local.attributes.handRaised === '1', metadata: room.metadata || '',
       remoteSpeaker: room.activeSpeakers.find(participant => participant !== local)?.identity || '',
       videos: cameras.filter(({ participant }) => participant !== local).map(({ participant }) => participant.identity).join(','),
-      shared: !!share?.track && !share.isMuted, sharing: session.share?.published === true,
+      shared: sharedReady === true, sharing: session.share?.published === true,
       shareId: session.share?.shareId,
       captureAllowed, awaitingCapture,
     });
@@ -286,15 +286,19 @@ export function createMeetingMedia(post, render) {
     });
   }
 
-  function stageTap(identity, thumbnail) {
-    if (current) post({ type: 'stageTap', id: current.id, identity, thumbnail });
+  function stageTap(identity, thumbnail, screenShare = false) {
+    if (current) post({ type: 'stageTap', id: current.id, identity, thumbnail, screenShare });
   }
 
   function switchCamera() {
     if (current) dispatch({ type: 'flip', id: current.id });
   }
 
-  return { dispatch, disconnect, startCapture, stageTap, switchCamera };
+  function refresh() {
+    if (current) update(current);
+  }
+
+  return { dispatch, disconnect, startCapture, stageTap, switchCamera, refresh };
 }
 
 export function meetingGridGeometry(count, preferredColumns) {
@@ -356,7 +360,7 @@ export function meetingStageLayout(presentation, cameras, shared, fullscreen) {
   const tiles = gridMode ? (presentation.grid?.length ? presentation.grid : [...members.keys()]) : [main];
   const sharedInGrid = !!shared && gridMode && tiles.includes(shared.participant.identity);
   const sharedVisible = !!shared && (fullscreen || (!gridMode && shared.participant.identity === main));
-  const visible = fullscreen || sharedVisible ? [] : tiles.filter(identity => members.has(identity));
+  const visible = sharedVisible ? [shared.participant.identity] : tiles.filter(identity => members.has(identity));
   const thumbs = !fullscreen && (mode === 'topThumbs' || mode === 'sideThumbs');
   return { mode, members, details, main, visible, thumbs, sharedVisible, sharedInGrid };
 }
@@ -364,14 +368,12 @@ export function meetingStageLayout(presentation, cameras, shared, fullscreen) {
 function mount() {
   const stage = document.querySelector('#stage');
   const grid = document.querySelector('#cameras');
-  const share = document.querySelector('#share');
   const thumbs = document.querySelector('#thumbs');
   const confirm = document.querySelector('#start-capture');
   const cancel = document.querySelector('#cancel-capture');
   const actions = document.querySelector('#capture-actions');
   const tracks = new Map();
   const placeholders = new Map();
-  let fullscreen = false;
   let capture;
   let presentation = {};
   let cameras = [];
@@ -379,6 +381,22 @@ function mount() {
   let thumbSnapshot = '';
   let mainCamera = '';
   let sharedVisible = false;
+  let balancedGridRows = 0;
+
+  function sizeBalancedGrid() {
+    const width = balancedGridRows > 0 ? grid.clientWidth : 0;
+    const rowHeight = width > 30 ? Math.floor((width - 30) / 2) : 0;
+    const verticalPadding = presentation.paged === true ? 58 : 20;
+    grid.style.flex = rowHeight > 0 ? '0 0 auto' : '';
+    grid.style.height = rowHeight > 0 ? `${balancedGridRows * rowHeight + (balancedGridRows - 1) * 10 + verticalPadding}px` : '';
+    grid.style.margin = rowHeight > 0 ? 'auto 0' : '';
+  }
+
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(sizeBalancedGrid).observe(stage);
+  } else {
+    window.addEventListener('resize', sizeBalancedGrid);
+  }
 
   function createCaption() {
     const caption = document.createElement('figcaption');
@@ -449,14 +467,12 @@ function mount() {
 
   function render(nextCameras, nextShared, audio, request, remoteAudioMuted = false) {
     cameras = nextCameras;
-    shared = nextShared;
-    if (!shared) fullscreen = false;
     capture = request;
     actions.hidden = !request;
     confirm.textContent = request?.label || '';
     cancel.textContent = request?.cancel || '';
     const visible = new Set([
-      ...cameras.map(({ track }) => track), ...audio, ...(shared ? [shared.track] : []),
+      ...cameras.map(({ track }) => track), ...audio, ...(nextShared ? [nextShared.track] : []),
     ]);
     for (const [track, node] of tracks) {
       if (visible.has(track)) continue;
@@ -483,8 +499,19 @@ function mount() {
           if (cameraSwitch) element.append(cameraSwitch);
           element.append(hand, caption);
           element.addEventListener('click', () => {
-            if (element.parentElement === grid) mediaRoom.stageTap(participant.identity, false);
+            if (element.parentElement === grid) {
+              mediaRoom.stageTap(participant.identity, false, track.source === Track.Source.ScreenShare);
+            }
           });
+        }
+        if (track.source === Track.Source.ScreenShare) {
+          // Keep the pending video laid out so LiveKit adaptive stream can deliver a frame.
+          element.classList.add('share-pending');
+          media.addEventListener('loadeddata', () => {
+            if (tracks.get(track)?.media !== media) return;
+            element.classList.remove('share-pending');
+            mediaRoom.refresh();
+          }, { once: true });
         }
         track.attach(media);
         container.append(element);
@@ -492,16 +519,21 @@ function mount() {
       }
     }
     cameras.forEach(({ participant, track }) => attach(track, grid, participant));
-    if (shared) attach(shared.track, share, shared.participant);
+    // Keep the same ArkWeb video in the grid when its card expands to fullscreen.
+    if (nextShared) attach(nextShared.track, grid, nextShared.participant);
+    const shareCard = nextShared && tracks.get(nextShared.track);
+    shared = shareCard && !shareCard.element.classList.contains('share-pending') ? nextShared : undefined;
     audio.forEach((track) => attach(track, stage, undefined));
     for (const track of audio) {
       const node = tracks.get(track);
       if (node) node.media.muted = remoteAudioMuted;
     }
     renderLayout();
+    return !!shared;
   }
 
   function renderLayout() {
+    const fullscreen = !!shared && presentation.shareFullKey === shared.participant.identity;
     const layout = meetingStageLayout(presentation, cameras, shared, fullscreen);
     mainCamera = layout.main;
     sharedVisible = layout.sharedVisible || layout.sharedInGrid;
@@ -512,7 +544,7 @@ function mount() {
     for (const { participant, track } of cameras) {
       const node = tracks.get(track);
       const order = activeKeys.indexOf(participant.identity);
-      const replacedByShare = layout.sharedInGrid && participant.identity === sharedIdentity;
+      const replacedByShare = sharedVisible && participant.identity === sharedIdentity;
       node.element.hidden = order < 0 || replacedByShare;
       node.element.style.order = order;
       updateCaption(node.caption, participant.identity, participant.name, layout.details);
@@ -524,19 +556,12 @@ function mount() {
     }
     if (shared) {
       const node = tracks.get(shared.track);
-      if (layout.sharedInGrid) {
-        const order = activeKeys.indexOf(sharedIdentity);
-        grid.append(node.element);
-        node.element.hidden = order < 0;
-        node.element.style.order = order;
-        if (order >= 0) {
-          visualKeys.add(sharedIdentity);
-          visibleCards.set(sharedIdentity, node.element);
-        }
-      } else {
-        share.append(node.element);
-        node.element.hidden = false;
-        node.element.style.order = '';
+      const order = sharedVisible ? activeKeys.indexOf(sharedIdentity) : -1;
+      node.element.hidden = order < 0;
+      node.element.style.order = order;
+      if (order >= 0) {
+        visualKeys.add(sharedIdentity);
+        visibleCards.set(sharedIdentity, node.element);
       }
       updateCaption(node.caption, sharedIdentity, shared.participant.name, layout.details);
       updateHand(node.hand, sharedIdentity, layout.details);
@@ -613,32 +638,17 @@ function mount() {
       card.style.gridColumn = `${cell.column} / span ${cell.span}`;
       card.classList.toggle('speaking', identity === presentation.activeSpeaker);
     }
-    const balancedGrid = layout.mode === 'grid' && presentation.focused !== true && geometry.columns > 1;
-    if (balancedGrid) {
-      // 两列卡片宽度 = (容器宽 - 左右 padding 20 - 列间 gap 10) / 2；行高取同值得到正方形。
-      const rowHeight = Math.max(1, Math.floor(((grid.clientWidth || 382) - 30) / 2));
-      const verticalPadding = presentation.paged === true ? 58 : 20;
-      grid.style.flex = '0 0 auto';
-      grid.style.height = `${geometry.rows * rowHeight + (geometry.rows - 1) * 10 + verticalPadding}px`;
-      grid.style.margin = 'auto 0';
-    } else {
-      grid.style.flex = '';
-      grid.style.height = '';
-      grid.style.margin = '';
-    }
+    const balancedGrid = layout.mode === 'grid' && !layout.sharedVisible && presentation.focused !== true && geometry.columns > 1;
+    balancedGridRows = balancedGrid ? geometry.rows : 0;
+    sizeBalancedGrid();
     stage.dataset.layout = layout.mode;
-    share.hidden = !layout.sharedVisible;
     stage.classList.toggle('shared', layout.sharedVisible);
     stage.classList.toggle('fullscreen', fullscreen);
     stage.classList.toggle('solo', layout.members.size <= 1);
     stage.classList.toggle('focused', presentation.focused === true);
-    stage.classList.toggle('paged', presentation.paged === true);
+    stage.classList.toggle('paged', !layout.sharedVisible && presentation.paged === true);
   }
 
-  share.addEventListener('click', () => {
-    fullscreen = !fullscreen;
-    renderLayout();
-  });
   const mediaRoom = createMeetingMedia((event) => window.NuwaxMeeting?.postMessage(JSON.stringify(event)), render);
   function setStagePresentation(raw) {
     presentation = JSON.parse(raw);

@@ -164,9 +164,10 @@ function preprocessPlatform(source, platform) {
   }).join('\n');
 }
 
-function meetingNotificationClick(nativeVoip = true) {
+function meetingNotificationClick(nativeVoip = true, platform = 'APP-HARMONY') {
   const timers = [];
-  const opens = [], handled = [], dismissed = [], webViews = [];
+  const opens = [], handled = [], dismissed = [], webViews = [], reports = [];
+  let navigation;
   const appEntryStage = { value: 'entry' };
   let userId = '', stamp = 'session';
   const pushClient = readFileSync(new URL('../utils/im/imPushClient.uts', import.meta.url), 'utf8');
@@ -187,12 +188,15 @@ function meetingNotificationClick(nativeVoip = true) {
     openMeetingInvite: (...args) => opens.push(args),
     getApiBaseUrl: () => 'https://app.test',
     buildMeetingInviteUrl: (origin, room) => origin + '/meet/' + room,
-    uni: { navigateTo: ({ url }) => webViews.push(url) },
+    apiImMeetingInviteHandled: async (...args) => { reports.push(args); },
+    uni: { navigateTo: options => { navigation = options; webViews.push(options.url); } },
   });
-  vm.runInContext(stripTypeScriptTypes(preprocessPlatform(source, 'APP-HARMONY')), context);
+  vm.runInContext(stripTypeScriptTypes(preprocessPlatform(source, platform)), context);
   return {
-    opens, handled, dismissed, webViews, appEntryStage,
-    click: () => context.openMeetingRoomWithRetry('123', '会议', 'p&c', 0, stamp, 'invite', 'msg', 'callee'),
+    opens, handled, dismissed, webViews, reports, appEntryStage,
+    click: (inviteId = 'invite', msgId = '9223372036854775807', convId = '245475557381246976') =>
+      context.openMeetingRoomWithRetry('123', '会议', 'p&c', 0, stamp, inviteId, msgId, 'callee', convId),
+    finishNavigation: () => navigation?.success?.({}),
     loginAs: id => { userId = id; },
     switchSession: () => { stamp = 'new-session'; },
     tick: () => timers.shift()?.(),
@@ -211,8 +215,9 @@ test('鸿蒙点会议通知等主界面和收件账号就绪，再交接原生�
   h.click();
   h.tick();
   assert.deepEqual(h.opens, [['invite', '123', '会议', 'p&c']]);
-  assert.deepEqual(h.handled, ['msg']);
-  assert.deepEqual(h.dismissed, [['msg', 'invite']]);
+  assert.deepEqual(h.handled, ['9223372036854775807']);
+  assert.deepEqual(h.dismissed, [['9223372036854775807', 'invite']]);
+  assert.deepEqual(h.reports, [['245475557381246976', '9223372036854775807', 'invite', '123']]);
   assert.deepEqual(h.webViews, []);
 });
 
@@ -226,6 +231,7 @@ test('鸿蒙会议通知拒绝其他账号和过时会话，常规入口保持 H
     h.tick();
     assert.deepEqual(h.opens, []);
     assert.deepEqual(h.handled, []);
+    assert.deepEqual(h.reports, []);
   }
   const h = meetingNotificationClick(false);
   h.appEntryStage.value = 'main';
@@ -234,6 +240,60 @@ test('鸿蒙会议通知拒绝其他账号和过时会话，常规入口保持 H
   h.tick();
   assert.deepEqual(h.opens, []);
   assert.deepEqual(h.webViews, ['/subpackages/pages/webview/webview?url=https%3A%2F%2Fapp.test%2Fmeet%2F123']);
+  assert.deepEqual(h.reports, []);
+  h.finishNavigation();
+  assert.deepEqual(h.reports, [['245475557381246976', '9223372036854775807', 'invite', '123']]);
+});
+
+test('Android 会议通知导航成功后按邀请 ID 同步，切换账号后不发送旧回执', () => {
+  const h = meetingNotificationClick(true, 'APP-ANDROID');
+  h.loginAs('callee');
+  h.click('signal-invite', '', '');
+  h.tick();
+  assert.deepEqual(h.reports, []);
+  h.finishNavigation();
+  assert.deepEqual(h.reports, [['', '', 'signal-invite', '123']]);
+
+  h.click('different-invite', '', '');
+  h.tick();
+  h.switchSession();
+  h.finishNavigation();
+  assert.equal(h.reports.length, 1);
+});
+
+test('从其它入口连上会议后只上报同房间的邀请，且不会重复或跨账号上报', () => {
+  const page = readFileSync(new URL('../subpackages/pages/im-meeting/im-meeting-room.uvue', import.meta.url), 'utf8');
+  const start = page.indexOf('  let inviteSessionStamp =');
+  const end = page.indexOf('  /** 详情回包覆盖传参', start);
+  assert.ok(page.indexOf('function rememberMeetingInviteForRoom(') < page.indexOf('function applyDetail('),
+    'UTS 页面必须先声明函数，再在会议详情中调用');
+  const reports = [];
+  let stamp = 'current-session';
+  let banner = { convId: '', msgId: '', inviteId: 'signal-invite', roomName: '123' };
+  const context = vm.createContext({
+    getImSessionStamp: () => stamp,
+    hideMeetingInviteBannerForRoom: room => {
+      if (banner?.roomName !== room) return null;
+      const invite = banner;
+      banner = null;
+      return invite;
+    },
+    apiImMeetingInviteHandled: async (...args) => { reports.push(args); },
+  });
+  vm.runInContext(stripTypeScriptTypes(page.slice(start, end)) + '\ninviteSessionStamp = getImSessionStamp();', context);
+  context.rememberMeetingInviteForRoom('123');
+  assert.deepEqual(reports, []);
+  context.reportJoinedMeetingInvites('123');
+  context.reportJoinedMeetingInvites('123');
+  assert.deepEqual(reports, [['', '', 'signal-invite', '123']]);
+
+  banner = { convId: '', msgId: '', inviteId: 'other-room', roomName: '456' };
+  context.reportJoinedMeetingInvites('123');
+  assert.equal(banner.inviteId, 'other-room');
+  context.rememberMeetingInviteForRoom('456');
+  stamp = 'other-session';
+  context.reportJoinedMeetingInvites('456');
+  assert.equal(reports.length, 1);
 });
 
 function meetingInviteReceiver(platform, nativeVoip = true) {
@@ -396,7 +456,10 @@ test('从聊天卡片/邀请链接进入同一场会议时收起邀请条，其�
   assert.equal(h.banner.value.inviteId, 'invite-1');
   h.enterRoom('987654321');
   assert.equal(h.banner.value.inviteId, 'invite-1');
-  h.enterRoom('123456789');
+  assert.deepEqual({ ...h.enterRoom('123456789') }, {
+    convId: '245475557381246976', msgId: '9223372036854775807', inviteId: 'invite-1', roomName: '123456789',
+  });
+  assert.equal(h.enterRoom('123456789'), null);
   assert.equal(h.banner.value, null);
   assert.equal(h.stoppedAlerts(), 1);
 });

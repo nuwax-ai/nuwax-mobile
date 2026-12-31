@@ -30,6 +30,7 @@ class PrependDrawAnchor implements ViewTreeObserver.OnPreDrawListener {
   view: View;
   observer: ViewTreeObserver;
   offset0: number;
+  private pendingLayouts = 0;
   pixelRatio: number;
   anchorId: string;
   timer: number = 0;
@@ -74,12 +75,24 @@ class PrependDrawAnchor implements ViewTreeObserver.OnPreDrawListener {
     }
     const cur = this.anchorTop() + this.view.getScrollY();
     const delta = cur - this.offset0;
-    if (Math.abs(delta) < 0.5) return true;
-    // 基线重定到实测值：补偿后内容偏移即为其，后续绘制 delta 归零（用户滚动不改变
-    // 内容偏移，不会被对抗；只有布局变化才会）。原生 scrollTo 同帧生效，下次绘制
-    // 直接呈现保留的位置。提示浮层与消息插入可能分两次布局，持续到窗口结束。
-    this.offset0 = cur;
-    this.view.scrollTo(0, Math.max(0, this.view.getScrollY() + delta).toInt());
+    if (Math.abs(delta) < 0.5) {
+      this.pendingLayouts = 0;
+      return true;
+    }
+    const before = this.view.getScrollY();
+    const target = Math.max(0, before + delta).toInt();
+    this.view.scrollTo(0, target);
+    const after = this.view.getScrollY();
+    // 前插一整页时，行坐标可能先于原生滚动范围生效。只消耗实际滚过的距离，
+    // 下一拍补足被截掉的部分。限制重试，避免边界不可达时持续取消绘制。
+    if (after != target && this.pendingLayouts < 2) {
+      this.offset0 += after - before;
+      this.pendingLayouts++;
+    } else {
+      this.pendingLayouts = 0;
+      this.offset0 = cur;
+      if (after == before) return true;
+    }
     this.view.invalidate();
     return false;
   }
@@ -101,6 +114,7 @@ class EntryBottomDrawPin implements ViewTreeObserver.OnPreDrawListener {
   shouldPin: () => boolean;
   onStopped: (() => void) | null = null;
   alignTop: boolean = false;
+  readingTop: number | null = null;
   bottomInset: number = 0;
   timer: number = 0;
   stopped: boolean = false;
@@ -119,6 +133,8 @@ class EntryBottomDrawPin implements ViewTreeObserver.OnPreDrawListener {
     const viewport = this.body.getBoundingClientRect();
     const anchor = this.end.getBoundingClientRect();
     if (viewport.height <= 0 || anchor.height <= 0) return null;
+    const readingTop = this.readingTop;
+    if (readingTop != null) return anchor.top - viewport.top - readingTop;
     // 首条未读以行顶为目标，剩余消息不足一屏时由列表自身截到最大滚动距离。
     if (this.alignTop) return anchor.top - viewport.top;
     const delta = anchor.top + anchor.height - (viewport.top + viewport.height);
@@ -147,7 +163,7 @@ class EntryBottomDrawPin implements ViewTreeObserver.OnPreDrawListener {
       return true;
     }
     const over = this.over();
-    if (over == null || over <= 0.5) return true;
+    if (over == null || (this.readingTop == null ? over <= 0.5 : Math.abs(over) <= 0.5)) return true;
     // DOMRect 为逻辑像素，原生 scrollY 为物理像素。
     const before = this.view.getScrollY();
     this.view.scrollTo(0, Math.max(0, before + Math.round(over * this.pixelRatio)).toInt());
@@ -184,9 +200,13 @@ class EntryBottomDrawPin implements ViewTreeObserver.OnPreDrawListener {
 function startFrameAnchorLoop(
   body: UniElement,
   anchor: UniElement,
+  // #ifdef APP-IOS
+  anchorId: string,
+  // #endif
   readY: () => number,
   writeY: (y: number) => void,
   onDone: ((reason: string) => void) | null,
+  holdViewport: boolean = false,
 ): () => void {
   // 安装期快照（prepend 前真值，基线）。
   const bodyRect0 = body.getBoundingClientRect();
@@ -204,6 +224,7 @@ function startFrameAnchorLoop(
   let heightStable = 0;
   let sawLayout = false;
   let settling = false;
+  let lastWriteAt = 0;
   let lastWriteY = 0;
   let stopped = false;
   let prevAH = aH0;
@@ -238,14 +259,29 @@ function startFrameAnchorLoop(
     const burst = now - lastTickAt < 8;
     lastTickAt = now;
     const bTop = body.getBoundingClientRect().top;
-    const aRect = anchor.getBoundingClientRect();
+    let currentAnchor = anchor;
+    // #ifdef APP-IOS
+    // 前插可复用或替换原生行。原节点的旧坐标即使连续不变，也不能据此判稳。
+    if (holdViewport) {
+      const mounted = uni.getElementById(anchorId);
+      if (mounted == null) {
+        stable = 0;
+        taskId = scheduleTick(tick);
+        return;
+      }
+      currentAnchor = mounted;
+    }
+    // #endif
+    const aRect = currentAnchor.getBoundingClientRect();
     const aTop = aRect.top - bTop;
     const aH = aRect.height;
     const cH = body.scrollHeight;
     const y = readY();
     const cur = aTop + y;
-    const drift = cur - target;
-    if (!sawLayout && (Math.abs(cH - cH0) >= 0.5 || Math.abs(drift) >= 0.5)) {
+    // iOS 聊天翻页期间原生手势已锁定，行窗口和预估 scrollTop 同批落位。
+    // 此时正文在屏内的相对位置是唯一目标，未预定位的调用方仍按内容增量补偿。
+    const drift = holdViewport ? aTop - aTop0 : cur - target;
+    if (!sawLayout && (Math.abs(cH - cH0) >= 0.5 || Math.abs(cur - target) >= 0.5)) {
       sawLayout = true;
     }
     // 补拍风暴（<8ms 积压连发）测的是同拍冻结快照，不计稳定拍；变化照常归零。
@@ -273,14 +309,15 @@ function startFrameAnchorLoop(
     }
     if (settling) {
       // 上次写入尚未被滚动回调反映：等落位（期间不判漂移，防重复补偿）。
-      if (Math.abs(y - lastWriteY) >= 0.5) {
+      // 同批预定位可能被旧滚动范围截短。给桥接三拍时间，再按实测位置重算。
+      if (Math.abs(y - lastWriteY) >= 0.5 && (!holdViewport || now - lastWriteAt < 48)) {
         stable = 0;
         taskId = scheduleTick(tick);
         return;
       }
       settling = false;
     }
-    if (Math.abs(drift) < 0.5) {
+    if ((holdViewport && !sawLayout) || Math.abs(drift) < 0.5) {
       // 收工须三条件齐备：见过布局变化（防布局前误判稳）+ drift 两拍稳（真拍）+ 高度三拍稳。
       if (!burst) stable++;
       if (sawLayout && stable >= 2 && heightStable >= 3) {
@@ -293,6 +330,7 @@ function startFrameAnchorLoop(
       // 基线重定到写入后的内容偏移；写入目标 = 当前滚动 + 抬升量。
       target = cur;
       lastWriteY = Math.max(0, y + drift);
+      lastWriteAt = now;
       writeY(lastWriteY);
       lastActivityAt = Date.now();
     }
@@ -348,6 +386,7 @@ export function pinChatBottomBeforeDraw(
   onStopped: (() => void) | null = null,
   alreadyPlaced: boolean = false,
   alignTop: boolean = false,
+  readingTop: number | null = null,
 ): (() => void) | null {
   // #ifdef APP-ANDROID
   const body = uni.getElementById(bodyId);
@@ -357,6 +396,7 @@ export function pinChatBottomBeforeDraw(
   if (view == null) return null;
   const guard = new EntryBottomDrawPin(body, end, view, shouldPin);
   guard.alignTop = alignTop;
+  guard.readingTop = readingTop;
   const distance = guard.over();
   if (distance == null || (!alreadyPlaced && distance < 0)) return null;
   if (!alreadyPlaced && distance > 0.5) {
@@ -374,7 +414,7 @@ export function pinChatBottomBeforeDraw(
   guard.observer.addOnPreDrawListener(guard);
   guard.timer = setTimeout((): void => {
     guard.stop();
-  }, 600);
+  }, readingTop == null ? 600 : 160);
   return (): void => {
     guard.stop();
   };
@@ -388,6 +428,7 @@ export function preserveImPrependAnchor(
   bodyId: string,
   anchorId: string,
   onDone: ((reason: string) => void) | null = null,
+  holdViewport: boolean = false,
 ): (() => void) | null {
   // #ifdef APP-ANDROID
   const body = uni.getElementById(bodyId);
@@ -417,11 +458,15 @@ export function preserveImPrependAnchor(
     return startFrameAnchorLoop(
       scBody,
       scAnchor,
+      // #ifdef APP-IOS
+      anchorId,
+      // #endif
       (): number => scBody.scrollTop,
       (y: number): void => {
         scBody.scrollTop = y;
       },
       onDone,
+      holdViewport,
     );
   }
   // #endif

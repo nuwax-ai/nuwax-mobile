@@ -1029,67 +1029,25 @@ def relocate_main_activity() -> None:
         elif len(candidates) > 1:
             die(f"发现多个 MainActivity，无法确定迁移来源: {candidates}")
 
+    if not old_file.is_file() and not activity_file.is_file():
+        die(f"未找到 SDK MainActivity，目标入口应为 {activity_file}")
+
+    # 每次从同一模板生成，已配置过的离线工作副本也要替换旧版无条件启动的跳板。
+    template = Path(__file__).with_name("MainActivity.kt").read_text()
+    new_root.mkdir(parents=True, exist_ok=True)
+    activity_file.write_text(template.replace("package com.nuwax.app\n", f"package {BUNDLE}\n", 1))
+    restore = Path(__file__).with_name("ConversationPageRestore.java").read_text()
+    (new_root / "ConversationPageRestore.java").write_text(
+        restore.replace("package com.nuwax.app;", f"package {BUNDLE};", 1)
+    )
     if old_file.is_file() and old_file != activity_file:
-        new_root.mkdir(parents=True, exist_ok=True)
-        text, package_count = re.subn(
-            r"^package\s+[A-Za-z_][\w.]*",
-            f"package {BUNDLE}",
-            old_file.read_text(),
-            count=1,
-            flags=re.MULTILINE,
-        )
-        if package_count != 1:
-            die(f"未能更新 {old_file} 的 package 声明")
-        activity_file.write_text(text)
+        (old_file.parent / "ConversationPageRestore.java").unlink(missing_ok=True)
         old_file.unlink()
         old_root = old_file.parent
         while old_root != java_root and not any(old_root.iterdir()):
             old_root.rmdir()
             old_root = old_root.parent
-        print(f"✓ MainActivity → package {BUNDLE}")
-    elif not activity_file.is_file():
-        die(f"未找到 SDK MainActivity，目标入口应为 {activity_file}")
-
-    # SDK 默认 MainActivity 会显示两个「uni-app x-Native」示例按钮。它只应作为
-    # 启动业务 UniAppActivity 的跳板，启动后立即结束，避免启动失败或返回时露出示例页。
-    text = activity_file.read_text()
-    already_redirects = (
-        "UniAppXSDK.start(null, this@MainActivity)" in text and "finish()" in text
-    )
-    text, layout_count = re.subn(
-        r"setContentView\(R\.layout\.main_activity\)",
-        "UniAppXSDK.start(null, this@MainActivity)\n        finish()",
-        text,
-        count=1,
-    )
-    # 兼容已由旧脚本注入过 autoStart 的工作副本，去掉 finish() 后重复的启动调用。
-    text = re.sub(
-        r"(finish\(\)\s*)(?://[^\n]*\n\s*)?"
-        r"UniAppXSDK\.start\(null, this@MainActivity\)\s*",
-        r"\1",
-        text,
-        count=1,
-    )
-    text = re.sub(
-        r"\s*findViewById<View>\(R\.id\.btn_goto\)\.setOnClickListener\s*\{.*?\n\s*}\n",
-        "\n",
-        text,
-        count=1,
-        flags=re.DOTALL,
-    )
-    text = re.sub(
-        r"\s*findViewById<View>\(R\.id\.btn_go_view\)\.setOnClickListener\s*\{.*?\n\s*}\n",
-        "\n",
-        text,
-        count=1,
-        flags=re.DOTALL,
-    )
-    if layout_count != 1 and not already_redirects:
-        die(f"未能改写 {activity_file} 的 SDK 示例入口")
-    if "findViewById<View>(R.id.btn_" in text:
-        die(f"未能移除 {activity_file} 的 SDK 示例按钮绑定")
-    activity_file.write_text(text)
-    print("✓ MainActivity 已改为直接启动业务 App，不显示 SDK 示例页")
+    print(f"✓ MainActivity → {BUNDLE}，复用已有业务页面")
 
 
 def patch_gradle_properties() -> None:

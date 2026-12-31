@@ -8,6 +8,7 @@
       </template>
     </custom-nav-bar>
 
+    <text v-if="clearing" class="cleanup-progress">{{ t('Mobile.Storage.clearing') }}</text>
     <scroll-view class="storage-scroll" direction="vertical" :show-scrollbar="false">
       <view v-if="!detailOpen" class="overview">
         <text class="summary-label">{{ t('Mobile.Storage.used') }}</text>
@@ -23,7 +24,7 @@
               </view>
               <text class="card-size">{{ formatBytes(summary.totalBytes) }}</text>
             </view>
-            <view v-if="summary.available && summary.totalCount > 0" class="clear-all" @tap="confirmClear('*', '*')">
+            <view v-if="summary.available && !clearing" class="clear-all" @tap="confirmClear('*', '*')">
               <text class="clear-all-text">{{ t('Mobile.Storage.clear') }}</text>
             </view>
           </view>
@@ -50,7 +51,7 @@
 
       <view class="section-heading group-heading">
         <text class="section-title">{{ t('Mobile.Storage.byConversation') }}</text>
-        <view v-if="selectedKind != '*' && visibleGroups.length > 0" @tap="confirmClear(selectedKind, '*')">
+        <view v-if="!clearing && selectedKind != '*' && visibleGroups.length > 0" @tap="confirmClear(selectedKind, '*')">
           <text class="section-action">{{ t('Mobile.Storage.clearType') }}</text>
         </view>
       </view>
@@ -65,7 +66,7 @@
           </view>
           <view class="group-end">
             <text class="group-size">{{ formatBytes(group.bytes) }}</text>
-            <view class="group-clear" @tap="confirmClear(group.kind, group.conversation)">
+            <view v-if="!clearing" class="group-clear" @tap="confirmClear(group.kind, group.conversation)">
               <text class="group-clear-text">{{ t('Mobile.Storage.clear') }}</text>
             </view>
           </view>
@@ -81,15 +82,21 @@
       <view class="bottom-space"></view>
     </scroll-view>
   </view>
+  <im-notice-bar />
+  <meeting-invite-banner />
+  <!-- #ifdef APP-HARMONY -->
+  <meeting-active-banner />
+  <!-- #endif -->
 </template>
 
 <script setup lang="uts">
   import { computed, ref } from "vue";
-  import { onBackPress, onShow } from "@dcloudio/uni-app";
+  import { onBackPress, onShow, onUnload } from "@dcloudio/uni-app";
   import { jumpNavigateBack } from "@/utils/common";
   import { emptyI18nParams, t as translate, toI18nParams } from "@/utils/i18n";
   import { readImConvCache } from "@/utils/im/imListCache";
-  import { getImSessionStamp } from "@/utils/im/imSessionScope";
+  import eventBus from "@/utils/eventBus";
+  import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
   import { apiImConversations } from "@/servers/im";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -100,6 +107,9 @@
   import { setCurrentPageNavigationBarTitle } from "@/utils/system";
   const t = (key: string): string => translate(key, emptyI18nParams(), "");
   const summary = ref<LocalMediaSummary>(new LocalMediaSummary());
+  const clearing = ref(false);
+  let disposed = false;
+  let pageStamp = getImSessionStamp();
   const selectedKind = ref<string>("*");
   const detailOpen = ref<boolean>(false);
   const page = ref<number>(0);
@@ -181,7 +191,7 @@
     for (let page = 0; page < 20 && needed.size > 0; page++) {
       try {
         const response = await apiImConversations(cursor, 50);
-        if (stamp != getImSessionStamp() || apiResCode(response) != SUCCESS_CODE) return;
+        if (disposed || stamp != getImSessionStamp() || apiResCode(response) != SUCCESS_CODE) return;
         const data = apiResData<any>(response) as UTSJSONObject | null;
         if (data == null || data["records"] == null) return;
         addNames(data["records"] as UTSJSONObject[], result);
@@ -199,20 +209,37 @@
 
   function refresh(): void { summary.value = getLocalMediaSummary(); if (page.value >= pageCount.value) page.value = pageCount.value - 1; }
 
+  function resetSession(_event: any): void {
+    pageStamp = "";
+    clearing.value = false;
+    summary.value = new LocalMediaSummary();
+    names.value = new Map<string, string>();
+    page.value = 0;
+    detailOpen.value = false;
+    selectedKind.value = "*";
+  }
+
+  async function runClear(kind: string, conversation: string, stamp: string): Promise<void> {
+    if (disposed || clearing.value || stamp != pageStamp || stamp != getImSessionStamp()) return;
+    clearing.value = true;
+    const status = await clearLocalMedia(kind, conversation);
+    if (disposed || stamp != pageStamp || stamp != getImSessionStamp()) return;
+    clearing.value = false;
+    refresh();
+    const message = status == 0 ? "Mobile.Storage.cleared" : status == 2 ? "Mobile.Storage.busy" :
+      status == 3 ? "Mobile.Storage.partial" : "Mobile.Storage.unavailable";
+    uni.showToast({ title: t(message), icon: "none" });
+  }
+
   function confirmClear(kind: string, conversation: string): void {
-    const stamp = getImSessionStamp();
+    if (clearing.value || pageStamp != getImSessionStamp()) return;
+    const stamp = pageStamp;
     const key = kind == "*" && conversation == "*" ? "Mobile.Storage.confirmAll" : "Mobile.Storage.confirmSelection";
     uni.showModal({
       title: t("Mobile.Storage.clear"), content: t(key),
       confirmText: t("Mobile.Storage.clear"), cancelText: t("Mobile.Common.cancel"), confirmColor: "#c32942",
       success: (result: ShowModalSuccess): void => {
-        if (!result.confirm) return;
-        if (stamp != getImSessionStamp()) { refresh(); return; }
-        const status = clearLocalMedia(kind, conversation);
-        refresh();
-        const message = status == 0 ? "Mobile.Storage.cleared" : status == 2 ? "Mobile.Storage.busy" :
-          status == 3 ? "Mobile.Storage.partial" : "Mobile.Storage.unavailable";
-        uni.showToast({ title: t(message), icon: "none" });
+        if (result.confirm) void runClear(kind, conversation, stamp);
       },
     });
   }
@@ -222,12 +249,21 @@
     detailOpen.value = false;
     return true;
   });
+  eventBus.on(IM_SESSION_CLEARED, resetSession);
+  onUnload((): void => {
+    disposed = true;
+    eventBus.off(IM_SESSION_CLEARED, resetSession);
+  });
   onShow((): void => {
     setCurrentPageNavigationBarTitle();
-    refresh();
-    loadNames();
     const stamp = getImSessionStamp();
-    ensureMediaCacheIdentity().then((): void => { if (stamp == getImSessionStamp()) refresh(); });
+    if (stamp != pageStamp) resetSession({});
+    pageStamp = stamp;
+    ensureMediaCacheIdentity().then((): void => {
+      if (disposed || stamp != getImSessionStamp()) return;
+      refresh();
+      void loadNames();
+    });
   });
 </script>
 
@@ -235,6 +271,7 @@
   .storage-page { flex: 1; display: flex; flex-direction: column; background-color: $nuwax-page-bg; }
   .back-button { width: 32px; height: 32px; align-items: center; justify-content: center; }
   .storage-scroll { flex: 1; }
+  .cleanup-progress { padding: 10px 16px; color: $nuwax-selection-color; font-size: 14px; text-align: center; }
   .overview { padding: 32px 16px 0; }
   .summary-card { margin-top: 28px; padding: 20px 18px; background-color: #ffffff; border-radius: 10px; }
   .summary-label { margin-left: 8px; font-size: 15px; color: #282d3b; }

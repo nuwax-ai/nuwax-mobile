@@ -3,8 +3,9 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
+import { transformSync } from "esbuild";
 import { describe, expect, it } from "vitest";
-import { patchElementOwners, prepareElementOwners } from "../../scripts/harmony-element-owners.mjs";
+import { patchElementOwners, patchScrollLifecycle, prepareElementOwners } from "../../scripts/harmony-element-owners.mjs";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const roles = ["Root", "Part"];
@@ -19,6 +20,55 @@ const expected = roles.map(role =>
   set(el, instance) { setNodeExtraData(el, "nw${role}Owner", instance); },
   get(el) { return getNodeExtraData(el, "nw${role}Owner") || null; }
 };`).join("\n");
+
+it("滚动时保留偏移结果，退出过程中和清空参数后忽略迟到的原生事件", () => {
+  const source = `class Scroll {
+  aboutToDisappear(): void {
+    this.wrapperNodeController.dispose()
+    this.onAboutToDisappear()
+  }
+  will(x) {
+      return this.onWillScroll(x)
+  }
+  stop() {
+      this.onScrollStop()
+  }
+}`;
+  const expected = `class Scroll {
+  private nwScrollDisposed: boolean = false
+
+  aboutToDisappear(): void {
+    if (this.nwScrollDisposed) return
+    this.nwScrollDisposed = true
+    this.wrapperNodeController.dispose()
+    this.onAboutToDisappear?.()
+  }
+  will(x) {
+      if (this.nwScrollDisposed) return
+      return this.onWillScroll?.(x)
+  }
+  stop() {
+      if (this.nwScrollDisposed) return
+      this.onScrollStop?.()
+  }
+}`;
+  const patch = (s: string) => patchScrollLifecycle(s, digest(source), digest(expected));
+  expect(() => patch(source + " ")).toThrow(/源码已变化/);
+  const code = transformSync(patch(patch(source)), { loader: "ts" }).code;
+  const scroll = runInNewContext(code + "\nnew Scroll()");
+  const seen: number[] = [];
+  scroll.onWillScroll = (x: number) => ({ xOffset: x });
+  scroll.onScrollStop = () => seen.push(1);
+  scroll.wrapperNodeController = { dispose: () => scroll.stop() };
+  scroll.onAboutToDisappear = () => { scroll.onWillScroll = undefined; };
+  expect(scroll.will(42)).toEqual({ xOffset: 42 });
+  scroll.stop();
+  scroll.aboutToDisappear();
+  scroll.aboutToDisappear();
+  expect(scroll.will(2)).toBeUndefined();
+  scroll.stop();
+  expect(seen).toEqual([1]);
+});
 
 describe("鸿蒙样式的组件归属", () => {
   it("去掉全局保活后仍支持同一元素两种归属、独立更新和不同元素隔离", () => {

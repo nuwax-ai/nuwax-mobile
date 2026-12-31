@@ -6,44 +6,49 @@
       <text class="gc-head__title">{{ pageTitle }}</text>
       <view class="gc-head__btn gc-head__btn--text" hover-class="gc-head__btn--active" @click="submit"><text class="gc-head__ok">{{ t("Mobile.Voip.groupCallStart") }}</text></view>
     </view>
-    <view class="gc-tip"><text class="gc-tip__text">{{ t("Mobile.Voip.groupCallInviteHint", inviteLimitParams) }}</text></view>
     <view class="gc-toolbar">
       <text class="gc-count">{{ selectedCountText }}</text>
       <view class="gc-space" />
       <text class="gc-link" hover-class="gc-link--active" @click="selectAll">{{ t("Mobile.Common.selectAll") }}</text>
       <text class="gc-link" hover-class="gc-link--active" @click="clearAll">{{ t("Mobile.Common.clearSelection") }}</text>
     </view>
-    <scroll-view class="gc-list" direction="vertical" :show-scrollbar="false">
-      <view v-if="loading" class="gc-state"><text class="gc-state__text">{{ t("Mobile.Voip.groupCallMembersLoading") }}</text></view>
-      <view v-else-if="failed" class="gc-state" @click="loadMembers"><text class="gc-state__text">{{ t("Mobile.Message.loadFailed") }}</text></view>
-      <view v-else-if="members.length == 0" class="gc-state"><text class="gc-state__text">{{ t("Mobile.Voip.groupCallMembersEmpty") }}</text></view>
-      <view v-for="m in members" :key="m.userId" class="gc-row" @click="toggle(m)">
-        <view class="gc-check" :class="isSelected(m) ? 'gc-check--on' : ''">
-          <svg-icon v-if="isSelected(m)" name="icon-Check" size="11" unit="px" color="#ffffff" />
-        </view>
-        <view v-if="m.avatar.length > 0 && m.avatarFailed != true" class="gc-avatar gc-avatar--clip">
-          <image class="gc-avatar__img" :src="m.avatar" mode="aspectFill" @error="handleAvatarError(m)" />
-        </view>
-        <view v-else class="gc-avatar gc-avatar--text" :style="avatarTone(m.name)"><text class="gc-avatar__text">{{ avatarLetter(m.name) }}</text></view>
-        <text class="gc-name text-ellipsis">{{ m.name }}</text>
-      </view>
-      <view class="gc-tail" />
-    </scroll-view>
+    <view class="gc-picker">
+      <person-picker
+        :candidates="pickerCandidates"
+        :selected="pickerSelected"
+        :loading="loading"
+        :load-failed="failed"
+        :show-search="false"
+        :show-picked-bar="false"
+        :tap-only="true"
+        :loading-text="t('Mobile.Voip.groupCallMembersLoading')"
+        :empty-text="t('Mobile.Voip.groupCallMembersEmpty')"
+        :load-failed-text="t('Mobile.Message.loadFailed')"
+        @item-tap="onPickerItemTap"
+        @retry="loadMembers"
+      />
+    </view>
   </view>
+  <im-notice-bar />
+  <meeting-invite-banner />
+  <!-- #ifdef APP-HARMONY -->
+  <meeting-active-banner />
+  <!-- #endif -->
 </template>
 
 <script setup lang="uts">
+  import PersonPicker from "@/components/person-picker/person-picker.uvue";
+  import { PersonPickerItem } from "@/components/person-picker/person-picker-model.uts";
   import { computed, ref } from "vue";
   import { onLoad } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiUserInfo } from "@/servers/account";
   import { apiImConvMembersAll, getImDeviceId, imDevicePlatform } from "@/servers/im";
   import { apiImMeetingCreateRoom } from "@/servers/imMeeting";
-  import { defaultAvatarInitial, defaultAvatarTone } from "@/utils/im/defaultAvatar.uts";
   import { apiImSendMeetingInvite, apiImSendMeetingInviteSignal } from "@/servers/imCall";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { imGroupRoleTag } from "@/utils/im/identityTag.uts";
   import { generateUUID } from "@/utils/common";
-  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { objectI18nParams } from "@/utils/i18nParams";
   import { makeMeetingNo } from "@/utils/meeting/meetingLink";
@@ -58,11 +63,9 @@
   class GroupCallMember {
     userId: string = "";
     name: string = "";
-    /** 接口原始地址：异步解析/跳转带参都用它，展示地址 avatar 可能是 blob:/data: */
     avatarRaw: string = "";
-    avatar: string = "";
-    /** 图片加载失败（或解析失败）后标死字母兜底，避免反复重试空白图 */
-    avatarFailed: boolean = false;
+    /** 群角色：3=群主、2=管理员、1=普通成员 */
+    role: number = 1;
   }
 
   const GROUP_CALL_INVITE_LIMIT = 19;
@@ -113,65 +116,6 @@
     return "";
   }
 
-  // ===== 头像（与群成员页/转发页同一套全端处理）=====
-
-  /** 展示尺寸 rpx：行内头像 40px，88rpx 在 2x/3x 下略大于盒高，够清晰且省流量 */
-  const AVATAR_SIZE_RPX = 88;
-
-  /** App-Android 不追踪 ref 数组内实例属性的原地变更：@error 置 avatarFailed /
-   *  异步解析回填 avatar 后 v-for 行可能不重渲，去抖合并一次整表重建强制重渲
-   *  （im-msg-read-status scheduleRowsRefresh 同款；key 稳定，iOS/H5 无副作用）。 */
-  let rowsRefreshTimer = 0;
-
-  function copyMembers(live: GroupCallMember[]): GroupCallMember[] {
-    const copy: GroupCallMember[] = [];
-    for (let i = 0; i < live.length; i++) copy.push(live[i]);
-    return copy;
-  }
-
-  function scheduleRowsRefresh(): void {
-    if (rowsRefreshTimer != 0) return;
-    rowsRefreshTimer = setTimeout((): void => {
-      rowsRefreshTimer = 0;
-      members.value = copyMembers(members.value);
-    }, 50);
-  }
-
-  /** 默认头像取字/取色：与 PC/全 App 同一规则（首字 + 8 色确定性哈希）。 */
-  function avatarLetter(name: string): string {
-    return defaultAvatarInitial(name);
-  }
-
-  function avatarTone(name: string): string {
-    return "background-color: " + defaultAvatarTone(name) + ";";
-  }
-
-  /** 图片加载失败 → 字母兜底（并强制重渲，Android 上不重渲会停在空白图）。 */
-  function handleAvatarError(m: GroupCallMember): void {
-    m.avatarFailed = true;
-    scheduleRowsRefresh();
-  }
-
-  /** 批量解析头像展示地址：/api/f/ 受保护地址在 H5（ORB 拦截）与鸿蒙（ArkUI 直连
-   *  无 Cookie 必失败）上首帧返回空串，须换 Bearer temp 文件；Android/iOS 的 svg
-   *  与普通位图直连可用，这里只对受保护地址实际换链。已解析的行跳过（avatar 非空
-   *  且 ≠ 原址）；空串（藏图）与等于原址的行都要解析。 */
-  function resolveMemberAvatars(): void {
-    const live = members.value;
-    for (let i = 0; i < live.length; i++) {
-      const row = live[i];
-      const raw = row.avatarRaw;
-      if (raw.length == 0 || (row.avatar.length > 0 && row.avatar != raw)) continue;
-      resolveImAvatarDisplay(raw, AVATAR_SIZE_RPX).then((resolved: string) => {
-        if (resolved != raw && resolved != row.avatar) {
-          row.avatar = resolved;
-          row.avatarFailed = false; // 首帧失败可能已标死字母兜底，解析成功救回
-          scheduleRowsRefresh();
-        }
-      });
-    }
-  }
-
   async function loadMembers(): Promise<void> {
     if (loading.value || convId.value.length == 0) return;
     loading.value = true;
@@ -192,12 +136,10 @@
         if (m.name.length == 0) m.name = readString(row, "name");
         if (m.name.length == 0) m.name = "用户" + uid;
         m.avatarRaw = readString(row, "avatar");
-        m.avatar = imAvatarDisplayUrl(m.avatarRaw, AVATAR_SIZE_RPX);
+        m.role = readNumber(row, "role", 1);
         out.push(m);
       }
       members.value = out;
-      // ★必须在赋值之后解析（行取自 ref 数组＝响应式代理实例，异步写回才触发刷新）
-      resolveMemberAvatars();
       // 默认不勾选任何成员：只发群里的通话卡片，需要谁响铃由用户自己点选。
       selectedIds.value = [];
     } catch (_e) {
@@ -207,15 +149,48 @@
     }
   }
 
-  function isSelected(m: GroupCallMember): boolean { return selectedIds.value.indexOf(m.userId) >= 0; }
-  function toggle(m: GroupCallMember): void {
-    const at = selectedIds.value.indexOf(m.userId);
-    if (at >= 0) { selectedIds.value.splice(at, 1); return; }
+  function toPickerItem(m: GroupCallMember, picked: boolean): PersonPickerItem {
+    const item = new PersonPickerItem();
+    item.userId = m.userId;
+    item.name = m.name;
+    item.avatarRaw = m.avatarRaw;
+    item.picked = picked;
+    item.tag = imGroupRoleTag(m.role);
+    return item;
+  }
+
+  const pickerCandidates = computed((): PersonPickerItem[] => {
+    const out: PersonPickerItem[] = [];
+    for (let i = 0; i < members.value.length; i++) {
+      const m = members.value[i];
+      out.push(toPickerItem(m, selectedIds.value.indexOf(m.userId) >= 0));
+    }
+    return out;
+  });
+
+  const pickerSelected = computed((): PersonPickerItem[] => {
+    const out: PersonPickerItem[] = [];
+    for (let i = 0; i < members.value.length; i++) {
+      const m = members.value[i];
+      if (selectedIds.value.indexOf(m.userId) >= 0) {
+        out.push(toPickerItem(m, true));
+      }
+    }
+    return out;
+  });
+
+  /** 公共组件只负责展示与点击回调；人数上限等选择规则仍由本页维护。 */
+  function onPickerItemTap(item: PersonPickerItem): void {
+    const at = selectedIds.value.indexOf(item.userId);
+    if (at >= 0) {
+      selectedIds.value.splice(at, 1);
+      return;
+    }
     if (selectedIds.value.length >= GROUP_CALL_INVITE_LIMIT) {
       uni.showToast({ title: t("Mobile.Voip.groupCallInviteLimit", inviteLimitParams), icon: "none" });
       return;
     }
-    selectedIds.value.push(m.userId);
+    selectedIds.value.push(item.userId);
   }
   function selectAll(): void {
     const ids: string[] = [];
@@ -353,32 +328,17 @@
 </script>
 
 <style lang="scss" scoped>
-  .gc-page { flex: 1; background-color: $nuwax-page-bg; }
+  .gc-page { flex: 1; height: 100%; background-color: $nuwax-page-bg; display: flex; flex-direction: column; }
   .gc-head { height: 48px; padding: 0 8px; background-color: #ffffff; display: flex; flex-direction: row; align-items: center; }
   .gc-head__btn { width: 54px; height: 44px; align-items: center; justify-content: center; }
   .gc-head__btn--text { align-items: flex-end; }
   .gc-head__btn--active { opacity: 0.55; }
   .gc-head__title { flex: 1; text-align: center; font-size: 17px; font-weight: 600; color: #141416; }
   .gc-head__ok { color: $nuwax-selection-color; font-size: 15px; font-weight: 600; }
-  .gc-tip { margin: 12px 16px 0; padding: 12px; border-radius: 10px; background-color: #efedff; }
-  .gc-tip__text { color: #59566c; font-size: 13px; line-height: 19px; }
   .gc-toolbar { height: 48px; padding: 0 18px; display: flex; flex-direction: row; align-items: center; }
   .gc-count { color: #777481; font-size: 13px; }
   .gc-space { flex: 1; }
   .gc-link { margin-left: 18px; padding: 2px 0; color: $nuwax-selection-color; font-size: 13px; }
   .gc-link--active { opacity: 0.5; }
-  .gc-list { flex: 1; background-color: #ffffff; }
-  .gc-row { height: 62px; padding: 0 18px; display: flex; flex-direction: row; align-items: center; border-bottom: 1px solid #f0eff3; }
-  .gc-check { width: 20px; height: 20px; margin-right: 12px; border-radius: 10px; border: 1px solid #c7c5cf; align-items: center; justify-content: center; }
-  .gc-check--on { border-color: $nuwax-selection-color; background-color: $nuwax-selection-color; }
-  .gc-avatar { width: 40px; height: 40px; border-radius: 20px; margin-right: 12px; }
-  .gc-avatar--clip { overflow: hidden; }
-  .gc-avatar__img { width: 100%; height: 100%; }
-  /* 底色由 avatarTone 内联给（与 PC 8 色板一致） */
-  .gc-avatar--text { align-items: center; justify-content: center; }
-  .gc-avatar__text { color: #ffffff; font-size: 16px; }
-  .gc-name { flex: 1; color: #1f1f22; font-size: 15px; }
-  .gc-state { padding: 48px 20px; align-items: center; }
-  .gc-state__text { color: #8a8792; font-size: 14px; }
-  .gc-tail { height: 24px; }
+  .gc-picker { flex: 1; height: 0; min-height: 0; display: flex; flex-direction: column; background-color: #ffffff; }
 </style>

@@ -1,7 +1,136 @@
 import { spawnSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { homedir } from 'node:os';
+
+const GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+export function normalizeBranchName(rawRef) {
+  const trimmed = String(rawRef ?? '').trim();
+  if (!trimmed || trimmed === 'HEAD') return '';
+  return trimmed.replace(/^refs\/(?:heads|tags)\//, '');
+}
+
+export function formatBuildTime(date = new Date()) {
+  const pad = (value) => String(value).padStart(2, '0');
+  const year = date.getFullYear();
+  const month = pad(date.getMonth() + 1);
+  const day = pad(date.getDate());
+  const hour = pad(date.getHours());
+  const minute = pad(date.getMinutes());
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? '+' : '-';
+  const absOffset = Math.abs(offsetMinutes);
+  const offsetHour = pad(Math.floor(absOffset / 60));
+  const offsetMinute = pad(absOffset % 60);
+  return `${year}-${month}-${day} ${hour}:${minute} ${sign}${offsetHour}:${offsetMinute}`;
+}
+
+function defaultRunGit(source, args) {
+  try {
+    const result = spawnSync('git', args, {
+      cwd: source,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    });
+    if (result.error || result.status !== 0) return '';
+    return String(result.stdout ?? '').replace(/[\r\n]+$/, '');
+  } catch (_e) {
+    return '';
+  }
+}
+
+export function collectBuildInfo(source, env = process.env, options = {}) {
+  const runGit = typeof options.runGit === 'function'
+    ? options.runGit
+    : (args) => defaultRunGit(source, args);
+
+  const gitCommitRaw = String(runGit(['rev-parse', 'HEAD']) ?? '').trim();
+  const envCommitRaw = String(env.GITHUB_SHA ?? '').trim();
+  const commit = GIT_SHA_RE.test(gitCommitRaw)
+    ? gitCommitRaw
+    : (GIT_SHA_RE.test(envCommitRaw) ? envCommitRaw : '');
+
+  const envBranch = normalizeBranchName(env.GITHUB_REF_NAME || env.GITHUB_REF);
+  const branch = envBranch || normalizeBranchName(runGit(['symbolic-ref', '--short', 'HEAD']));
+
+  const isCi = Boolean(
+    String(env.GITHUB_RUN_NUMBER ?? '').trim() || String(env.MOBILE_BUILD ?? '').trim(),
+  );
+  const porcelain = String(runGit(['status', '--porcelain', '--untracked-files=no']) ?? '');
+  let dirty = false;
+  for (const rawLine of porcelain.split(/\r?\n/)) {
+    if (!rawLine) continue;
+    const entry = rawLine.length >= 4 ? rawLine.slice(3).trim() : rawLine.trim();
+    if (!entry) continue;
+    const unquoted = entry.replace(/^"(.*)"$/, '$1');
+    if (isCi && unquoted === 'manifest.json') continue;
+    dirty = true;
+    break;
+  }
+
+  return {
+    commit,
+    branch,
+    dirty,
+    buildTime: formatBuildTime(options.now ?? new Date()),
+    ciRun: String(env.GITHUB_RUN_NUMBER ?? '').trim(),
+    kind: String(env.MOBILE_KIND ?? env.UNI_APP_PACK_TYPE ?? '').trim(),
+  };
+}
+
+export function renderBuildInfoModule(info) {
+  return [
+    '/**',
+    ' * 构建元信息：编译期由 vite.config.mjs 注入。',
+    ' */',
+    `export const BUILD_GIT_COMMIT: string = ${JSON.stringify(String(info.commit ?? ''))};`,
+    `export const BUILD_GIT_BRANCH: string = ${JSON.stringify(String(info.branch ?? ''))};`,
+    `export const BUILD_GIT_DIRTY: boolean = ${Boolean(info.dirty)};`,
+    `export const BUILD_TIME: string = ${JSON.stringify(String(info.buildTime ?? ''))};`,
+    `export const BUILD_CI_RUN: string = ${JSON.stringify(String(info.ciRun ?? ''))};`,
+    `export const BUILD_KIND: string = ${JSON.stringify(String(info.kind ?? ''))};`,
+    '',
+  ].join('\n');
+}
+
+function normalizeModulePath(filePath) {
+  return String(filePath ?? '').replace(/\\/g, '/');
+}
+
+export function createBuildInfoPlugin(source, env = process.env, options = {}) {
+  const target = resolve(source, 'constants/buildInfo.uts');
+  const targetPaths = new Set([normalizeModulePath(target)]);
+  try {
+    targetPaths.add(normalizeModulePath(realpathSync(target)));
+  } catch (_e) {
+    // 临时测试目录可能不存在 constants/buildInfo.uts。
+  }
+  const rendered = renderBuildInfoModule(collectBuildInfo(source, env, options));
+
+  return {
+    name: 'nuwax-build-info',
+    enforce: 'pre',
+    transform(_code, id) {
+      if (!id || id.startsWith('\0')) return null;
+      const cleanId = normalizeModulePath(id.split('?')[0]);
+      if (!cleanId.endsWith('/constants/buildInfo.uts')) return null;
+      if (targetPaths.has(cleanId)) {
+        return { code: rendered, map: null };
+      }
+      try {
+        if (targetPaths.has(normalizeModulePath(realpathSync(cleanId)))) {
+          return { code: rendered, map: null };
+        }
+      } catch (_e) {
+        return null;
+      }
+      return null;
+    },
+  };
+}
 
 export function harmonyVoipSource(source) {
   return {
@@ -95,6 +224,7 @@ export default function config() {
   const uni = require('@dcloudio/vite-plugin-uni').default;
   return {
     plugins: [
+      createBuildInfoPlugin(source),
       uni(),
       harmony && harmonyVoipSource(source),
     ],

@@ -16,7 +16,7 @@
     <view class="chat-item__avatar-clip">
       <!-- 快速命中直接显示真图，慢加载或已知失效时使用同一套默认头像。 -->
       <im-buffered-avatar
-        v-if="row.avatarUrl.length > 0"
+        v-if="row.avatarUrl.length > 0 && retainImage()"
         :owner-key="row.convId"
         :source-key="row.avatarUrl"
         :src="row.avatarDisplay"
@@ -66,6 +66,16 @@
       <text class="chat-item__time">{{ formatConvTime(row.lastMsgAt) }}</text>
     </view>
     <view class="chat-item__sub-row">
+      <!-- 末条消息表情回应 chip（对齐 PC ConvList：去重、最多 3 个、超出 +N；行内前置同摘要行，
+           不加第二行、不影响会话排序/时间） -->
+      <view v-if="reactionEmojiList.length > 0" class="chat-item__reactions">
+        <view v-for="(emoji, emojiIdx) in reactionEmojiList" :key="emojiIdx" class="chat-item__reaction-chip">
+          <text class="chat-item__reaction-emoji">{{ emoji }}</text>
+        </view>
+        <view v-if="reactionMoreText.length > 0" class="chat-item__reaction-chip">
+          <text class="chat-item__reaction-more">{{ reactionMoreText }}</text>
+        </view>
+      </view>
       <!-- 草稿优先于末条消息摘要（微信式）；[草稿]前缀独立红字节点（text 无法局部染色） -->
       <text v-if="convDraft(row).length > 0" class="chat-item__draft">{{
         t("Mobile.Message.draftPrefix")
@@ -87,11 +97,13 @@
 
 <script setup lang="uts">
   import { computed } from "vue";
+  import { showFirstListAvatar } from "@/utils/im/listAvatar";
   import ImBufferedAvatar from "@/components/im-buffered-avatar/im-buffered-avatar.uvue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import iconMute from "@/static/icons/mute.png";
   import avatarDefaultGroup from "@/static/images/avatar-default-group.png";
   import { ImConvRow } from "./im-row-models.uts";
+  import { CONV_REACTION_EMOJIS_MAX } from "@/utils/im/convReaction.uts";
   import {
     avatarBoxStyle as avatarBoxStyleOf,
     avatarGradient as avatarGradientOf,
@@ -101,7 +113,7 @@
     displayConvName as displayConvNameOf,
     formatConvTime as formatConvTimeOf,
     formatUnread as formatUnreadOf,
-    imConversationTagLabel,
+    imIdentityTagLabel as imIdentityTagLabelOf,
     imIdentityTagTone as imIdentityTagToneOf,
   } from "./im-row-helpers.uts";
 
@@ -122,18 +134,24 @@
     conv: ImConvRow;
     /** 仅在列表可见时建立新的头像加载。 */
     avatarActive: boolean;
+    // #ifdef APP-IOS
+    retainAvatar: boolean;
+    // #endif
   }>();
+
+  // iOS 原生列表负责文字行的滚动。只给窗口内的行保留图片节点。
+  function retainImage(): boolean {
+    // #ifdef APP-IOS
+    return props.retainAvatar;
+    // #endif
+    // #ifndef APP-IOS
+    return true;
+    // #endif
+  }
 
   const row = computed<ImConvRow>(() => props.conv as ImConvRow);
   // 首张磁盘头像由原生图片节点直接绘制，避免再等 @load 回调切换透明度。
-  const showFirstImage = computed((): boolean => {
-    // #ifdef APP-ANDROID || APP-IOS
-    return row.value.avatarDisplay.startsWith(`${uni.env.USER_DATA_PATH}/nuwax-media/`);
-    // #endif
-    // #ifndef APP-ANDROID || APP-IOS
-    return false;
-    // #endif
-  });
+  const showFirstImage = computed((): boolean => showFirstListAvatar(row.value.avatarDisplay));
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
   // ★uvue 模板不能直接调用导入函数（invoke 解析失败）——本地 const 包装（Stage 1 同款）
@@ -145,8 +163,25 @@
   const displayConvName = (conv: ImConvRow): string => displayConvNameOf(conv);
   const formatConvTime = (ts: number): string => formatConvTimeOf(ts);
   const formatUnread = (count: number): string => formatUnreadOf(count);
-  const identityTagText = computed((): string => imConversationTagLabel(row.value.tag));
+  const identityTagText = computed((): string => imIdentityTagLabelOf(row.value.tag));
   const identityTagTone = computed((): string => imIdentityTagToneOf(row.value.tag));
+  // 末条消息回应 chip：最多 3 个去重表情，超出折叠成 +N（与 PC CONV_REACTION_EMOJIS_MAX 一致）
+  const reactionEmojiList = computed((): string[] => {
+    const all = row.value.lastMsgReactionEmojis;
+    const out: string[] = [];
+    const max = all.length < CONV_REACTION_EMOJIS_MAX ? all.length : CONV_REACTION_EMOJIS_MAX;
+    for (let i = 0; i < max; i++) {
+      out.push(all[i]);
+    }
+    return out;
+  });
+  const reactionMoreText = computed((): string => {
+    const total = row.value.lastMsgReactionEmojis.length;
+    if (total <= CONV_REACTION_EMOJIS_MAX) {
+      return "";
+    }
+    return `+${total - CONV_REACTION_EMOJIS_MAX}`;
+  });
 
   function handleAvatarLoaded(): void { emit("avatar-loaded"); }
   function handleAvatarError(): void { emit("avatar-error"); }
@@ -340,6 +375,40 @@
     flex-direction: row;
     /* 图标在容器中垂直居中 */
     align-items: center;
+  }
+
+  /* 末条消息表情回应 chip 组：同摘要一行内前置（PC 同款），固定宽不参与摘要截断 */
+  .chat-item__reactions {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    margin-right: 4px;
+  }
+
+  .chat-item__reaction-chip {
+    height: 18px;
+    min-width: 18px;
+    padding: 0 3px;
+    margin-right: 2px;
+    border-radius: 4px;
+    background-color: rgba(0, 0, 0, 0.05);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+  }
+
+  .chat-item__reaction-emoji {
+    font-size: 12px;
+    line-height: 18px;
+  }
+
+  .chat-item__reaction-more {
+    font-size: 10px;
+    line-height: 18px;
+    color: #8f959e;
   }
 
   .chat-item__sub {

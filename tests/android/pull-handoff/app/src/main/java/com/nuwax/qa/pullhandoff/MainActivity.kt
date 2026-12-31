@@ -2,7 +2,9 @@ package com.nuwax.qa.pullhandoff
 
 import android.app.Activity
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -19,6 +21,48 @@ class MainActivity : Activity() {
         override fun onSettled(triggered: Boolean) {}
     }
     private fun attach(key: String, view: View): Boolean = PullActionRegistry.attach(key, view, 100, 200, "#ffffff", true, callback)
+
+    private fun checkImmediateHit() {
+        val parent = FrameLayout(this).apply { setPadding(8, 12, 16, 20) }
+        // SmartRefreshLayout 在 onAttachedToWindow 中识别滚动内容。
+        addContentView(parent, ViewGroup.LayoutParams(-1, -1))
+        check(parent.isAttachedToWindow)
+        var downs = 0
+        val list = ScrollView(this).apply {
+            addView(View(this@MainActivity).apply {
+                minimumHeight = 1400
+                setOnTouchListener { _, ev ->
+                    if (ev.actionMasked == MotionEvent.ACTION_DOWN) downs++
+                    true
+                }
+            })
+        }
+        parent.addView(list, FrameLayout.LayoutParams(-1, -1))
+        fun layout(height: Int) {
+            parent.measure(
+                View.MeasureSpec.makeMeasureSpec(504, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+            )
+            parent.layout(0, 0, 504, height)
+        }
+        layout(752)
+        check(list.getChildAt(0).height >= 720)
+        val key = "visible-viewport"
+        check(PullActionRegistry.attach(key, list, 100, 200, "#ffffff", true, callback, fillParent = true))
+        val wrapper = list.parent as View
+        // 不推进下一轮父布局。必须从真实父容器命中子行，不能直接给列表派事件。
+        val now = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val ev = MotionEvent.obtain(now, now, action, 120f, 96f, 0)
+            try { parent.dispatchTouchEvent(ev) } finally { ev.recycle() }
+        }
+        check(downs == 1) { "row missed before next layout: ${wrapper.width}x${wrapper.height}" }
+        check(wrapper.left == 8 && wrapper.top == 12 && wrapper.width == 480 && wrapper.height == 720)
+        layout(992)
+        check(wrapper.height == 960 && list.height == 960)
+        PullActionRegistry.detach(key)
+        (parent.parent as ViewGroup).removeView(parent)
+    }
 
     private fun checkViewportResize() {
         val parent = FrameLayout(this)
@@ -54,7 +98,12 @@ class MainActivity : Activity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.decorView.post { runChecks() }
+    }
+
+    private fun runChecks() {
         try {
+            checkImmediateHit()
             checkViewportResize()
             val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             val header = TextView(this).apply { textSize = 24f; text = "消息：Android 列表交接验证" }
@@ -85,7 +134,7 @@ class MainActivity : Activity() {
             failingParent.failNext = true
             check(!attach("partner-conv-stage-pull-C", failedList)) { "injected failure not reported" }
             check(failedList.parent === failingParent && failingParent.indexOfChild(failedList) == 0) { "failed attach lost list" }
-            Log.i("PullHandoffQA", "PASS viewport resize; old detach preserves new wrapper; failed attach restores original parent")
+            Log.i("PullHandoffQA", "PASS immediate hit; viewport resize; old detach preserves new wrapper; failed attach restores original parent")
             header.text = "验证通过：旧实例卸载后新列表仍可见"
         } catch (error: Throwable) {
             Log.e("PullHandoffQA", "FAIL", error)

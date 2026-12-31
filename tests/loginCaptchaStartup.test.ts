@@ -17,9 +17,9 @@ function script(page: string, expose: string) {
 }
 const autofillScript = transformSync(readFileSync('subpackages/pages/login/login-autofill.uts', 'utf8')
   .replace(/^import .+;$/gm, '').replace('export function', 'function') + '\nuseLoginAutofill;', { loader: 'ts' }).code;
-const content = script(readFileSync('subpackages/pages/login/login-content.uvue', 'utf8'), 'loginFormRevision,loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,cancelDomainValidation,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
+const content = script(readFileSync('subpackages/pages/login/login-content.uvue', 'utf8'), 'loginActiveField,handleLoginFocus,loginFormRevision,loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,cancelDomainValidation,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
 const form = script(readFileSync('subpackages/pages/login/components/login-form/login-form.uvue', 'utf8'),
-  'handlePhoneInput,emailNumber,handleInputFocus,handleLoginWindowResize,editionSwitchText,handleLoginEditionSwitch,showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
+  'handlePhoneInput,emailNumber,handleInputFocus,handleInputBlur,handleAccountConfirm,passwordInput,codeInput,inputDisabled,focusPassword,handleLoginWindowResize,editionSwitchText,handleLoginEditionSwitch,showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
 const enabled = { openCaptcha: 1, captchaPrefix: 'a+b', captchaSceneId: 'scene', authType: 1 };
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -86,7 +86,11 @@ function mount(autofill = (_id: string) => true) {
       get configLoading() { return page.configLoading.value; },
       get configFailed() { return page.configFailed.value; },
     }),
-    defineEmits: () => (name: string, ...args: unknown[]) => { emitted.push([name, ...args]); if (name === 'retry-config') page.fetchTenantConfig(); },
+    defineEmits: () => (name: string, ...args: unknown[]) => {
+      emitted.push([name, ...args]);
+      if (name === 'retry-config') page.fetchTenantConfig();
+      if (name === 'input-focus') page.handleLoginFocus(args[0]);
+    },
   });
   child.handleLoginTypeChange('phone', 1);
   child.agreeTerms.value = true;
@@ -244,6 +248,25 @@ function nativeFields(platform: 'ios' | 'android') {
 }
 
 describe('从手机验证码切换到账号密码', () => {
+  it.each(['点密码框', '键盘下一项'])('%s直接聚焦密码，账号迟到的失焦不会打断输入', action => {
+    const f = mount();
+    f.child.toggleLoginType();
+    f.child.account.value = 'fixture';
+    f.child.handleInputFocus('account');
+    const focus = vi.fn(() => f.child.handleInputFocus('password'));
+    f.child.passwordInput.value = { focus };
+    if (action === '点密码框') f.child.focusPassword();
+    else f.child.handleAccountConfirm();
+    f.child.handleInputBlur('account');
+    expect(focus).toHaveBeenCalledOnce();
+    expect(f.page.loginActiveField.value).toBe('password');
+    expect(f.child.account.value).toBe('fixture');
+    expect(f.apiLogin).not.toHaveBeenCalled();
+    f.child.handleInputBlur('password');
+    expect(f.page.loginActiveField.value).toBe('');
+    f.unmount();
+  });
+
   it('新建的账号和密码框在首次聚焦前完成配对，回前台保留首填并等待用户提交', async () => {
     const native = nativeFields('ios');
     const f = mount(native.configure);
@@ -420,18 +443,44 @@ describe('新版验证码登录', () => {
     f.apiTenantConfig.mockResolvedValue(ok({ ...enabled, openCaptcha: 0 }));
     f.start();
     await settle();
+    const focus = vi.fn();
+    f.child.codeInput.value = { focus };
+    f.child.handleInputFocus('phone');
     f.apiSendCode.mockResolvedValueOnce({ code: '500', message: 'failed' });
     f.child.submitCurrentLogin();
+    expect(f.child.inputDisabled.value).toBe(false);
+    expect(f.child.loginButtonDisabled.value).toBe(true);
     await settle();
     expect(f.child.codeSent.value).toBe(false);
+    expect(focus).not.toHaveBeenCalled();
     f.apiSendCode.mockResolvedValueOnce(ok({}));
     f.child.submitCurrentLogin();
     await settle();
     expect(f.child.codeSent.value).toBe(true);
+    expect(focus).toHaveBeenCalledOnce();
     f.child.verifyCode.value = '123456';
     f.child.submitCurrentLogin();
     expect(f.emitted).toContainEqual(['code-login', '13000000000', '123456']);
     f.unmount();
+  });
+
+  it.each(['改号', '退出页面', '切后台'])('发码期间%s，成功回包不再抢焦点', async reason => {
+    const f = mount();
+    f.apiTenantConfig.mockResolvedValue(ok({ ...enabled, openCaptcha: 0 }));
+    f.start();
+    await settle();
+    const focus = vi.fn();
+    f.child.codeInput.value = { focus };
+    f.apiSendCode.mockResolvedValueOnce(ok({}));
+    f.child.submitCurrentLogin();
+    expect(f.apiSendCode).toHaveBeenCalledOnce();
+    if (reason === '改号') f.child.phoneNumber.value = '13000000001';
+    if (reason === '退出页面') f.unmount();
+    if (reason === '切后台') f.isAppInBackground.mockReturnValue(true);
+    await settle();
+    expect(focus).not.toHaveBeenCalled();
+    if (reason !== '切后台') expect(f.child.codeSent.value).toBe(false);
+    if (reason !== '退出页面') f.unmount();
   });
 
   it('重发需要协议，切换登录方式或修改号码会清空验证码步骤', async () => {
@@ -493,9 +542,15 @@ describe('新版验证码登录', () => {
     expect(f.apiSendCode).not.toHaveBeenCalled();
 
     form.handleImageCaptchaChange('second', 'Xy34');
+    const focus = vi.fn(() => form.handleInputFocus('code'));
+    form.codeInput.value = { focus };
+    form.handleInputFocus('image');
     f.apiSendCode.mockResolvedValueOnce(ok({}));
     form.submitCurrentLogin();
     await settle();
+    expect(focus).toHaveBeenCalledOnce();
+    form.handleInputBlur('image');
+    expect(f.page.loginActiveField.value).toBe('code');
     form.changeVerificationTarget();
     expect(form.loginButtonReady.value).toBe(true);
     form.submitCurrentLogin();

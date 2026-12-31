@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 发布鸿蒙会议原生音频库到 Nuwax S3（维护者）。
-# 源: out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so（或 NUWAX_HARMONY_RTC_LIBRARY）
+# 源: 仓库中的 native-libs/harmony/arm64-v8a/libnuwax_harmony_rtc.so
 # 目标: s3://nuwax-packages/mobile-harmony-rtc/versions/<版本>/
 #
 # 用法:
@@ -11,7 +11,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${NUWAX_HARMONY_RTC_VERSION:-}"
-LIB_PATH="${NUWAX_HARMONY_RTC_LIBRARY:-$ROOT_DIR/out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so}"
+LIB_PATH="${NUWAX_HARMONY_RTC_LIBRARY:-$ROOT_DIR/native-libs/harmony/arm64-v8a/libnuwax_harmony_rtc.so}"
 NO_PROMOTE=0
 DRY_RUN="${NUWAX_S3_DRY_RUN:-0}"
 LIB_NAME="libnuwax_harmony_rtc.so"
@@ -21,7 +21,7 @@ usage() {
 Usage: bash scripts/publish-harmony-rtc-s3.sh --version VER [options]
 
   --version VER   发布版本（必填，如 1.0.0）
-  --library PATH  指定 .so 路径（默认 out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so）
+  --library PATH  指定与仓库锁一致的 .so 路径
   --no-promote    只上传版本目录，不更新 latest.json
   --dry-run       只打印将要上传的内容
   -h, --help
@@ -60,6 +60,17 @@ done
   echo "先运行 pnpm meeting:harmony:audio:build，或用 --library 指定" >&2
   exit 1
 }
+node --input-type=module - "$ROOT_DIR" "$LIB_PATH" "$VERSION" <<'JS'
+import { readFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+const [root, library, version] = process.argv.slice(2);
+const { checkRepositoryRtc } = await import(pathToFileURL(`${root}/scripts/meeting-native/harmony-audio/sync-library.mjs`).href);
+const { verifyRtcLibrary } = await import(pathToFileURL(`${root}/scripts/meeting-native/harmony-audio/rtc-integrity.mjs`).href);
+const lock = await checkRepositoryRtc(root);
+if (version !== lock.version) throw new Error('[meeting] 发布版本与仓库 RTC 锁不一致，请先同步。');
+await verifyRtcLibrary(root, library);
+if ((await readFile(library)).length !== lock.bytes) throw new Error('[meeting] 发布库字节数与锁不一致。');
+JS
 command -v aws >/dev/null 2>&1 || { echo "错误：需要 AWS CLI" >&2; exit 1; }
 
 ENDPOINT="${NUWAX_S3_ENDPOINT:-https://s3.nuwax.com:9443}"
@@ -132,6 +143,13 @@ if [[ "$DRY_RUN" == 1 ]]; then
   exit 0
 fi
 
+# 版本目录不可覆盖；查询失败也中止，避免将不可访问误判为不存在。
+existing="$(aws s3api list-objects-v2 "${AWS_ARGS[@]}" --bucket "$BUCKET" \
+  --prefix "$PREFIX/versions/$VERSION/" --max-keys 1 --query KeyCount --output text)" || {
+  echo "错误：无法检查 RTC 版本目录，未上传。" >&2; exit 1;
+}
+[[ "$existing" == 0 ]] || { echo "错误：RTC 版本 $VERSION 已存在，禁止覆盖。" >&2; exit 1; }
+
 echo "→ 上传 ${GZ_NAME}（$((BYTES_GZ/1024/1024)) MiB，原始 $((BYTES_SO/1024/1024)) MiB）"
 aws s3 cp "$GZ_PATH" "$VER_BASE/$GZ_NAME" "${AWS_ARGS[@]}" \
   --cache-control "public, max-age=60, must-revalidate" \
@@ -180,4 +198,4 @@ echo "  latest:    $ENDPOINT/$BUCKET/$PREFIX/latest.json"
 echo "  bootstrap: $ENDPOINT/$BUCKET/$PREFIX/fetch-harmony-rtc-s3.sh"
 echo "同事拉取:"
 echo "  pnpm meeting:harmony:audio:fetch   # 或 make meeting-rtc-fetch"
-echo "别忘了把 harmony-rtc.lock.json 的 version / sha256 同步为本版本（${SHA_SO}）并提交。"
+echo "请提交仓库 RTC 库和锁文件；${SHA_SO}。"

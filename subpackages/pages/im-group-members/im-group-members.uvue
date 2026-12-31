@@ -70,21 +70,7 @@
             @touchend="handleRowTouchEnd($event)"
             @touchcancel="handleRowTouchCancel"
           >
-            <view
-              v-if="m.avatar.length > 0 && m.avatarFailed != true"
-              class="gm-ava gm-ava--clip"
-              :style="gmAvaStyle"
-            >
-              <image
-                class="gm-ava__img"
-                :src="m.avatar"
-                mode="aspectFill"
-                @error="handleAvatarError(m)"
-              />
-            </view>
-            <view v-else class="gm-ava" :style="gmAvaFallbackStyle(m.token)">
-              <text class="gm-ava-letter">{{ avatarLetter(m.token) }}</text>
-            </view>
+            <im-cached-avatar :owner-key="m.userId" :source="m.avatarRaw" :name="m.token" :size="36" />
             <view class="gm-col">
               <view class="gm-name-row">
                 <text class="gm-name text-ellipsis">{{ m.token }}</text>
@@ -199,20 +185,24 @@
     <!-- 智能体「改为监听」二次确认（DEV-271：监听是花钱开关，每一条消息一次真实调用） -->
     <confirm-modal ref="agentModeConfirmRef" @confirm="handleAgentModeConfirm" />
 
-    <!-- 添加成员：复用添加伙伴弹窗（群模式：隐藏附言/发消息，走 convAddMembers） -->
-    <add-buddy-sheet ref="addBuddySheetRef" @added="handleMemberAdded" />
+    <!-- 添加成员：与群信息页共用统一添加成员弹窗（person-picker 选人 + 智能体衔接模式） -->
+    <group-add-sheet ref="groupAddSheetRef" @added="handleMemberAdded" />
   </view>
+  <im-notice-bar />
+  <meeting-invite-banner />
+  <!-- #ifdef APP-HARMONY -->
+  <meeting-active-banner />
+  <!-- #endif -->
 </template>
 
 <script setup lang="uts">
-  import { defaultAvatarInitial, defaultAvatarToneFill } from "@/utils/im/defaultAvatar.uts";
+  import ImCachedAvatar from "@/components/im-cached-avatar/im-cached-avatar.uvue";
   import { switchMainTab } from "@/utils/mainTabNavigation";
 
   import { computed, getCurrentInstance, ref, watch, type ComponentPublicInstance } from "vue";
   import { useImListWindow } from "@/hooks/useImListWindow";
   import { onHide, onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import {
     apiImAddContact,
     apiImContacts,
@@ -226,7 +216,7 @@
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import ConfirmModal from "@/components/confirm-modal/confirm-modal.uvue";
-  import AddBuddySheet from "@/components/add-buddy-sheet/add-buddy-sheet.uvue";
+  import GroupAddSheet from "@/components/group-add-sheet/group-add-sheet.uvue";
   import { registerPopupClose, unregisterPopupClose } from "@/utils/popupBackRegistry";
   import { getCachedContactRemarks } from "@/utils/im/contactRemarkCache";
   import {
@@ -253,11 +243,9 @@
     name: string = "";
     nickName: string = "";
     avatarRaw: string = "";
-    avatar: string = "";
     token: string = "";
     role: number = 1;
     self: boolean = false;
-    avatarFailed: boolean = false;
     contactState: string = "";
     /** ★DEV-271 衔接模式：1=唤起 / 2=监听 / 0=非智能体（服务端未下发）。
      *  判「是不是智能体」只认它（>0），见 utils/im/imAgentMode.uts。 */
@@ -619,7 +607,8 @@
     uni.navigateTo({
       url:
         `/subpackages/pages/im-user-info/im-user-info?userId=${m.userId}` +
-        `&name=${encodeURIComponent(m.token)}&avatar=${encodeURIComponent(m.avatarRaw)}`,
+        `&name=${encodeURIComponent(m.token)}&avatar=${encodeURIComponent(m.avatarRaw)}` +
+        (m.agentMode > 0 ? "&subject=agent" : ""),
       fail: (_error) => {
         skipNextShowReload = false;
       },
@@ -658,7 +647,6 @@
     m.name = readString(record, "name");
     m.nickName = readString(record, "nickName");
     m.avatarRaw = readString(record, "avatar");
-    m.avatar = imAvatarDisplayUrl(m.avatarRaw, 72);
     m.role = readNumber(record, "role", 1);
     m.self = readBool(record, "self");
     // ★DEV-271：智能体行恒有值（1/2）、真人行键不出现 ⇒ 缺省 0 即「不是智能体」。
@@ -702,31 +690,6 @@
     }
   }
 
-  function avatarLetter(name: string): string {
-    // 与 PC 对齐：显示名首码点、原样（不转大写），空名 `?`（utils/im/defaultAvatar.uts）
-    return defaultAvatarInitial(name);
-  }
-
-  function avatarGradient(name: string): string {
-    // 与 PC 对齐：8 色确定性哈希（同一色首尾渐变 = 纯色，沿用 backgroundImage 绑定）
-    return defaultAvatarToneFill(name);
-  }
-
-  // ★头像盒尺寸（消息页 chat-item__avatar-wrap 同款）：px 化定值 36px（密度类不随屏宽
-  // 缩放，折叠屏展开不再放大），半宽圆角 18px 同步（圆角是绝对值不跟宽高，不同步会变
-  // 椭圆）。历史 iOS 小数 pt 削边（72rpx 折 37.44pt，wrap 帧被 iOS 取整到整物理像素、
-  // 子图按小数帧布局，右缘越出亚像素被 overflow:hidden 裁剪削出直边，Android 不裁正常）
-  // 曾靠「App 内联整 pt + H5 字面 rpx」双分支根治；定值整数 px 后两分支同值，保留内联
-  // 仅为少动模板。
-  const gmAvaStyle = "width: 36px; height: 36px; border-radius: 18px;";
-
-  /** 字母兜底头像内联样式：整 pt 盒 + 渐变底（与 clip 分支同尺寸口径）。 */
-  function gmAvaFallbackStyle(token: string): string {
-    return gmAvaStyle + "; background-image: " + avatarGradient(token) + ";";
-  }
-
-  // Android 实例属性回填后，合并刷新当前窗口。
-
   function copyMembers(live: GmMember[]): GmMember[] {
     const copy: GmMember[] = [];
     for (let i = 0; i < live.length; i++) {
@@ -734,42 +697,6 @@
     }
     return copy;
   }
-
-
-
-  function handleAvatarError(m: GmMember): void {
-    m.avatarFailed = true;
-    memberWindow.refreshSoon();
-  }
-
-  /** 批量解析头像展示地址（/api/f/ 受保护与远程 SVG；H5 裸连 <img> 会被 ORB 拦）。
-   * ★只解析渲染窗口内的行（visibleMembers：渐进渲染下窗口外的行滚到再解析，
-   * 500 人群不一次发起全量解析）；已解析的行跳过（avatar != raw），滚到底展开
-   * 新窗/换搜索词后再调即可。★须在 members.value 赋值后调、行取自 ref 数组派生
-   * 的窗口切片（行实例仍是响应式代理实例），异步写回才会触发渲染刷新——建行期
-   * new 出的裸实例上写回不刷新（message.uvue resolveConvRowsIcons 同款）。 */
-  function resolveRowAvatars(): void {
-    const live = visibleMembers.value;
-    for (let i = 0; i < live.length; i++) {
-      const row = live[i];
-      // ★跳过条件：空串=H5/鸿蒙未解析的受保护地址（先藏图）、等于原址=App 透传
-      //   （未解析非空）——两种都须解析；已解析（非空且≠原址）跳过。旧「avatar
-      //   != raw」单条件会把藏图空串行整个跳过（H5 潜伏 bug，鸿蒙接入藏图后同踩）
-      const raw = row.avatarRaw;
-      if (raw.length == 0 || (row.avatar.length > 0 && row.avatar != raw)) {
-        continue;
-      }
-      resolveImAvatarDisplay(raw, 72).then((resolved: string) => {
-        if (row.avatarRaw == raw && resolved.length > 0 && resolved != raw && resolved != row.avatar) {
-          row.avatar = resolved;
-          row.avatarFailed = false; // 首帧失败可能已标死字母兜底，解析成功救回
-          memberWindow.refreshSoon();
-        }
-      });
-    }
-  }
-
-  watch(visibleMembers, (): void => { resolveRowAvatars(); });
 
   // ===== 行级权限（对齐 PC lib/memberList：服务端才是权威，这里只控入口） =====
 
@@ -1145,7 +1072,6 @@
       applyContactStates(added);
       rows.sort((a: GmMember, b: GmMember): number => b.role - a.role);
       members.value = copyMembers(rows);
-      resolveRowAvatars();
       if (page.nextCursor.length == 0) {
         break;
       }
@@ -1209,7 +1135,6 @@
       // 无角色分区；稳定排序保持同级内原 user_id 序
       out.sort((a: GmMember, b: GmMember): number => b.role - a.role);
       members.value = out;
-      resolveRowAvatars();
       chainRunning.value = page.nextCursor.length > 0;
       loading.value = false;
       inited = true;
@@ -1391,8 +1316,7 @@
       if (apiResCode(res) == SUCCESS_CODE) {
         m.agentMode = mode;
         m.agentModeLabel = t(agentModeLabelKey(mode));
-        // ★App-Android 不追踪 ref 数组内实例属性的原地变更（本页 avatarFailed/avatar
-        //   同款平台缺陷）：写回后须去抖整表重建一次，否则标签停在旧模式上。
+        // ★App-Android 不追踪 ref 数组内实例属性的原地变更：写回后须去抖整表重建一次，否则标签停在旧模式上。
         memberWindow.refreshSoon();
         // @ 两入口复用的成员快照随模式写入变脏；失效即可（下次取用自会重拉）
         invalidateCachedConvMembers(convId.value);
@@ -1478,7 +1402,6 @@
     openAgentModeListenConfirm(m);
   }
 
-
   // ===== 成员操作：添加到智联录（不传 direct：走申请/对方同意链路） =====
   async function handleContactTap(m: GmMember): Promise<void> {
     if (m.contactState.length > 0 || contactAdding.value) {
@@ -1563,7 +1486,7 @@
    * ★行上的到期时刻取回包的 muteEndTime（服务端 authoritative，且是**截断到秒**的，
    *   自己算 now+sec 会和库里差最多 1 秒）；为 null ⇒ 没禁言（解禁/被跳过）。
    * ★改完必须 memberWindow.refreshSoon：App-Android 不追踪 ref 数组内实例属性的原地变更，
-   *   不整表重建赋值的话「禁言中」标签不会出现/消失（本页头像 @error 同款平台缺陷）。
+   *   不整表重建赋值的话「禁言中」标签不会出现/消失。
    */
   async function submitMemberMute(m: GmMember, durationSec: number): Promise<void> {
     if (muteChanging.value || convId.value.length == 0) {
@@ -1729,13 +1652,13 @@
     }
   }
 
-  // ===== 添加成员（复用添加伙伴弹窗的群模式） =====
-  const addBuddySheetRef = ref<any | null>(null);
+  // ===== 添加成员（群信息页同款统一添加成员弹窗） =====
+  const groupAddSheetRef = ref<any | null>(null);
 
   function openAddMember(): void {
     // 头部入口在 scroll-view 外（点外收起触摸够不到）：开弹窗前先收长按浮层
     closeRowMenu();
-    const proxy = addBuddySheetRef.value as ComponentPublicInstance | null;
+    const proxy = groupAddSheetRef.value as ComponentPublicInstance | null;
     if (proxy == null) {
       return;
     }
@@ -1761,8 +1684,7 @@
     loadAll();
   });
 
-  // 搜索过滤会整表重排（气泡锚定的行矩形失效）：输入即收浮层；过滤结果换了一批
-  // 可见行（可能带未解析头像），补一轮窗口内头像解析
+  // 搜索过滤会整表重排（气泡锚定的行矩形失效），输入即收浮层。
   watch(query, (_val: string) => { closeRowMenu(); });
 
   onShow(() => {
@@ -1941,38 +1863,6 @@
     flex-direction: row;
     align-items: center;
     box-sizing: border-box;
-  }
-
-  /* 头像盒：36px 定值基准 + 模板内联同值（gmAvaStyle，含半宽圆角 18px）——px 整数
-     无小数帧且宽屏不随屏宽翻倍；历史 rpx 折小数 pt 时 iOS wrap 帧取整物理像素、子图
-     按小数帧布局，右缘越出亚像素被 overflow:hidden 裁剪削直边（消息页同款结论） */
-  .gm-ava {
-    width: 36px;
-    height: 36px;
-    border-radius: 18px;
-    flex-shrink: 0;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  /* 真图裁切：App <image> 自身 border-radius 对解析后的 temp/SVG 渲染路径不生效
-     （消息页 chat-item__avatar-clip 同款 overflow 兜底），与消息列表裁圆一致 */
-  .gm-ava--clip {
-    overflow: hidden;
-  }
-
-  .gm-ava__img {
-    width: 100%;
-    height: 100%;
-  }
-
-  .gm-ava-letter {
-    font-size: 14px;
-    line-height: 19px;
-    font-weight: 600;
-    color: #ffffff;
   }
 
   .gm-col {

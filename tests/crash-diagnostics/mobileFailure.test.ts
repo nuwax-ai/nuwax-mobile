@@ -68,9 +68,19 @@ it("keeps the Harmony crash report if one attachment fails and recovers safe fra
     stat: vi.fn().mockRejectedValueOnce(new Error("denied")).mockResolvedValue({ size: 900000 }),
     readText: vi.fn(async () => "Reason:SIGSEGV(SEGV_MAPERR)\n#00 pc 0000fe /private/secret/libdemo.so(symbol+4) | extra%\nBearer secret"),
   };
+  const store = loadUtsClass("uni_modules/nuwax-diagnostic-logs/utssdk/app-harmony/DiagnosticCrashStore.ets",
+    "({ buildCrashReportName, cleanupExternalLogs, isSafeExternalLogPath, persistCrashSync, readFirstAllowedTime })",
+    { fileIo });
   const deliver = loadUtsClass("uni_modules/nuwax-diagnostic-logs/utssdk/app-harmony/DiagnosticCrashWatcher.ets",
     "(async (groups) => { watcher = active; receive = callback; await deliverCrashes(groups, active); })",
-    { fileIo, active: owner, callback: receive });
+    {
+      ...store,
+      fileIo,
+      deviceInfo: { sdkApiVersion: 20 },
+      hiAppEvent: { domain: { OS: "OS" }, event: { APP_CRASH: "APP_CRASH", APP_FREEZE: "APP_FREEZE" } },
+      active: owner,
+      callback: receive,
+    });
   await deliver([{ appEventInfos: [{ params: {
     time: 1797756886887, pid: 36430, crash_type: "NativeCrash", bundle_version: "1.4.5",
     external_log: ["/private/outside", path + "a", path + "b"],

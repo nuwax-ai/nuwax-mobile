@@ -152,7 +152,7 @@ describe('Harmony generated VoIP host', () => {
     expect(abilities[0].skills).toContainEqual({ actions: [listener] });
     expect(abilities[0].backgroundModes).toEqual(['audioPlayback', 'audioRecording', 'voip']);
     expect(abilities[1]).toMatchObject({
-      name: 'NuwaxVoipMediaAbility', backgroundModes: ['voip'], orientation: 'portrait', exported: true,
+      name: 'NuwaxVoipMediaAbility', removeMissionAfterTerminate: true, backgroundModes: ['voip'], orientation: 'portrait', exported: true,
     });
     const signing = '{"app":{"signingConfigs":[]}}';
     write('unpackage/app-harmony/build-profile.json5', signing);
@@ -216,7 +216,7 @@ export default class EntryAbility extends UniEntryAbility {
     expect(source).toContain("from '@uni_modules/nuwax-share-target'");
     expect(source.match(/NuwaxShareBridge\.capture\(this\.context, want\)/g)).toHaveLength(2);
     expect(abilities[1]).toMatchObject({
-      name: 'NuwaxVoipMediaAbility', orientation: 'portrait', backgroundModes: ['voip'], exported: true,
+      name: 'NuwaxVoipMediaAbility', removeMissionAfterTerminate: true, orientation: 'portrait', backgroundModes: ['voip'], exported: true,
     });
     expect(requestPermissions.map((permission: { name: string }) => permission.name)).toContain('ohos.permission.MICROPHONE');
     expect(requestPermissions.map((permission: { name: string }) => permission.name)).toContain('ohos.permission.RUNNING_LOCK');
@@ -243,8 +243,7 @@ export default class EntryAbility extends UniEntryAbility {
     expect(source).toMatch(/onNewWant\([^)]*\): void \{\s+if \(VoipBridge\.current == null\) handleMeetingBackgroundWant\(want\) .*\n\s+super\.onNewWant\(/);
     const meetingMedia = project.read(`${entry}/resources/rawfile/nuwax-meeting/media.html`);
     const meetingRoom = project.read(`${entry}/resources/rawfile/nuwax-meeting/room.js`);
-    expect(meetingMedia).toBe(readFileSync('harmony-configs/entry/src/main/resources/rawfile/nuwax-meeting/media.html', 'utf8'));
-    expect(meetingRoom).toBe(readFileSync('harmony-configs/entry/src/main/resources/rawfile/nuwax-meeting/room.js', 'utf8'));
+    expect(meetingMedia).toBe(readFileSync('scripts/meeting-harmony/media.html', 'utf8'));
     expect(meetingRoom).toContain('NuwaxMeeting');
     const bridge = project.read(`${plugin}/utssdk/app-harmony/VoipBridge.ets`);
     expect(bridge).not.toContain('if (config.apiBaseUrl !== VoipBridge.nativeVoiceTestOrigin) return');
@@ -273,6 +272,34 @@ export default class EntryAbility extends UniEntryAbility {
     expect(project.read('unpackage/app-harmony/entry/src/main/cpp/types/libnuwax_harmony_rtc/index.d.ts'))
       .not.toContain('seat-token');
     expect(project.run().stderr).toContain('Generated output contains native meeting audio');
+  });
+
+  it('prefers the bundled locked RTC library over a stale cached library', async () => {
+    const project = await fixture();
+    project.write('native-libs/harmony/arm64-v8a/libnuwax_harmony_rtc.so', 'fixture NwRemotePresenceContractV1');
+    project.write('out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so', 'stale RTC library');
+    const result = project.run();
+    expect(result.status, result.stderr).toBe(0);
+    expect(project.read('unpackage/app-harmony/entry/libs/arm64-v8a/libnuwax_harmony_rtc.so'))
+      .toBe('fixture NwRemotePresenceContractV1');
+  });
+
+  it('falls back to the bundled library when an automatic local debug build is stale', async () => {
+    const project = await fixture();
+    project.write('.hbuilderx/launch.json', JSON.stringify({ configurations: [{
+      type: 'uni-app:app-harmony', distPathDev: 'unpackage/app-harmony',
+    }] }));
+    project.write('native-libs/harmony/arm64-v8a/libnuwax_harmony_rtc.so', 'fixture NwRemotePresenceContractV1');
+    project.write('out/harmony-native-audio-rtc/development/libnuwax_harmony_rtc.so', 'old RTC');
+    project.write('out/harmony-native-audio-rtc/development/libnuwax_harmony_rtc.so.build.json', '{}');
+    const result = spawnSync(process.execPath, ['scripts/prepare-voip-harmony.mjs', 'unpackage/app-harmony'], {
+      cwd: project.directory, encoding: 'utf8',
+      env: { ...process.env, DEVECO_HOME: project.studio, NUWAX_HARMONY_RTC_LIBRARY: '',
+        NUWAX_HARMONY_VOICE_LIBRARY: '', NUWAX_HARMONY_LOCAL_RTC_BUILD: '' },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(project.read('unpackage/app-harmony/entry/libs/arm64-v8a/libnuwax_harmony_rtc.so'))
+      .toBe('fixture NwRemotePresenceContractV1');
   });
 
   it('rejects an older RTC library without the remote-presence contract', async () => {

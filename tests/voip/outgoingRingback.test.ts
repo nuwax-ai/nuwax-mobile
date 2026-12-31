@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadUtsClass } from '../im/runtimeHarness';
+import { CallStateStore } from '../../features/voip/callState.uts';
 
 const fixture = vi.hoisted(() => ({ players: [] as any[] }));
 vi.stubGlobal('uni', {
@@ -22,6 +24,32 @@ beforeEach(() => {
 afterEach(() => { stopOutgoingRingback(); vi.useRealTimers(); });
 
 describe('outgoing ringback', () => {
+  it.each(['APP-IOS', 'APP-ANDROID', 'APP-HARMONY'])(
+    '%s keeps the shared audio player out of an outgoing native call', (platform) => {
+      const commands: any[] = [];
+      const sync = loadUtsClass('features/voip/callManager.uts', `(state, pending, hidden) => {
+        userId = 'alice'; nativeScope = 'session';
+        store.current = { callId: 'dial', state, callerId: userId, mediaType: 'audio', expiresAt: Date.now() + 60000 };
+        store.mediaConnected = true;
+        voipAudioRoute.value = 'earpiece';
+        voipAudioRoutePending.value = pending;
+        syncOutgoingRingback(hidden);
+      }`, {
+        ref: (value: unknown) => ({ value }), CallStateStore, startOutgoingRingback, stopOutgoingRingback,
+        executeVoip: (raw: string) => commands.push(JSON.parse(raw)),
+      }, platform);
+      sync('ringing', true, false);
+      sync('ringing', false, false);
+      sync('ringing', false, true);
+      sync('active', false, false);
+      expect(fixture.players).toHaveLength(0);
+      // Harmony owns ringback in its call Ability, independently of App.onHide.
+      expect(commands).toEqual(platform === 'APP-HARMONY' ? [] : [false, true, false, false].map(enabled => ({
+        op: 'ringback', scope: 'session', callId: 'dial', enabled,
+      })));
+    },
+  );
+
   it('loops the product ringtone without restarting on repeated updates or vibrating', () => {
     startOutgoingRingback('call-1');
     startOutgoingRingback('call-1');

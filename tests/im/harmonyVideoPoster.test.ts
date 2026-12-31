@@ -29,11 +29,16 @@ it("uses rotated proportional dimensions and an independent metadata handle on o
   expect(close).toHaveBeenCalledWith({ fd: 9 });
 });
 
-it("requests a rotated remote video frame with portrait dimensions", async () => {
+it.each([
+  ["1920", "1080", "90", 450, 800],
+  ["1080", "2400", "0", 360, 800],
+  ["320", "180", "0", 320, 180],
+] as const)("按长边 800 等比取帧且不放大小视频 %s × %s 旋转 %s", async (videoWidth, videoHeight, videoOrientation, width, height) => {
   const frame = { release: vi.fn() };
-  const extractor = { fetchMetadata: vi.fn(async () => ({ videoWidth: "1920", videoHeight: "1080", videoOrientation: "90", duration: "12650" })), fetchFrameByTime: vi.fn(async () => frame) };
+  const extractor = { fetchMetadata: vi.fn(async () => ({ videoWidth, videoHeight, videoOrientation, duration: "12650" })), fetchFrameByTime: vi.fn(async () => frame) };
   const media = { AVImageQueryOptions: { AV_IMAGE_QUERY_NEXT_SYNC: 0 } };
-  const image = { createImagePacker: () => ({ packToData: async () => new ArrayBuffer(1), release: () => {} }) };
+  const packToData = vi.fn(async () => new ArrayBuffer(1));
+  const image = { createImagePacker: () => ({ packToData, release: () => {} }) };
   const fs = { openSync: () => ({ fd: 1 }), writeSync: () => 1, closeSync: () => {}, OpenMode: { READ_WRITE: 1, CREATE: 2, TRUNC: 4 } };
   const UTSHarmony = { getUIAbilityContext: () => ({ getApplicationContext: () => ({ filesDir: "/cache" }) }) };
   const extract = loadUtsClass("uni_modules/nuwax-video-cover/utssdk/app-harmony/index.uts", "extractFrame", { media, image, fs, UTSHarmony }, "APP-HARMONY");
@@ -44,7 +49,8 @@ it("requests a rotated remote video frame with portrait dimensions", async () =>
   expect(await extract(extractor, cached, true)).toBe("");
   expect(cached.seconds).toBe(12.65);
   expect(extractor.fetchFrameByTime).toHaveBeenCalledOnce();
-  expect(extractor.fetchFrameByTime).toHaveBeenCalledWith(0, 0, { width: 180, height: 320 });
+  expect(extractor.fetchFrameByTime).toHaveBeenCalledWith(0, 0, { width, height });
+  expect(packToData).toHaveBeenCalledWith(frame, { format: "image/jpeg", quality: 78 });
   expect(frame.release).toHaveBeenCalledOnce();
 });
 
@@ -63,7 +69,8 @@ it("uses a bounded fallback frame and releases both Harmony readers when the fir
   const create = loadUtsClass("uni_modules/nuwax-video-cover/utssdk/app-harmony/index.uts", "createCover", { media, image, fs, UTSHarmony }, "APP-HARMONY");
   const info = { seconds: 0 };
   expect(await create("/sample.mp4", info, false)).toBe("");
-  expect(reader.fetchFrameByTime).toHaveBeenCalledWith(150000, 2, { width: 320, height: 180 });
+  expect(generator.fetchScaledFrameByTime).toHaveBeenCalledWith(0, 0, { width: 800, height: 0 });
+  expect(reader.fetchFrameByTime).toHaveBeenCalledWith(150000, 2, { width: 800, height: 450 });
   expect(info.seconds).toBe(0.3);
   expect(fs.unlinkSync).toHaveBeenCalledOnce(); // incomplete JPEG
   expect(fs.closeSync).toHaveBeenCalledTimes(3);

@@ -41,7 +41,14 @@ export function loadUtsClass(path: string, className: string, scope: Record<stri
       "pages/message/components/chat-view-runtime/chat-avatar-source.uts", "ChatAvatarSource", scope, platform) };
   }
   if (path.endsWith("/chat-timeline.uts")) {
-    scope = { ...scope, ChatHistorySource: loadUtsClass(
+    const ChatCardLayouts = loadUtsClass("pages/message/components/chat-view-runtime/chat-card-layouts.uts", "ChatCardLayouts", {
+      ...noChatSnapshots, getImSessionStamp: () => "", getCurrentLanguage: () => "zh", ...scope,
+      uni: { getWindowInfo: () => ({ pixelRatio: 1 }) },
+      UTSAndroid: { getAppContext: () => null }, UTSHarmony: { getUIAbilityContext: () => ({}) },
+    }, platform);
+    const ChatEntryJump = loadUtsClass("pages/message/components/chat-view-runtime/chat-entry-jump.uts",
+      "ChatEntryJump", scope, platform);
+    scope = { ...scope, ChatEntryJump, ChatCardLayouts, ChatHistorySource: loadUtsClass(
       "pages/message/components/chat-view-runtime/chat-history-source.uts", "ChatHistorySource", scope, platform) };
   }
   const source = readFileSync(path, "utf8");

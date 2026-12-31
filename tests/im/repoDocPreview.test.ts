@@ -92,7 +92,8 @@ it("打开已缓存会话时只提前检查末屏最近一个文档，过期的�
   const latest = Object.assign(new ImMsgRow(), { msgId: "latest", bodyText: "/repo/doc/second" });
   timeline.messages.value = [earlier, latest];
   timeline.prepareCachedEntryRepoDoc();
-  expect(load).toHaveBeenCalledExactlyOnceWith("second", "user-a");
+  expect(load).toHaveBeenCalledExactlyOnceWith("second", "user-a", expect.any(Function));
+  expect(latest.repoDocPending).toBe(false);
   expect(latest.repoDocLinks[0]).toMatchObject({ resolving: true, title: "" });
   expect(earlier.repoDocLinks).toEqual([]);
 
@@ -100,9 +101,155 @@ it("打开已缓存会话时只提前检查末屏最近一个文档，过期的�
   finish({ title: "旧文档", excerpt: "", owner: "", iconFileName: "", permissionKey: "", inaccessible: false });
   await Promise.resolve();
   expect(latest.repoDocLinks[0].title).toBe("");
+  expect(timeline.repoDocTick.value).toBe(0);
+});
+
+it("缓存文档预览回包应用后递增卡片版本号，驱动 Android 重建卡片", async () => {
+  let finish!: (preview: unknown) => void;
+  const load = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, parseImRepoDocLinks, applyImRepoDocPreview,
+    resolveRepoRequestOrigin: () => origin, loadImRepoDocPreview: load,
+    createListDiagnosticPerformance: () => ({}),
+  }, "APP-ANDROID");
+  const timeline = new Timeline({
+    session: { isChatCurrent: () => true, pageSessionStamp: "user-a" },
+    gestures: { pullEntryDialog: false },
+  });
+  const latest = Object.assign(new ImMsgRow(), { msgId: "latest", bodyText: "/repo/doc/second" });
+  timeline.messages.value = [latest];
+  timeline.prepareCachedEntryRepoDoc();
+  const card = { title: "已授权文档", excerpt: "摘要", owner: "作者", iconFileName: "doc.docx", permissionKey: "Mobile.ImDocCard.view", inaccessible: false };
+  const cached = (load.mock.calls[0] as unknown as [string, string, (card: unknown) => void])[2];
+  cached(card);
+  expect(timeline.repoDocTick.value).toBe(1);
+  finish({ ...card });
+  await Promise.resolve();
+  expect(latest.repoDocLinks[0]).toMatchObject({ resolving: false, title: "已授权文档", excerpt: "摘要" });
+  expect(timeline.repoDocTick.value).toBe(1);
 });
 
 describe("聊天资料库卡片权限", () => {
+  const readable = () => metadata({ viewable: true });
+  const excerpt = (markdown: string) => ({ code: "0000", data: { markdown } });
+
+  it("缓存期内校验文档权限，编辑时间未变时不重复下载正文，编辑后刷新", async () => {
+    const stamp = "same-revision";
+    const detail = (editedAt: string) => metadata({ viewable: true }, { editedAt });
+    request.mockResolvedValueOnce(detail("2026-12-29 12:00:00")).mockResolvedValueOnce(excerpt("原文档"));
+    await loadImRepoDocPreview("team_2026", stamp);
+    request.mockResolvedValueOnce(detail("2026-12-29 12:00:00"));
+    expect((await loadImRepoDocPreview("team_2026", stamp))?.excerpt).toBe("原文档");
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(request.mock.calls[2][0].url).toBe("/api/repo/s/team_2026");
+    request.mockResolvedValueOnce(detail("2026-12-29 12:01:00")).mockResolvedValueOnce(excerpt("修改后的文档"));
+    expect((await loadImRepoDocPreview("team_2026", stamp))?.excerpt).toBe("修改后的文档");
+    expect(request).toHaveBeenCalledTimes(5);
+  });
+
+  it.each(["撤权", "未知", "失败", "不变"])("重进首帧直接复用同一会话的卡片，后台校验结果为%s", async kind => {
+    const stamp = "direct-" + kind;
+    const detail = metadata({ viewable: true, editable: true }, { creatorName: "作者", editedAt: "2026-12-29 10:00:00" });
+    request.mockResolvedValueOnce(detail).mockResolvedValueOnce(excerpt("这里是一段足够长的资料文档摘要"));
+    await loadImRepoDocPreview("team_2026", stamp);
+    const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+      ...chatTimelineImports, parseImRepoDocLinks, applyImRepoDocPreview, loadImRepoDocPreview,
+      resolveRepoRequestOrigin: () => origin, createListDiagnosticPerformance: () => ({}),
+    }, "APP-IOS");
+    const timeline = new Timeline({
+      session: { isChatCurrent: () => true, pageSessionStamp: stamp },
+      gestures: { pullEntryDialog: false },
+    });
+    const row = Object.assign(new ImMsgRow(), { msgId: "latest", bodyText: link });
+    timeline.messages.value = [row];
+    if (kind == "失败") request.mockRejectedValueOnce(new Error("offline"));
+    else request.mockResolvedValueOnce(kind == "不变" ? detail : metadata(kind == "未知" ? {} : { viewable: false }));
+    timeline.prepareCachedEntryRepoDoc();
+    const card = row.repoDocLinks[0];
+    expect(card).toMatchObject({ title: "项目交接", owner: "作者", excerpt: "这里是一段足够长的资料文档摘要", resolving: false });
+    expect(request).toHaveBeenCalledTimes(3);
+    await loadImRepoDocPreview("team_2026", stamp);
+    if (kind == "不变") {
+      expect(timeline.repoDocTick.value).toBe(0);
+      expect(card.title).toBe("项目交接");
+    } else {
+      expect(card).toMatchObject({ title: "", owner: "", excerpt: "", permissionKey: "", inaccessible: kind == "撤权" });
+      expect(timeline.repoDocTick.value).toBe(1);
+      expect(parseImRepoDocLinks(link, origin, stamp, true)[0].title).toBe("");
+    }
+  });
+
+  it("重复引用同一文档和快速重进共享校验，短链改指后所有行立即撤掉旧内容", async () => {
+    const stamp = "shared";
+    request.mockResolvedValueOnce(readable()).mockResolvedValueOnce(excerpt("旧摘要"));
+    await loadImRepoDocPreview("team_2026", stamp);
+    const first = parseImRepoDocLinks(link, origin, stamp, true)[0];
+    const second = parseImRepoDocLinks(link + "#a", origin, stamp, true)[0];
+    expect(first).toMatchObject({ compactPlaceholder: true, resolving: false, excerpt: "旧摘要" });
+    expect(second.excerpt).toBe("旧摘要");
+    let finish!: (value: unknown) => void;
+    request.mockResolvedValueOnce(metadata({ viewable: true }, { id: "777", title: "新文档" }))
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const pending = loadImRepoDocPreview(first.slug, stamp, card => applyImRepoDocPreview(first, card));
+    expect(loadImRepoDocPreview(second.slug, stamp, card => applyImRepoDocPreview(second, card))).toBe(pending);
+    await vi.waitFor(() => expect(second.title).toBe("新文档"));
+    expect([first.excerpt, second.excerpt]).toEqual(["", ""]);
+    const reentered = parseImRepoDocLinks(link, origin, stamp, true)[0];
+    expect(loadImRepoDocPreview(reentered.slug, stamp, card => applyImRepoDocPreview(reentered, card))).toBe(pending);
+    expect(reentered).toMatchObject({ title: "新文档", excerpt: "", resolving: false });
+    finish(excerpt("新摘要"));
+    expect((await pending)?.excerpt).toBe("新摘要");
+    expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  it("未启用快照的读取只使用短摘要占位，校验后静默更新", async () => {
+    const stamp = "quiet-refresh";
+    request.mockResolvedValueOnce(readable()).mockResolvedValueOnce(excerpt("Sheet 1"));
+    await loadImRepoDocPreview("team_2026", stamp);
+    const item = parseImRepoDocLinks(link, origin, stamp)[0];
+    expect(item).toMatchObject({ compactPlaceholder: true, resolving: true, title: "", excerpt: "" });
+    let finish!: (value: unknown) => void;
+    request.mockResolvedValueOnce(metadata({ viewable: true, editable: true }, { title: "新标题" }))
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const cached = vi.fn(value => applyImRepoDocPreview(item, value));
+    const updated = loadImRepoDocPreview(item.slug, stamp, cached);
+    expect(cached).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(item).toMatchObject({ title: "新标题", excerpt: "Sheet 1", permissionKey: "Mobile.ImDocCard.edit", resolving: false }));
+    finish(excerpt("Sheet 2"));
+    expect(applyImRepoDocPreview(item, await updated)).toBe(true);
+    expect(item.excerpt).toBe("Sheet 2");
+    expect(cached).toHaveBeenCalledOnce();
+  });
+
+  it.each(["拒绝", "未知", "换号", "短链改指", "过期"])("%s时不复用历史摘要", async kind => {
+    const stamp = "isolate-" + kind;
+    request.mockResolvedValueOnce(readable()).mockResolvedValueOnce(excerpt("原摘要"));
+    await loadImRepoDocPreview("team_2026", stamp);
+    const cached = vi.fn();
+    if (kind == "过期") vi.spyOn(Date, "now").mockReturnValue(Date.now() + 300001);
+    try {
+      if (kind == "换号" || kind == "过期") {
+        const other = parseImRepoDocLinks(link, origin, kind == "换号" ? "another" : stamp, true)[0];
+        expect(other).toMatchObject({ title: "", excerpt: "", resolving: true });
+      }
+      const access = kind == "拒绝" ? { viewable: false } : kind == "未知" ? {} : { viewable: true };
+      request.mockResolvedValueOnce(metadata(access, kind == "短链改指" ? { id: "4567" } : {}));
+      if (access.viewable) request.mockResolvedValueOnce(excerpt("新摘要"));
+      const result = await loadImRepoDocPreview("team_2026", kind == "换号" ? "another" : stamp, cached);
+      if (kind == "短链改指") {
+        expect(cached).toHaveBeenCalledOnce();
+        expect(cached.mock.calls[0][0].excerpt).not.toBe("原摘要");
+      } else {
+        expect(cached).not.toHaveBeenCalled();
+      }
+      expect(result?.excerpt).not.toBe("原摘要");
+      expect(parseImRepoDocLinks(link, origin, stamp)[0].excerpt).toBe("");
+      if (!access.viewable) expect(parseImRepoDocLinks(link, origin, stamp)[0].compactPlaceholder).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it("按查看权限走已有只读摘要接口，保留长 ID，后台请求不触发登录或提示", async () => {
     request.mockResolvedValueOnce(metadata({ viewable: true, exportable: false, editable: true }, { creatorName: "冯飞" }));
     request.mockResolvedValueOnce({

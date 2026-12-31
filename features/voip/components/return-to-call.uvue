@@ -1,29 +1,125 @@
 <template>
-  <view v-if="callAvailable" class="return-to-call" :style="{ top: topOffset + 'px' }" hover-class="return-to-call-pressed" @click.stop="restoreCall">
+  <view v-if="callAvailable" ref="button" class="return-to-call" :style="{ top: topOffset + 'px', right: rightOffset + 'px' }"
+    hover-class="return-to-call-pressed" @touchstart.stop="startDrag" @touchmove.stop="moveDrag"
+    @touchend.stop="endDrag" @touchcancel.stop="cancelDrag" @click.stop="restoreCall">
     <image class="return-to-call-icon" src="/static/voip/call-icons/phone-white.png" mode="aspectFit" />
     <text class="return-to-call-label">{{ returnLabel }}</text>
   </view>
 </template>
 
 <script setup lang="uts">
-  import { computed } from "vue";
+  import { computed, ref, watch } from "vue";
+  import { onResize } from "@dcloudio/uni-app";
   import { getVoipSnapshot, restoreVoipCall, voipPermissionPending, voipRevision, voipSystemRingingOnly } from "@/features/voip/callManager";
   import { getStatusBarHeight } from "@/utils/system";
   import { emptyI18nParams, t } from "@/utils/i18n";
 
-  // Anchor inside the page below the status bar and the chat header/tabs.
-  const topOffset = computed((): number => getStatusBarHeight() + 104);
   const returnLabel = computed((): string => t("Mobile.Voip.return", emptyI18nParams(), ""));
   const callAvailable = computed((): boolean => {
     voipRevision.value;
     const call = getVoipSnapshot();
     return call != null && call.state != "ended" && (!voipSystemRingingOnly.value || voipPermissionPending.value);
   });
-  function restoreCall(): void { restoreVoipCall(); }
+
+  const button = ref<UniElement | null>(null);
+  const topOffset = ref(0);
+  const rightOffset = ref(16);
+  let minTop = 0;
+  let maxTop = 0;
+  let minRight = 0;
+  let maxRight = 0;
+  let startX = 0;
+  let startY = 0;
+  let startTop = 0;
+  let startRight = 0;
+  let tracking = false;
+  let dragged = false;
+  let suppressClickUntil = 0;
+
+  function setPosition(right: number, top: number): void {
+    rightOffset.value = Math.max(minRight, Math.min(maxRight, right));
+    topOffset.value = Math.max(minTop, Math.min(maxTop, top));
+  }
+
+  // 只在显示、窗口变化和按下时测量。不同语言的按钮宽度不同。
+  function updateBounds(reset: boolean): void {
+    const win = uni.getWindowInfo();
+    const insets = win.safeAreaInsets;
+    const rect = button.value?.getBoundingClientRect();
+    const width = rect != null && rect.width > 0 ? rect.width : 160;
+    const height = rect != null && rect.height > 0 ? rect.height : 44;
+    const statusBar = getStatusBarHeight();
+    minTop = Math.max(statusBar, insets?.top ?? 0) + 8;
+    maxTop = Math.max(minTop, win.windowHeight - (insets?.bottom ?? 0) - height - 8);
+    minRight = (insets?.right ?? 0) + 8;
+    maxRight = Math.max(minRight, win.windowWidth - (insets?.left ?? 0) - width - 8);
+    setPosition(reset ? 16 : rightOffset.value, reset ? statusBar + 104 : topOffset.value);
+  }
+
+  watch(callAvailable, (available: boolean) => {
+    tracking = false;
+    suppressClickUntil = 0;
+    if (available) updateBounds(true);
+  }, { immediate: true });
+  onResize((_event: OnResizeOptions) => {
+    if (callAvailable.value) updateBounds(false);
+  });
+
+  function cancelDrag(): void {
+    tracking = false;
+    suppressClickUntil = Date.now() + 500;
+  }
+
+  function startDrag(event: UniTouchEvent): void {
+    if (event.touches.length != 1) {
+      cancelDrag();
+      return;
+    }
+    updateBounds(false);
+    startX = event.touches[0].screenX;
+    startY = event.touches[0].screenY;
+    startTop = topOffset.value;
+    startRight = rightOffset.value;
+    tracking = true;
+    dragged = false;
+    suppressClickUntil = 0;
+  }
+
+  function dragTo(x: number, y: number): void {
+    const dx = x - startX;
+    const dy = y - startY;
+    if (!dragged && Math.max(Math.abs(dx), Math.abs(dy)) <= 8) return;
+    dragged = true;
+    setPosition(startRight - dx, startTop + dy);
+  }
+
+  function moveDrag(event: UniTouchEvent): void {
+    if (!tracking) return;
+    if (event.touches.length != 1) {
+      cancelDrag();
+      return;
+    }
+    dragTo(event.touches[0].screenX, event.touches[0].screenY);
+  }
+
+  function endDrag(event: UniTouchEvent): void {
+    if (!tracking) return;
+    // 快速划动可能只收到起点和终点。
+    if (event.changedTouches.length > 0) {
+      dragTo(event.changedTouches[0].screenX, event.changedTouches[0].screenY);
+    }
+    tracking = false;
+    if (dragged) suppressClickUntil = Date.now() + 500;
+  }
+
+  function restoreCall(): void {
+    if ((tracking && dragged) || Date.now() < suppressClickUntil) return;
+    restoreVoipCall();
+  }
 </script>
 
 <style scoped>
-  .return-to-call { position: absolute; right: 16px; z-index: 56; height: 44px; padding: 0 14px; border-radius: 22px; background-color: #202827; flex-direction: row; align-items: center; }
+  .return-to-call { position: absolute; z-index: 56; height: 44px; padding: 0 14px; border-radius: 22px; background-color: #202827; flex-direction: row; align-items: center; }
   .return-to-call-pressed { opacity: 0.8; }
   .return-to-call-icon { width: 18px; height: 18px; margin-right: 8px; pointer-events: none; }
   .return-to-call-label { color: #ffffff; font-size: 13px; font-weight: 500; pointer-events: none; }

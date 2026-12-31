@@ -12,7 +12,7 @@ import { readString } from "../chat-view-model/message-record";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { IM_CHAT_INPUT_METHOD } from "@/constants/common.constants";
 import { readCachedTenantConfig, readDefaultIMAgentId, readDefaultIMAgentUserId, resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
-import { readCloudAssistantInfo } from "@/utils/im/cloudAssistant";
+import { readQuickCreateAgent } from "@/utils/im/cloudAssistant";
 import { consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
 import { apiImCreateAgentConversation, apiImEditMsg } from "@/servers/im";
 import { GUIDE_BIZ_BOT_SCENE, GUIDE_BIZ_INSPIRATION, GUIDE_BIZ_LIGHT_APP, GUIDE_BIZ_TASK } from "@/servers/guideConfig.uts";
@@ -379,6 +379,43 @@ export class ChatComposer {
   private readonly tenantVideoEnabled = ref<boolean>(true);
   private readonly tenantPaEnabled = ref<boolean>(true);
 
+  /** 刷新租户功能开关：输入坞末位工具格与加号面板共用（onShow / 开面板时对齐缓存）。 */
+  refreshTenantFeatureFlags(): void {
+    this.tenantVideoEnabled.value = isTenantFeatureEnabled("videoEnabled");
+    this.tenantPaEnabled.value = isTenantFeatureEnabled("paEnabled");
+  }
+
+  /** 入口首帧提示（chat-view setup 在首帧前从路由快照写入）：initFromOptions 之前避免图标先画默认值再切换。 */
+  readonly dockEntryHint = ref<string>("video");
+
+  /**
+   * 当前会话的通话入口形态：""=无通话能力（末位格显示拍摄） / "audio"=语音通话（智能体单聊）
+   * / "video"=视频通话（普通会话，点击走加号面板同款动作单）。
+   * 判据与 plusPanelTiles 的 call 格同源（平台能力 + 租户 videoEnabled + 非系统会话）。
+   */
+  readonly dockCallKind = computed<string>((): string => {
+    let allowCall = false;
+    // #ifndef H5 || WEB
+    allowCall = this.tenantVideoEnabled.value;
+    // #endif
+    if (!allowCall) return "";
+    const session = this.view.session;
+    if (session.convId.value.length == 0) return this.dockEntryHint.value;
+    if (session.isSystemConvLike.value) return "";
+    return session.isAgentPeerConversation() ? "audio" : "video";
+  });
+
+  /** 当前会话是否有音视频通话（决定图片键直接进相册还是仍弹拍摄/相册动作单）。 */
+  readonly hasCallEntry = computed<boolean>((): boolean => this.dockCallKind.value.length > 0);
+
+  /** 输入坞第二行末位工具格（替换原 Aa 键）的图标：无通话→拍摄；通话→语音/视频图标。 */
+  readonly dockExtraTool = computed<string>((): string => {
+    const kind = this.dockCallKind.value;
+    if (kind == "audio") return "phone";
+    if (kind == "video") return "video";
+    return "camera";
+  });
+
   /** 按会话规则生成按钮，格位和面板高度共享这份列表。 */
   readonly plusPanelTiles = computed<ChatPlusTile[]>((): ChatPlusTile[] => {
     const session = this.view.session;
@@ -725,7 +762,7 @@ export class ChatComposer {
   }
 
   /** 提及文本追加到输入末尾：前缀无空白时补一个空格（与既有正文隔开，PC replaceBeforeCaret 同语义）。 */
-  appendMentionText(token: string): void {
+  appendMentionText(token: string, syncHarmonySelection: boolean = true): void {
     const text = this.inputText.value;
     const needsSpace = text.length > 0 && text.charAt(text.length - 1) != " " && text.charAt(text.length - 1) != "\n";
     const insert = `${needsSpace ? " " : ""}@${token} `;
@@ -734,10 +771,13 @@ export class ChatComposer {
     // #ifdef APP-HARMONY
     // editor.setContents 后鸿蒙 Quill 会把 selection 复位到正文前部；等 v-model 同步后
     // 在组件内部同一编辑器实例上重写内容并把光标钉到 @token 尾部。
-    nextTick((): void => {
-      const proxy = this.chatMessageEditorRef.value as ComponentPublicInstance | null;
-      if (proxy != null) proxy.$callMethod("setTextAndSelection", nextText, nextText.length);
-    });
+    // 头像提及经 v-model 写入一次，编辑器在写入完成后处理聚焦和光标。
+    if (syncHarmonySelection) {
+      nextTick((): void => {
+        const proxy = this.chatMessageEditorRef.value as ComponentPublicInstance | null;
+        if (proxy != null) proxy.$callMethod("setTextAndSelection", nextText, nextText.length);
+      });
+    }
     // #endif
     this.pinIosInputCaretAtEnd(nextText);
   }
@@ -803,7 +843,13 @@ export class ChatComposer {
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i] == null ? "" : `${tokens[i]}`;
       if (token.length > 0) {
+        // #ifdef APP-HARMONY
+        // 由 v-model 同步正文，回页聚焦时再放置光标。
+        this.appendMentionText(token, false);
+        // #endif
+        // #ifndef APP-HARMONY
         this.appendMentionText(token);
+        // #endif
       }
     }
     // 选完即续写：标记待聚焦，返回本页 onShow 后拉起键盘（此刻页面还压在子页下，
@@ -1107,8 +1153,7 @@ export class ChatComposer {
     }
     const opening = this.panelMode.value != "plus";
     if (opening) {
-      this.tenantVideoEnabled.value = isTenantFeatureEnabled("videoEnabled");
-      this.tenantPaEnabled.value = isTenantFeatureEnabled("paEnabled");
+      this.refreshTenantFeatureFlags();
     }
     this.setPanel(opening ? "plus" : "");
     if (opening) {
@@ -1117,10 +1162,19 @@ export class ChatComposer {
     }
   }
 
-  /** 加号面板打开时从本地云助理列表读取展示名，供群聊/私聊「快速创建」提示动态展示。 */
+  /** 加号面板打开时读取快速创建目标（云助理优先，其次租户默认智能体）的展示名。 */
   refreshQuickCreateAssistant(): void {
-    const assistant = readCloudAssistantInfo();
-    this.quickCreateAssistantName.value = assistant != null ? assistant.name : "";
+    const agent = readQuickCreateAgent();
+    if (agent == null) {
+      this.quickCreateAssistantName.value = "";
+      return;
+    }
+    if (agent.name.length > 0) {
+      this.quickCreateAssistantName.value = agent.name;
+      return;
+    }
+    this.quickCreateAssistantName.value = agent.fromDefaultConfig
+      ? t("Mobile.Message.defaultAgentName") : "";
   }
 
   async refreshCreationAssistant(): Promise<void> {
@@ -1157,11 +1211,12 @@ export class ChatComposer {
   }
 
   /**
-   * 待办/日程/投票快速创建：从本地 PERSONAL_ASSISTANT_LIST 取云助理，
-   * 打开云助理单聊页并预填指令草稿，由用户在云助理会话中发送创建（群聊与私聊一致）。
+   * 待办/日程/投票快速创建：优先取本地 PERSONAL_ASSISTANT_LIST 中的云助理，
+   * 没有时使用租户 defaultIMAgentConfig 配置的智能体兜底；打开对应单聊页并预填指令草稿，
+   * 由用户在会话中发送创建（群聊与私聊一致）。
    */
   async openCloudAssistantQuickCreate(kind: string, draftText: string, fromPlus: boolean, before: string): Promise<void> {
-    const assistant = readCloudAssistantInfo();
+    const assistant = readQuickCreateAgent();
     if (assistant == null || assistant.id <= 0) return;
     try {
       const res = await apiImCreateAgentConversation(`${assistant.id}`, "", true);
@@ -1179,19 +1234,22 @@ export class ChatComposer {
         return;
       }
       const responseName = data != null ? readString(data, "peerName") : "";
+      const fallbackName = assistant.fromDefaultConfig
+        ? t("Mobile.Message.defaultAgentName") : t("Mobile.Message.tagCloudAssistant");
       const displayName = responseName.length > 0
         ? responseName
-        : (assistant.name.length > 0 ? assistant.name : t("Mobile.Message.tagCloudAssistant"));
+        : (assistant.name.length > 0 ? assistant.name : fallbackName);
       const peerId = data != null ? readString(data, "peerUserId") : "";
       try {
         setChatDraft(convId, draftText, [], [] as StagedImage[], kind);
       } catch (_draftError) {
-        // 草稿写入失败不阻断进入云助理会话。
+        // 草稿写入失败不阻断进入目标会话。
       }
       this.setPanel("");
       this.navigateImCreation("/pages/message/chat?convId=" + encodeURIComponent(convId)
         + "&convType=1&name=" + encodeURIComponent(displayName)
-        + "&peerSubject=2&peerTag=CloudAssistant"
+        + "&peerSubject=2"
+        + (assistant.fromDefaultConfig ? "" : "&peerTag=CloudAssistant")
         + "&agentId=" + assistant.id
         + (peerId.length > 0 ? "&peerId=" + encodeURIComponent(peerId) : ""));
     } catch (_error) {
@@ -1391,29 +1449,6 @@ export class ChatComposer {
     this.panelMode.value = "";
   }
 
-  /**
-   * 主坞第二行工具键参数化入口（@ / 相册 / Aa）。
-   *
-   * ★三键合并成一个模板符号：本页模板捕获参数已顶 Android 渲染 lambda 的 255 硬限，
-   *   逐个暴露（handleMentionKeyTap / handleImageToolTap / handleAaKeyTap）会越界，
-   *   整页 R8 桩 VerifyError 加载失败。
-   * ★须定义在 handleMentionKeyTap / handleAaKeyTap 之后（UTS→Kotlin 先用后定义会报「找不到名称」）。
-   */
-  handleDockToolTap(key: string): void {
-    if (key == "at") {
-      this.handleMentionKeyTap();
-      return;
-    }
-    if (key == "image") {
-      this.view.attachments.handleImageToolTap();
-      return;
-    }
-    if (key == "aa") {
-      this.handleAaKeyTap();
-      return;
-    }
-  }
-
   /** 收起展开面板：卸载大输入区并收键盘（焦点随 textarea 卸载自然丢失）。 */
   closeExpandSheet(): void {
     // #ifdef APP-IOS
@@ -1425,6 +1460,54 @@ export class ChatComposer {
     // 聚焦态同步复位（blur 事件万一未派发也不滞留真值，防削弱下次开面板的过渡守卫）
     this.expandInputFocused.value = false;
     uni.hideKeyboard({ complete: () => {} });
+  }
+
+  /**
+   * 输入坞末位工具格（替换原 Aa 键）：
+   * 有通话能力 → 走加号面板 call 同款链路（智能体直接拨语音；普通会话弹视频/语音动作单）；
+   * 无通话能力 → 直接拉起拍摄。展开输入面板打开时先收起面板再拉对应功能。
+   * ★须定义在 closeExpandSheet 之后（UTS→Kotlin 先用后定义会报「找不到名称」）。
+   */
+  private handleDockExtraTap(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    if (this.expanded.value) {
+      this.closeExpandSheet();
+    }
+    if (this.dockCallKind.value.length > 0) {
+      this.view.navigation.handleHeaderAction("call");
+      return;
+    }
+    this.view.attachments.handleCameraToolTap();
+  }
+
+  /**
+   * 主坞第二行工具键参数化入口（@ / 相册 / 末位格）。
+   *
+   * ★三键合并成一个模板符号：本页模板捕获参数已顶 Android 渲染 lambda 的 255 硬限，
+   *   逐个暴露（handleMentionKeyTap / handleImageToolTap / handleDockExtraTap）会越界，
+   *   整页 R8 桩 VerifyError 加载失败。
+   * ★须定义在 handleMentionKeyTap / closeExpandSheet / handleDockExtraTap 之后
+   *   （UTS→Kotlin 先用后定义会报「找不到名称」）。
+   */
+  handleDockToolTap(key: string): void {
+    if (key == "at") {
+      this.handleMentionKeyTap();
+      return;
+    }
+    if (key == "image") {
+      this.view.attachments.handleImageToolTap();
+      return;
+    }
+    if (key == "extra") {
+      this.handleDockExtraTap();
+      return;
+    }
+    if (key == "aa") {
+      this.handleAaKeyTap();
+      return;
+    }
   }
 
   // #ifdef APP-ANDROID

@@ -2,7 +2,8 @@ import { setImmediate as flushPromises } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import { loadVideoMedia } from "./videoMediaHarness";
 import { loadUtsClass } from "./runtimeHarness";
-import { videoAspectRatio, videoBoxStyle, videoPreviewUrl } from "../../pages/message/components/chat-view-model/video-layout.uts";
+import { chatTimelineImports } from "./chatTimelineHarness";
+import { videoAspectRatio, videoBoxStyle, videoPosterStyle, videoPreviewUrl } from "../../pages/message/components/chat-view-model/video-layout.uts";
 
 const { ImMsgRow, ImMsgAtt } = loadUtsClass("pages/message/components/chat-view-model/message-types.uts", "({ ImMsgRow, ImMsgAtt })", {}, "APP-HARMONY");
 const decode = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "decodeMessageRecord", {
@@ -63,7 +64,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("replaces an unknown box with
   media.refreshVideoCovers();
   await flushPromises();
   expect(read).toHaveBeenCalledTimes(1);
-  expect(resolve).toHaveBeenCalledWith(row.videoUrl, "video", "g", expect.any(Function), platform === "APP-HARMONY" ? "video-cover-v2" : "video-cover-v1");
+  expect(resolve).toHaveBeenCalledWith(row.videoUrl, "video", "g", expect.any(Function), "video-cover-v3-800");
   expect(read.mock.calls[0][0].src).toBe(cached);
   expect(row.videoCoverUrl).toBe("");
   read.mock.calls[0][0].success({ width: 180, height: 320 });
@@ -104,6 +105,114 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("updates a new video's unknow
   media.refreshVideoCovers();
   expect(row.videoCoverUrl).toBe(cached);
   expect(videoBoxStyle(row.videoAspect, false)).toEqual({ width: "200px", height: "112.5px" });
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("replaces the temporary box on first portrait cover, matching recycling and re-entry on %s", async platform => {
+  const { media, row, read, cached, remember, peek } = cachedVideo(platform);
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, peekLocalVideoAspect: peek, createListDiagnosticPerformance: () => ({}),
+  }, platform);
+  const timeline = new Timeline({ ...media.view, media, presentation: { isMine: () => false, dividerTimeOf: () => "" } });
+  timeline.messages.value = [row];
+  timeline.chatRenderWindow.value = { start: 0, end: 1 };
+  media.view.timeline = timeline;
+  row.msgId = "reading";
+  timeline.entryUserTouched = true;
+  timeline.entryFollowLatest = false;
+  timeline.chatRowIndices.set(row.msgId, 0);
+  media.restoreCachedChatWindowRow(row);
+  const initialHeight = timeline.estimateChatRowHeight(row, 0);
+  expect(initialHeight).toBe(150 + 18 + 23);
+  expect(row.videoCoverUrl).toBe("");
+  media.refreshVideoCovers();
+  await flushPromises();
+  read.mock.calls[0][0].success({ width: 894, height: 1920 });
+  await flushPromises();
+  expect([row.videoCoverUrl, row.videoDuration]).toEqual([cached, 12.5]);
+  expect(remember).toHaveBeenCalledWith(row.videoUrl, "g", cached, 894 / 1920, 12.5);
+  const box = videoBoxStyle(row.videoAspect, false);
+  const poster = videoPosterStyle(row.videoAspect, row.videoCoverAspect);
+  expect(poster).toEqual({ width: "149px", height: "320px" });
+  const height = timeline.estimateChatRowHeight(row, 0);
+  expect(height).toBe(320 + 18 + 23);
+  peek.mockReturnValue(894 / 1920);
+  media.releaseChatWindowRow(row);
+  timeline.chatScrolling.value = true;
+  const remount = Object.assign(new ImMsgRow(), { msgId: row.msgId, msgType: row.msgType, videoUrl: row.videoUrl });
+  expect(timeline.estimateChatRowHeight(remount, 0)).toBe(height);
+  media.restoreCachedChatWindowRow(remount);
+  expect(videoPosterStyle(remount.videoAspect, remount.videoCoverAspect)).toEqual(poster);
+  expect(timeline.estimateChatRowHeight(remount, 0)).toBe(height);
+  expect(videoBoxStyle(remount.videoAspect, false)).toEqual(box);
+  expect(remount.videoCoverUrl).toBe(cached);
+  const next = cachedVideo(platform, 12.5, true);
+  next.peek.mockReturnValue(894 / 1920);
+  next.row.msgId = row.msgId;
+  next.media.restoreCachedChatWindowRow(next.row);
+  expect(videoBoxStyle(next.row.videoAspect, false)).toEqual(box);
+  expect(videoPosterStyle(next.row.videoAspect, next.row.videoCoverAspect)).toEqual(poster);
+});
+
+it("uses a legacy cover's decoded dimensions once and caches them without requesting another frame", () => {
+  const { media, row, cached, extract, remember } = cachedVideo("APP-ANDROID", 3, true);
+  row.msgId = "legacy";
+  media.view.timeline.chatRowIndices.set(row.msgId, 0);
+  media.restoreCachedChatWindowRow(row);
+  const loaded = { detail: { width: 149, height: 320 } };
+  media.handleVideoCoverLoaded(row, loaded, "/stale.jpg");
+  media.handleVideoCoverLoaded(row, { detail: { width: 0, height: 0 } }, cached);
+  expect(media.scheduleChatMediaRefresh).not.toHaveBeenCalled();
+  media.handleVideoCoverLoaded(row, loaded, cached);
+  media.handleVideoCoverLoaded(row, loaded, cached);
+  expect(videoPosterStyle(row.videoAspect, row.videoCoverAspect)).toEqual({ width: "149px", height: "320px" });
+  expect(remember).toHaveBeenCalledExactlyOnceWith(row.videoUrl, "g", cached, 149 / 320, expect.any(Number));
+  expect(media.scheduleChatMediaRefresh).toHaveBeenCalledOnce();
+  expect(extract).not.toHaveBeenCalled();
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("defers a decoded preview during scrolling, then keeps the first valid frame on %s", async platform => {
+  const { media, row, scrolling, remember, read, cached } = cachedVideo(platform);
+  row.msgId = "preview";
+  row.videoPreviewUrl = videoPreviewUrl("/9j/AAABBBCC/9k=");
+  const timeline = media.view.timeline;
+  timeline.chatRowIndices.set(row.msgId, 0);
+  timeline.entryUserTouched = true;
+  timeline.entryFollowLatest = false;
+  timeline.keepVideoReadingPosition = vi.fn();
+  media.restoreCachedChatWindowRow(row);
+  scrolling.value = true;
+  media.handleVideoCoverLoaded(row, { detail: { width: 149, height: 320 } }, row.videoPreviewUrl);
+  expect(row.videoAspect).toBe(0);
+  expect(remember).not.toHaveBeenCalled();
+  scrolling.value = false;
+  media.refreshVideoCovers();
+  expect(row.videoAspect).toBe(149 / 320);
+  await flushPromises();
+  read.mock.calls[0][0].success({ width: 141, height: 300 });
+  await flushPromises();
+  expect(row.videoCoverUrl).toBe(cached);
+  expect(row.videoAspect).toBe(149 / 320);
+  expect(row.videoCoverAspect).toBe(0.47);
+  expect(remember).toHaveBeenCalledExactlyOnceWith(row.videoUrl, "g", cached, 0.47, 12.5);
+});
+
+it("does not replace a known history layout when the poster has different dimensions", () => {
+  const { media, row } = cachedVideo("APP-HARMONY");
+  row.msgId = "sized";
+  row.videoAspect = 9 / 16;
+  media.view.timeline.entryUserTouched = true;
+  media.view.timeline.entryFollowLatest = false;
+  media.restoreCachedChatWindowRow(row);
+  media.videoCovers.set(row.videoUrl, { path: "/cached.jpg", aspect: 16 / 9, duration: 7, poster: "" });
+  media.refreshVideoCovers();
+  expect(row.videoAspect).toBe(9 / 16);
+  expect(row.videoCoverAspect).toBe(16 / 9);
+});
+
+it("keeps landscape posters within the existing frame and leaves room for controls on narrow covers", () => {
+  expect(videoPosterStyle(16 / 9, 16 / 9)).toEqual(videoBoxStyle(16 / 9, false));
+  expect(videoPosterStyle(0, 16 / 9)).toEqual(videoBoxStyle(0, false));
+  expect(videoPosterStyle(0, 0.1)).toEqual({ width: "64px", height: "150px" });
 });
 
 it("keeps the sender's established bubble size when the cached cover has a different ratio", async () => {
@@ -198,6 +307,57 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the same sender poster
   media.releaseChatWindowRow(row);
   media.restoreCachedChatWindowRow(row);
   expect(row.videoCoverUrl).toBe(cached);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("uses the first local portrait size before and after sender confirmation on %s", platform => {
+  const { row, media, remember, cached } = cachedVideo(platform);
+  const remote = row.videoUrl;
+  const poster = "/cache/album_video_poster_v2_123_0.jpg";
+  Object.assign(row, { msgId: "local-7", local: true, videoUrl: "/cache/portrait.mp4",
+    videoLocalSource: "/cache/portrait.mp4", videoCoverUrl: poster });
+  const timeline = media.view.timeline;
+  timeline.chatRowIndices.set(row.msgId, 0);
+  timeline.entryUserTouched = true;
+  timeline.entryFollowLatest = false;
+  timeline.keepVideoReadingPosition = vi.fn();
+  media.restoreCachedChatWindowRow(row);
+  media.handleVideoCoverLoaded(row, { detail: { width: 149, height: 320 } }, poster);
+  const expected = { width: "149px", height: "320px" };
+  expect(videoPosterStyle(row.videoAspect, row.videoCoverAspect)).toEqual(expected);
+  expect(remember).not.toHaveBeenCalled();
+  const confirmed = Object.assign(new ImMsgRow(), { msgId: "7", videoUrl: remote });
+  chatTimelineImports.carrySentVideoPreview(row, confirmed);
+  timeline.messages.value = [confirmed];
+  timeline.chatRowIndices.set("7", 0);
+  media.videoCovers.set(remote, { path: cached, poster, aspect: 149 / 320, duration: 7 });
+  media.restoreCachedChatWindowRow(confirmed);
+  expect(videoPosterStyle(confirmed.videoAspect, confirmed.videoCoverAspect)).toEqual(expected);
+  expect(confirmed.videoCoverUrl).toBe(poster);
+  media.releaseChatWindowRow(confirmed);
+  media.restoreCachedChatWindowRow(confirmed);
+  expect(confirmed.videoCoverUrl).toBe(cached);
+  expect(videoPosterStyle(confirmed.videoAspect, confirmed.videoCoverAspect)).toEqual(expected);
+});
+
+it("keeps the sender's decoded size if confirmation replaces the row before scrolling stops", () => {
+  const { row, media, scrolling } = cachedVideo("APP-HARMONY");
+  const poster = "/cache/portrait.jpg";
+  Object.assign(row, { msgId: "local-7", local: true, videoUrl: "/cache/portrait.mp4",
+    videoLocalSource: "/cache/portrait.mp4", videoCoverUrl: poster });
+  const timeline = media.view.timeline;
+  timeline.chatRowIndices.set(row.msgId, 0);
+  scrolling.value = true;
+  media.handleVideoCoverLoaded(row, { detail: { width: 149, height: 320 } }, poster);
+  expect(row.videoAspect).toBe(0);
+  const confirmed = Object.assign(new ImMsgRow(), { msgId: "7", videoUrl: "/remote.mp4" });
+  chatTimelineImports.carrySentVideoPreview(row, confirmed);
+  timeline.messages.value = [confirmed];
+  timeline.chatRowIndices.set("7", 0);
+  media.loadingVideoCoverUrl = confirmed.videoUrl;
+  media.restoreCachedChatWindowRow(confirmed);
+  scrolling.value = false;
+  media.refreshVideoCovers();
+  expect(videoPosterStyle(confirmed.videoAspect, confirmed.videoCoverAspect)).toEqual({ width: "149px", height: "320px" });
 });
 
 it("repairs a legacy Harmony picker poster and uses the local video's portrait ratio", async () => {

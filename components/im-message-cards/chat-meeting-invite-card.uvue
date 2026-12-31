@@ -28,16 +28,16 @@
     <!-- 状态未知（首帧查询中 / 尚未查到 2·3）：先不渲染「加入会议」，否则已结束的会议会先闪
          一下可加入按钮再变「会议已结束」；同尺寸占位保住卡片高度，状态回来按钮再出现。 -->
     <view
-      v-if="statusResolved"
+      v-if="statusResolved || displayInactive"
       class="chat-meeting-invite__join"
-      :class="inactive || busyText.length > 0 ? 'chat-meeting-invite__join--inactive' : ''"
+      :class="displayInactive || busyText.length > 0 ? 'chat-meeting-invite__join--inactive' : ''"
       @click.stop="handleJoin"
     >
       <text
         class="chat-meeting-invite__join-text"
-        :class="inactive || busyText.length > 0 ? 'chat-meeting-invite__join-text--inactive' : ''"
+        :class="displayInactive || busyText.length > 0 ? 'chat-meeting-invite__join-text--inactive' : ''"
       >
-        {{ status == 2 ? t("Mobile.Meeting.ended") : status == 3 ? t("Mobile.Meeting.roomCancelled") : t("Mobile.Meeting.join") }}
+        {{ displayStatus == 2 ? t("Mobile.Meeting.ended") : displayStatus == 3 ? t("Mobile.Meeting.roomCancelled") : t("Mobile.Meeting.join") }}
       </text>
     </view>
     <view v-else class="chat-meeting-invite__join chat-meeting-invite__join--pending" />
@@ -50,6 +50,8 @@
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiImMeetingPublicRoomSafe, IM_MEETING_CHANGED_EVENT } from "@/servers/imMeeting";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { dropChatSnapshot, readChatSnapshot, saveChatSnapshot } from "@/utils/im/chatSnapshots";
+  import { getImSessionStamp } from "@/utils/im/imSessionScope";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { voipRevision } from "@/features/voip/integration";
   import { MEETING_MEDIA_CHANGED_EVENT } from "@/utils/meeting/meetingMedia";
@@ -73,6 +75,15 @@
    *  未知期间不渲染「加入会议」按钮：已结束的会议进页时不能再先闪一下可加入。 */
   const statusResolved = ref<boolean>(false);
   const inactive = ref<boolean>(false);
+  // 仅预填已结束/已取消的展示状态，不缓存口令、参会权限或可加入结论。
+  const stamp = getImSessionStamp();
+  let cachedRoom: UTSJSONObject | null = props.preview == true ? null : readChatSnapshot("meeting", props.room);
+  const cachedStatus = cachedRoom != null ? cachedRoom["status"] : null;
+  const displayStatus = computed((): number => {
+    if (!statusResolved.value && (cachedStatus === 2 || cachedStatus === 3)) return cachedStatus as number;
+    return status.value;
+  });
+  const displayInactive = computed((): boolean => displayStatus.value == 2 || displayStatus.value == 3);
   const hint = ref<string>("");
   /** 防止连点重复打开会议详情。 */
   const detailOpening = ref<boolean>(false);
@@ -114,6 +125,7 @@
   async function loadRoomStatus(): Promise<void> {
     try {
       const res = await apiImMeetingPublicRoomSafe(props.room);
+      if (stamp != getImSessionStamp()) return;
       if (apiResCode(res) != SUCCESS_CODE) {
         // 查询失败不推断会议已结束：解除「未知」，按钮回落到可加入（与 PC 卡片一致）。
         statusResolved.value = true;
@@ -128,9 +140,13 @@
       statusLoadedAt = Date.now();
       statusResolved.value = true;
       if (nextStatus == 2 || nextStatus == 3) {
+        if (status.value != nextStatus) saveChatSnapshot("meeting", props.room, { status: nextStatus } as UTSJSONObject);
         status.value = nextStatus;
         inactive.value = true;
         stopStatusPolling();
+      } else if (!inactive.value && cachedRoom != null && (nextStatus == 0 || nextStatus == 1)) {
+        dropChatSnapshot("meeting", props.room);
+        cachedRoom = null;
       }
     } catch (_e) {
       // 查询失败不推断会议已结束，保留可加入状态，与 PC 卡片一致。

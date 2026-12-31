@@ -854,8 +854,7 @@ export class ChatMedia {
   // runs under render pressure; scrolling and page visibility still gate work.
   private readonly videoCovers = new Map<string, ChatVideoCover>();
 
-  // 按消息保留本轮已排版的框。0 也是有效记录，表示曾用默认框展示。
-  // 封面真实比例独立写入媒体缓存，下一次进群或未展示过的消息可以直接采用。
+  // 只保留已知比例。默认占位还没有展示真实封面，不能把它当成已定的行高。
   private readonly videoFrameAspects = new Map<string, number>();
 
   historyVideoFrameAspect(row: ImMsgRow): number | null {
@@ -870,6 +869,23 @@ export class ChatMedia {
   private readonly temporaryVideoCovers = new Set<string>();
   private loadingVideoCoverUrl = "";
   private videoCoverGeneration = 0;
+
+  private applyVideoFrameAspect(row: ImMsgRow, aspect: number): boolean {
+    if (!(aspect > 0) || !Number.isFinite(aspect) || this.historyVideoFrameAspect(row) != null) return false;
+    const changed = row.videoAspect != aspect;
+    if (changed) {
+      // #ifdef APP-IOS
+      // 首屏已经贴底时在原生布局阶段补差，避免末条被截住几帧。
+      if (this.view.timeline.canPinVideoBottom()) preserveVideoBottom("im-chat-body");
+      // #endif
+      if (this.view.timeline.entryUserTouched && !this.view.timeline.entryFollowLatest) {
+        this.view.timeline.keepVideoReadingPosition(row);
+      }
+      row.videoAspect = aspect;
+    }
+    this.videoFrameAspects.set(row.msgId, aspect);
+    return changed;
+  }
 
   private restoreVideoCover(row: ImMsgRow): boolean {
     const sentLocally = row.videoLocalSource.length > 0 || (row.local && row.localPath.length > 0);
@@ -901,36 +917,34 @@ export class ChatMedia {
       row.videoDuration = known.duration;
       changed = true;
     }
-    // 阅读历史时可更新框内画面，外框仍由首次排版的比例决定。
+    // 已经按有效尺寸排版的历史消息只更新框内画面。
     if (known.aspect > 0 && row.videoCoverAspect != known.aspect) {
       row.videoCoverAspect = known.aspect;
       changed = true;
     }
-    if (known.aspect > 0 && this.historyVideoFrameAspect(row) == null) {
-      if (((!sentLocally && row.videoPreviewUrl.length == 0) || row.videoAspect <= 0) && row.videoAspect != known.aspect) {
-        // #ifdef APP-IOS
-        // 同屏的旧视频可能直到取帧后才有比例。等 JS 收到 resize 再贴底会露出数帧被截的末条。
-        if (this.view.timeline.canPinVideoBottom()) preserveVideoBottom("im-chat-body");
-        // #endif
-        // #ifdef APP-ANDROID
-        if (this.view.timeline.entryUserTouched && !this.view.timeline.entryFollowLatest) this.view.timeline.keepVisibleVideoTop(row);
-        // #endif
-        row.videoAspect = known.aspect;
-        changed = true;
-      }
-      this.videoFrameAspects.set(row.msgId, row.videoAspect);
+    if (known.aspect > 0 && (row.videoAspect <= 0 || (!sentLocally && row.videoPreviewUrl.length == 0))) {
+      if (this.applyVideoFrameAspect(row, known.aspect)) changed = true;
     }
     return changed;
   }
 
-  // 旧缓存可能只有路径，或只收到了微缩图。直接使用已解码图片的尺寸，不另行取帧。
-  handleVideoCoverLoaded(row: ImMsgRow, eventValue: any | null, source: string): void {
-    if (row.videoCoverAspect > 0 || row.videoAspect > 0 || row.revoked || source.length == 0) return;
+  // 本机预览、旧封面和微缩图共用。只接受当前消息正在展示的图片，临时路径不写入缓存。
+  backfillVideoCoverAspect(row: ImMsgRow, source: string, aspect: number): void {
+    if (!(aspect > 0) || !Number.isFinite(aspect) || row.videoCoverAspect > 0 || row.videoAspect > 0 || row.revoked || source.length == 0) return;
     if (source != (row.videoCoverUrl.length > 0 ? row.videoCoverUrl : row.videoPreviewUrl) || !this.chatMediaRowIsCurrent(row)) return;
+    row.videoCoverAspect = aspect;
+    if (!row.local && row.videoLocalSource.length == 0 && source == row.videoCoverUrl) {
+      rememberLocalVideoMetadata(row.videoUrl, this.view.session.convId.value, source, aspect, 0);
+    }
+    if (this.view.timeline.chatScrolling.value) return;
+    const resized = this.applyVideoFrameAspect(row, aspect);
+    this.scheduleChatMediaRefresh(resized);
+  }
+
+  handleVideoCoverLoaded(row: ImMsgRow, eventValue: any | null, source: string): void {
+    if (row.videoCoverAspect > 0 || row.videoAspect > 0) return;
     this.backfillPictureNaturalSize(0, 0, eventValue, (width: number, height: number): void => {
-      if (width < 1 || height < 1) return;
-      row.videoCoverAspect = width / height;
-      this.scheduleChatMediaRefresh(false);
+      if (width > 0 && height > 0) this.backfillVideoCoverAspect(row, source, width / height);
     });
   }
 
@@ -953,6 +967,10 @@ export class ChatMedia {
         } else if (candidate == null && !this.videoCoverAttempts.has(row.videoUrl) &&
             (row.videoCoverUrl.length == 0 || row.videoLocalSource.length > 0 || (row.local && row.localPath.length > 0))) {
           candidate = row;
+        }
+        // 滑动中解码的旧封面或微缩图只在停稳后补高度，不占用完整封面的取帧机会。
+        if (row.videoAspect <= 0 && row.videoCoverAspect > 0 && this.applyVideoFrameAspect(row, row.videoCoverAspect)) {
+          this.scheduleChatMediaRefresh();
         }
       } else if (candidate == null && !row.local && !this.videoCoverAttempts.has(row.videoUrl) && row.videoCoverUrl.length == 0) {
         candidate = row;
@@ -1836,13 +1854,11 @@ export class ChatMedia {
     if (row.videoUrl.length > 0 && this.view.session.isChatCurrent()) {
       this.restoreVideoCover(row);
       const locked = this.videoFrameAspects.get(row.msgId);
-      if (locked != null && (locked > 0 || this.historyVideoFrameAspect(row) != null)) {
+      if (locked != null) {
         row.videoAspect = locked;
       } else {
-        const cover = this.videoCovers.get(row.videoUrl);
-        if (row.videoAspect <= 0 && cover != null && cover.aspect > 0) row.videoAspect = cover.aspect;
         if (!(row.videoAspect > 0)) row.videoAspect = peekLocalVideoAspect(row.videoUrl, this.view.session.convId.value, "");
-        this.videoFrameAspects.set(row.msgId, row.videoAspect);
+        if (row.videoAspect > 0) this.videoFrameAspects.set(row.msgId, row.videoAspect);
       }
     }
     // #endif

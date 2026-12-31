@@ -861,7 +861,7 @@ export class ChatTimeline {
     // #ifdef APP
     // 单视频和图文内的视频都按实际视频框留位。
     if (row.videoUrl.length > 0) {
-      // 回收后占位也要使用原框，否则封面元数据会在离窗时改变上方留白。
+      // 回收后沿用首次确定的比例。尚未拿到尺寸的占位可以被封面缓存补齐。
       const frame = this.entryUserTouched && !this.entryFollowLatest ? this.view.media.historyVideoFrameAspect(row) : null;
       const aspect = frame != null ? frame : (row.videoAspect > 0 ? row.videoAspect : peekLocalVideoAspect(row.videoUrl, this.view.session.convId.value, ""));
       const height = videoBoxHeight(aspect, false);
@@ -966,7 +966,7 @@ export class ChatTimeline {
         if (id == "chat-window-origin" || id == "chat-bottom") nodes.set(id, sibling);
       }
     }
-    if (!includeRows) return nodes;
+    if (!includeRows || anchor == "chat-bottom") return nodes;
     const slots = root.children;
     for (let i = 0; i < slots.length; i++) {
       const children = slots[i].children;
@@ -996,6 +996,9 @@ export class ChatTimeline {
   // 只存坐标和消息身份，不持有原生行。用相对列表原点的差值扣掉正常滚动。
   private readingId = "";
   private readingIndex = -1;
+  // #ifdef APP
+  private readingVideoBottom = false;
+  // #endif
   private readingOffset = 0;
   private readingTop = 0;
   private readingViewport = 0;
@@ -1012,7 +1015,13 @@ export class ChatTimeline {
 
   private correctReadingPosition(): void {
     if (this.readingId.length == 0 || !this.canKeepReading()) return;
-    const key = "msg-" + this.readingId;
+    let key = "msg-" + this.readingId;
+    // #ifdef APP
+    if (this.readingVideoBottom) {
+      if (this.readingIndex != this.messages.value.length - 1) return;
+      key = "chat-bottom";
+    }
+    // #endif
     if (this.chatRowIndices.get(this.readingId) != this.readingIndex) return;
     const nodes = this.readChatWindowNodes(true, key);
     const body = nodes != null ? nodes.get("im-chat-body") : uni.getElementById("im-chat-body");
@@ -1098,6 +1107,9 @@ export class ChatTimeline {
     // #endif
     // #endif
     this.readingId = "";
+    // #ifdef APP
+    this.readingVideoBottom = false;
+    // #endif
     let geometryChanged = this.chatViewport != viewport.height || this.chatRowsOrigin != rowOrigin;
     this.chatViewport = viewport.height;
     this.chatRowsOrigin = rowOrigin;
@@ -1382,27 +1394,64 @@ export class ChatTimeline {
     this.cancelVideoReading = null;
     if (cancel != null) cancel();
   }
+  // #endif
 
-  // 取帧返回竖屏比例时，Android 可能在子列表 resize 之后才移动父滚动容器。
-  // 在改动前记下屏内视频的行顶，绘制前再核对。屏幕上方的行仍交给正文锚点。
-  keepVisibleVideoTop(row: ImMsgRow): void {
-    if (this.cancelVideoReading != null || !this.canKeepReading() || this.chatRowBindingOf(row) <= 0) return;
-    const body = uni.getElementById("im-chat-body");
-    const key = "msg-" + row.msgId;
-    const node = uni.getElementById(key);
-    if (body == null || node == null) return;
+  // #ifdef APP
+  // 轻触也会结束自动跟随。尺寸补齐前实测末端，原本贴底才保住末端，不恢复自动跟随。
+  keepVideoReadingPosition(row: ImMsgRow): void {
+    if (!this.canKeepReading() || this.chatRowBindingOf(row) <= 0) return;
+    const count = this.messages.value.length;
+    const includesEnd = count > 0 && this.chatRenderWindow.value.end == count &&
+      !this.unreadViewportRead && this.historyGaps.readBoundary.value == 0;
+    // #ifdef APP-ANDROID
+    if (this.cancelVideoReading != null) return;
+    // #endif
+    // #ifndef APP-ANDROID
+    if (!includesEnd) return;
+    // #endif
+    const nodes = this.readChatWindowNodes(false);
+    const body = nodes != null ? nodes.get("im-chat-body") : uni.getElementById("im-chat-body");
+    if (body == null) return;
     const viewport = body.getBoundingClientRect();
+    if (viewport.height <= 0) return;
+    let atBottom = false;
+    if (includesEnd) {
+      const end = nodes != null ? nodes.get("chat-bottom") : uni.getElementById("chat-bottom");
+      const origin = nodes != null ? nodes.get("chat-window-origin") : uni.getElementById("chat-window-origin");
+      if (end != null && origin != null) {
+        const anchor = end.getBoundingClientRect();
+        if (anchor.height > 0 && anchor.top >= viewport.top && anchor.top + anchor.height <= viewport.top + viewport.height + 1) {
+          atBottom = true;
+          this.readingVideoBottom = true;
+          this.readingIndex = count - 1;
+          this.readingId = this.messages.value[count - 1].msgId;
+          this.readingOffset = anchor.top - origin.getBoundingClientRect().top;
+          this.readingTop = viewport.height - anchor.height;
+          this.readingViewport = viewport.height;
+        }
+      }
+    }
+    // #ifdef APP-ANDROID
+    // Android 在绘制前补差。上翻时保护屏内视频的行顶，屏幕上方的行交给正文锚点。
+    const tailId = this.readingId;
+    const key = atBottom ? "chat-bottom" : "msg-" + row.msgId;
+    const node = uni.getElementById(key);
+    if (node == null) return;
     const rect = node.getBoundingClientRect();
     const top = rect.top - viewport.top;
     if (rect.height <= 0 || top < 0 || top >= viewport.height) return;
     this.releaseWindowExpansion();
     this.cancelVideoReading = pinChatBottomBeforeDraw("im-chat-body", key, (): boolean =>
       this.view.session.isChatActive() && !this.entryFollowLatest && !this.jumpLocating && !this.unreadLocating &&
+      (!atBottom || (this.messages.value.length == count && this.messages.value[count - 1].msgId == tailId)) &&
       !this.historyLock.value && this.pendingJumpId.length == 0 && this.chatRowBindingOf(row) > 0 &&
       uni.getElementById(key) === node && Math.abs(body.getBoundingClientRect().height - viewport.height) < 1,
-      (): void => { this.cancelVideoReading = null; }, true, false, top);
+      (): void => { this.cancelVideoReading = null; }, true, false, atBottom ? null : top);
+    // #endif
   }
+  // #endif
 
+  // #ifdef APP-ANDROID
   private cancelWindowExpansion: (() => void) | null = null;
 
   private releaseWindowExpansion(): void {

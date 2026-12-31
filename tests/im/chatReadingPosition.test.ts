@@ -289,6 +289,73 @@ it("iOS 把屏外折叠长文多估的高度转到窗口之前，停稳后两条
   expect(t.chatMeasuredHeights.get("fold")).toBe(600);
 });
 
+it.each(platforms)("%s 轻触后仅在原已贴底时补偿视频增高，不跟随新消息或接管后续手势", platform => {
+  let scroll = 400;
+  let bottom = 1000;
+  const writes: number[] = [];
+  const write = (y: number) => { writes.push(y); scroll = y; };
+  const body = {
+    getBoundingClientRect: () => ({ top: 80, height: 600 }),
+    get scrollTop() { return scroll; }, set scrollTop(y: number) { write(y); },
+    scroller: { scrollTo: ({ yOffset }: { yOffset: number }) => write(yOffset) },
+    getAndroidView: () => ({ getScrollY: () => scroll * 3, scrollTo: (_x: number, y: number) => write(y / 3) }),
+  };
+  const nodes = new Map<string, unknown>([
+    ["im-chat-body", body],
+    ["chat-window-origin", { getBoundingClientRect: () => ({ top: 80 - scroll }) }],
+    ["chat-bottom", { getBoundingClientRect: () => ({ top: 80 + bottom - 10 - scroll, height: 10 }) }],
+    ["msg-v", { getBoundingClientRect: () => ({ top: 80 + 781 - scroll, height: bottom - 809 }) }],
+  ]);
+  const pin = vi.fn((_body: string, _id: string) => null);
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), pinChatBottomBeforeDraw: pin,
+    uni: { getElementById: (id: string) => nodes.get(id),
+      getWindowInfo: () => ({ windowWidth: 360, windowHeight: 780, pixelRatio: 3 }) },
+  }, platform);
+  const t = new Timeline({ session: { isChatActive: () => true } });
+  const row = Object.assign(new ImMsgRow(), { msgId: "v", videoUrl: "/v.mp4" });
+  t.messages.value = [row];
+  t.chatRowIndices.set(row.msgId, 0);
+  t.chatRowBindingOf = () => 1;
+  t.chatRenderWindow.value = { start: 0, end: 1 };
+  t.entryUserTouched = t.listSettled.value = true;
+  t.entryFollowLatest = false;
+  t.chatLastScrollTop = scroll;
+  t.scheduleChatWindowMeasure = vi.fn();
+  const original = (Number.prototype as any).toInt;
+  try {
+    (Number.prototype as any).toInt = function () { return Math.trunc(this); };
+    t.keepVideoReadingPosition(row);
+    if (platform === "APP-ANDROID") expect(pin.mock.calls[0][1]).toBe("chat-bottom");
+    bottom += 170;
+    t.handleChatContentResize();
+    t.handleChatContentResize();
+    expect(writes).toEqual([570]);
+    expect(t.entryFollowLatest).toBe(false);
+    t.keepVideoReadingPosition(row);
+    t.messages.value.push(new ImMsgRow());
+    bottom += 56;
+    t.handleChatContentResize();
+    expect(writes).toEqual([570]);
+    t.shouldPullHistoryFromTop();
+    t.messages.value.pop();
+    t.keepVideoReadingPosition(row);
+    if (platform === "APP-ANDROID") expect(pin.mock.calls.at(-1)?.[1]).toBe("msg-v");
+    bottom += 170;
+    t.handleChatContentResize();
+    expect(writes).toEqual([570]);
+    bottom = 1170;
+    t.keepVideoReadingPosition(row);
+    t.shouldPullHistoryFromTop();
+    bottom += 170;
+    t.handleChatContentResize();
+    expect(writes).toEqual([570]);
+  } finally {
+    if (original == null) delete (Number.prototype as any).toInt;
+    else (Number.prototype as any).toInt = original;
+  }
+});
+
 it("三星只保护当前可见视频，在位置变化前装好绘制守卫，下一次触摸立即释放", () => {
   const release = vi.fn();
   const pin = vi.fn(() => release);
@@ -303,21 +370,21 @@ it("三星只保护当前可见视频，在位置变化前装好绘制守卫，�
   const t = new Timeline({ session: { isChatActive: () => true } });
   t.listSettled.value = true;
   t.chatRowBindingOf = (target: unknown) => target === row ? 1 : 0;
-  t.keepVisibleVideoTop(row);
+  t.keepVideoReadingPosition(row);
   t.entryFollowLatest = false;
   t.chatScrolling.value = true;
-  t.keepVisibleVideoTop(row);
+  t.keepVideoReadingPosition(row);
   t.chatScrolling.value = false;
-  t.keepVisibleVideoTop(new ImMsgRow());
+  t.keepVideoReadingPosition(new ImMsgRow());
   expect(pin).not.toHaveBeenCalled();
-  t.keepVisibleVideoTop(row);
-  t.keepVisibleVideoTop(row);
+  t.keepVideoReadingPosition(row);
+  t.keepVideoReadingPosition(row);
   expect(pin).toHaveBeenCalledTimes(1);
   expect(pin).toHaveBeenCalledWith("im-chat-body", "msg-438", expect.any(Function), expect.any(Function), true, false, 276);
   t.shouldPullHistoryFromTop();
   expect(release).toHaveBeenCalledTimes(1);
   box.top = -50;
-  t.keepVisibleVideoTop(row);
+  t.keepVideoReadingPosition(row);
   expect(pin).toHaveBeenCalledTimes(1);
 });
 

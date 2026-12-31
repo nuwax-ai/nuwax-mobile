@@ -689,7 +689,7 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('resumes the pending first an
       resetChatSwipeClickGuard: noop, markChatSwipeClickSwallowed: noop, AndroidChatBodyTouchLock: { setLocked: noop, stopFling: () => false },
     }, platform);
     const longPress = vi.fn();
-    const gestures = new Gestures({ timeline, messageActions: { handleMsgLongPress: longPress, inlineSelectMessageId: { value: "" } } });
+    const gestures = new Gestures({ timeline, messageActions: { handleMsgLongPress: longPress } });
     const drawer = vi.fn();
     gestures.moreDrawerRef.value = { $callMethod: drawer };
     const session = new Session({

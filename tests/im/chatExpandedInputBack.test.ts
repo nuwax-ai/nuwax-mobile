@@ -177,7 +177,7 @@ it("iOS 由会话组件处理展开期间的左缘右滑，收起后恢复页面
       markChatSwipeClickSwallowed: vi.fn(),
     }, "APP-IOS");
     const emitClose = vi.fn();
-    const gestures = new Gestures({ timeline: {}, composer, emitClose, messageActions: { inlineSelectMessageId: { value: "" } } });
+    const gestures = new Gestures({ timeline: {}, composer, emitClose });
     const finger = (screenX: number, screenY: number) => ({ identifier: 1, screenX, screenY });
     const start = (x: number, y: number) => gestures.handlePageTouchStart({ touches: [finger(x, y)] });
     const end = (x: number, y: number) => gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(x, y)] });
@@ -227,7 +227,7 @@ it("iOS 消息区左缘返回在手势完成时收起表情面板", () => {
       resetChatSwipeClickGuard: vi.fn(),
       markChatSwipeClickSwallowed: vi.fn(),
     }, "APP-IOS");
-    const gestures = new Gestures({ timeline: { shouldPullHistoryFromTop: () => false }, composer, keyboard, messageActions: { inlineSelectMessageId: { value: "" } } });
+    const gestures = new Gestures({ timeline: { shouldPullHistoryFromTop: () => false }, composer, keyboard });
     const finger = (screenX: number) => ({ identifier: 1, screenX, screenY: 200 });
     gestures.syncComposerSwipeBack(true);
 

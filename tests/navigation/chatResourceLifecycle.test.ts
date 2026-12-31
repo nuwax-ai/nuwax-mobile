@@ -921,7 +921,6 @@ it("loads an older page after one downward pull starting at the message boundary
   }, "APP-ANDROID");
   const gestures = new Gestures({
     timeline: { shouldPullHistoryFromTop: () => true, handleLoadOlder: load },
-    messageActions: { inlineSelectMessageId: { value: "" } },
     keyboard: { dismissInputLift() {} },
   });
   gestures.handlePageTouchEnd = vi.fn();
@@ -948,7 +947,6 @@ function loadChatGestures() {
   }, "APP-ANDROID");
   const gestures = new Gestures({
     timeline: { entryFollowLatest: false, shouldPullHistoryFromTop: () => false, handleLoadOlder: vi.fn() },
-    messageActions: { inlineSelectMessageId: { value: "" } },
     keyboard: { dismissInputLift() {} },
     emitSwipeStart: vi.fn(),
     emitSwipeMove: vi.fn(),
@@ -1126,7 +1124,6 @@ it("iOS 仅列表收到取消事件时结束抽屉跟手，下一次单指仍可
   const load = vi.fn(), drawer = vi.fn();
   const g = new Gestures({
     timeline: { shouldPullHistoryFromTop: () => true, handleLoadOlder: load },
-    messageActions: { inlineSelectMessageId: { value: "" } },
     keyboard: { dismissInputLift() {} },
   });
   g.moreDrawerRef.value = { $callMethod: drawer };

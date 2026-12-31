@@ -48,7 +48,7 @@ it("鸿蒙聊天首帧等待不触发字母头像，放行后本地命中直接�
     const runtime = { media, session: {}, messageActions: {}, timeline: {}, gestures: {}, preview: {}, realtime: {}, presentation: {} };
     const scope = {
       ...fallback, defineProps: () => ({ runtime, message: {} }), useReleaseDetachedDom: vi.fn(),
-      computed: (read: () => unknown) => ({ get value() { return read(); } }), watch: vi.fn(),
+      computed: (read: () => unknown) => ({ get value() { return read(); } }), watch: vi.fn(), ref,
     };
     const source = readFileSync("pages/message/components/chat-message-row.uvue", "utf8")
       .split('<script setup lang="uts">')[1].split("</script>")[0].replace(/^\s*import .*$/gm, "");

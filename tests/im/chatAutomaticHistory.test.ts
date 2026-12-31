@@ -72,7 +72,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 无手势的触顶和零�
     ...chatTimelineImports, uni: { ...chatTimelineImports.uni, hideKeyboard: vi.fn(), getElementById: () => body },
     chatMoreDrawerShown: { value: false }, resetChatSwipeClickGuard: vi.fn(), startChatVideoBackSwipe: vi.fn(), finishChatVideoBackSwipe: vi.fn(), markChatSwipeClickSwallowed: vi.fn(), AndroidChatBodyTouchLock: { setLocked: vi.fn(), stopFling: () => false },
   }, platform);
-  const gestures = new Gestures({ timeline: t, keyboard: { dismissInputLift: vi.fn() } });
+  const gestures = new Gestures({ timeline: t, keyboard: { dismissInputLift: vi.fn() }, messageActions: { inlineSelectMessageId: { value: "" } } });
   const cancel = vi.spyOn(t, "cancelSettle");
   await t.handleLoadOlder(true);
   t.listSettled.value = true;

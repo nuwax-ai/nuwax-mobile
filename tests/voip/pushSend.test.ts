@@ -47,7 +47,6 @@ function stripXiaomiEcho(result: any) {
 
 // android-xiaomi has a UniPush strategy like vivo, so it is delivered natively and is not listed here.
 const notificationOnlyTransports = [
-  ['android-honor', 'ho'],
   ['android-oppo', 'op'],
   ['android-oppo-global', 'opg'],
   ['android-meizu', 'mz'],
@@ -210,9 +209,32 @@ describe('native call delivery', () => {
     expect(JSON.stringify(result.data)).toContain('successed_online');
   });
 
+  it.each([
+    ['test', latestEntry, true], ['test', latestEntry, false],
+    ['production', productionEntry, true], ['production', productionEntry, false],
+  ] as const)('sends %s Honor single calls through Getui (%s, explicit route: %s)', async (_environment, entry, explicit) => {
+    const { call, send, request, manager } = load(entry);
+    const { callRoute: _ios, ...body } = makeBody();
+    Object.assign(manager, { getClientDetailByCid: vi.fn().mockResolvedValue({
+      data: { validCids: { [cid]: { brand: 'ho', phone_type: 1, device_token: 'fixture-token' } } },
+    }) });
+    const result = await call({ ...body, type: 'voip', payload: { ...body.payload, scene: 'call', calleeId: '10002' },
+      ...(explicit ? { callRoute: { cid, platform: 'android', transport: 'android-honor' } } : {}) });
+    expect(result.errCode).toBe(0);
+    expect(send).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledOnce();
+    const args = request.mock.calls[0][0];
+    expect(args).toMatchObject({ method: 'POST', module: '/push/single/cid',
+      requestData: { audience: { cid: [cid] }, settings: { strategy: { default: 3 } } } });
+    expect(args.requestData).not.toHaveProperty('push_channel');
+    expect(JSON.parse(args.requestData.push_message.transmission).payload).toMatchObject({
+      callId: 'same-call', delivery: 'android-native',
+    });
+  });
+
   it('rejects a notification-only route for a different target and skips expired invitations', async () => {
     const { call, send, request } = load();
-    const callRoute = { cid, platform: 'android', transport: 'android-honor' };
+    const callRoute = { cid, platform: 'android', transport: 'android-oppo' };
     expect(await call({ ...makeBody(), push_clientid: [cid, 'other-cid'], callRoute }))
       .toEqual({ errCode: 400, errMsg: 'one matching call device is required' });
     expect(await call({ ...makeBody(Date.now() - 1), callRoute }))
@@ -415,7 +437,7 @@ describe('ordinary production notifications remain compatible', () => {
         ...call,
         title,
         ...(entry === latestEntry
-          ? { settings: { ...call.settings, strategy: { default: 1, xm: 2 } } }
+          ? { settings: { ...call.settings, strategy: { default: 1, xm: 2, ho: 2 } } }
           : {}),
       })));
     }
@@ -425,7 +447,7 @@ describe('ordinary production notifications remain compatible', () => {
 describe('Xiaomi notification channel and template', () => {
   const xiaomi = (args: any) => args.options.android.XM;
 
-  it('applies the Xiaomi ordinary IM strategy in test and production', async () => {
+  it('applies the Honor ordinary IM strategy in test and production', async () => {
     const message = { type: 'im', push_clientid: ['cid-xm', 'cid-other'], title: 'Sender', content: 'Message',
       payload: { type: 'im', convId: '1', convType: 1, msgId: '2' }, settings: { ttl: 60_000 } };
     const test = load(latestEntry);
@@ -434,7 +456,7 @@ describe('Xiaomi notification channel and template', () => {
     expect((await production.call(message)).errCode).toBe(0);
     const args = test.send.mock.calls[0][0];
     expect(args).toMatchObject({ push_clientid: message.push_clientid, force_notification: false,
-      settings: { ttl: 60_000, strategy: { default: 1, xm: 2 } } });
+      settings: { ttl: 60_000, strategy: { default: 1, xm: 2, ho: 2 } } });
     expect(xiaomi(args)['/extra.channel_id']).toBe('166613');
     expect(production.send.mock.calls[0][0]).toEqual(args);
   });

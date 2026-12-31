@@ -335,7 +335,11 @@ exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') =
   else if (body.payload?.scene === 'meeting') invitation = prepareMeetingRingInvitation(body, now)
   else invitation = prepareCallInvitation(body, now)
   if (invitation.error || invitation.expired) return invitation
-  if (!strategy && !transmission) return { notificationOnly: true }
+  // 测试环境：小米与荣耀一对一来电走个推透传，有效期内允许客户端重连。
+  // 荣耀保留原来的会议通知回退，所以只在单聊来电启用透传。
+  const vendorGetui = (strategy === 'xm' || route.transport === 'android-honor') &&
+    body.payload?.scene !== 'meeting'
+  if (!strategy && !transmission && !vendorGetui) return { notificationOnly: true }
   const payload = { ...invitation.payload }
   if (ios) payload.routeRegistrationId = route.registrationId
   if (meetingSignal) {
@@ -362,12 +366,10 @@ exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') =
   const requestId = createHash('sha256')
     .update(JSON.stringify(requestKey))
     .digest('hex').slice(0, 32)
-  // 测试环境：小米一对一来电只尝试个推透传，有效期内允许客户端重连。
-  const xiaomiGetui = strategy === 'xm' && body.payload?.scene !== 'meeting'
-  const ttl = harmony || transmission || xiaomiGetui
+  const ttl = harmony || transmission || vendorGetui
     ? invitation.settings.ttl
     : Math.min(5_000, invitation.settings.ttl)
-  const settings = xiaomiGetui
+  const settings = vendorGetui
     ? { ttl, strategy: { default: 3 } }
     : strategy ? { ttl, strategy: { [strategy]: 2 } } : { ttl }
   if (strategy === 'vv') {
@@ -385,6 +387,6 @@ exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') =
   }
   const callPayload = withSenderAvatar(callFields, senderAvatar)
   return { payload: callPayload, requestId, settings,
-    ...(xiaomiGetui ? { xiaomiGetui: true } : {}),
+    ...(vendorGetui ? { vendorGetui: true } : {}),
     ...(ios ? { options: { ios: { type: 'voip', payload: JSON.stringify(callPayload) } } } : {}) }
 }

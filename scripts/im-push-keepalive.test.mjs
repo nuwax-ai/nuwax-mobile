@@ -74,17 +74,15 @@ test('headless delivery applies the payload unread count through DCloud badge he
   assert.match(read('../App.uvue'), /setAppIconBadgeSuppressed\(false\);\s+clearAppIconBadge\(\)/);
 });
 
-const { usesPushKeepAlive } = evaluate(read('../utils/push/pushBackgroundPolicy.uts'), {});
-
 function clientGate(vendor = 'none') {
   let now = 20_000, attempts = 0, accepted = false;
   const section = client.slice(client.indexOf('let pushKeepAliveRequestedAt'), client.indexOf('/**\n * 绑定推送消息监听'));
   const ctx = evaluate(section, {
     Date: { now: () => now }, Build: { MANUFACTURER: 'fixture', BRAND: 'fixture' },
-    classifyOemPushVendor: () => vendor, usesPushKeepAlive,
+    classifyOemPushVendor: () => vendor,
     ensurePushKeepAlive: () => { attempts++; return accepted; },
   });
-  return { run: () => ctx.ensurePushKeepAliveForDevice(), count: () => attempts,
+  return { run: () => ctx.ensurePushKeepAliveIfNoVendorChannel(), count: () => attempts,
     accept: () => { accepted = true; }, advance: () => { now += 10_001; } };
 }
 
@@ -96,27 +94,21 @@ test('a failed start does not latch success and a later foreground can request r
   gate.advance(); gate.run(); assert.equal(gate.count(), 3);
 });
 
-test('Xiaomi can start keepalive while the other vendor devices do not', () => {
-  const xiaomi = clientGate('xiaomi');
-  xiaomi.run();
-  assert.equal(xiaomi.count(), 1);
-  for (const vendor of ['huawei', 'honor', 'oppo', 'vivo', 'fcm', 'unknown']) {
-    const gate = clientGate(vendor);
-    gate.run();
-    assert.equal(gate.count(), 0, vendor);
-  }
+test('vendor devices do not start the ordinary keepalive service', () => {
+  const gate = clientGate('huawei');
+  gate.run(); gate.advance(); gate.run();
+  assert.equal(gate.count(), 0);
 });
 
 test('native session starts only after identity binding and follows the account preference', () => {
   const storage = new Map([['token', 'fixture-token'], ['origin', 'https://service.example']]);
   const calls = [];
   let origin = 'https://service.example';
-  let vendor = 'none';
   const ctx = evaluate(read('../utils/im/imPushPreference.uts'), {
     ACCESS_TOKEN: 'token', ACCESS_TOKEN_ORIGIN: 'origin', IM_PUSH_PREFERENCES_KEY: 'preferences',
     getApiBaseUrl: () => origin, getImPushEnvironment: () => 'production',
     getImSessionStamp: () => storage.get('token'), UTSJSONObject: class {},
-    Build: { MANUFACTURER: 'samsung', BRAND: 'samsung' }, classifyOemPushVendor: () => vendor, usesPushKeepAlive,
+    Build: { MANUFACTURER: 'samsung', BRAND: 'samsung' }, classifyOemPushVendor: () => 'none',
     syncNativePushSession: (...args) => calls.push(args), eventBus: { emit() {} },
     // iOS 分支的 import 会被行首 import 清理剥掉，但 #ifdef 注释不参与条件编译，
     // 测试里需要显式提供；与本次 Job 兜底无关（该用例 2026-11-30 起就缺这个 stub）。
@@ -126,21 +118,15 @@ test('native session starts only after identity binding and follows the account 
   assert.equal(ctx.readImPushEnabled(), false);
   assert.equal(calls.length, 0);
   assert.equal(ctx.bindImPushPreferenceUser('7'), true);
-  assert.deepEqual(calls.at(-1), ['7', 'production', true, true, true]);
+  assert.deepEqual(calls.at(-1), ['7', 'production', true, true]);
   ctx.writeImPushEnabled(false);
-  assert.deepEqual(calls.at(-1), ['7', 'production', false, true, true]);
+  assert.deepEqual(calls.at(-1), ['7', 'production', false, true]);
   storage.set('token', 'rotated-token');
   assert.equal(ctx.writeImPushEnabled(true), false);
   ctx.bindImPushPreferenceUser('7');
-  assert.deepEqual(calls.at(-1), ['7', 'production', false, true, true]);
-  vendor = 'xiaomi';
+  assert.deepEqual(calls.at(-1), ['7', 'production', false, true]);
   ctx.bindImPushPreferenceUser('8');
-  assert.deepEqual(calls.at(-1), ['8', 'production', true, true, true]);
-  ctx.writeImPushEnabled(false);
-  assert.deepEqual(calls.at(-1), ['8', 'production', false, true, true]);
-  vendor = 'huawei';
-  ctx.bindImPushPreferenceUser('9');
-  assert.deepEqual(calls.at(-1), ['9', 'production', true, false, false]);
+  assert.deepEqual(calls.at(-1), ['8', 'production', true, true]);
   const count = calls.length;
   origin = 'https://another-service.example';
   assert.equal(ctx.bindImPushPreferenceUser('9'), false);
@@ -151,7 +137,7 @@ test('native session starts only after identity binding and follows the account 
 test('session invalidation closes native delivery before asynchronous logout listeners run', () => {
   const order = [];
   const ctx = evaluate(read('../utils/im/imSessionScope.uts'), {
-    getAuthSessionIdentity: () => 'fixture',
+    ACCESS_TOKEN: 'token', ACCESS_TOKEN_ORIGIN: 'origin', readStorageString: () => 'fixture',
     clearNativePushSession: () => order.push('native cleared'),
     eventBus: { emit: name => order.push(name) },
   });
@@ -170,7 +156,7 @@ test('turning off native delivery persists the gate before stopping the service'
     PushDeliverySession: { sync: () => order.push('sync'), clear: () => order.push('clear') },
     PushReviveScheduler: { cancel: () => order.push('cancel') },
   });
-  ctx.syncNativePushSession('7', 'production', false, true, true);
+  ctx.syncNativePushSession('7', 'production', false, true);
   ctx.clearNativePushSession();
   assert.deepEqual(order, ['sync', 'cancel', 'stop', 'clear', 'cancel', 'stop']);
 });

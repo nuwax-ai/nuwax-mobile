@@ -528,14 +528,12 @@ async function sendHuaweiRingNotice(body, cid, nativeVoip, invocationId) {
 async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTestMessage) {
   const huaweiTransmission = route.transport === 'android-huawei'
   const harmony = route.transport === 'harmony-huawei'
-  const xiaomiGetui = nativeVoip.xiaomiGetui === true
-  const rawTransmission = huaweiTransmission || harmony || xiaomiGetui
-  if (rawTransmission && typeof uniPush.request !== 'function') {
+  if ((huaweiTransmission || harmony) && typeof uniPush.request !== 'function') {
     return { errCode: 503, errMsg: 'UniPush transmission adapter unavailable', data: { requestId: nativeVoip.requestId } }
   }
   try {
     let result
-    if (rawTransmission) {
+    if (huaweiTransmission || harmony) {
       const transmission = JSON.stringify({ unipush_version: '2.0', payload: nativeVoip.payload })
       const pushChannel = harmony
         ? { harmony: {
@@ -558,7 +556,7 @@ async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTest
           audience: { cid: [route.cid] },
           settings: nativeVoip.settings,
           push_message: { transmission },
-          ...(xiaomiGetui ? {} : { push_channel: pushChannel })
+          push_channel: pushChannel
         }
       })
       // 华为：透传之后补一条通知消息，保证 App 被杀时系统仍能展示并响铃。
@@ -972,10 +970,6 @@ async function sendOrdinaryPush(body, ids, voip, meeting, invocationId) {
     // Forward only the validated TTL; vendor capabilities/options need separate approval.
     if (voip) args.settings = voip.settings
     else if (expiry !== null) args.settings = { ttl: Math.min(Math.max(expiry, 1_000), 3_600_000) }
-    // 小米来电保活可能让个推 SDK 在线。普通 IM 仍由小米厂商通道展示。
-    if (!privateInvitation && xiaomiChannel.kind !== 'voip' && (body.type == null || body.type === 'im')) {
-      args.settings = { ...args.settings, strategy: { default: 1, xm: 2 } }
-    }
     // ★角标：Number 或 String（"+1"/"-1"/绝对值）。同一批 cid 只能共用一个值，
     //   因此调用方必须保证一批 = 同一个接收者的设备（见 docs/engineering/im-offline-push.md）。
     //   顶层 badge 只吃 iOS（APNs aps.badge）与鸿蒙通道；华为等 Android 厂商通道

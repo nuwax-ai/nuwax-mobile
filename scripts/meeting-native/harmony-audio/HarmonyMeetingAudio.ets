@@ -1,19 +1,18 @@
 import { abilityAccessCtrl, common } from '@kit.AbilityKit'
 import { audio } from '@kit.AudioKit'
 import { BusinessError } from '@kit.BasicServicesKit'
-import { EntryVoipBackgroundTask, HarmonyMicrophone } from '@uni_modules/nuwax-livekit'
+import { EntryVoipBackgroundTask } from '@uni_modules/nuwax-livekit'
 import { display } from '@kit.ArkUI'
 import rtc from 'libnuwax_harmony_rtc.so'
 
-type MeetingNativeAudioEvent = (generation: number, event: string, measurements?: string) => void
+type MeetingNativeAudioEvent = (generation: number, event: string) => void
 
-class MeetingMicrophone extends HarmonyMicrophone {
+class MeetingMicrophone {
   readonly generation: number
   capturer: audio.AudioCapturer | undefined
   ready: Promise<boolean> = Promise.resolve(false)
 
-  constructor(context: common.UIAbilityContext, generation: number) {
-    super(context)
+  constructor(generation: number) {
     this.generation = generation
   }
 }
@@ -28,13 +27,11 @@ class MeetingAudioSession {
   connected: boolean = false
   microphoneRequested: boolean = false
   microphoneRequest: number = 0
-  readonly context: common.UIAbilityContext
   readonly generation: number
   readonly handle: number
   readonly event: MeetingNativeAudioEvent
 
-  constructor(context: common.UIAbilityContext, generation: number, handle: number, event: MeetingNativeAudioEvent) {
-    this.context = context
+  constructor(generation: number, handle: number, event: MeetingNativeAudioEvent) {
     this.generation = generation
     this.handle = handle
     this.event = event
@@ -74,7 +71,7 @@ export class HarmonyMeetingAudio {
       await EntryVoipBackgroundTask.release(owner)
       throw new Error('MEETING_NATIVE_AUDIO_START_FAILED')
     }
-    const session = new MeetingAudioSession(context, generation, handle, event)
+    const session = new MeetingAudioSession(generation, handle, event)
     session.taskOwned = true
     HarmonyMeetingAudio.current = session
     rtc.mute(handle, true)
@@ -101,12 +98,10 @@ export class HarmonyMeetingAudio {
 
   static prepareMicrophone(context: common.UIAbilityContext, generation: number, needed: () => boolean,
     requestPermission: boolean = false): void {
-    if (!needed()) return
+    if (!needed() || HarmonyMeetingAudio.microphone?.generation === generation) return
     const previous = HarmonyMeetingAudio.microphone
-    if (previous?.generation === generation && !previous.recovery &&
-        previous.state !== audio.AudioState.STATE_STOPPED && previous.state !== audio.AudioState.STATE_RELEASED) return
     if (previous) HarmonyMeetingAudio.releaseMicrophone(previous.generation)
-    const microphone = new MeetingMicrophone(context, generation)
+    const microphone = new MeetingMicrophone(generation)
     HarmonyMeetingAudio.microphone = microphone
     microphone.ready = HarmonyMeetingAudio.microphoneCleanup.then(() => {
       return HarmonyMeetingAudio.openMicrophone(context, microphone, needed, requestPermission)
@@ -122,7 +117,6 @@ export class HarmonyMeetingAudio {
     HarmonyMeetingAudio.microphone = undefined
     HarmonyMeetingAudio.microphoneCleanup = microphone.ready.then(async () => {
       const capturer = microphone.capturer
-      await microphone.recovery
       if (capturer) await HarmonyMeetingAudio.closeCapturer(capturer)
     })
   }
@@ -142,18 +136,18 @@ export class HarmonyMeetingAudio {
         capturerInfo: { source: audio.SourceType.SOURCE_TYPE_VOICE_COMMUNICATION, capturerFlags: 0 },
       })
       microphone.capturer = capturer
-      await microphone.bind(capturer, (data: ArrayBuffer) => {
-        const session = HarmonyMeetingAudio.current
-        // 前台由 ArkWeb 发声。只有原生席位已接管并连上，才把帧送入原生 RTC。
-        if (HarmonyMeetingAudio.microphone !== microphone || !session || !session.connected ||
-            session.generation !== microphone.generation || !session.microphoneRequested) return
-        rtc.writePcm(session.handle, data)
-      })
       if (HarmonyMeetingAudio.microphone !== microphone || !needed()) {
         microphone.capturer = undefined
         await HarmonyMeetingAudio.closeCapturer(capturer)
         return false
       }
+      capturer.on('readData', (data: ArrayBuffer) => {
+        const session = HarmonyMeetingAudio.current
+        // 前台由 ArkWeb 发声。仅当原生席位已接管并连上，才把帧送入原生 RTC。
+        if (HarmonyMeetingAudio.microphone !== microphone || !session || !session.connected ||
+            session.generation !== microphone.generation || !session.microphoneRequested) return
+        rtc.writePcm(session.handle, data)
+      })
       await capturer.start()
       return true
     } catch (_) {
@@ -166,13 +160,12 @@ export class HarmonyMeetingAudio {
 
   private static async setMicrophone(session: MeetingAudioSession, enabled: boolean): Promise<void> {
     session.microphoneRequested = enabled
-    const microphone = HarmonyMeetingAudio.microphone
-    if (microphone?.generation === session.generation) microphone.reset()
     const request = ++session.microphoneRequest
     if (!enabled) {
       rtc.mute(session.handle, true)
       return
     }
+    const microphone = HarmonyMeetingAudio.microphone
     const ready = microphone?.generation === session.generation && await microphone.ready
     if (HarmonyMeetingAudio.current !== session || request !== session.microphoneRequest) return
     if (ready && HarmonyMeetingAudio.microphone === microphone) {
@@ -236,29 +229,9 @@ export class HarmonyMeetingAudio {
 
   private static poll(session: MeetingAudioSession): void {
     if (HarmonyMeetingAudio.current !== session || !session.connected) return
-    if (rtc.status(session.handle, 0) < 0) {
-      session.event(session.generation, 'disconnected')
-      void HarmonyMeetingAudio.stop()
-      return
-    }
-    if (!session.microphoneRequested) return
-    const mic = HarmonyMeetingAudio.microphone
-    if (!mic || mic.generation !== session.generation || !mic.capturer) return
-    mic.poll(mic.capturer,
-      () => HarmonyMeetingAudio.current === session && HarmonyMeetingAudio.microphone === mic && session.microphoneRequested,
-      () => EntryVoipBackgroundTask.active('meeting-native:' + session.generation),
-      (field: number) => rtc.status(session.handle, field),
-      (event, sample) => {
-        if (event === 'mic_failed') {
-          session.microphoneRequested = false
-          rtc.mute(session.handle, true)
-          HarmonyMeetingAudio.releaseMicrophone(session.generation)
-        }
-        if (sample) {
-          session.event(session.generation, event,
-            'tx=' + sample.tx + ' signal=' + sample.signal + ' rx=' + sample.rx + ' missing=' + sample.missing)
-        } else session.event(session.generation, event)
-      })
+    if (rtc.status(session.handle, 0) >= 0) return
+    session.event(session.generation, 'disconnected')
+    void HarmonyMeetingAudio.stop()
   }
 
   static startScreen(): boolean {

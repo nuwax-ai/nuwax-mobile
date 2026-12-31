@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const token = vi.hoisted(() => ({ get: vi.fn() }));
 const transport = vi.hoisted(() => ({ request: vi.fn(), destroy: vi.fn() }));
-const cellular = vi.hoisted(() => ({ on: vi.fn(), off: vi.fn() }));
 const kits = vi.hoisted(() => ({
   receive: vi.fn(), loadAsset: vi.fn(), report: vi.fn(), reportError: vi.fn(), reportState: vi.fn(), reportOutgoing: vi.fn(), reportAudio: vi.fn(),
   onCall: vi.fn(), createPicture: vi.fn(), createImageSource: vi.fn(), createCallId: vi.fn(),
@@ -19,11 +18,6 @@ const kits = vi.hoisted(() => ({
 }));
 const buildProfile = vi.hoisted(() => ({ DEBUG: true }));
 vi.mock('BuildProfile', () => ({ default: buildProfile }));
-vi.mock('@kit.TelephonyKit', () => ({
-  call: { CallState: { CALL_STATE_ANSWERED: 3 } },
-  observer: cellular,
-  sim: { getMaxSimCount: () => 2 },
-}));
 vi.mock('@kit.AbilityKit', () => ({
   bundleManager: {
     BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 },
@@ -196,33 +190,6 @@ beforeEach(() => {
   vi.mocked(VoipBridge.finish).mockClear();
 });
 afterEach(() => { VoipBridge.clearPendingIncoming(); VoipBridge.reset(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
-
-describe('Harmony cellular call interruption', () => {
-  it.each(['audio', 'video'])('ends the owned %s call once when a cellular call is answered', mediaType => {
-    vi.mocked(VoipBridge.finish).mockImplementation(actualFinish);
-    cellular.on.mockClear();
-    cellular.off.mockClear();
-    VoipBridge.configuration = { ...session('alice'), protocol: 'im-voip-v1' };
-    const callId = 'cellular-interruption-' + mediaType;
-    VoipBridge.mediaId = callId;
-    VoipBridge.adopt({ callId, callerId: 'alice', callerDeviceId: 'fixture-device',
-      calleeId: 'bob', state: 'active', version: 1, mediaType } as any);
-    expect(cellular.on.mock.calls.map(([event, options]) => [event, options.slotId])).toEqual([
-      ['callStateChange', 0], ['callStateChange', 1],
-    ]);
-    const firstSlot = cellular.on.mock.calls[0][2];
-    const secondSlot = cellular.on.mock.calls[1][2];
-    for (const state of [1, 0, 2]) secondSlot({ state });
-    expect(VoipBridge.current?.callId).toBe(callId);
-    expect(VoipBridge.finish).not.toHaveBeenCalled();
-
-    secondSlot({ state: 3 });
-    firstSlot({ state: 3 });
-    expect(VoipBridge.finish).toHaveBeenCalledExactlyOnceWith('ended');
-    expect(VoipBridge.current).toBeNull();
-    expect(cellular.off.mock.calls).toEqual([['callStateChange', firstSlot], ['callStateChange', secondSlot]]);
-  });
-});
 
 describe('Harmony outgoing waiting sound', () => {
   function fixture(mediaType: 'audio' | 'video') {

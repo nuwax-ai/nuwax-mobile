@@ -338,9 +338,6 @@ describe('native diagnostics forwarding', () => {
       { ...mic, result: 'room_connected' },
       { ...mic, result: 'foreground_timeout', value: 1, callId: 'raw-call-id' },
       { ...mic, result: 'track_published', value: 2 },
-      { ...mic, result: 'capture_stalled', tx: 50, signal: 0, rx: 72, callId: 'sensitive' },
-      { ...mic, result: 'flow', tx: 'secret', signal: 0, rx: 72 },
-      { ...mic, scope: 'old-scope', result: 'capture_resume' },
       { ...mic, scope: 'old-scope', result: 'sdk_failed', value: 3 },
       { ...mic, result: 'raw-sdk-error' },
     );
@@ -350,8 +347,6 @@ describe('native diagnostics forwarding', () => {
       'stage=microphone result=room_connected background=1 native_attempt=4',
       'stage=microphone result=foreground_timeout background=1 native_attempt=4 try=1',
       'stage=microphone result=track_published background=1 native_attempt=4 try=2',
-      'stage=microphone result=capture_stalled background=1 native_attempt=4 tx=50 signal=0 rx=72',
-      'stage=microphone result=flow background=1 native_attempt=4',
     ]);
   });
 

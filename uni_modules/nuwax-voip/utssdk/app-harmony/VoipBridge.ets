@@ -992,8 +992,12 @@ export class VoipBridge {
         return
       }
       if (event.type === 'webReady') {
-        VoipBridge.mediaReady = true; const pending = VoipBridge.commands; VoipBridge.commands = []
-        pending.forEach(command => VoipBridge.media(command)); return
+        VoipBridge.mediaReady = true
+        const pending = VoipBridge.commands
+        VoipBridge.commands = []
+        // 队列只供网页使用。原生启动时已读取最新开麦状态，不能让迟到的网页重放旧操作。
+        if (!VoipBridge.nativeVoiceCallId) pending.forEach(command => VoipBridge.media(command))
+        return
       }
       const call = VoipBridge.current
       if (!call || event.callId !== call.callId) return

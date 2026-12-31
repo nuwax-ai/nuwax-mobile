@@ -5,6 +5,7 @@ import { util } from '@kit.ArkTS'
 import { asset } from '@kit.AssetStoreKit'
 import { pushService, pushCommon } from '@kit.PushKit'
 import { voipCall } from '@kit.CallServiceKit'
+import { call, observer, sim } from '@kit.TelephonyKit'
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit'
 import { image } from '@kit.ImageKit'
 import { audio } from '@kit.AudioKit'
@@ -127,6 +128,7 @@ export class VoipBridge {
   static readonly nativeVoiceTestOrigin = 'https://testagent.xspaceagi.com'
   static configuration: Configuration | null = null
   static current: CallData | null = null
+  private static cellularCallObservers: ((info: observer.CallStateInfo) => void)[] = []
   static controller: webview.WebviewController | null = null
   static background = true
   static mediaReady = false
@@ -726,10 +728,38 @@ export class VoipBridge {
         if (VoipBridge.current?.callId === value.callId && VoipBridge.current.state === 'connecting') VoipBridge.finish('connectionTimeout')
       }, Math.max(0, Math.min(30000, (value.connectExpiresAt ?? (Date.now() + 30000)) - Date.now())))
       const owner = (value.callerId === config.userId && value.callerDeviceId === config.deviceId) || (value.calleeId === config.userId && value.acceptedDeviceId === config.deviceId)
+      if (owner) VoipBridge.observeCellularCalls(value.callId)
       if (owner && value.state === 'connecting' && value.calleeId === config.userId) VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_ANSWERED)
       if (owner && VoipBridge.mediaId !== value.callId) VoipBridge.startMedia(value)
     }
   }
+  private static observeCellularCalls(callId: string): void {
+    if (VoipBridge.cellularCallObservers.length > 0) return
+    let slots = 1
+    try { slots = Math.max(1, sim.getMaxSimCount()) } catch (_) {}
+    for (let slotId = 0; slotId < slots; slotId++) {
+      const onState = (info: observer.CallStateInfo): void => {
+        const current = VoipBridge.current
+        if (info.state !== call.CallState.CALL_STATE_ANSWERED || current?.callId !== callId ||
+            (current.state !== 'connecting' && current.state !== 'active') ||
+            !VoipBridge.cellularCallObservers.includes(onState)) return
+        void VoipBridge.action('end')
+      }
+      try {
+        observer.on('callStateChange', { slotId }, onState)
+        VoipBridge.cellularCallObservers.push(onState)
+      } catch (_) {}
+    }
+  }
+
+  private static stopObservingCellularCalls(): void {
+    const callbacks = VoipBridge.cellularCallObservers
+    VoipBridge.cellularCallObservers = []
+    for (const callback of callbacks) {
+      try { observer.off('callStateChange', callback) } catch (_) {}
+    }
+  }
+
   static async action(action: string, mediaType: string = 'audio', systemAnswer: boolean = false): Promise<void> {
     const call = VoipBridge.current, run = VoipBridge.generation, token = VoipBridge.configuration?.accessToken; if (!call) return
     if (action === 'accept') {
@@ -1776,6 +1806,7 @@ export class VoipBridge {
     })
   }
   static finish(reason: string = '', notifyRemote: boolean = true): void {
+    VoipBridge.stopObservingCellularCalls()
     VoipBridge.clearPendingIncoming()
     VoipBridge.releaseIncomingControl()
     VoipBridge.stopIncomingRingtone()

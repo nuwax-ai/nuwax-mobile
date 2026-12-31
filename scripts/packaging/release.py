@@ -34,6 +34,18 @@ def token():
     return (home.parent/'keys/release-token').read_text().strip()
 
 
+def site_url(release):
+    """Release 下载页的公开基地址。Gitea API 的 html_url 取自服务端 ROOT_URL，可能仍是换网前的地址。"""
+    value = os.environ.get('NUWAX_GITEA_PUBLIC_URL', '').strip().rstrip('/')
+    if not value:
+        return release['html_url'].split('/releases/tag/')[0]
+    url = urllib.parse.urlsplit(value)
+    if (url.scheme not in ('http', 'https') or not url.netloc or url.username or url.password
+            or url.query or url.fragment):
+        raise ValueError('NUWAX_GITEA_PUBLIC_URL 须为不含凭据、查询参数和片段的 http(s) 基地址')
+    return f'{value}/{REPO}'
+
+
 def download_digest(tag, filename):
     server = os.environ['CI_GITEA_BASE'].rstrip('/')
     url = f'{server}/{REPO}/releases/download/{tag}/{filename}'
@@ -95,7 +107,7 @@ def publish(folder):
     release = api('GET', endpoint)
     if not any(a['id'] == result['id'] and a['size'] == len(data) for a in release['assets']):
         raise ValueError('Release 附件未保存')
-    site = release['html_url'].split('/releases/tag/')[0]
+    site = site_url(release)
     block = (f"### [{label}]({site}/releases/download/{tag}/{filename})\n\n"
              f"{filename} · {len(data)/1e6:.2f} MB · [构建记录 #{record['run']}]({site}/actions/runs/{record['run']})\n\n"
              f"SHA-256 `{record['sha256']}`")

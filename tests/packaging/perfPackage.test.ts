@@ -223,11 +223,21 @@ with tempfile.TemporaryDirectory() as tmp:
         if method == 'GET': return dict(assets=[dict(id=5, size=3)], body='移动端验包 · v1.5.0+152',
                                         html_url='http://gitea/ci/nuwax-mobile/releases/tag/v1.5.0+152')
         return None
-    with patch.object(release, 'api', api):
+    url = 'http://gitea/ci/nuwax-mobile/releases/tag/v1.5.0+152'
+    assert release.site_url({'html_url': url}) == 'http://gitea/ci/nuwax-mobile'
+    with patch.dict(release.os.environ, NUWAX_GITEA_PUBLIC_URL='http://192.168.1.24:3301/'):
+        assert release.site_url({'html_url': url}) == 'http://192.168.1.24:3301/ci/nuwax-mobile'
+        for bad in ['ftp://gitea', 'http://user:pw@gitea', 'http://gitea/?x=1', 'http://gitea/#x']:
+            with patch.dict(release.os.environ, NUWAX_GITEA_PUBLIC_URL=bad):
+                try: release.site_url({'html_url': url})
+                except ValueError: pass
+                else: raise AssertionError('expected rejection')
+    with patch.object(release, 'api', api), patch.dict(release.os.environ, NUWAX_GITEA_PUBLIC_URL='http://192.168.1.24:3301'):
         release.publish(root)
     assert ('POST', '/releases/1/assets?name=nuwax-v1.5.0%2B152-ios-release.ipa') in [(m, p) for m, p, _ in calls]
     body = [d for m, _, d in calls if m == 'PATCH'][0]['body']
-    assert '](http://gitea/ci/nuwax-mobile/releases/download/v1.5.0+152/' + name + ')' in body
+    assert '](http://192.168.1.24:3301/ci/nuwax-mobile/releases/download/v1.5.0+152/' + name + ')' in body
+    assert '[构建记录 #9](http://192.168.1.24:3301/ci/nuwax-mobile/actions/runs/9)' in body
 `]);
 });
 

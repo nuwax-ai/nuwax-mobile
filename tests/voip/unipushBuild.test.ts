@@ -8,15 +8,17 @@ describe('UniPush native call adapter packaging', () => {
     const appManifest = readFileSync('AndroidManifest.xml', 'utf8');
     const manifest = readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/AndroidManifest.xml', 'utf8');
     const config = JSON.parse(readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/config.json', 'utf8'));
-    const headless = readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushbridge/ImHeadlessPush.kt', 'utf8');
-    const runtime = readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushbridge/PushRuntime.kt', 'utf8');
+    const headless = readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/ImHeadlessPush.kt', 'utf8');
+    const runtime = readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushRuntime.kt', 'utf8');
+    const bootstrap = readFileSync('uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushBootstrapProvider.kt', 'utf8');
     expect(manifest).not.toContain('DCloudUniPush.UniPushIntentService');
     expect(manifest).not.toContain('NuwaxUniPushIntentService');
     expect(appManifest).not.toContain('DCloudUniPush.UniPushIntentService');
     expect(appManifest).not.toContain('NuwaxUniPushIntentService');
-    // 保活/自启动组件与开机权限已移除；模块只保留回调桥与会话闸门。
-    expect(manifest).not.toMatch(/<provider\b|<service\b|BIND_JOB_SERVICE/);
-    expect(appManifest).not.toMatch(/<uses-permission[^>]*RECEIVE_BOOT_COMPLETED/);
+    const provider = manifest.match(/<provider\b[^>]*PushBootstrapProvider[^>]*\/>/)?.[0];
+    expect(provider).toContain('android:exported="false"');
+    expect(provider).not.toContain('android:process');
+    expect(bootstrap).toContain('PushDeliverySession.canRestoreReceiver(app) && PushRuntime.installDCloudBridge(app)');
     // Getui is reached through reflection at runtime; a declared dependency breaks the UTS build.
     expect(config.dependencies).toEqual([]);
     expect(config.project.repositories.join(' ')).toContain('mvn.getui.com');

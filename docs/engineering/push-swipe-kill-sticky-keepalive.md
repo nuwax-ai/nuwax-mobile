@@ -4,14 +4,7 @@
 前置阅读：[im-offline-push.md](im-offline-push.md)（现有 uni-push 2.0 链路）、
 [im-push-fallback-plan.md](im-push-fallback-plan.md)（2026-11-04 的 FGS + WebSocket 兜底计划，本文是其**简化替代方案**）。
 
-状态：**主线已移除保活与开机自启（2026-12-31，华为应用市场「保活 / 自启动 / 后台拉活」审核要求）**：
-`PushKeepAliveService`（START_STICKY）、`PushReviveJobService` / `PushReviveScheduler`（JobScheduler）、
-`PushBootstrap` / `PushBootstrapProvider`（ContentProvider 自启动）及根清单 `RECEIVE_BOOT_COMPLETED` 已删除；
-`nuwax-push-keepalive` 模块只保留 DCloud 回调桥、headless 普通通知与会话闸门（`com.nuwax.pushbridge`），
-不再拉起进程或服务。因此从最近任务划掉 App 后，无厂商通道设备不再自动恢复离线推送，需重新打开 App。
-本文件以下内容为移除前的历史方案与真机证据，保留备查。
-
-历史状态：**三星 One UI 真机已验证普通 IM 通知链路可用**（2026-11-25）：用户从最近任务划掉 App 后，
+状态：**三星 One UI 真机已验证普通 IM 通知链路可用**（2026-11-25）：用户从最近任务划掉 App 后，
 PC 端发送真实消息，手机仍能在下拉通知面板收到系统通知。随后补齐了 headless 场景的桌面数字角标，
 角标继续使用服务端下发的未读总数，App 打开后的既有清零／校准逻辑保持不变。系统「强行停止」及
 三星 MARs autorun 未授权导致的 force-stop 仍不在本方案可恢复范围内。

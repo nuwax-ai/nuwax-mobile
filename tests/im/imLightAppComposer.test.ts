@@ -36,6 +36,44 @@ it("轻应用示例只写入输入框，不发送消息", async () => {
   expect(focus).toHaveBeenCalledOnce();
 });
 
+it("H5 点击轻应用打开引导即写入组件类型，未选提示词关闭后直接输入仍保留", () => {
+  const Composer = loadUtsClass("pages/message/components/chat-view-runtime/chat-composer.uts", "ChatComposer", {
+    ref: (value: unknown) => ({ value }),
+    computed: (read: () => unknown) => ({ get value() { return read(); } }),
+    nextTick: (callback: () => void) => callback(),
+    ImQuickCreateRange, buildImQuickCreateDraft, findImCreationEntry, imChatPlusActions,
+    isWorkCommercialBlockedSync: () => false, readCachedTenantConfig: () => null,
+    readDefaultIMAgentId: () => 0, readDefaultIMAgentUserId: () => "",
+    chatTodoComposeOn: { value: false },
+    GUIDE_BIZ_BOT_SCENE: "BotScene",
+    GUIDE_BIZ_LIGHT_APP: "LightApp",
+    GUIDE_BIZ_INSPIRATION: "Inspiration",
+    GUIDE_BIZ_TASK: "Task",
+    uni: { hideKeyboard: vi.fn() },
+    t: (key: string) => key,
+  }, "H5");
+  const composer = new Composer({
+    session: {
+      convType: { value: 1 }, isGroupLike: { value: false }, convId: { value: "c1" },
+      convDisbanded: { value: false }, isSystemConvLike: { value: false },
+      isAgentPeerConversation: () => true, isSelfP2p: { value: false },
+      isBotCreationHost: () => true, peerTag: { value: "CloudAssistant" }, isChatActive: () => true,
+    },
+    gestures: { pageTapSwallowed: () => false },
+    attachments: { stagedImages: { value: [] } },
+    keyboard: { focusChatInput: () => {} },
+  });
+  composer.panelMode.value = "plus";
+  composer.setPanel = vi.fn();
+  composer.handleImCreation("lightApp", "guide", "");
+  expect(composer.guidePromptVisible.value).toBe(true);
+  expect(composer.quickCreateKind.value).toBe("lightApp");
+  composer.closeGuidePromptSheet();
+  expect(composer.quickCreateLabel.value).toBe("Mobile.ImCreate.lightApp");
+  composer.inputText.value = "直接输入内容";
+  expect(composer.quickCreateKind.value).toBe("lightApp");
+});
+
 it.each([
   { action: "lightApp", bizType: "LightApp", titleKey: "Mobile.ImCreate.lightApp", label: "Mobile.ImCreate.lightApp" },
   { action: "bot", bizType: "BotScene", titleKey: "Mobile.ImCreate.botFormTitle", label: "Mobile.ImCreate.bot" },

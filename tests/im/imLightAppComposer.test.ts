@@ -72,6 +72,21 @@ it("H5 点击轻应用打开引导即写入组件类型，未选提示词关闭�
   expect(composer.quickCreateLabel.value).toBe("Mobile.ImCreate.lightApp");
   composer.inputText.value = "直接输入内容";
   expect(composer.quickCreateKind.value).toBe("lightApp");
+
+  const marker = composer.nativeChatText().charAt(0);
+  expect(composer.nativeChatText()).toBe(marker + "直接输入内容");
+  composer.updateNativeChatText(marker);
+  expect(composer.inputText.value).toBe("");
+  expect(composer.quickCreateKind.value).toBe("lightApp");
+  composer.updateNativeChatText("");
+  expect(composer.quickCreateLabel.value).toBe("");
+  expect(composer.nativeChatText()).toBe("");
+
+  composer.openGuidePromptSheet("LightApp", "Mobile.ImCreate.lightApp");
+  composer.handleGuidePromptSelected("保留提示词");
+  composer.updateNativeChatText("保留提示词");
+  expect(composer.quickCreateKind.value).toBe("");
+  expect(composer.inputText.value).toBe("保留提示词");
 });
 
 it.each([

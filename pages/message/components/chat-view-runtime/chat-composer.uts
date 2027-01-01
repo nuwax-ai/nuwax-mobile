@@ -77,6 +77,42 @@ export class ChatComposer {
     return entry == null ? "" : t(entry.labelKey);
   });
   readonly quickCreateRange = ref<ImQuickCreateRange>(new ImQuickCreateRange());
+  // 软键盘在空输入框退格时不会上报 input。给独立渲染的标签一个零宽字符，
+  // 让原生输入框能删除它；正文、草稿和消息发送始终使用 inputText。
+  private readonly quickCreateMarker = "\u2060";
+  private editingNativeText = false;
+
+  nativeChatText(): string {
+    return this.quickCreateKind.value.length > 0 ? this.quickCreateMarker + this.inputText.value : this.inputText.value;
+  }
+
+  updateNativeChatText(value: string): void {
+    if (this.quickCreateKind.value.length > 0) {
+      const marker = value.indexOf(this.quickCreateMarker);
+      if (marker >= 0) {
+        value = value.substring(0, marker) + value.substring(marker + 1);
+      } else {
+        this.removeQuickCreateLabel();
+      }
+    }
+    this.editingNativeText = true;
+    this.inputText.value = value;
+    this.editingNativeText = false;
+  }
+
+  private nativeQuickCreateOffset(): number {
+    return this.quickCreateKind.value.length > 0 ? this.quickCreateMarker.length : 0;
+  }
+
+  nativeQuickCreateRange(): ImQuickCreateRange {
+    const range = this.quickCreateRange.value;
+    if (range.start < 0) return range;
+    const offset = this.nativeQuickCreateOffset();
+    const result = new ImQuickCreateRange();
+    result.start = range.start + offset;
+    result.end = range.end + offset;
+    return result;
+  }
   private readonly creationAssistantId = ref<number>(readDefaultIMAgentId(readCachedTenantConfig()));
   private readonly creationAssistantUserId = ref<string>(readDefaultIMAgentUserId(readCachedTenantConfig()));
   private readonly quickCreatePending = ref<boolean>(false);
@@ -128,10 +164,10 @@ export class ChatComposer {
       if (this.panelMode.value == "plus") this.view.keyboard.applyKeyboardHeight(0, "predict");
     });
     watch(this.inputText, (value: string): void => {
-      if (value.trim().length == 0) {
+      if (!this.editingNativeText && value.trim().length == 0) {
         this.clearQuickCreate();
       }
-    });
+    }, { flush: "sync" });
   }
 
   /** 输入方式（true=语音条）：App 三端按会话独立记忆——onLoad 拿到 convId 后读缓存覆写
@@ -752,7 +788,7 @@ export class ChatComposer {
       // 与正文改写同批次写入 cursor，并先断焦再重聚焦：iOS 的 cursor/selection
       // 只在「聚焦流程」里落地（文档：指定 focus 时的光标位置），输入框已经聚焦时
       // 单独改 cursor 不会生效——真机反馈光标仍停在文案开头。
-      this.inputCaret.value = text.length;
+      this.inputCaret.value = text.length + this.nativeQuickCreateOffset();
       nextTick((): void => {
         const raw = uni.getElementById("chat-input-textarea");
         if (raw == null) return;
@@ -783,7 +819,10 @@ export class ChatComposer {
     if (syncHarmonySelection) {
       nextTick((): void => {
         const proxy = this.chatMessageEditorRef.value as ComponentPublicInstance | null;
-        if (proxy != null) proxy.$callMethod("setTextAndSelection", nextText, nextText.length);
+        if (proxy != null) {
+          const nativeText = this.nativeChatText();
+          proxy.$callMethod("setTextAndSelection", nativeText, nativeText.length);
+        }
       });
     }
     // #endif
@@ -1210,7 +1249,8 @@ export class ChatComposer {
       // #ifdef APP-HARMONY
       const proxy = this.chatMessageEditorRef.value as ComponentPublicInstance | null;
       if (proxy != null) {
-        proxy.$callMethod("setTextAndSelectionRange", draft.text, draft.selection.start, draft.selection.end);
+        const offset = this.nativeQuickCreateOffset();
+        proxy.$callMethod("setTextAndSelectionRange", this.nativeChatText(), draft.selection.start + offset, draft.selection.end + offset);
       }
       // #endif
       this.view.keyboard.focusChatInput();
@@ -1392,15 +1432,16 @@ export class ChatComposer {
 
   applyAndroidQuickCreateSelection(): void {
     // #ifdef APP-ANDROID
-    const range = this.quickCreateRange.value;
-    if (range.start < 0) return;
+    const selection = this.quickCreateRange.value;
+    if (selection.start < 0) return;
     nextTick((): void => {
-      if (this.quickCreateRange.value != range || !this.inputFocused.value) return;
+      if (this.quickCreateRange.value != selection || !this.inputFocused.value) return;
       const input = uni.getElementById("chat-input-textarea");
       const host = input != null ? input.getAndroidView() : null;
       if (host instanceof AppCompatEditText) {
         const field = host as AppCompatEditText;
-        if (field.length() == this.inputText.value.length) field.setSelection(range.start.toInt(), range.end.toInt());
+        const range = this.nativeQuickCreateRange();
+        if (field.length() == this.nativeChatText().length) field.setSelection(range.start.toInt(), range.end.toInt());
       }
     });
     // #endif
@@ -1953,7 +1994,10 @@ export class ChatComposer {
     // 程序化写正文后鸿蒙 Quill 会把光标复位到开头，须在编辑器实例上重写并钉到末尾（同 appendMentionText）
     nextTick((): void => {
       const proxy = this.chatMessageEditorRef.value as ComponentPublicInstance | null;
-      if (proxy != null) proxy.$callMethod("setTextAndSelection", nextText, nextText.length);
+      if (proxy != null) {
+        const nativeText = this.nativeChatText();
+        proxy.$callMethod("setTextAndSelection", nativeText, nativeText.length);
+      }
     });
     // #endif
     this.pinIosInputCaretAtEnd(nextText);

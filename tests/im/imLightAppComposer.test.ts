@@ -87,6 +87,20 @@ it("H5 点击轻应用打开引导即写入组件类型，未选提示词关闭�
   composer.updateNativeChatText("保留提示词");
   expect(composer.quickCreateKind.value).toBe("");
   expect(composer.inputText.value).toBe("保留提示词");
+
+  composer.openGuidePromptSheet("LightApp", "Mobile.ImCreate.lightApp");
+  composer.openGuidePromptSheet("Inspiration", "Mobile.Chat.inspiration");
+  expect(composer.guidePromptVisible.value).toBe(true);
+  expect(composer.quickCreateLabel.value).toBe("");
+  expect(composer.quickCreateKind.value).toBe("");
+  expect(composer.inputText.value).toBe("");
+
+  composer.inputText.value = "上一个入口的文案";
+  composer.panelMode.value = "plus";
+  expect(composer.handlePlusPanelTile("task")).toBe(true);
+  expect(composer.guidePromptVisible.value).toBe(true);
+  expect(composer.inputText.value).toBe("");
+  expect(composer.quickCreateKind.value).toBe("task");
 });
 
 it.each([
@@ -133,6 +147,7 @@ it.each([
   composer.panelMode.value = "plus";
   composer.voiceMode.value = true;
   composer.setPanel = vi.fn();
+  composer.inputText.value = "上一个入口的文案";
   if (action == "inspiration") {
     composer.handlePlusPanelTile(action);
   } else {

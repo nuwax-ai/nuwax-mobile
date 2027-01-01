@@ -107,7 +107,7 @@ it("切换聊天或返回原页面时，旧请求不能覆盖当前配置或清�
   expect(api).toHaveBeenCalledTimes(3);
 });
 
-it("多页配置跨页去重，同批随机抽取三条且不改变原列表", async () => {
+it("多页配置跨页去重，同批随机抽取最多十条且不改变原列表", async () => {
   const random = vi.fn().mockReturnValueOnce(0.999).mockReturnValueOnce(0.999).mockReturnValueOnce(0)
     .mockReturnValue(0);
   const { GuideTaskStore, guideTaskBatch, api } = harness(random);
@@ -117,7 +117,7 @@ it("多页配置跨页去重，同批随机抽取三条且不改变原列表", a
   const list = await new GuideTaskStore().load("A");
   expect(api).toHaveBeenLastCalledWith("Task", 2, 100);
   expect(list).toHaveLength(101);
-  expect(guideTaskBatch(list).map(item => item.prompt)).toEqual(["100", "99", "0"]);
-  expect(guideTaskBatch(list).map(item => item.prompt)).toEqual(["0", "1", "2"]);
+  expect(guideTaskBatch(list).map(item => item.prompt)).toEqual(["100", "99", "0", "1", "2", "3", "4", "5", "6", "7"]);
+  expect(guideTaskBatch(list).map(item => item.prompt)).toEqual(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
   expect(list).toHaveLength(101);
 });

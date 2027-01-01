@@ -8,10 +8,9 @@ const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const bridge = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/index.uts');
 const client = read('../utils/im/imPushClient.uts');
 const appManifest = read('../AndroidManifest.xml');
-const runtime = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushRuntime.kt');
-const service = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushKeepAliveService.kt');
-const headless = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/ImHeadlessPush.kt');
-const bootstrap = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushBootstrap.kt');
+const moduleManifest = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/AndroidManifest.xml');
+const runtime = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushbridge/PushRuntime.kt');
+const headless = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushbridge/ImHeadlessPush.kt');
 const keepaliveConfig = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/config.json');
 function evaluate(source, globals) {
   const context = vm.createContext({ console: { log() {}, warn() {} }, ...globals });
@@ -19,22 +18,32 @@ function evaluate(source, globals) {
   return context;
 }
 
-test('missing Activity and rejected start remain retryable; only accepted requests return true', () => {
-  let activity = null;
-  let reject = true;
-  let resolved = true;
+test('keepalive entry points are no-ops and never start a service or schedule a job', () => {
+  let touched = 0;
   const ctx = evaluate(bridge, {
-    UTSAndroid: { getUniActivity: () => activity, getAppContext: () => ({}) },
-    Intent: class { setClassName() {} },
-    PushReviveScheduler: { setForeground() {}, cancel() {} },
+    UTSAndroid: {
+      getUniActivity: () => { touched++; return {}; },
+      getAppContext: () => { touched++; return {}; },
+    },
   });
   assert.equal(ctx.ensurePushKeepAlive(), false);
-  activity = { startService() { if (reject) throw new Error('background restricted'); return resolved ? {} : null; } };
-  assert.equal(ctx.ensurePushKeepAlive(), false);
-  reject = false; resolved = false;
-  assert.equal(ctx.ensurePushKeepAlive(), false);
-  resolved = true;
-  assert.equal(ctx.ensurePushKeepAlive(), true);
+  ctx.stopPushKeepAlive();
+  ctx.setPushWatchdogForeground(true);
+  ctx.setPushWatchdogForeground(false);
+  assert.equal(touched, 0, 'keepalive entry points must not touch the Android context');
+  assert.equal(bridge.includes('startService('), false);
+  assert.equal(bridge.includes('stopService('), false);
+  assert.equal(bridge.includes('PushReviveScheduler.'), false);
+  assert.equal(client.includes('ensurePushKeepAlive'), false);
+  assert.equal(client.includes('pushKeepAliveRequestedAt'), false);
+});
+
+test('module manifest declares no keepalive provider or service and root manifest drops boot permission', () => {
+  const moduleCode = moduleManifest.replace(/<!--[\s\S]*?-->/g, '');
+  const appCode = appManifest.replace(/<!--[\s\S]*?-->/g, '');
+  assert.doesNotMatch(moduleCode, /<provider\b|<service\b|BIND_JOB_SERVICE/);
+  assert.doesNotMatch(moduleCode, /PushKeepAliveService|PushReviveJobService|PushBootstrapProvider/);
+  assert.doesNotMatch(appCode, /RECEIVE_BOOT_COMPLETED/);
 });
 
 test('DCloud receiver stays enabled and its action bridge is installed before Getui initialization', () => {
@@ -45,14 +54,7 @@ test('DCloud receiver stays enabled and its action bridge is installed before Ge
   assert.match(runtime, /getGTCallBack/);
   assert.match(runtime, /setPushAction\(action\)/);
   assert.match(runtime, /ImHeadlessPush\.receive\(app, raw, null\)/);
-  assert.ok(bootstrap.indexOf('PushRuntime.installDCloudBridge') < bootstrap.indexOf('initializeGetui'));
-  // 个推 SDK 由基座提供，编译期不能直接 import：HBuilderX 的依赖解析只认
-  // implementation 坐标，带闭包的 compileOnly 会被包成非法 Gradle 行。
-  assert.doesNotMatch(bootstrap, /^import com\.igexin/m);
-  assert.match(bootstrap, /private const val GETUI_PUSH_MANAGER = "com\.igexin\.sdk\.PushManager"/);
-  assert.match(bootstrap, /getMethod\("initialize", Context::class\.java\)/);
   assert.deepEqual(JSON.parse(keepaliveConfig).dependencies, []);
-  assert.match(service, /PushBootstrap\.request\(applicationContext\)/);
   const bind = client.slice(client.indexOf('export function bindImPushClient'), client.indexOf('/**\n * 取 cid 并上报'));
   assert.ok(bind.indexOf('preparePushReceiver()') < bind.indexOf('if (pushBound)'));
   assert.ok(bind.indexOf('preparePushReceiver()') < bind.indexOf('registerPushListener()'));
@@ -76,39 +78,6 @@ test('headless delivery applies the payload unread count through DCloud badge he
 
 const { usesPushKeepAlive } = evaluate(read('../utils/push/pushBackgroundPolicy.uts'), {});
 
-function clientGate(vendor = 'none') {
-  let now = 20_000, attempts = 0, accepted = false;
-  const section = client.slice(client.indexOf('let pushKeepAliveRequestedAt'), client.indexOf('/**\n * 绑定推送消息监听'));
-  const ctx = evaluate(section, {
-    Date: { now: () => now }, Build: { MANUFACTURER: 'fixture', BRAND: 'fixture' },
-    classifyOemPushVendor: () => vendor, usesPushKeepAlive,
-    ensurePushKeepAlive: () => { attempts++; return accepted; },
-  });
-  return { run: () => ctx.ensurePushKeepAliveForDevice(), count: () => attempts,
-    accept: () => { accepted = true; }, advance: () => { now += 10_001; } };
-}
-
-test('a failed start does not latch success and a later foreground can request recovery', () => {
-  const gate = clientGate();
-  gate.run(); gate.accept(); gate.run();
-  assert.equal(gate.count(), 2);
-  gate.run(); assert.equal(gate.count(), 2);
-  gate.advance(); gate.run(); assert.equal(gate.count(), 3);
-});
-
-test('Xiaomi, Honor, OPPO and vivo can start keepalive', () => {
-  for (const vendor of ['xiaomi', 'honor', 'oppo', 'vivo']) {
-    const gate = clientGate(vendor);
-    gate.run();
-    assert.equal(gate.count(), 1, vendor);
-  }
-  for (const vendor of ['huawei', 'fcm', 'unknown']) {
-    const gate = clientGate(vendor);
-    gate.run();
-    assert.equal(gate.count(), 0, vendor);
-  }
-});
-
 test('native session starts only after identity binding and follows the account preference', () => {
   const storage = new Map([['token', 'fixture-token'], ['origin', 'https://service.example']]);
   const calls = [];
@@ -128,21 +97,21 @@ test('native session starts only after identity binding and follows the account 
   assert.equal(ctx.readImPushEnabled(), false);
   assert.equal(calls.length, 0);
   assert.equal(ctx.bindImPushPreferenceUser('7'), true);
-  assert.deepEqual(calls.at(-1), ['7', 'production', true, true, true]);
+  assert.deepEqual(calls.at(-1), ['7', 'production', true, true]);
   ctx.writeImPushEnabled(false);
-  assert.deepEqual(calls.at(-1), ['7', 'production', false, true, true]);
+  assert.deepEqual(calls.at(-1), ['7', 'production', false, true]);
   storage.set('token', 'rotated-token');
   assert.equal(ctx.writeImPushEnabled(true), false);
   ctx.bindImPushPreferenceUser('7');
-  assert.deepEqual(calls.at(-1), ['7', 'production', false, true, true]);
+  assert.deepEqual(calls.at(-1), ['7', 'production', false, true]);
   vendor = 'xiaomi';
   ctx.bindImPushPreferenceUser('8');
-  assert.deepEqual(calls.at(-1), ['8', 'production', true, true, true]);
+  assert.deepEqual(calls.at(-1), ['8', 'production', true, true]);
   ctx.writeImPushEnabled(false);
-  assert.deepEqual(calls.at(-1), ['8', 'production', false, true, true]);
+  assert.deepEqual(calls.at(-1), ['8', 'production', false, true]);
   vendor = 'huawei';
   ctx.bindImPushPreferenceUser('9');
-  assert.deepEqual(calls.at(-1), ['9', 'production', true, false, false]);
+  assert.deepEqual(calls.at(-1), ['9', 'production', true, false]);
   const count = calls.length;
   origin = 'https://another-service.example';
   assert.equal(ctx.bindImPushPreferenceUser('9'), false);
@@ -163,27 +132,13 @@ test('session invalidation closes native delivery before asynchronous logout lis
   assert.deepEqual(order, ['native cleared', 'im_session_cleared']);
 });
 
-test('turning off native delivery persists the gate before stopping the service', () => {
+test('turning off native delivery persists the gate without touching any service', () => {
   const order = [];
-  const app = { stopService: () => order.push('stop') };
   const ctx = evaluate(bridge, {
-    UTSAndroid: { getAppContext: () => app, getUniActivity: () => null },
-    Intent: class { setClassName() {} },
+    UTSAndroid: { getAppContext: () => ({}) },
     PushDeliverySession: { sync: () => order.push('sync'), clear: () => order.push('clear') },
-    PushReviveScheduler: { cancel: () => order.push('cancel') },
   });
-  ctx.syncNativePushSession('7', 'production', false, true, true);
+  ctx.syncNativePushSession('7', 'production', false, true);
   ctx.clearNativePushSession();
-  assert.deepEqual(order, ['sync', 'cancel', 'stop', 'clear', 'cancel', 'stop']);
-});
-
-test('revive job is declared and gated by the native push session', () => {
-  const manifest = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/AndroidManifest.xml');
-  const scheduler = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushReviveScheduler.kt');
-  const job = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushReviveJobService.kt');
-  assert.match(manifest, /com\.nuwax\.pushkeepalive\.PushReviveJobService"\s+android:permission="android\.permission\.BIND_JOB_SERVICE"/);
-  assert.match(scheduler, /PushDeliverySession\.isEnabled\(app\)/);
-  assert.match(job, /PushDeliverySession\.isEnabled\(app\)/);
-  assert.match(job, /PushBootstrap\.request\(app\)/);
-  assert.match(job, /PushReviveScheduler\.afterJob\(app\)/);
+  assert.deepEqual(order, ['sync', 'clear']);
 });

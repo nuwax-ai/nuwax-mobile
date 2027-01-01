@@ -1,4 +1,4 @@
-package com.nuwax.pushkeepalive
+package com.nuwax.pushbridge
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
@@ -15,7 +15,7 @@ import java.lang.reflect.Method
  * 不修改 Manifest/组件状态，也不调用 Getui 的接收器改绑 API。
  */
 object PushRuntime {
-    private const val TAG = "NuwaxPushKeepAlive"
+    private const val TAG = "NuwaxPushBridge"
     private const val VOIP_TAG = "NuwaxVoip"
     private const val INDEX = "uts.sdk.modules.DCloudUniPush.IndexKt"
     private const val HOLDER = "uts.sdk.modules.DCloudUniPush.PushActionHolder"
@@ -28,8 +28,8 @@ object PushRuntime {
     private var installedAction: Any? = null
 
     /**
-     * 在 Getui initialize 前安装；进程被划掉后由 STICKY 服务再次安装。
-     * DCloud 前台初始化稍后覆盖本桥也安全：有 Activity 时本来就由其原回调处理。
+     * 在 Getui initialize 前安装；DCloud 前台初始化稍后覆盖本桥也安全：
+     * 有 Activity 时本来就由其原回调处理。本模块已无保活服务，不主动拉起进程。
      */
     @JvmStatic
     @Synchronized

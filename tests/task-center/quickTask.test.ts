@@ -151,3 +151,33 @@ it("切换到灵感、轻应用或 Bot 后不沿用任务标签，也不自动�
   }
   expect(h.request).not.toHaveBeenCalled();
 });
+
+it.each([
+  ["lightApp", "LightApp", "lightApp", "Mobile.ImCreate.lightApp"],
+  ["bot", "BotScene", "Bot", "Mobile.ImCreate.bot"],
+  ["task", "Task", "Task", "Mobile.TaskCenter.taskAi"],
+])("点选 %s 后不选提示词、直接输入内容发送也携带 bizType", (kind, guideBizType, bizType, labelKey) => {
+  const h = harness();
+  h.composer.openGuidePromptSheet(guideBizType, "title");
+  expect(h.composer.quickCreateKind.value).toBe(kind);
+  expect(h.composer.quickCreateLabel.value).toBe(labelKey);
+  h.composer.closeGuidePromptSheet();
+  expect(h.composer.quickCreateLabel.value).toBe(labelKey);
+  h.composer.inputText.value = "自定义内容";
+  h.view.delivery.handleSend();
+  const payload = JSON.parse(h.request.mock.calls[0][0].data);
+  expect(payload).toMatchObject({ bizType, body: { text: "自定义内容" } });
+});
+
+it("引导打开中点掉标签后按无 bizType 的普通消息发送", () => {
+  const h = harness();
+  h.composer.openGuidePromptSheet("LightApp", "title");
+  expect(h.composer.quickCreateKind.value).toBe("lightApp");
+  h.composer.removeQuickCreateLabel();
+  expect(h.composer.quickCreateLabel.value).toBe("");
+  h.composer.inputText.value = "普通内容";
+  h.view.delivery.handleSend();
+  const payload = JSON.parse(h.request.mock.calls[0][0].data);
+  expect(payload).not.toHaveProperty("bizType");
+  expect(payload.body.text).toBe("普通内容");
+});

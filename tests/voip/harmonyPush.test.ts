@@ -130,6 +130,8 @@ beforeEach(() => {
   VoipBridge.peerReady = false;
   VoipBridge.mediaForeground = false;
   VoipBridge.mediaContentLoaded = false;
+  VoipBridge.mediaReady = false;
+  VoipBridge.commands = [];
   VoipBridge.context = null;
   VoipBridge.mediaContext = null;
   VoipBridge.closingMediaContext = null;
@@ -768,6 +770,42 @@ describe('PC-aligned business lifecycle', () => {
       'wss://rtc.example.test', 'participant-token');
     expect(VoipBridge.nativeVoiceCallId).toBe(call.callId);
     expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
+  });
+  it.each([false, true])('keeps microphone enabled=%s when the window loads after native voice', async enabled => {
+    setup();
+    const call = outgoing();
+    VoipBridge.current = call;
+    VoipBridge.context = { applicationInfo: { accessTokenId: 1 } } as any;
+    VoipBridge.nativeId = 'voice-panel';
+    VoipBridge.nativeVoiceStart = vi.fn().mockResolvedValue(undefined);
+    const mute = vi.fn((muted: boolean) => {
+      VoipBridge.mediaEvent(JSON.stringify({ type: 'microphone', callId: call.callId, enabled: !muted }));
+    });
+    VoipBridge.nativeVoiceMute = mute;
+    vi.mocked(VoipBridge.request).mockResolvedValue({ wsUrl: 'wss://rtc.example.test', token: 'participant-token' } as any);
+    const connecting = VoipBridge.connect(call);
+    // 凭证返回前先操作一次系统面板，原生语音建立后用户又切换了开麦状态。
+    VoipBridge.systemEvent({ callId: 'voice-panel', voipCallUiEvent: enabled ? 'muted' : 'unmuted' } as any);
+    expect(VoipBridge.microphone).toBe(!enabled);
+    await connecting;
+    VoipBridge.execute(JSON.stringify({ scope: 'alice', op: 'microphone', callId: call.callId, enabled }));
+    expect(mute).toHaveBeenCalledExactlyOnceWith(!enabled);
+    VoipBridge.mediaEvent(JSON.stringify({ type: 'webReady' }));
+    expect(VoipBridge.microphone).toBe(enabled);
+    expect(mute).toHaveBeenCalledOnce();
+  });
+  it('still delivers the queued connection once when the web window owns the call', async () => {
+    setup();
+    const call = outgoing();
+    VoipBridge.current = call;
+    VoipBridge.mediaForeground = true;
+    vi.mocked(VoipBridge.request).mockResolvedValue({ wsUrl: 'wss://rtc.example.test', token: 'participant-token' } as any);
+    await VoipBridge.connect(call);
+    const deliver = vi.spyOn(VoipBridge, 'media').mockImplementation(() => {});
+    VoipBridge.mediaEvent(JSON.stringify({ type: 'webReady' }));
+    VoipBridge.mediaEvent(JSON.stringify({ type: 'webReady' }));
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(JSON.parse(deliver.mock.calls[0][0])).toMatchObject({ op: 'connect', callId: call.callId });
   });
   it('does not let a previous token authentication failure clear the refreshed session', async () => {
     setup(); let finish!: (response: any) => void;

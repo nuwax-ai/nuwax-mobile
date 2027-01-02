@@ -36,6 +36,73 @@ it("轻应用示例只写入输入框，不发送消息", async () => {
   expect(focus).toHaveBeenCalledOnce();
 });
 
+it("H5 点击轻应用打开引导即写入组件类型，未选提示词关闭后直接输入仍保留", () => {
+  const Composer = loadUtsClass("pages/message/components/chat-view-runtime/chat-composer.uts", "ChatComposer", {
+    ref: (value: unknown) => ({ value }),
+    computed: (read: () => unknown) => ({ get value() { return read(); } }),
+    nextTick: (callback: () => void) => callback(),
+    ImQuickCreateRange, buildImQuickCreateDraft, findImCreationEntry, imChatPlusActions,
+    isWorkCommercialBlockedSync: () => false, readCachedTenantConfig: () => null,
+    readDefaultIMAgentId: () => 0, readDefaultIMAgentUserId: () => "",
+    chatTodoComposeOn: { value: false },
+    GUIDE_BIZ_BOT_SCENE: "BotScene",
+    GUIDE_BIZ_LIGHT_APP: "LightApp",
+    GUIDE_BIZ_INSPIRATION: "Inspiration",
+    GUIDE_BIZ_TASK: "Task",
+    uni: { hideKeyboard: vi.fn() },
+    t: (key: string) => key,
+  }, "H5");
+  const composer = new Composer({
+    session: {
+      convType: { value: 1 }, isGroupLike: { value: false }, convId: { value: "c1" },
+      convDisbanded: { value: false }, isSystemConvLike: { value: false },
+      isAgentPeerConversation: () => true, isSelfP2p: { value: false },
+      isBotCreationHost: () => true, peerTag: { value: "CloudAssistant" }, isChatActive: () => true,
+    },
+    gestures: { pageTapSwallowed: () => false },
+    attachments: { stagedImages: { value: [] } },
+    keyboard: { focusChatInput: () => {} },
+  });
+  composer.panelMode.value = "plus";
+  composer.setPanel = vi.fn();
+  composer.handleImCreation("lightApp", "guide", "");
+  expect(composer.guidePromptVisible.value).toBe(true);
+  expect(composer.quickCreateKind.value).toBe("lightApp");
+  composer.closeGuidePromptSheet();
+  expect(composer.quickCreateLabel.value).toBe("Mobile.ImCreate.lightApp");
+  composer.inputText.value = "直接输入内容";
+  expect(composer.quickCreateKind.value).toBe("lightApp");
+
+  const marker = composer.nativeChatText().charAt(0);
+  expect(composer.nativeChatText()).toBe(marker + "直接输入内容");
+  composer.updateNativeChatText(marker);
+  expect(composer.inputText.value).toBe("");
+  expect(composer.quickCreateKind.value).toBe("lightApp");
+  composer.updateNativeChatText("");
+  expect(composer.quickCreateLabel.value).toBe("");
+  expect(composer.nativeChatText()).toBe("");
+
+  composer.openGuidePromptSheet("LightApp", "Mobile.ImCreate.lightApp");
+  composer.handleGuidePromptSelected("保留提示词");
+  composer.updateNativeChatText("保留提示词");
+  expect(composer.quickCreateKind.value).toBe("");
+  expect(composer.inputText.value).toBe("保留提示词");
+
+  composer.openGuidePromptSheet("LightApp", "Mobile.ImCreate.lightApp");
+  composer.openGuidePromptSheet("Inspiration", "Mobile.Chat.inspiration");
+  expect(composer.guidePromptVisible.value).toBe(true);
+  expect(composer.quickCreateLabel.value).toBe("");
+  expect(composer.quickCreateKind.value).toBe("");
+  expect(composer.inputText.value).toBe("");
+
+  composer.inputText.value = "上一个入口的文案";
+  composer.panelMode.value = "plus";
+  expect(composer.handlePlusPanelTile("task")).toBe(true);
+  expect(composer.guidePromptVisible.value).toBe(true);
+  expect(composer.inputText.value).toBe("");
+  expect(composer.quickCreateKind.value).toBe("task");
+});
+
 it.each([
   { action: "lightApp", bizType: "LightApp", titleKey: "Mobile.ImCreate.lightApp", label: "Mobile.ImCreate.lightApp" },
   { action: "bot", bizType: "BotScene", titleKey: "Mobile.ImCreate.botFormTitle", label: "Mobile.ImCreate.bot" },
@@ -80,6 +147,7 @@ it.each([
   composer.panelMode.value = "plus";
   composer.voiceMode.value = true;
   composer.setPanel = vi.fn();
+  composer.inputText.value = "上一个入口的文案";
   if (action == "inspiration") {
     composer.handlePlusPanelTile(action);
   } else {

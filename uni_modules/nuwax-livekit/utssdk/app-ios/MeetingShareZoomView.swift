@@ -25,7 +25,11 @@ final class MeetingShareZoomView: UIView, UIGestureRecognizerDelegate {
 
   required init?(coder: NSCoder) { return nil }
 
-  func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+  override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    // UIView 也会询问双指缩放能否开始，原始比例下只限制单指拖动。
+    guard gestureRecognizer is UIPanGestureRecognizer else {
+      return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
     return zoom > 1
   }
 
